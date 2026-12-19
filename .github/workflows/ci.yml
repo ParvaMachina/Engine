@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'plan/**']
   pull_request:
 
 permissions:
@@ -18,7 +18,7 @@ jobs:
   lint:
     name: lint
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,11 +31,41 @@ jobs:
       - name: Lint
         run: |
           cargo fmt --all --check && cargo clippy --all-targets -- -D warnings
+      - name: Install cargo-deny
+        run: |
+          cargo install cargo-deny --locked --version 0.22.3
+      - name: Dependency policy
+        run: |
+          cargo deny check
+      - name: Layer rules
+        run: |
+          cargo xtask check-layers
 
   test:
     name: test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          components: rustfmt, clippy
+      - name: Test
+        run: |
+          cargo test --all-targets
+
+  test-os:
+    name: test-os
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

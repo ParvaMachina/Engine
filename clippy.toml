@@ -1,0 +1,10 @@
+# Types that must never appear in simulation code (ADR-010). Every workspace
+# crate inherits this list through `[lints] workspace = true`.
+disallowed-types = [
+    { path = "f32", reason = "floats are banned in deterministic code; use parva_det::Fx" },
+    { path = "f64", reason = "floats are banned in deterministic code; use parva_det::Fx" },
+    { path = "std::collections::HashMap", reason = "iteration order is not deterministic; use BTreeMap, IndexMap or a sorted Vec" },
+    { path = "std::collections::HashSet", reason = "iteration order is not deterministic; use BTreeSet or a sorted Vec" },
+    { path = "std::time::Instant", reason = "wall-clock time is not deterministic; use the simulation tick" },
+    { path = "std::time::SystemTime", reason = "wall-clock time is not deterministic; use the simulation tick" },
+]

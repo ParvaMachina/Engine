@@ -1,0 +1,5 @@
+# Keep in sync with the image in tools/dev/Dockerfile.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
