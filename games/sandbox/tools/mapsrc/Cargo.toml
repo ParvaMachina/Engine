@@ -1,0 +1,23 @@
+[package]
+name = "sandbox_mapsrc"
+description = "Sandbox Realm map curation tool: Natural Earth admin-1 shapes to the map source contract and the baked artifact"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/ParvaMachina/Engine"
+publish = false
+
+# Standalone workspace with its own Cargo.lock: the GIS-side dependencies stay out of
+# the engine's dependency tree (ADR-020). Only the baker is shared, by path.
+[workspace]
+
+[dependencies]
+parva_map = { path = "../../../../crates/parva_map" }
+parva_mapbake = { path = "../../../../crates/parva_mapbake" }
+png = "0.18"
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+debug = false
