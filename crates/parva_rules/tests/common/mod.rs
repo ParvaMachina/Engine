@@ -81,3 +81,17 @@ pub fn scopes() -> [Option<u32>; 3] {
 pub fn ctx<'a>(data: &'a MemorySource, scopes: &'a [Option<u32>]) -> Ctx<'a> {
     Ctx::new(data, scopes)
 }
+
+/// The standard world with three more provinces: 2 (owned by 0, population 500,
+/// level 2), 3 (owned by 0, population 30, level 1) and 4 (owned by 1, population
+/// 900, level 4). Provinces 0 to 4 and countries 0 and 1 exist.
+pub fn large_world() -> MemorySource {
+    let mut data = world();
+    for (row, owner, population, level) in [(2, 0, 500, 2), (3, 0, 30, 1), (4, 1, 900, 4)] {
+        data.set_row("province", "owner", row, Some(owner));
+        data.set_fx("province", "population", row, Fx::from_int(population));
+        data.set_fx("province", "level", row, Fx::from_int(level));
+        data.set_bool("province", "coastal", row, row % 2 == 0);
+    }
+    data
+}

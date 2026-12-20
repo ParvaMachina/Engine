@@ -5,7 +5,9 @@
 //! platforms. Vectors marked "published" come from the algorithms' reference
 //! implementations; the rest were computed by hand or pinned from the first run.
 
-use parva_det::{CanonWriter, Fx, StableHasher, hash_bytes, rng_u64, splitmix64_at};
+use parva_det::{
+    CanonWriter, Fx, StableHasher, hash_bytes, rng_u64, splitmix64_at, weighted_index,
+};
 
 fn fx(raw: i64) -> Fx {
     Fx::from_raw(raw)
@@ -141,6 +143,99 @@ fn rng_vectors() {
             rng_u64(seed, stream, counter),
             expected,
             "rng_u64({seed}, {stream}, {counter})"
+        );
+    }
+}
+
+#[test]
+fn weighted_index_vectors() {
+    // (seed, stream, counter, weights, expected index). The draw underneath is one of
+    // the `rng_vectors` values, reduced by hand: with total weight `T` the pick is the
+    // first index whose running total exceeds `draw % T` (no rejection happens for
+    // these draws, which sit far below the rejection limit).
+    // 0x520DC3B678546BD0 % 6 = 4, 0x62C2E2E7D2496A55 % 6 = 5, 0xF0BC01F925453D50 % 6 = 4,
+    // 0x4D59AD0A98D2F95C % 6 = 2, 0x1FCF7DE76B8BD39F % 6 = 1.
+    let three: &[u64] = &[1, 2, 3];
+    let cases: &[(u64, u64, u64, usize)] = &[
+        (0, 0, 0, 2),
+        (0, 0, 1, 2),
+        (1, 0, 0, 2),
+        (42, 7, 0, 1),
+        (42, 7, 1, 1),
+    ];
+    for &(seed, stream, counter, expected) in cases {
+        assert_eq!(
+            weighted_index(seed, stream, counter, three),
+            Some(expected),
+            "weighted_index({seed}, {stream}, {counter}, [1, 2, 3])"
+        );
+    }
+    // Zero weights are skipped: the same draws reduced modulo 10 land on 3, 1, 1, 1, 3.
+    let gaps: &[u64] = &[0, 5, 0, 5];
+    let cases: &[(u64, u64, u64, usize)] = &[
+        (0, 0, 0, 3),
+        (0, 0, 1, 1),
+        (1, 0, 0, 1),
+        (42, 7, 0, 1),
+        (42, 7, 1, 3),
+    ];
+    for &(seed, stream, counter, expected) in cases {
+        assert_eq!(
+            weighted_index(seed, stream, counter, gaps),
+            Some(expected),
+            "weighted_index({seed}, {stream}, {counter}, [0, 5, 0, 5])"
+        );
+    }
+}
+
+#[test]
+fn weighted_index_edge_cases_and_replay() {
+    assert_eq!(weighted_index(1, 2, 3, &[]), None);
+    assert_eq!(weighted_index(1, 2, 3, &[0, 0, 0]), None);
+    assert_eq!(weighted_index(1, 2, 3, &[7]), Some(0));
+    // A weight of `u64::MAX` next to another one does not overflow the total.
+    let huge = [u64::MAX, u64::MAX, 1];
+    for counter in 0..64 {
+        let pick = weighted_index(9, 9, counter, &huge).unwrap();
+        assert!(pick < 3);
+        assert_eq!(weighted_index(9, 9, counter, &huge), Some(pick));
+    }
+    // Rebuilding the draw from its coordinates replays the pick; the stream form
+    // consumes one draw for a 64-bit total and takes the same value.
+    let weights = [3, 1, 4, 1, 5, 9, 2, 6];
+    let mut stream = parva_det::RngStream::new(5, 6, 7, 8, 9);
+    for _ in 0..200 {
+        let before = stream;
+        let pick = stream.next_weighted(&weights).unwrap();
+        let mut replay = before;
+        assert_eq!(replay.next_weighted(&weights), Some(pick));
+        assert!(pick < weights.len());
+    }
+    // Frequencies follow the weights (loose bounds, fixed seed: not flaky).
+    let weights = [1, 3];
+    let mut counts = [0u32; 2];
+    for counter in 0..4_000 {
+        counts[weighted_index(11, 12, counter, &weights).unwrap()] += 1;
+    }
+    assert!((800..=1_200).contains(&counts[0]), "{counts:?}");
+    assert!((2_800..=3_200).contains(&counts[1]), "{counts:?}");
+}
+
+#[test]
+fn wide_bounds_draw_two_words_and_stay_below_the_bound() {
+    let mut stream = parva_det::RngStream::new(3, 3, 3, 3, 3);
+    let bound = (u128::from(u64::MAX) << 8) + 12_345;
+    for _ in 0..200 {
+        assert!(stream.next_below_wide(bound) < bound);
+    }
+    assert_eq!(stream.next_below_wide(0), 0);
+    // A bound that fits 64 bits is exactly `next_below`.
+    let mut narrow = parva_det::RngStream::new(3, 3, 3, 3, 4);
+    let mut wide = narrow;
+    for _ in 0..50 {
+        assert_eq!(
+            u128::from(narrow.next_below(1_000)),
+            wide.next_below_wide(1_000)
         );
     }
 }

@@ -5,8 +5,8 @@ mod common;
 
 use common::schema;
 use parva_rules::{
-    ErrorKind, MAX_NESTING, MAX_PATH_SEGMENTS, MAX_SOURCE_LEN, Schema, SchemaError, Ty, compile,
-    compile_as, compile_condition, parser,
+    ErrorKind, MAX_CALL_ARGS, MAX_NESTING, MAX_PATH_SEGMENTS, MAX_SOURCE_LEN, MAX_STRING_LEN,
+    Schema, SchemaError, Ty, compile, compile_as, compile_condition, parser,
 };
 use parva_sim::Reflect;
 
@@ -332,4 +332,164 @@ fn multibyte_source_does_not_panic() {
         let _ = error.position(source);
         let _ = error.render(source);
     }
+}
+
+#[test]
+fn unknown_functions_and_arities_are_rejected_at_the_call() {
+    let source = "frobnicate(1)";
+    let error = rejected(source);
+    assert_eq!(error.kind, ErrorKind::Syntax);
+    assert!(
+        error.message.contains("unknown function `frobnicate`"),
+        "{error}"
+    );
+    assert!(
+        error.message.contains("available: abs, ceil, clamp"),
+        "{error}"
+    );
+    assert_eq!(&source[error.span.start..error.span.end], "frobnicate");
+
+    // A function name without a call is an ordinary name: here, an unknown scope.
+    assert_eq!(rejected("min > 1").kind, ErrorKind::UnknownScope);
+
+    let cases: &[(&str, &str)] = &[
+        ("min(1)", "`min` takes 2 arguments, found 1"),
+        ("min(1, 2, 3)", "`min` takes 2 arguments, found 3"),
+        ("clamp(1, 2)", "`clamp` takes 3 arguments, found 2"),
+        ("abs()", "`abs` takes 1 argument, found 0"),
+        ("if(true, 1)", "`if` takes 3 arguments, found 2"),
+        ("tick(1)", "`tick` takes 0 arguments, found 1"),
+    ];
+    for (source, message) in cases {
+        let error = rejected(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "`{source}`");
+        assert!(error.message.contains(message), "`{source}`: {error}");
+        // The whole call is underlined.
+        assert_eq!(
+            (error.span.start, error.span.end),
+            (0, source.len()),
+            "`{source}`"
+        );
+    }
+}
+
+#[test]
+fn call_arguments_are_type_checked_at_the_argument() {
+    let source = "min(actor.stability, true)";
+    let error = rejected(source);
+    assert_eq!(error.kind, ErrorKind::Type);
+    assert!(
+        error
+            .message
+            .contains("argument 2 of `min` expects Fx, found Bool"),
+        "{error}"
+    );
+    assert_eq!(&source[error.span.start..error.span.end], "true");
+
+    let source = "sqrt(actor.is_player)";
+    assert_eq!(rejected(source).kind, ErrorKind::Type);
+    let source = "abs(province.owner)";
+    assert_eq!(rejected(source).kind, ErrorKind::Type);
+
+    // `if`: a Bool condition, and two branches of one type.
+    let source = "if(actor.rank, 1, 2)";
+    let error = rejected(source);
+    assert_eq!(error.kind, ErrorKind::Type);
+    assert!(
+        error.message.contains("the condition of `if` expects Bool"),
+        "{error}"
+    );
+    assert_eq!(&source[error.span.start..error.span.end], "actor.rank");
+
+    let source = "if(true, 1, false)";
+    let error = rejected(source);
+    assert_eq!(error.kind, ErrorKind::Type);
+    assert!(error.message.contains("same type"), "{error}");
+    assert_eq!(&source[error.span.start..error.span.end], "false");
+
+    // Errors inside an argument keep their own kind and position.
+    let source = "max(1, actor.nope)";
+    let error = rejected(source);
+    assert_eq!(error.kind, ErrorKind::UnknownField);
+    assert_eq!(&source[error.span.start..error.span.end], "nope");
+
+    // A call result is not a row, so there is nothing to read from it.
+    assert!(parser::parse("min(1, 2).x").is_err());
+}
+
+#[test]
+fn a_call_in_condition_position_is_checked_like_any_expression() {
+    assert_eq!(
+        rejected_condition("min(1, 2)").kind,
+        ErrorKind::NotCondition
+    );
+    assert!(compile_condition("min(1, 2) > 1 and if(true, true, false)", &schema()).is_ok());
+    let error = compile_as("if(true, 1, 2)", &schema(), Ty::Bool).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotCondition);
+}
+
+#[test]
+fn string_literals_are_event_ids_only() {
+    for source in [
+        "\"plague\"",
+        "min(\"a\", 1)",
+        "\"a\" == \"a\"",
+        "if(true, \"a\", \"b\")",
+    ] {
+        let error = rejected(source);
+        assert_eq!(error.kind, ErrorKind::Type, "`{source}`");
+        assert!(error.message.contains("event id of `had_event`"), "{error}");
+    }
+    assert_eq!(rejected("\"unterminated").kind, ErrorKind::Lex);
+    assert_eq!(rejected("\"line\nbreak\"").kind, ErrorKind::Lex);
+    assert_eq!(rejected("\"tab\there\"").kind, ErrorKind::Lex);
+    // Quotes may hold any other text, namespaces and punctuation included.
+    assert!(compile("had_event(\"base:black death-1\", 3)", &schema()).is_ok());
+}
+
+#[test]
+fn call_ceilings() {
+    // Argument count.
+    let wide = format!("max({})", ["1"; MAX_CALL_ARGS + 1].join(", "));
+    let error = rejected(&wide);
+    assert_eq!(error.kind, ErrorKind::Limit);
+    assert!(error.message.contains("at most"), "{error}");
+    let at_limit = format!("max({})", ["1"; MAX_CALL_ARGS].join(", "));
+    // Valid syntax; the arity of `max` is what rejects it now.
+    assert_eq!(rejected(&at_limit).kind, ErrorKind::Syntax);
+
+    // String length.
+    let long = format!("had_event(\"{}\", 1)", "x".repeat(MAX_STRING_LEN + 1));
+    assert_eq!(rejected(&long).kind, ErrorKind::Limit);
+    let exact = format!("had_event(\"{}\", 1)", "x".repeat(MAX_STRING_LEN));
+    assert!(compile(&exact, &schema()).is_ok());
+
+    // Nested calls count toward the nesting ceiling.
+    let deep = format!(
+        "{}1{}",
+        "abs(".repeat(MAX_NESTING + 1),
+        ")".repeat(MAX_NESTING + 1)
+    );
+    assert_eq!(rejected(&deep).kind, ErrorKind::Limit);
+    let hostile = format!("{}1{}", "abs(".repeat(5_000), ")".repeat(5_000));
+    assert_eq!(rejected(&hostile).kind, ErrorKind::Limit);
+    let at_nesting = format!("{}1{}", "abs(".repeat(MAX_NESTING), ")".repeat(MAX_NESTING));
+    assert!(compile(&at_nesting, &schema()).is_ok());
+
+    // Source length still applies.
+    let long_call = format!("min(1, {})", "1 + ".repeat(300) + "1");
+    assert_eq!(rejected(&long_call).kind, ErrorKind::Limit);
+}
+
+#[test]
+fn call_error_codes_are_stable() {
+    assert_eq!(rejected("nope(1)").kind.code(), "rules.syntax");
+    assert_eq!(rejected("min(true, 1)").kind.code(), "rules.type");
+    assert_eq!(
+        rejected(&format!("max({})", ["1"; MAX_CALL_ARGS + 1].join(",")))
+            .kind
+            .code(),
+        "rules.limit"
+    );
+    assert_eq!(rejected("\"x").kind.code(), "rules.lex");
 }

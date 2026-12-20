@@ -15,6 +15,15 @@
 //! - **Analysable.** Compilation yields an IR [`Program`] with its static *read
 //!   set* (every column the source mentions, even in a branch that short-circuiting
 //!   may skip). Effects ([`effect`]) additionally yield a *write set*.
+//! - **Rich enough for rules.** Calls of built-in functions (`min`, `max`,
+//!   `clamp`, `abs`, `floor`, `ceil`, `round`, `sqrt`), the conditional
+//!   `if(condition, a, b)` and temporal conditions (`tick()`, `year()`,
+//!   `month()`, `day()`, `had_event("id", days)`, see [`temporal`]) are part of
+//!   the language. Structured conditions ([`trigger`]) combine expressions with
+//!   `all` / `any` / `not` and move between rows with scope switches and scans
+//!   ([`scope`]); probabilities and weighted choices ([`chance`]) sit on top of
+//!   `parva_det::rng` and stay outside the expression language, so rules remain
+//!   pure.
 //! - **Explainable.** [`Program::explain`] records the value of every
 //!   sub-expression ([`ExplainNode`]); [`modifier`] aggregates modifier
 //!   contributions into a [`Breakdown`] that names the source of every item
@@ -31,6 +40,7 @@
 #![deny(clippy::float_arithmetic)]
 
 pub mod ast;
+pub mod chance;
 pub mod effect;
 pub mod eval;
 pub mod explain;
@@ -39,9 +49,13 @@ pub mod limits;
 pub mod modifier;
 pub mod parser;
 pub mod schema;
+pub mod scope;
+pub mod temporal;
+pub mod trigger;
 pub mod typeck;
 
 pub use ast::Span;
+pub use chance::{Chance, Probability, WeightedChoice, WeightedOptionSpec, compile_weighted, roll};
 pub use effect::{
     Effect, EffectError, EffectProgram, EffectSpec, PlannedWrite, WriteOp, compile_effects,
 };
@@ -49,13 +63,18 @@ pub use eval::{Ctx, DataSource, MemorySource, Value};
 pub use explain::{ExplainKind, ExplainNode};
 pub use ir::{Node, NodeId, Program};
 pub use limits::{
-    MAX_EFFECT_NESTING, MAX_EFFECTS, MAX_NESTING, MAX_PATH_SEGMENTS, MAX_SOURCE_LEN, MAX_TREE_DEPTH,
+    MAX_CALL_ARGS, MAX_EFFECT_NESTING, MAX_EFFECTS, MAX_NESTING, MAX_PATH_SEGMENTS,
+    MAX_SCOPE_DEPTH, MAX_SCOPE_ROWS, MAX_SCOPE_VISITS, MAX_SOURCE_LEN, MAX_STRING_LEN,
+    MAX_TREE_DEPTH, MAX_TRIGGER_NESTING, MAX_TRIGGER_NODES, MAX_WEIGHTED_OPTIONS,
 };
 pub use modifier::{
     Amount, Breakdown, Contribution, Modifier, ModifierError, ModifierKey, ModifierSet,
     ModifierSource, ModifierTarget,
 };
 pub use schema::{ColumnRef, Schema, SchemaError, TableIx, Ty};
+pub use scope::{Quantifier, ScopeScan, ScopeScanSpec, ScopeSwitch, ScopeSwitchSpec};
+pub use temporal::{ClockField, Moment};
+pub use trigger::{Trigger, TriggerOutcome, TriggerSpec, compile_trigger};
 
 /// What went wrong. Every kind has a stable [`code`](ErrorKind::code) that
 /// content diagnostics can carry (the error catalogue of ADR-022).
@@ -158,6 +177,19 @@ impl Error {
             "^".repeat(width)
         )
     }
+}
+
+/// A compile error in a structured spec (a trigger, a weighted choice), with
+/// the path of the offending part of the spec.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{location}: {error}")]
+pub struct LocatedError {
+    /// Path into the spec, e.g. `all[1].scan.filter` or `[2].weight`; empty
+    /// when the spec as a whole is at fault.
+    pub location: String,
+    /// The error inside that part (its span refers to that part's text).
+    #[source]
+    pub error: Error,
 }
 
 /// Replaces tabs and other whitespace by single spaces, one per character, so

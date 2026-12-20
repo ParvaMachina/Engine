@@ -103,6 +103,11 @@ impl Program {
             | Node::ReadFx(..)
             | Node::ReadBool(..)
             | Node::ReadRow(..) => (self.eval_node(id, ctx), Vec::new()),
+            // Calls, `if`, clock and event reads: one leaf holding the value. Showing their
+            // operands and the branch not taken is the full explain tree of Phase 08.
+            Node::Math(..) | Node::If(..) | Node::Clock(_) | Node::HadEvent(..) => {
+                (self.eval_node(id, ctx), Vec::new())
+            }
             Node::Neg(inner) => {
                 let inner = child(inner);
                 (Value::Fx(-inner.value.fx()), vec![inner])

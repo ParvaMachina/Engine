@@ -123,9 +123,66 @@ impl RngStream {
         self.next_below(denominator) < numerator
     }
 
+    /// Uniform value in `0..bound` for a bound wider than 64 bits (`0` when
+    /// `bound` is `0`). Bounds that fit 64 bits take exactly the draws of
+    /// [`next_below`](RngStream::next_below).
+    ///
+    /// Rejection sampling over two 64-bit draws per attempt, so the number of
+    /// draws consumed depends only on the stream.
+    pub fn next_below_wide(&mut self, bound: u128) -> u128 {
+        if let Ok(narrow) = u64::try_from(bound) {
+            return u128::from(self.next_below(narrow));
+        }
+        let limit = (u128::MAX / bound) * bound;
+        loop {
+            let high = u128::from(self.next_u64());
+            let low = u128::from(self.next_u64());
+            let value = (high << 64) | low;
+            if value < limit {
+                return value % bound;
+            }
+        }
+    }
+
+    /// Picks an index with probability proportional to its weight.
+    ///
+    /// Entries with weight `0` are never picked, and `None` is returned when
+    /// the total weight is `0` (including an empty slice), without consuming a
+    /// draw. The pick is the first index whose running total exceeds a uniform
+    /// value below the grand total, so the order of `weights` is part of the
+    /// result: keep it stable.
+    pub fn next_weighted(&mut self, weights: &[u64]) -> Option<usize> {
+        let total: u128 = weights.iter().map(|&weight| u128::from(weight)).sum();
+        if total == 0 {
+            return None;
+        }
+        let target = self.next_below_wide(total);
+        let mut running: u128 = 0;
+        for (index, &weight) in weights.iter().enumerate() {
+            running += u128::from(weight);
+            if target < running {
+                return Some(index);
+            }
+        }
+        // `target < total`, so the loop always returns; kept total for safety.
+        None
+    }
+
     /// Uniform fixed-point value in `[0, 1)`, in steps of `0.0001`.
     pub fn next_unit(&mut self) -> crate::fx::Fx {
         // The bound is the scale (10^4), so the cast is lossless.
         crate::fx::Fx::from_raw(self.next_below(crate::fx::SCALE as u64) as i64)
     }
+}
+
+/// Weighted pick for the draw `(seed, stream, counter)`: a pure function, so the
+/// same coordinates and weights always give the same index on every platform.
+/// See [`RngStream::next_weighted`] for the rules (zero weights, empty input).
+pub fn weighted_index(seed: u64, stream: u64, counter: u64, weights: &[u64]) -> Option<usize> {
+    RngStream {
+        seed,
+        stream,
+        counter,
+    }
+    .next_weighted(weights)
 }

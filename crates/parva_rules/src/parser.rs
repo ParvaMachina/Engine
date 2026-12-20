@@ -10,23 +10,31 @@
 //! add     := mul (("+" | "-") mul)*
 //! mul     := unary (("*" | "/") unary)*
 //! unary   := "-" unary | primary
-//! primary := number | "true" | "false" | "(" or ")" | path
+//! primary := number | string | "true" | "false" | "(" or ")" | call | path
+//! call    := ident "(" (or ("," or)*)? ")"
 //! path    := ident ("." ident)*
 //! ```
 //!
+//! A string literal is `"..."` without escapes (it holds no quote and no
+//! control character); it is only meaningful as an event id argument.
+//!
 //! The parser only knows syntax; whether a path names a scope, a relation or a
-//! column is the type checker's business.
+//! column, and whether a call names a function with those arguments, is the
+//! type checker's business.
 
 use parva_det::Fx;
 use parva_det::fx::SCALE;
 
 use crate::ast::{BinOp, Expr, ExprKind, Segment, Span, UnOp};
-use crate::limits::{MAX_NESTING, MAX_PATH_SEGMENTS, MAX_SOURCE_LEN, MAX_TREE_DEPTH};
+use crate::limits::{
+    MAX_CALL_ARGS, MAX_NESTING, MAX_PATH_SEGMENTS, MAX_SOURCE_LEN, MAX_STRING_LEN, MAX_TREE_DEPTH,
+};
 use crate::{Error, ErrorKind};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Num(Fx),
+    Str(String),
     Ident(String),
     True,
     False,
@@ -34,6 +42,7 @@ enum Tok {
     Or,
     Not,
     Dot,
+    Comma,
     LParen,
     RParen,
     Plus,
@@ -53,6 +62,7 @@ impl Tok {
     fn describe(&self) -> String {
         match self {
             Tok::Num(_) => "a number".to_string(),
+            Tok::Str(_) => "a string".to_string(),
             Tok::Ident(name) => format!("identifier `{name}`"),
             Tok::True => "`true`".to_string(),
             Tok::False => "`false`".to_string(),
@@ -60,6 +70,7 @@ impl Tok {
             Tok::Or => "`or`".to_string(),
             Tok::Not => "`not`".to_string(),
             Tok::Dot => "`.`".to_string(),
+            Tok::Comma => "`,`".to_string(),
             Tok::LParen => "`(`".to_string(),
             Tok::RParen => "`)`".to_string(),
             Tok::Plus => "`+`".to_string(),
@@ -146,6 +157,46 @@ fn lex_number(src: &str, start: usize) -> Result<(Fx, usize), Error> {
     Ok((Fx::from_raw(raw), i))
 }
 
+/// Reads the string literal that opens at `start` (the quote); returns its
+/// text and the offset just past the closing quote.
+fn lex_string(src: &str, start: usize) -> Result<(String, usize), Error> {
+    let body = start + 1;
+    let mut end = body;
+    for ch in src[body..].chars() {
+        if ch == '"' {
+            let text = &src[body..end];
+            if text.len() > MAX_STRING_LEN {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    format!("a string literal is longer than {MAX_STRING_LEN} bytes"),
+                    Span {
+                        start,
+                        end: end + 1,
+                    },
+                ));
+            }
+            return Ok((text.to_string(), end + 1));
+        }
+        if ch.is_control() {
+            return Err(lex_error(
+                "a string literal holds no control characters or line breaks",
+                Span {
+                    start,
+                    end: end + ch.len_utf8(),
+                },
+            ));
+        }
+        end += ch.len_utf8();
+    }
+    Err(lex_error(
+        "unterminated string literal",
+        Span {
+            start,
+            end: src.len(),
+        },
+    ))
+}
+
 fn lex(src: &str) -> Result<Vec<Token>, Error> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
@@ -169,6 +220,16 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
                 continue;
             }
             b'.' => (Tok::Dot, 1),
+            b',' => (Tok::Comma, 1),
+            b'"' => {
+                let (text, end) = lex_string(src, i)?;
+                tokens.push(Token {
+                    tok: Tok::Str(text),
+                    span: Span { start, end },
+                });
+                i = end;
+                continue;
+            }
             b'(' => (Tok::LParen, 1),
             b')' => (Tok::RParen, 1),
             b'+' => (Tok::Plus, 1),
@@ -449,6 +510,46 @@ impl Parser {
         Self::node(ExprKind::Path(segments), span, 1)
     }
 
+    fn parse_call(&mut self, name: String, name_span: Span) -> Result<Expr, Error> {
+        self.advance(); // `(`
+        self.enter()?;
+        let mut args: Vec<Expr> = Vec::new();
+        if self.peek().tok != Tok::RParen {
+            loop {
+                if args.len() >= MAX_CALL_ARGS {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        format!("a call takes at most {MAX_CALL_ARGS} arguments"),
+                        self.peek().span,
+                    ));
+                }
+                args.push(self.parse_or()?);
+                if self.peek().tok == Tok::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.leave();
+        if self.peek().tok != Tok::RParen {
+            return Err(self.unexpected("`,` or `)`"));
+        }
+        let close = self.advance().span;
+        let height = args.iter().map(|arg| arg.height).max().unwrap_or(0) + 1;
+        Self::node(
+            ExprKind::Call {
+                name: Segment {
+                    name,
+                    span: name_span,
+                },
+                args,
+            },
+            name_span.to(close),
+            height,
+        )
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, Error> {
         let token = self.peek().clone();
         match token.tok {
@@ -472,9 +573,17 @@ impl Parser {
                 inner.span = token.span.to(close);
                 Ok(inner)
             }
+            Tok::Str(text) => {
+                self.advance();
+                Self::node(ExprKind::Str(text), token.span, 1)
+            }
             Tok::Ident(first) => {
                 self.advance();
-                self.parse_path(first, token.span)
+                if self.peek().tok == Tok::LParen {
+                    self.parse_call(first, token.span)
+                } else {
+                    self.parse_path(first, token.span)
+                }
             }
             _ => Err(self.unexpected("an expression")),
         }
@@ -546,6 +655,45 @@ mod tests {
         let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["province", "owner", "stability"]);
         assert_eq!(segments[1].span, Span { start: 9, end: 14 });
+    }
+
+    #[test]
+    fn calls_keep_names_arguments_and_spans() {
+        let expr = parse("min(1, a.b + 2)").unwrap();
+        let ExprKind::Call { name, args } = &expr.kind else {
+            panic!("expected a call");
+        };
+        assert_eq!(name.name, "min");
+        assert_eq!(name.span, Span { start: 0, end: 3 });
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1].span, Span { start: 7, end: 14 });
+        assert_eq!(expr.span, Span { start: 0, end: 15 });
+        // The call is one level above its tallest argument.
+        assert_eq!(expr.height, 3);
+
+        let expr = parse("tick()").unwrap();
+        assert!(matches!(&expr.kind, ExprKind::Call { args, .. } if args.is_empty()));
+        assert_eq!(expr.height, 1);
+        // A call binds tighter than any operator.
+        let expr = parse("-abs(1) * 2").unwrap();
+        assert!(matches!(expr.kind, ExprKind::Binary(BinOp::Mul, _, _)));
+        assert!(parse("min(1,)").is_err());
+        assert!(parse("min(1 2)").is_err());
+        assert!(parse("min(1, 2").is_err());
+    }
+
+    #[test]
+    fn string_literals_are_plain_text() {
+        let expr = parse("\"base:plague\"").unwrap();
+        assert_eq!(expr.kind, ExprKind::Str("base:plague".to_string()));
+        assert_eq!(expr.span, Span { start: 0, end: 13 });
+        // No escapes: a backslash is just a character.
+        let expr = parse("\"a\\b\"").unwrap();
+        assert_eq!(expr.kind, ExprKind::Str("a\\b".to_string()));
+        assert_eq!(parse("\"\"").unwrap().kind, ExprKind::Str(String::new()));
+        // Multibyte text keeps its byte positions.
+        let expr = parse("\"é\"").unwrap();
+        assert_eq!(expr.span, Span { start: 0, end: 4 });
     }
 
     #[test]

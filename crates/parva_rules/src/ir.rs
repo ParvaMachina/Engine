@@ -12,9 +12,10 @@ use std::collections::BTreeSet;
 use parva_det::Fx;
 
 use crate::ast::Span;
-use crate::eval::{Value, apply_arith, compare, compare_rows};
+use crate::eval::{Value, apply_arith, apply_math, compare, compare_rows};
 use crate::schema::{ColumnRef, Ty};
-use crate::typeck::{ArithOp, CmpOp, TExpr, TKind};
+use crate::temporal::ClockField;
+use crate::typeck::{ArithOp, CmpOp, MathFn, TExpr, TKind};
 
 /// Index of a node in a [`Program`].
 pub type NodeId = u32;
@@ -50,6 +51,16 @@ pub enum Node {
     And(NodeId, NodeId),
     /// Short-circuit disjunction.
     Or(NodeId, NodeId),
+    /// Number function of one operand.
+    Math(MathFn, NodeId),
+    /// `if(condition, then, otherwise)`: only the chosen branch runs.
+    If(NodeId, NodeId, NodeId),
+    /// A part of the date and tick the data source reports.
+    Clock(ClockField),
+    /// `had_event`: event id (an index into [`Program::event_ids`] order of first
+    /// use, see [`Program::event_id`]), table of the primary scope, and the
+    /// window in days.
+    HadEvent(u32, &'static str, NodeId),
 }
 
 /// A compiled expression.
@@ -61,6 +72,8 @@ pub struct Program {
     pub(crate) root: NodeId,
     pub(crate) ty: Ty,
     pub(crate) reads: BTreeSet<ColumnRef>,
+    pub(crate) events: Vec<String>,
+    pub(crate) uses_clock: bool,
 }
 
 impl Program {
@@ -95,6 +108,27 @@ impl Program {
     pub fn read_names(&self) -> Vec<String> {
         self.reads.iter().map(ToString::to_string).collect()
     }
+
+    /// Whether the expression reads the date or tick (`tick()`, `year()`, ...).
+    /// A rule that does is not a pure function of the tables.
+    pub fn uses_clock(&self) -> bool {
+        self.uses_clock
+    }
+
+    /// Ids of the events the expression asks about with `had_event`, sorted and
+    /// without duplicates. These are references into the event history, which
+    /// content loading can resolve.
+    pub fn event_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.events.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// The event id a [`Node::HadEvent`] refers to.
+    pub fn event_id(&self, index: u32) -> &str {
+        self.events.get(index as usize).map_or("", String::as_str)
+    }
 }
 
 enum Lowered {
@@ -107,6 +141,8 @@ struct Lowerer {
     nodes: Vec<Node>,
     spans: Vec<Span>,
     reads: BTreeSet<ColumnRef>,
+    events: Vec<String>,
+    uses_clock: bool,
 }
 
 impl Lowerer {
@@ -232,6 +268,54 @@ impl Lowerer {
                     Node::And,
                 )
             }
+            TKind::Math(function, inner) => {
+                let inner = self.lower(inner);
+                let function = *function;
+                self.unary(
+                    inner,
+                    span,
+                    move |v| Value::Fx(apply_math(function, v.fx())),
+                    move |id| Node::Math(function, id),
+                )
+            }
+            TKind::If(condition, then, otherwise) => {
+                let condition = self.lower(condition);
+                let then = self.lower(then);
+                let otherwise = self.lower(otherwise);
+                // Folded only when nothing is left to evaluate; a constant condition over
+                // column reads keeps the node, so the root stays the last node of the arena.
+                if let (
+                    Lowered::Const(condition, _),
+                    Lowered::Const(then, _),
+                    Lowered::Const(otherwise, _),
+                ) = (&condition, &then, &otherwise)
+                {
+                    let chosen = if condition.bool() { *then } else { *otherwise };
+                    return Lowered::Const(chosen, span);
+                }
+                let condition = self.materialize(condition);
+                let then = self.materialize(then);
+                let otherwise = self.materialize(otherwise);
+                Lowered::Node(self.emit(Node::If(condition, then, otherwise), span))
+            }
+            TKind::Clock(field) => {
+                self.uses_clock = true;
+                Lowered::Node(self.emit(Node::Clock(*field), span))
+            }
+            TKind::HadEvent { id, table, days } => {
+                let days = self.lower(days);
+                let days = self.materialize(days);
+                let index = match self.events.iter().position(|known| known == id) {
+                    Some(index) => index,
+                    None => {
+                        self.events.push(id.clone());
+                        self.events.len() - 1
+                    }
+                };
+                // Event ids are bounded by the source length ceiling.
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                Lowered::Node(self.emit(Node::HadEvent(index, table, days), span))
+            }
             TKind::Or(lhs, rhs) => {
                 let (lhs, rhs) = (self.lower(lhs), self.lower(rhs));
                 self.binary(
@@ -258,5 +342,7 @@ pub fn lower(source: &str, expr: &TExpr) -> Program {
         root,
         ty: expr.ty,
         reads: lowerer.reads,
+        events: lowerer.events,
+        uses_clock: lowerer.uses_clock,
     }
 }

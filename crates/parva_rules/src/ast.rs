@@ -106,8 +106,17 @@ pub enum ExprKind {
     Num(Fx),
     /// `true` / `false`.
     Bool(bool),
+    /// String literal; only the event id of `had_event` accepts one.
+    Str(String),
     /// `scope`, `scope.relation.column`: names are resolved by the type checker.
     Path(Vec<Segment>),
+    /// `name(arg, ...)`: a call of a built-in function; the type checker resolves the name.
+    Call {
+        /// The function name, with its position.
+        name: Segment,
+        /// The arguments, in order.
+        args: Vec<Expr>,
+    },
     /// Unary operation.
     Unary(UnOp, Box<Expr>),
     /// Binary operation.
