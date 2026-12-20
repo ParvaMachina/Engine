@@ -51,6 +51,30 @@ pub enum DiagCode {
     MultiComponent,
     /// A definition centre lies on a pixel of another province.
     CenterOutsideProvince,
+    /// A geography record (region, terrain, edge kind, feature) has an empty, over-long or duplicate key.
+    GeographyKey,
+    /// A region names a parent that is not defined.
+    UnknownRegionParent,
+    /// Following region parents leads back to the region.
+    RegionCycle,
+    /// The region tree is nested deeper than 255 levels.
+    RegionTooDeep,
+    /// A region is declared but a province names no region.
+    ProvinceWithoutRegion,
+    /// A province is attached to a region that has child regions.
+    RegionNotLeaf,
+    /// `geography.jsonc` names a province, region, terrain or edge kind that is not defined.
+    UnknownGeographyRef,
+    /// A province or link appears twice in the same geography list.
+    DuplicateAssignment,
+    /// A typed edge or a feature edge names two provinces that are not linked.
+    EdgeNotLinked,
+    /// A feature has no province and no edge.
+    EmptyFeature,
+    /// A terrain or edge kind has too many attributes or an unusable attribute name.
+    InvalidAttrs,
+    /// The georeference is unusable (zero scale, out of range, bad projection label).
+    InvalidGeoref,
 }
 
 impl DiagCode {
@@ -74,6 +98,18 @@ impl DiagCode {
             DiagCode::BorderTopology => "MAPBAKE_BORDER_TOPOLOGY",
             DiagCode::MultiComponent => "MAPBAKE_MULTI_COMPONENT",
             DiagCode::CenterOutsideProvince => "MAPBAKE_CENTER_OUTSIDE_PROVINCE",
+            DiagCode::GeographyKey => "MAPBAKE_GEOGRAPHY_KEY",
+            DiagCode::UnknownRegionParent => "MAPBAKE_UNKNOWN_REGION_PARENT",
+            DiagCode::RegionCycle => "MAPBAKE_REGION_CYCLE",
+            DiagCode::RegionTooDeep => "MAPBAKE_REGION_TOO_DEEP",
+            DiagCode::ProvinceWithoutRegion => "MAPBAKE_PROVINCE_WITHOUT_REGION",
+            DiagCode::RegionNotLeaf => "MAPBAKE_REGION_NOT_LEAF",
+            DiagCode::UnknownGeographyRef => "MAPBAKE_UNKNOWN_GEOGRAPHY_REF",
+            DiagCode::DuplicateAssignment => "MAPBAKE_DUPLICATE_ASSIGNMENT",
+            DiagCode::EdgeNotLinked => "MAPBAKE_EDGE_NOT_LINKED",
+            DiagCode::EmptyFeature => "MAPBAKE_EMPTY_FEATURE",
+            DiagCode::InvalidAttrs => "MAPBAKE_INVALID_ATTRS",
+            DiagCode::InvalidGeoref => "MAPBAKE_INVALID_GEOREF",
         }
     }
 }
@@ -142,6 +178,16 @@ pub struct BakeStats {
     pub polyline_points: u32,
     /// Pixel edges between different provinces.
     pub unit_edges: u64,
+    /// Regions in the region tree.
+    pub regions: u32,
+    /// Terrain types.
+    pub terrains: u32,
+    /// Edge kinds.
+    pub edge_kinds: u32,
+    /// Links that carry an edge kind.
+    pub typed_edges: u32,
+    /// Geographic features.
+    pub features: u32,
     /// Hash of the map source.
     pub source_hash: u64,
     /// Artifact size in bytes.
@@ -204,6 +250,11 @@ impl fmt::Display for BakeReport {
                 s.border_links,
                 s.override_links,
                 s.polylines
+            )?;
+            writeln!(
+                f,
+                "geography: {} regions, {} terrains, {} edge kinds ({} typed links), {} features",
+                s.regions, s.terrains, s.edge_kinds, s.typed_edges, s.features
             )?;
         }
         write!(

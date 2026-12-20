@@ -13,6 +13,9 @@ The baked map reader: province graph, pathfinding, wrap-aware coordinates and th
 - `coord`: wrap-aware map coordinates (`MapSize`, `MapPos`).
 - `raster`: the province id raster and CPU picking (`IdRaster`).
 - `border`: baked border polylines for rendering.
+- `geography` (with `region`, `terrain`, `feature`, `projection`): the geography block of format version 2. A region tree where every province sits in one leaf region (province, region, continent), per-province terrain with named integer attributes, game-defined edge kinds on links, lightweight river/strait/pass features and an integer affine georeference with a projection label. `Traversal` in `graph` is the land/sea transition rule of a link.
+
+The artifact is format version 2. The reader still reads version 1 (one root region, no terrain, no edge kinds, no georeference); any other version is `FormatError::UnsupportedVersion`. The writer always writes version 2.
 
 The crate never sees a float: distances are `Fx` and every route is decided with integer arithmetic. Artifacts are produced offline by [`parva_mapbake`](../parva_mapbake).
 

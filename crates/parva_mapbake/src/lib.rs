@@ -8,11 +8,13 @@
 //! - [`source`]: the source contract and its readers.
 //! - [`bake`]: the pipeline ([`bake()`], [`bake_dir`]).
 //! - [`borders`]: border polyline extraction.
+//! - [`geography`]: the region tree, terrain, typed edges, features and georeference block.
 //! - [`validate`]: source and topology checks.
 //! - [`report`]: diagnostics and statistics.
 
 pub mod bake;
 pub mod borders;
+pub mod geography;
 pub mod report;
 pub mod source;
 pub mod validate;

@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use parva_map::MapSize;
+use parva_map::region::{MAX_KEY_LEN, valid_key as key_usable};
+use parva_map::terrain::MAX_ATTRS;
+use parva_map::{Georef, MapSize};
 
 use crate::borders::ExtractedBorders;
 use crate::report::{DiagCode, Diagnostic};
-use crate::source::{Definitions, Overrides, RasterMode};
+use crate::source::{Definitions, GeographyDef, Overrides, RasterMode, RecordDef};
 
 /// Most diagnostics of one kind that are listed individually; the rest are summarised.
 pub const LIST_LIMIT: usize = 20;
@@ -159,6 +161,363 @@ pub fn overrides(over: &Overrides, keys: &BTreeMap<&str, u16>) -> Vec<Diagnostic
                     link.kind, link.a, link.b
                 ),
             ));
+        }
+    }
+    out
+}
+
+/// Most records one geography list can hold: ids are `u16` and `0` is reserved.
+const MAX_RECORDS: usize = u16::MAX as usize;
+
+/// Checks that keys of one geography list are usable and unique.
+fn geography_keys<'a>(
+    out: &mut Vec<Diagnostic>,
+    what: &str,
+    keys: impl Iterator<Item = &'a str>,
+) -> BTreeSet<&'a str> {
+    let mut seen = BTreeSet::new();
+    let mut total = 0usize;
+    for key in keys {
+        total += 1;
+        if !key_usable(key) {
+            out.push(Diagnostic::error(
+                DiagCode::GeographyKey,
+                format!("{what} key `{key}` is empty, longer than {MAX_KEY_LEN} bytes or has control characters"),
+            ));
+        } else if !seen.insert(key) {
+            out.push(Diagnostic::error(
+                DiagCode::GeographyKey,
+                format!("{what} key `{key}` is defined more than once"),
+            ));
+        }
+    }
+    if total > MAX_RECORDS {
+        out.push(Diagnostic::error(
+            DiagCode::GeographyKey,
+            format!("{total} {what} records; at most {MAX_RECORDS} are allowed"),
+        ));
+    }
+    seen
+}
+
+fn geography_records(
+    out: &mut Vec<Diagnostic>,
+    what: &str,
+    records: &[RecordDef],
+) -> BTreeSet<String> {
+    let keys = geography_keys(out, what, records.iter().map(|r| r.key.as_str()));
+    for record in records {
+        if record.attrs.len() > MAX_ATTRS {
+            out.push(Diagnostic::error(
+                DiagCode::InvalidAttrs,
+                format!(
+                    "{what} `{}` has {} attributes; at most {MAX_ATTRS} are allowed",
+                    record.key,
+                    record.attrs.len()
+                ),
+            ));
+        }
+        for name in record.attrs.keys().filter(|name| !key_usable(name)) {
+            out.push(Diagnostic::error(
+                DiagCode::InvalidAttrs,
+                format!(
+                    "{what} `{}` has an attribute name `{name}` that is empty, too long or has control characters",
+                    record.key
+                ),
+            ));
+        }
+    }
+    keys.into_iter().map(str::to_owned).collect()
+}
+
+/// Checks `geography.jsonc` against the province keys: unique usable keys, resolvable
+/// references, an acyclic region tree and, when a tree is declared, one leaf region for every
+/// province. Whether a typed edge or feature edge is a link of the graph is checked once the
+/// graph exists; see [`geography_edges`].
+pub fn geography(def: &GeographyDef, provinces: &BTreeMap<&str, u16>) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+
+    // Regions: keys, parents, cycles, depth.
+    let region_keys = geography_keys(
+        &mut out,
+        "region",
+        def.regions.iter().map(|r| r.key.as_str()),
+    );
+    let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
+    for region in &def.regions {
+        if let Some(parent) = region.parent.as_deref() {
+            if region_keys.contains(parent) {
+                parent_of.insert(region.key.as_str(), parent);
+            } else {
+                out.push(Diagnostic::error(
+                    DiagCode::UnknownRegionParent,
+                    format!("region `{}` names unknown parent `{parent}`", region.key),
+                ));
+            }
+        }
+    }
+    // Walk every region up to its root. A walk longer than the region count is a cycle; the
+    // lowest key on the cycle is the one reported, once.
+    let mut reported: BTreeSet<&str> = BTreeSet::new();
+    let mut too_deep: Vec<String> = Vec::new();
+    for &start in &region_keys {
+        let mut node = start;
+        let mut steps = 0usize;
+        while let Some(&parent) = parent_of.get(node) {
+            node = parent;
+            steps += 1;
+            if steps > region_keys.len() {
+                break;
+            }
+        }
+        if steps > region_keys.len() {
+            // `node` is on a cycle somewhere; find its lowest member.
+            let mut lowest = node;
+            let mut cursor = parent_of[node];
+            while cursor != node {
+                lowest = lowest.min(cursor);
+                cursor = parent_of[cursor];
+            }
+            if reported.insert(lowest) {
+                out.push(Diagnostic::error(
+                    DiagCode::RegionCycle,
+                    format!("region `{lowest}` is its own ancestor"),
+                ));
+            }
+        } else if steps > usize::from(u8::MAX) {
+            too_deep.push(format!(
+                "region `{start}` is nested {steps} levels deep; at most 255 are allowed"
+            ));
+        }
+    }
+    push_limited(
+        &mut out,
+        DiagCode::RegionTooDeep,
+        too_deep,
+        Diagnostic::error,
+    );
+    let parents: BTreeSet<&str> = parent_of.values().copied().collect();
+
+    // Terrains and edge kinds.
+    let terrain_keys = geography_records(&mut out, "terrain", &def.terrains);
+    let edge_kind_keys = geography_records(&mut out, "edge kind", &def.edge_kinds);
+
+    // Per-province assignments.
+    let mut assigned: BTreeSet<&str> = BTreeSet::new();
+    for entry in &def.provinces {
+        let province = entry.province.as_str();
+        if !provinces.contains_key(province) {
+            out.push(Diagnostic::error(
+                DiagCode::UnknownGeographyRef,
+                format!("geography names unknown province `{province}`"),
+            ));
+            continue;
+        }
+        if !assigned.insert(province) {
+            out.push(Diagnostic::error(
+                DiagCode::DuplicateAssignment,
+                format!("province `{province}` appears more than once in `provinces`"),
+            ));
+        }
+        if let Some(region) = entry.region.as_deref() {
+            if !region_keys.contains(region) {
+                out.push(Diagnostic::error(
+                    DiagCode::UnknownGeographyRef,
+                    format!("province `{province}` names unknown region `{region}`"),
+                ));
+            } else if parents.contains(region) {
+                out.push(Diagnostic::error(
+                    DiagCode::RegionNotLeaf,
+                    format!("province `{province}` is attached to region `{region}`, which has child regions"),
+                ));
+            }
+        }
+        if let Some(terrain) = entry.terrain.as_deref()
+            && !terrain_keys.contains(terrain)
+        {
+            out.push(Diagnostic::error(
+                DiagCode::UnknownGeographyRef,
+                format!("province `{province}` names unknown terrain `{terrain}`"),
+            ));
+        }
+    }
+    if !def.regions.is_empty() {
+        let named: BTreeSet<&str> = def
+            .provinces
+            .iter()
+            .filter(|entry| entry.region.is_some())
+            .map(|entry| entry.province.as_str())
+            .collect();
+        let missing: Vec<String> = provinces
+            .keys()
+            .filter(|key| !named.contains(**key))
+            .map(|key| format!("province `{key}` belongs to no region"))
+            .collect();
+        push_limited(
+            &mut out,
+            DiagCode::ProvinceWithoutRegion,
+            missing,
+            Diagnostic::error,
+        );
+    }
+
+    // Typed edges.
+    let mut typed: BTreeSet<(u16, u16)> = BTreeSet::new();
+    for edge in &def.edges {
+        let ends = [edge.a.as_str(), edge.b.as_str()];
+        let mut known = true;
+        for key in ends {
+            if !provinces.contains_key(key) {
+                known = false;
+                out.push(Diagnostic::error(
+                    DiagCode::UnknownGeographyRef,
+                    format!("edge names unknown province `{key}`"),
+                ));
+            }
+        }
+        if !edge_kind_keys.contains(edge.kind.as_str()) {
+            known = false;
+            out.push(Diagnostic::error(
+                DiagCode::UnknownGeographyRef,
+                format!(
+                    "edge `{}` - `{}` names unknown edge kind `{}`",
+                    edge.a, edge.b, edge.kind
+                ),
+            ));
+        }
+        if !known {
+            continue;
+        }
+        if edge.a == edge.b {
+            out.push(Diagnostic::error(
+                DiagCode::EdgeNotLinked,
+                format!("edge joins `{}` to itself", edge.a),
+            ));
+            continue;
+        }
+        let (a, b) = (provinces[edge.a.as_str()], provinces[edge.b.as_str()]);
+        if !typed.insert((a.min(b), a.max(b))) {
+            out.push(Diagnostic::error(
+                DiagCode::DuplicateAssignment,
+                format!(
+                    "edge `{}` - `{}` is given a kind more than once",
+                    edge.a, edge.b
+                ),
+            ));
+        }
+    }
+
+    // Features.
+    geography_keys(
+        &mut out,
+        "feature",
+        def.features.iter().map(|f| f.key.as_str()),
+    );
+    for feature in &def.features {
+        if feature.provinces.is_empty() && feature.edges.is_empty() {
+            out.push(Diagnostic::error(
+                DiagCode::EmptyFeature,
+                format!("feature `{}` has no province and no edge", feature.key),
+            ));
+        }
+        // Provinces are recorded as `(id, 0)` and edges as `(low, high)`; ids start at 1, so the two never collide.
+        let mut members: BTreeSet<(u16, u16)> = BTreeSet::new();
+        for key in &feature.provinces {
+            match provinces.get(key.as_str()) {
+                None => out.push(Diagnostic::error(
+                    DiagCode::UnknownGeographyRef,
+                    format!("feature `{}` names unknown province `{key}`", feature.key),
+                )),
+                Some(&id) => {
+                    if !members.insert((id, 0)) {
+                        out.push(Diagnostic::error(
+                            DiagCode::DuplicateAssignment,
+                            format!("feature `{}` lists province `{key}` twice", feature.key),
+                        ));
+                    }
+                }
+            }
+        }
+        for [a, b] in &feature.edges {
+            let (ia, ib) = (provinces.get(a.as_str()), provinces.get(b.as_str()));
+            let (Some(&ia), Some(&ib)) = (ia, ib) else {
+                for key in [a, b]
+                    .into_iter()
+                    .filter(|k| !provinces.contains_key(k.as_str()))
+                {
+                    out.push(Diagnostic::error(
+                        DiagCode::UnknownGeographyRef,
+                        format!("feature `{}` names unknown province `{key}`", feature.key),
+                    ));
+                }
+                continue;
+            };
+            if ia == ib {
+                out.push(Diagnostic::error(
+                    DiagCode::EdgeNotLinked,
+                    format!("feature `{}` has an edge from `{a}` to itself", feature.key),
+                ));
+            } else if !members.insert((ia.min(ib), ia.max(ib))) {
+                out.push(Diagnostic::error(
+                    DiagCode::DuplicateAssignment,
+                    format!("feature `{}` lists edge `{a}` - `{b}` twice", feature.key),
+                ));
+            }
+        }
+    }
+
+    // Georeference.
+    if let Some(georef) = &def.georef
+        && let Err(error) = Georef::new(
+            georef.origin_microdeg,
+            georef.microdeg_per_px,
+            &georef.projection,
+        )
+    {
+        out.push(Diagnostic::error(
+            DiagCode::InvalidGeoref,
+            format!("georeference: {error}"),
+        ));
+    }
+    out
+}
+
+/// Checks that every typed edge and every feature edge is a link of the baked graph.
+///
+/// `links` holds the undirected links as `(low id, high id)`; `provinces` maps keys to ids.
+/// Both inputs are assumed to have passed [`geography`].
+pub fn geography_edges(
+    def: &GeographyDef,
+    provinces: &BTreeMap<&str, u16>,
+    links: &BTreeSet<(u16, u16)>,
+) -> Vec<Diagnostic> {
+    let linked = |a: &str, b: &str| {
+        let (a, b) = (provinces[a], provinces[b]);
+        links.contains(&(a.min(b), a.max(b)))
+    };
+    let mut out = Vec::new();
+    for edge in &def.edges {
+        if edge.a != edge.b && !linked(&edge.a, &edge.b) {
+            out.push(Diagnostic::error(
+                DiagCode::EdgeNotLinked,
+                format!(
+                    "typed edge `{}` - `{}` joins provinces that are not linked",
+                    edge.a, edge.b
+                ),
+            ));
+        }
+    }
+    for feature in &def.features {
+        for [a, b] in &feature.edges {
+            if a != b && !linked(a, b) {
+                out.push(Diagnostic::error(
+                    DiagCode::EdgeNotLinked,
+                    format!(
+                        "feature `{}` has an edge `{a}` - `{b}` between provinces that are not linked",
+                        feature.key
+                    ),
+                ));
+            }
         }
     }
     out

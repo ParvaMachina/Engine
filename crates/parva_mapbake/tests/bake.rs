@@ -3,10 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use parva_det::Fx;
-use parva_map::{BakedMap, EdgeFlags, MapPos, Mobility, ProvinceId, shortest_path};
+use parva_map::{
+    BakedMap, EdgeFlags, FeatureKind, FeatureMember, MapPos, Mobility, ProvinceId, RegionId,
+    TerrainId, shortest_path,
+};
 use parva_mapbake::borders::{extract, pair_edge_counts};
 use parva_mapbake::source::{
     LinkDef, LinkKind, MapSource, ProvinceDef, RasterMode, SourceRaster, decode_png,
+    parse_geography,
 };
 use parva_mapbake::{BakeError, BakeReport, DiagCode, Severity, bake, bake_dir, validate};
 
@@ -374,6 +378,7 @@ fn rgb_rasters_resolve_through_the_colour_table() {
         raster,
         definitions: parva_mapbake::source::Definitions::default(),
         overrides: parva_mapbake::source::Overrides::default(),
+        geography: parva_mapbake::source::GeographyDef::default(),
     };
     for (index, colour) in colours.iter().enumerate() {
         let mut d = def(index as u32 + 1, &format!("p{index}"));
@@ -445,6 +450,7 @@ fn a_province_that_straddles_the_seam_has_continuous_borders() {
             provinces: vec![def(1, "ring"), def(2, "belt")],
         },
         overrides: parva_mapbake::source::Overrides::default(),
+        geography: parva_mapbake::source::GeographyDef::default(),
     };
     let map = baked(&source);
     // The belt is one region across the seam: no split warning.
@@ -563,6 +569,7 @@ fn warnings_are_summarised_like_errors() {
                 .collect(),
         },
         overrides: parva_mapbake::source::Overrides::default(),
+        geography: parva_mapbake::source::GeographyDef::default(),
     };
     let output = bake(&source).unwrap();
     let split = output
@@ -585,4 +592,450 @@ fn warnings_are_summarised_like_errors() {
             .message
             .contains("10 more")
     );
+}
+
+// --- geography: regions, terrain, typed edges, features, georeference ------------------
+
+/// Four regions over `tiny`: `continent` holds `west` and `east`; `waters` is a root of its own.
+const GEOGRAPHY: &str = r#"{
+  "regions": [
+    { "key": "waters" },
+    { "key": "east", "parent": "continent" },
+    { "key": "continent" },
+    { "key": "west", "parent": "continent" },
+  ],
+  "provinces": [
+    { "province": "alpha", "region": "west", "terrain": "plains" },
+    { "province": "delta", "region": "west", "terrain": "plains" },
+    { "province": "islet", "region": "west" },
+    { "province": "beta", "region": "east", "terrain": "hills" },
+    { "province": "gamma", "region": "east", "terrain": "hills" },
+    { "province": "ice", "region": "east" },
+    { "province": "north_sea", "region": "waters" },
+    { "province": "channel", "region": "waters" },
+  ],
+  "terrains": [
+    { "key": "plains", "attrs": { "movement_cost": 1, "defense": 0 } },
+    { "key": "hills", "attrs": { "movement_cost": 2, "defense": 2 } },
+  ],
+  "edge_kinds": [ { "key": "river_crossing", "attrs": { "attack_penalty": -20 } } ],
+  "edges": [ { "a": "delta", "b": "alpha", "kind": "river_crossing" } ],
+  "features": [
+    { "key": "great_river", "kind": "river", "provinces": ["alpha"], "edges": [["delta", "alpha"]] },
+    { "key": "channel_strait", "kind": "strait", "edges": [["beta", "gamma"]] },
+  ],
+  "georef": { "origin_microdeg": [-10000000, 50000000], "microdeg_per_px": [1000, -1000],
+              "projection": "equirectangular" },
+}"#;
+
+fn with_geography(text: &str) -> MapSource {
+    let mut source = tiny();
+    source.geography = parse_geography(text).expect("the geography parses");
+    source
+}
+
+fn geography_mutated(edit: impl Fn(&str) -> String) -> BakeReport {
+    rejection(&with_geography(&edit(GEOGRAPHY)))
+}
+
+#[test]
+fn geography_bakes_and_reads_back_unchanged() {
+    let source = with_geography(GEOGRAPHY);
+    let output = bake(&source).expect("the geography bakes");
+    assert_eq!(output.report.error_count(), 0);
+    let stats = output.report.stats.clone().unwrap();
+    assert_eq!(
+        (
+            stats.regions,
+            stats.terrains,
+            stats.edge_kinds,
+            stats.typed_edges,
+            stats.features
+        ),
+        (4, 2, 1, 1, 2)
+    );
+
+    let map = BakedMap::decode(&output.artifact).unwrap();
+    let geography = map.geography();
+    // The artifact is the same bytes when written again from what was read.
+    assert_eq!(map.encode().unwrap(), output.artifact);
+
+    // Regions: ids follow key order; levels are depths.
+    let key = |id: u16| geography.region(RegionId(id)).unwrap().key.as_str();
+    assert_eq!(
+        (key(1), key(2), key(3), key(4)),
+        ("continent", "east", "waters", "west")
+    );
+    assert_eq!(
+        geography.region(RegionId(2)).unwrap().parent,
+        Some(RegionId(1))
+    );
+    assert_eq!(geography.region(RegionId(2)).unwrap().level, 1);
+    assert_eq!(geography.region(RegionId(3)).unwrap().level, 0);
+
+    // Every province has exactly one leaf region, and the tree answers for its ancestors.
+    for province in map.graph().provinces() {
+        let leaf = geography
+            .region_of(province.id)
+            .expect("every province has a region");
+        assert!(
+            geography.is_leaf(leaf),
+            "{} sits in a non-leaf",
+            province.key
+        );
+    }
+    let region_of = |id: u16| geography.region_of(ProvinceId(id)).map(|r| r.0);
+    assert_eq!(region_of(1), Some(4), "alpha is in west");
+    assert_eq!(region_of(2), Some(2), "beta is in east");
+    assert_eq!(region_of(5), Some(3), "north_sea is in waters");
+    assert_eq!(
+        geography
+            .provinces_in(RegionId(1))
+            .iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 6, 7]
+    );
+
+    // Terrain.
+    let alpha = geography.terrain_of(ProvinceId(1)).unwrap();
+    assert_eq!(
+        (
+            alpha.key.as_str(),
+            alpha.attr("movement_cost"),
+            alpha.attr("defense")
+        ),
+        ("plains", Some(1), Some(0))
+    );
+    assert_eq!(
+        geography.terrain_of(ProvinceId(2)).unwrap().id,
+        TerrainId(1)
+    );
+    assert!(geography.terrain_of(ProvinceId(5)).is_none());
+
+    // The typed edge reads the same from both ends; the graph's own flags are untouched.
+    let river = geography
+        .edge_kind_between(ProvinceId(4), ProvinceId(1))
+        .unwrap();
+    assert_eq!(
+        (river.key.as_str(), river.attr("attack_penalty")),
+        ("river_crossing", Some(-20))
+    );
+    assert!(
+        geography
+            .edge_kind_between(ProvinceId(1), ProvinceId(2))
+            .is_none()
+    );
+    assert!(
+        map.graph()
+            .edge(ProvinceId(1), ProvinceId(4))
+            .unwrap()
+            .flags
+            .contains(EdgeFlags::LAND)
+    );
+
+    // Features.
+    let features: Vec<_> = geography
+        .features()
+        .iter()
+        .map(|f| (f.key.as_str(), f.kind))
+        .collect();
+    assert_eq!(
+        features,
+        vec![
+            ("channel_strait", FeatureKind::Strait),
+            ("great_river", FeatureKind::River)
+        ]
+    );
+    assert_eq!(
+        geography.features()[1].members,
+        vec![
+            FeatureMember::Province(ProvinceId(1)),
+            FeatureMember::Edge(ProvinceId(1), ProvinceId(4))
+        ]
+    );
+
+    // Georeference.
+    let georef = geography.georef().unwrap();
+    assert_eq!(
+        georef.to_microdeg(MapPos::from_pixels(3, 2)),
+        [-9_997_000, 49_998_000]
+    );
+
+    // Nothing the simulation reads about the graph changed.
+    assert_eq!(map.graph(), baked(&tiny()).graph());
+}
+
+#[test]
+fn geography_does_not_depend_on_the_order_of_the_source() {
+    let first = bake(&with_geography(GEOGRAPHY)).unwrap().artifact;
+    let mut shuffled = with_geography(GEOGRAPHY);
+    let g = &mut shuffled.geography;
+    g.regions.reverse();
+    g.provinces.reverse();
+    g.terrains.reverse();
+    g.features.reverse();
+    g.edges.reverse();
+    for feature in &mut g.features {
+        feature.edges.reverse();
+        feature.provinces.reverse();
+    }
+    assert_eq!(bake(&shuffled).unwrap().artifact, first);
+    // The geography is part of the source hash; a source without it keeps its old one.
+    assert_ne!(
+        parva_mapbake::source_hash(&with_geography(GEOGRAPHY)),
+        parva_mapbake::source_hash(&tiny())
+    );
+    assert_eq!(parva_mapbake::source_hash(&tiny()), 0xbdae_2432_d489_2fb7);
+}
+
+#[test]
+fn a_source_without_geography_bakes_one_root_region() {
+    let map = baked(&tiny());
+    let geography = map.geography();
+    assert_eq!(geography.regions().len(), 1);
+    assert_eq!(geography.regions()[0].key, "world");
+    assert!(geography.terrains().is_empty() && geography.edge_kinds().is_empty());
+    assert!(geography.features().is_empty() && geography.georef().is_none());
+    for province in map.graph().provinces() {
+        assert_eq!(geography.region_of(province.id), Some(RegionId(1)));
+    }
+    let stats = bake(&tiny()).unwrap().report.stats.unwrap();
+    assert_eq!((stats.regions, stats.terrains, stats.features), (1, 0, 0));
+}
+
+#[test]
+fn terrain_only_geography_keeps_the_default_region() {
+    let source = with_geography(
+        r#"{ "provinces": [{ "province": "alpha", "terrain": "hills" }],
+             "terrains": [{ "key": "hills" }] }"#,
+    );
+    let map = baked(&source);
+    assert_eq!(map.geography().regions().len(), 1);
+    assert_eq!(
+        map.geography().terrain_of(ProvinceId(1)).unwrap().key,
+        "hills"
+    );
+}
+
+#[test]
+fn a_province_without_a_region_is_an_error() {
+    let report =
+        geography_mutated(|text| text.replace(r#"{ "province": "ice", "region": "east" },"#, ""));
+    assert!(report.has_code(DiagCode::ProvinceWithoutRegion));
+    assert!(report.to_string().contains("`ice` belongs to no region"));
+    assert_eq!(report.error_count(), 1, "{report}");
+}
+
+#[test]
+fn a_province_in_a_region_with_children_is_an_error() {
+    let report = geography_mutated(|text| {
+        text.replace(
+            r#""province": "ice", "region": "east""#,
+            r#""province": "ice", "region": "continent""#,
+        )
+    });
+    assert!(report.has_code(DiagCode::RegionNotLeaf), "{report}");
+}
+
+#[test]
+fn a_region_cycle_is_an_error() {
+    let report = geography_mutated(|text| {
+        text.replace(
+            r#"{ "key": "continent" },"#,
+            r#"{ "key": "continent", "parent": "west" },"#,
+        )
+    });
+    assert!(report.has_code(DiagCode::RegionCycle), "{report}");
+    let cycles = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagCode::RegionCycle)
+        .count();
+    assert_eq!(cycles, 1, "one report per cycle:\n{report}");
+
+    // A region that is its own parent.
+    let report = geography_mutated(|text| {
+        text.replace(
+            r#"{ "key": "waters" },"#,
+            r#"{ "key": "waters", "parent": "waters" },"#,
+        )
+    });
+    assert!(report.has_code(DiagCode::RegionCycle), "{report}");
+}
+
+#[test]
+fn a_region_nested_too_deep_is_an_error() {
+    let mut source = with_geography(GEOGRAPHY);
+    for index in 0..256 {
+        let parent = if index == 0 {
+            "west".to_owned()
+        } else {
+            format!("deep{}", index - 1)
+        };
+        source
+            .geography
+            .regions
+            .push(parva_mapbake::source::RegionDef {
+                key: format!("deep{index}"),
+                parent: Some(parent),
+            });
+    }
+    let report = rejection(&source);
+    assert!(report.has_code(DiagCode::RegionTooDeep), "{report}");
+}
+
+#[test]
+fn bad_references_are_errors() {
+    type Case = (DiagCode, &'static str, &'static str);
+    let cases: [Case; 9] = [
+        (
+            DiagCode::UnknownRegionParent,
+            r#""parent": "continent""#,
+            r#""parent": "atlantis""#,
+        ),
+        (
+            DiagCode::UnknownGeographyRef,
+            r#""region": "waters" }"#,
+            r#""region": "mars" }"#,
+        ),
+        (
+            DiagCode::UnknownGeographyRef,
+            r#""terrain": "hills" },
+    { "province": "gamma""#,
+            r#""terrain": "swamp" },
+    { "province": "gamma""#,
+        ),
+        (
+            DiagCode::UnknownGeographyRef,
+            r#""province": "channel""#,
+            r#""province": "nowhere""#,
+        ),
+        (
+            DiagCode::UnknownGeographyRef,
+            r#""kind": "river_crossing" }"#,
+            r#""kind": "ford" }"#,
+        ),
+        (
+            DiagCode::DuplicateAssignment,
+            r#"{ "province": "islet", "region": "west" },"#,
+            r#"{ "province": "islet", "region": "west" }, { "province": "islet", "region": "west" },"#,
+        ),
+        (
+            DiagCode::EdgeNotLinked,
+            r#""edges": [["beta", "gamma"]]"#,
+            r#""edges": [["beta", "islet"]]"#,
+        ),
+        (
+            DiagCode::EdgeNotLinked,
+            r#""a": "delta", "b": "alpha""#,
+            r#""a": "islet", "b": "gamma""#,
+        ),
+        (
+            DiagCode::GeographyKey,
+            r#"{ "key": "plains","#,
+            r#"{ "key": "hills","#,
+        ),
+    ];
+    for (code, from, to) in cases {
+        assert!(GEOGRAPHY.contains(from), "the fixture has no `{from}`");
+        let report = geography_mutated(|text| text.replacen(from, to, 1));
+        assert!(report.has_code(code), "expected {code:?} in\n{report}");
+    }
+}
+
+#[test]
+fn bad_records_are_errors() {
+    // A feature with nothing in it.
+    let report =
+        geography_mutated(|text| text.replace(r#""edges": [["beta", "gamma"]]"#, r#""edges": []"#));
+    assert!(report.has_code(DiagCode::EmptyFeature), "{report}");
+
+    // Too many attributes on one terrain.
+    let mut source = with_geography(GEOGRAPHY);
+    for index in 0..65 {
+        source.geography.terrains[0]
+            .attrs
+            .insert(format!("a{index:02}"), 1);
+    }
+    assert!(rejection(&source).has_code(DiagCode::InvalidAttrs));
+
+    // An empty attribute name.
+    let mut source = with_geography(GEOGRAPHY);
+    source.geography.edge_kinds[0]
+        .attrs
+        .insert(String::new(), 1);
+    assert!(rejection(&source).has_code(DiagCode::InvalidAttrs));
+
+    // An empty region key.
+    let mut source = with_geography(GEOGRAPHY);
+    source
+        .geography
+        .regions
+        .push(parva_mapbake::source::RegionDef {
+            key: String::new(),
+            parent: None,
+        });
+    assert!(rejection(&source).has_code(DiagCode::GeographyKey));
+
+    // A zero pixel size and a bad projection label.
+    let report = geography_mutated(|text| text.replace("[1000, -1000]", "[0, -1000]"));
+    assert!(report.has_code(DiagCode::InvalidGeoref), "{report}");
+    let report = geography_mutated(|text| text.replace("equirectangular", "Mercator!"));
+    assert!(report.has_code(DiagCode::InvalidGeoref), "{report}");
+}
+
+#[test]
+fn a_geography_file_in_the_source_directory_is_read() {
+    let dir = std::env::temp_dir().join(format!("parva_mapbake_geography_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "provinces.png",
+        "provinces.jsonc",
+        "adjacency_overrides.jsonc",
+    ] {
+        std::fs::copy(fixture_dir().join(name), dir.join(name)).unwrap();
+    }
+    std::fs::write(dir.join("geography.jsonc"), GEOGRAPHY).unwrap();
+    let from_dir = bake_dir(&dir);
+    std::fs::write(
+        dir.join("geography.jsonc"),
+        r#"{ "regions": [ { "key": "x" } ] }"#,
+    )
+    .unwrap();
+    let missing_regions = bake_dir(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(
+        from_dir.unwrap().artifact,
+        bake(&with_geography(GEOGRAPHY)).unwrap().artifact
+    );
+    match missing_regions {
+        Err(BakeError::Rejected(report)) => {
+            // Eight provinces, none of them in the one declared region.
+            assert_eq!(report.error_count(), 8);
+            assert!(report.has_code(DiagCode::ProvinceWithoutRegion));
+            assert!(report.stats.is_none(), "a rejected bake has no statistics");
+        }
+        other => panic!("expected a rejection, got {:?}", other.map(|o| o.report)),
+    }
+}
+
+#[test]
+fn more_records_than_ids_is_a_diagnostic_not_a_format_error() {
+    let mut source = with_geography(GEOGRAPHY);
+    source.geography.terrains = (0..65_536)
+        .map(|index| parva_mapbake::source::RecordDef {
+            key: format!("t{index}"),
+            attrs: Default::default(),
+        })
+        .collect();
+    source
+        .geography
+        .provinces
+        .iter_mut()
+        .for_each(|p| p.terrain = None);
+    let report = rejection(&source);
+    assert!(report.has_code(DiagCode::GeographyKey), "{report}");
+    assert!(report.to_string().contains("at most 65535"), "{report}");
 }

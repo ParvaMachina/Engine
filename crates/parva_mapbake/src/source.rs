@@ -7,8 +7,10 @@
 //!   definitions). Row 0 is the top; the map wraps horizontally.
 //! - `provinces.jsonc` (required): the province definitions.
 //! - `adjacency_overrides.jsonc` (optional): extra links and blocked borders.
+//! - `geography.jsonc` (optional): the region tree, terrain, typed edges, features and the
+//!   georeference. Without it the baked map has one root region holding every province.
 //!
-//! The two JSONC files may carry `//` and `/* */` comments and trailing commas.
+//! The JSONC files may carry `//` and `/* */` comments and trailing commas.
 //! Unknown fields are rejected, so a typo never silently drops data.
 //!
 //! ```jsonc
@@ -22,8 +24,22 @@
 //! { "links": [
 //!   { "a": "alpha", "b": "beta", "kind": "strait", "distance": 12 }  // kind: strait | canal | blocked
 //! ] }
+//! // geography.jsonc: every list is optional, and so is the whole file. Ids are assigned by the
+//! // baker in key order, so everything is written by key and the order in the file is free.
+//! { "regions":    [ { "key": "europe" }, { "key": "iberia", "parent": "europe" } ],
+//!   "provinces":  [ { "province": "alpha", "region": "iberia", "terrain": "hills" } ],
+//!   "terrains":   [ { "key": "hills", "attrs": { "defense": 2, "movement_cost": 2 } } ],
+//!   "edge_kinds": [ { "key": "river_crossing", "attrs": { "attack_penalty": -20 } } ],
+//!   "edges":      [ { "a": "alpha", "b": "beta", "kind": "river_crossing" } ],
+//!   "features":   [ { "key": "danube", "kind": "river",    // river | strait | pass
+//!                     "provinces": ["alpha"], "edges": [["alpha", "beta"]] } ],
+//!   "georef":     { "origin_microdeg": [-10000000, 50000000],
+//!                   "microdeg_per_px": [1000, -1000], "projection": "equirectangular" } }
 //! ```
+//!
+//! When `regions` is present, every province must name one leaf region in `provinces`.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +52,8 @@ pub const RASTER_FILE: &str = "provinces.png";
 pub const DEFINITIONS_FILE: &str = "provinces.jsonc";
 /// Adjacency overrides file name.
 pub const OVERRIDES_FILE: &str = "adjacency_overrides.jsonc";
+/// Geography file name.
+pub const GEOGRAPHY_FILE: &str = "geography.jsonc";
 
 /// Why a source could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +188,128 @@ pub struct Overrides {
     pub links: Vec<LinkDef>,
 }
 
+/// One region of the region tree.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionDef {
+    /// Stable string key, unique among regions.
+    pub key: String,
+    /// Key of the enclosing region; absent for a root.
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+/// What a province belongs to: its leaf region and its terrain.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvinceGeoDef {
+    /// Key of the province.
+    pub province: String,
+    /// Key of its leaf region; required for every province when `regions` is present.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Key of its terrain.
+    #[serde(default)]
+    pub terrain: Option<String>,
+}
+
+/// A terrain type or an edge kind: a key and named integer attributes.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordDef {
+    /// Stable string key, unique within its list.
+    pub key: String,
+    /// Integer attributes by name; the engine gives none a meaning.
+    #[serde(default)]
+    pub attrs: BTreeMap<String, i64>,
+}
+
+/// One link given a game-defined kind.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeDef {
+    /// Key of one province.
+    pub a: String,
+    /// Key of the other province.
+    pub b: String,
+    /// Key of an entry of `edge_kinds`.
+    pub kind: String,
+}
+
+/// What a feature is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeatureKindDef {
+    /// A river.
+    River,
+    /// A strait.
+    Strait,
+    /// A mountain pass or similar gap.
+    Pass,
+}
+
+/// A named geographic feature.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureDef {
+    /// Stable string key, unique among features.
+    pub key: String,
+    /// River, strait or pass.
+    pub kind: FeatureKindDef,
+    /// Provinces that are part of the feature.
+    #[serde(default)]
+    pub provinces: Vec<String>,
+    /// Links (province key pairs) that are part of the feature.
+    #[serde(default)]
+    pub edges: Vec<[String; 2]>,
+}
+
+/// The raster's placement on the globe.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeorefDef {
+    /// Longitude and latitude of the top-left corner of pixel `(0, 0)`, in micro-degrees.
+    pub origin_microdeg: [i64; 2],
+    /// Micro-degrees per pixel along `x` and `y`.
+    pub microdeg_per_px: [i64; 2],
+    /// Projection label, `[a-z0-9_.:-]+`.
+    pub projection: String,
+}
+
+/// The optional geography of a map.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeographyDef {
+    /// The region tree; empty means one root region holding every province.
+    #[serde(default)]
+    pub regions: Vec<RegionDef>,
+    /// Per-province region and terrain.
+    #[serde(default)]
+    pub provinces: Vec<ProvinceGeoDef>,
+    /// Terrain types.
+    #[serde(default)]
+    pub terrains: Vec<RecordDef>,
+    /// Edge kinds.
+    #[serde(default)]
+    pub edge_kinds: Vec<RecordDef>,
+    /// Links that carry an edge kind.
+    #[serde(default)]
+    pub edges: Vec<EdgeDef>,
+    /// Geographic features.
+    #[serde(default)]
+    pub features: Vec<FeatureDef>,
+    /// The georeference.
+    #[serde(default)]
+    pub georef: Option<GeorefDef>,
+}
+
+impl GeographyDef {
+    /// `true` when the source declares no geography at all.
+    pub fn is_empty(&self) -> bool {
+        *self == GeographyDef::default()
+    }
+}
+
 /// A complete map source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapSource {
@@ -179,6 +319,8 @@ pub struct MapSource {
     pub definitions: Definitions,
     /// The adjacency overrides.
     pub overrides: Overrides,
+    /// Regions, terrain, typed edges, features and the georeference.
+    pub geography: GeographyDef,
 }
 
 impl MapSource {
@@ -201,10 +343,16 @@ impl MapSource {
         } else {
             Overrides::default()
         };
+        let geography = if dir.join(GEOGRAPHY_FILE).exists() {
+            parse_geography(&text(GEOGRAPHY_FILE, read(GEOGRAPHY_FILE)?)?)?
+        } else {
+            GeographyDef::default()
+        };
         Ok(MapSource {
             raster,
             definitions,
             overrides,
+            geography,
         })
     }
 }
@@ -217,6 +365,11 @@ pub fn parse_definitions(text: &str) -> Result<Definitions, SourceError> {
 /// Parses `adjacency_overrides.jsonc` text.
 pub fn parse_overrides(text: &str) -> Result<Overrides, SourceError> {
     parse_jsonc(OVERRIDES_FILE, text)
+}
+
+/// Parses `geography.jsonc` text.
+pub fn parse_geography(text: &str) -> Result<GeographyDef, SourceError> {
+    parse_jsonc(GEOGRAPHY_FILE, text)
 }
 
 fn parse_jsonc<T: for<'de> Deserialize<'de>>(
@@ -385,6 +538,25 @@ mod tests {
         let defs = parse_definitions(text).unwrap();
         assert_eq!(defs.provinces.len(), 1);
         assert_eq!(defs.provinces[0].key, "a//b,]");
+    }
+
+    #[test]
+    fn geography_parses_and_rejects_unknown_fields() {
+        let text = r#"{
+            "regions": [{ "key": "a" }, { "key": "b", "parent": "a" }],
+            "provinces": [{ "province": "p", "region": "b" }],
+            "terrains": [{ "key": "hills", "attrs": { "defense": 2 } }],
+            "features": [{ "key": "r", "kind": "river", "edges": [["p", "q"]] }],
+        }"#;
+        let geography = parse_geography(text).unwrap();
+        assert_eq!(geography.regions[1].parent.as_deref(), Some("a"));
+        assert_eq!(geography.terrains[0].attrs["defense"], 2);
+        assert_eq!(geography.features[0].kind, FeatureKindDef::River);
+        assert!(!geography.is_empty());
+        assert!(parse_geography("{}").unwrap().is_empty());
+        assert!(parse_geography(r#"{"region": []}"#).is_err());
+        assert!(parse_geography(r#"{"terrains": [{"key": "a", "attrs": {"x": 1.5}}]}"#).is_err());
+        assert!(parse_geography(r#"{"features": [{"key": "a", "kind": "lake"}]}"#).is_err());
     }
 
     #[test]

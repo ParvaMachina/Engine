@@ -4,6 +4,11 @@
 //! province its neighbours sorted by id. Every link exists in both directions
 //! with identical data. Distances are [`Fx`] map pixels measured between
 //! province centres across the shortest horizontal wrap.
+//!
+//! Structural facts about a link live in [`EdgeFlags`]. What a game calls a link
+//! (a river crossing, a mountain pass) is a separate, game-defined
+//! [`EdgeKind`](crate::feature::EdgeKind) kept next to the graph in the map's
+//! [`Geography`](crate::geography::Geography).
 
 use parva_det::Fx;
 use serde::{Deserialize, Serialize};
@@ -55,9 +60,49 @@ pub struct Province {
     pub pixel_count: u32,
 }
 
+/// How a mover gets from one province to the next across a link.
+///
+/// This is the land/sea transition rule of the map, derived from the two province kinds
+/// and the link flags alone: land to land is a march, water to water a voyage, and a
+/// link between land and water is an embarkation or a landing. Nothing crosses a
+/// blocked link or enters an impassable province.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Traversal {
+    /// Land to land.
+    Land,
+    /// Water to water.
+    Sea,
+    /// Land to water.
+    Embark,
+    /// Water to land.
+    Disembark,
+}
+
+impl Traversal {
+    /// The transition from a `from` province into a `to` province, `None` when the
+    /// pair can never be traversed (an impassable end) or `blocked` is set.
+    pub const fn between(from: ProvinceKind, to: ProvinceKind, blocked: bool) -> Option<Traversal> {
+        if blocked {
+            return None;
+        }
+        match (from, to) {
+            (ProvinceKind::Land, ProvinceKind::Land) => Some(Traversal::Land),
+            (ProvinceKind::Water, ProvinceKind::Water) => Some(Traversal::Sea),
+            (ProvinceKind::Land, ProvinceKind::Water) => Some(Traversal::Embark),
+            (ProvinceKind::Water, ProvinceKind::Land) => Some(Traversal::Disembark),
+            _ => None,
+        }
+    }
+
+    /// `true` when the transition changes between land and water.
+    pub const fn changes_medium(self) -> bool {
+        matches!(self, Traversal::Embark | Traversal::Disembark)
+    }
+}
+
 /// Bit flags describing a graph link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EdgeFlags(pub u8);
+pub struct EdgeFlags(pub u16);
 
 impl EdgeFlags {
     /// No flags.
@@ -299,6 +344,17 @@ impl MapGraph {
             .map(|position| &edges[position])
     }
 
+    /// How a mover crosses the link `from` to `to`; `None` when there is no such link, the link
+    /// is blocked, or one end is impassable. See [`Traversal`].
+    pub fn traversal(&self, from: ProvinceId, to: ProvinceId) -> Option<Traversal> {
+        let edge = self.edge(from, to)?;
+        Traversal::between(
+            self.province(from)?.kind,
+            self.province(to)?.kind,
+            edge.flags.contains(EdgeFlags::BLOCKED),
+        )
+    }
+
     /// `true` for a land province that touches water.
     pub fn is_coastal(&self, id: ProvinceId) -> bool {
         self.province(id)
@@ -356,6 +412,34 @@ mod tests {
         assert!(graph.is_coastal(ProvinceId(1)));
         assert!(!graph.is_coastal(ProvinceId(2)));
         assert!(!graph.is_coastal(ProvinceId(5)));
+    }
+
+    #[test]
+    fn traversal_follows_province_kinds_and_blocking() {
+        let provinces = vec![
+            province(1, ProvinceKind::Land),
+            province(2, ProvinceKind::Land),
+            province(3, ProvinceKind::Water),
+            province(4, ProvinceKind::Impassable),
+        ];
+        let links = [
+            link(1, 2, 3, EdgeFlags::LAND.union(EdgeFlags::BLOCKED)),
+            link(1, 3, 3, EdgeFlags::COAST),
+            link(1, 4, 3, EdgeFlags::BORDER),
+        ];
+        let graph = MapGraph::from_links(provinces, &links).unwrap();
+        let t = |a: u16, b: u16| graph.traversal(ProvinceId(a), ProvinceId(b));
+        assert_eq!(t(1, 2), None, "blocked");
+        assert_eq!(t(1, 3), Some(Traversal::Embark));
+        assert_eq!(t(3, 1), Some(Traversal::Disembark));
+        assert_eq!(t(1, 4), None, "impassable");
+        assert_eq!(t(2, 3), None, "no link");
+        assert_eq!(
+            Traversal::between(ProvinceKind::Water, ProvinceKind::Water, false),
+            Some(Traversal::Sea)
+        );
+        assert!(Traversal::Embark.changes_medium());
+        assert!(!Traversal::Land.changes_medium());
     }
 
     #[test]

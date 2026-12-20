@@ -8,8 +8,8 @@ expression: value
   "ok": true,
   "result": {
     "artifact": "<tmp>/tiny.pmap",
-    "artifact_bytes": 615,
-    "artifact_fingerprint": "90ebb3e148007aa16f0d3effde5c8fec9b90de252ea1d7cc794b14232b87381e",
+    "artifact_bytes": 648,
+    "artifact_fingerprint": "f725f469158d91a8bd8c6a7b34493ddb8458ef06f8d348ffcbf7e55e89902627",
     "baked": true,
     "diagnostics": [],
     "errors": 0,
