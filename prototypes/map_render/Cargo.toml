@@ -1,0 +1,21 @@
+[package]
+name = "map_render_proto"
+description = "P2 prototype: ID raster + palette texture + baked vector borders (throwaway)"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+# Standalone throwaway workspace: keeps wgpu/winit out of the root dependency tree.
+[workspace]
+
+[dependencies]
+parva_det = { path = "../../crates/parva_det" }
+wgpu = "30"
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+debug = false
