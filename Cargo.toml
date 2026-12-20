@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+# Prototypes are standalone throwaway workspaces with their own Cargo.lock.
+exclude = ["prototypes"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/ParvaMachina/Engine"
+publish = false
+
+[workspace.dependencies]
+parva_det = { path = "crates/parva_det" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# The banned type list lives in clippy.toml (ADR-010).
+disallowed_types = "deny"

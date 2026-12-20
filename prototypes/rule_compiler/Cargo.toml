@@ -1,0 +1,19 @@
+# Throwaway prototype P4 (rule compiler). Standalone workspace: the root
+# workspace excludes `prototypes/` and this package has its own Cargo.lock.
+[workspace]
+
+[package]
+name = "rule_compiler"
+description = "Prototype: typed pure expression language, compiler to IR, read-set inference, explain tree"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+parva_det = { path = "../../crates/parva_det" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

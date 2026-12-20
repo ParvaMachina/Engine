@@ -1,0 +1,22 @@
+[package]
+name = "cow_columns"
+description = "Throwaway prototype P1: chunked copy-on-write columns vs plain Vec vs double buffer"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Standalone workspace: keeps the prototype out of the root workspace and gives
+# it its own Cargo.lock (see the plan notes of M0).
+[workspace]
+
+[dependencies]
+parva_det = { path = "../../crates/parva_det" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+
+# The equivalence test runs thousands of ticks; unoptimised builds are too slow.
+[profile.test]
+opt-level = 2

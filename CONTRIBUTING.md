@@ -13,9 +13,10 @@ Thank you for your interest in contributing. This guide explains how to propose 
 
 Requirements:
 
-- Rust (stable toolchain) with the `rustfmt` and `clippy` components
+- Rust, pinned in `rust-toolchain.toml` (rustup installs it on first use) with the `rustfmt` and `clippy` components
+- [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) 0.22.3 (`cargo install cargo-deny --locked --version 0.22.3`)
 
-Clone the repository and install dependencies:
+Clone the repository and build:
 
 ```bash
 git clone https://github.com/ParvaMachina/Engine.git
@@ -23,17 +24,29 @@ cd Engine
 cargo build
 ```
 
+Alternatively, the network-isolated development container in `tools/dev/` builds and tests without a local Rust toolchain: run `tools/dev/run.sh fetch` once to download dependencies, then prefix any command with `tools/dev/run.sh`, for example `tools/dev/run.sh cargo test --all-targets`.
+
 ## Running Tests
 
-These are the same commands that CI runs. Run both before opening a pull request.
+These are the same commands that CI runs. Run all of them before opening a pull request.
 
 ```bash
 cargo fmt --all --check && cargo clippy --all-targets -- -D warnings
 ```
 
 ```bash
+cargo deny check
+```
+
+```bash
+cargo xtask check-layers
+```
+
+```bash
 cargo test --all-targets
 ```
+
+`cargo deny check` also queries the advisory database and needs network access. Offline, run `cargo deny check licenses bans sources` instead.
 
 ## Commit Messages
 

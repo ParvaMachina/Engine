@@ -1,0 +1,23 @@
+# P3 prototype: retained UI on taffy + parley + wgpu (throwaway, own workspace).
+[package]
+name = "ui_retained"
+description = "P3 prototype: retained UI layer on taffy + parley + wgpu"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+parley = "0.14"
+pollster = "0.4"
+swash = "0.2"
+taffy = "0.17"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+winit = "0.30"
+
+[profile.release]
+debug = 1

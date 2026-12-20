@@ -1,0 +1,61 @@
+# Prototype P5 (plan M0, phase 06): the same simulation must give the same state
+# hash on every OS and for every thread count. Each OS runs the tests and the
+# binary; both compare against the golden hash embedded in
+# prototypes/determinism/src/systems.rs, so equal-to-golden on all three OSes
+# means equal across OSes.
+name: proto-determinism
+
+on:
+  push:
+    branches: [main, 'plan/**']
+    paths:
+      - 'prototypes/**'
+      # The prototype links parva_det by path; its output depends on that crate
+      # and on the toolchain, and ci.yml does not build prototypes.
+      - 'crates/parva_det/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/proto-determinism.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  determinism:
+    name: determinism (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache-workspaces: prototypes/determinism
+      - name: Test (1, 4, 7 and all-core thread counts against the golden hash)
+        run: |
+          cargo test --release --manifest-path prototypes/determinism/Cargo.toml
+      - name: Run and compare with the golden hash
+        run: |
+          cargo run --release --manifest-path prototypes/determinism/Cargo.toml -- --check --threads 1,4,7 | tee determinism.txt
+      - name: Report the hash
+        run: |
+          {
+            echo "### ${{ matrix.os }}"
+            echo '```'
+            cat determinism.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

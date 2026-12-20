@@ -1,0 +1,25 @@
+[package]
+name = "determinism"
+description = "Throwaway prototype P5: Decide (parallel) / Apply (canonical order) gives the same state hash for any thread count and OS"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Standalone workspace: keeps the prototype out of the root workspace and gives
+# it its own Cargo.lock (see the plan notes of M0).
+[workspace]
+
+[dependencies]
+parva_det = { path = "../../crates/parva_det" }
+# P1's columns and world size; only read, never modified.
+cow_columns = { path = "../cow_columns" }
+rayon = "1"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+
+# 10,000 ticks per thread count: unoptimised test builds are too slow.
+[profile.test]
+opt-level = 2

@@ -1,0 +1,34 @@
+# cargo-deny configuration. Licensing policy: ADR-019 (permissive licenses only).
+# `cargo deny check` runs in CI (advisories need network); offline use
+# `cargo deny check licenses bans sources`.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+# ADR-019: no copyleft of any strength (MPL-2.0 included).
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# The list is the policy, not an inventory of what the tree uses today.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
