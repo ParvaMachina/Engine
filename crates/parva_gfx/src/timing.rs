@@ -1,8 +1,15 @@
 //! GPU frame timing with timestamp queries.
 //!
 //! A frame's passes write one timestamp pair: the first pass the start, the last pass the end.
-//! Every frame in flight owns a slot (a pair of queries plus a resolve and a read-back buffer);
-//! a slot is reused only after its result has been read.
+//! Every frame in flight owns a slot (its queries plus a resolve and a read-back buffer); a slot
+//! is reused only after its result has been read.
+//!
+//! **Pass detail (diagnostic, off by default).** With [`GpuTimer::set_pass_detail`] every pass of
+//! a frame of up to [`MAX_TIMED_PASSES`] passes also writes its own begin and end, so a frame's
+//! time can be split into its passes and the gaps between them ([`GpuFrameTime::passes`]). The
+//! frame time itself stays the first pass's start to the last pass's end. On Metal the begin of a
+//! render pass is the start of its vertex stage and the end the end of its fragment stage
+//! (stage-boundary sampling, which is what Apple GPUs offer).
 //!
 //! **Resolve runs late (the M0 rule).** On Metal `resolve_query_set` recorded in the frame's own
 //! command buffer can run before the fragment stage of the frame's last pass has written its end
@@ -18,15 +25,18 @@
 //! measurement. The previous read counts even when it was itself rejected (an `end zero` first
 //! use must not let the later, completed pair of the same pass through as new).
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::Gpu;
 
 /// Read-back slots: enough that one is always free (results arrive within a few frames).
 const SLOTS: usize = 16;
-/// Queries per slot: start and end of the frame.
-const QUERIES_PER_SLOT: u32 = 2;
+/// Passes of a frame that can be timed one by one (see [`GpuTimer::set_pass_detail`]).
+pub const MAX_TIMED_PASSES: usize = 4;
+/// Queries per slot: `0` the frame's start (the first pass's begin), `1` its end (the last pass's
+/// end); with pass detail `2 + 2i` is the end of pass `i` and `3 + 2i` the begin of pass `i + 1`.
+const QUERIES_PER_SLOT: u32 = 2 * MAX_TIMED_PASSES as u32;
 /// Bytes a slot resolves and reads back.
 const SLOT_BYTES: u64 = QUERIES_PER_SLOT as u64 * 8;
 
@@ -194,6 +204,24 @@ pub struct GpuFrameTime {
     pub ms: f64,
     /// Raw start and end ticks.
     pub ticks: (u64, u64),
+    /// Nanoseconds per tick.
+    pub period_ns: f64,
+    /// Raw begin and end ticks of each pass, in pass order, when the frame was timed with pass
+    /// detail and every stamp came back within the frame; `None` otherwise.
+    pub passes: [Option<(u64, u64)>; MAX_TIMED_PASSES],
+}
+
+impl GpuFrameTime {
+    /// Milliseconds from tick `from` to tick `to` (negative when `to` is earlier).
+    pub fn ms_between(&self, from: u64, to: u64) -> f64 {
+        // Tick differences are far below 2^53, so the conversions are exact.
+        let delta = if to >= from {
+            (to - from) as f64
+        } else {
+            -((from - to) as f64)
+        };
+        delta * self.period_ns / 1.0e6
+    }
 }
 
 /// A reserved timing slot; hand it to [`GpuTimer::pass_writes`] and [`GpuTimer::submitted`].
@@ -203,6 +231,8 @@ pub struct TimerSlot(usize);
 #[derive(Default)]
 struct SlotData {
     tag: u64,
+    /// Passes of the frame when it writes per-pass stamps (`0`: only the frame's pair).
+    detail_passes: usize,
     /// Pair last read from this slot, whether accepted or not.
     prev: Option<(u64, u64)>,
     /// The last read had no usable start: the pass may still write its stamps later, so the next
@@ -253,6 +283,8 @@ impl Shared {
                 tag: data.tag,
                 ms: ticks_elapsed * self.period_ns / 1.0e6,
                 ticks: (start, end),
+                period_ns: self.period_ns,
+                passes: pass_detail(ticks, data.detail_passes, start, end),
             });
         }
     }
@@ -264,6 +296,45 @@ impl Shared {
     }
 }
 
+/// Splits a frame's read-back into its passes (see the slot layout at [`QUERIES_PER_SLOT`]).
+/// Every inner stamp must lie within the frame: a query the pass did not write holds what the
+/// slot's previous use left there, which is before this frame's start.
+fn pass_detail(
+    ticks: &[u64],
+    passes: usize,
+    start: u64,
+    end: u64,
+) -> [Option<(u64, u64)>; MAX_TIMED_PASSES] {
+    let mut out = [None; MAX_TIMED_PASSES];
+    if !(2..=MAX_TIMED_PASSES).contains(&passes) {
+        return out;
+    }
+    let inner = |at: usize| {
+        ticks
+            .get(at)
+            .copied()
+            .filter(|&v| v != u64::MAX && (start..=end).contains(&v))
+    };
+    for (i, slot) in out.iter_mut().enumerate().take(passes) {
+        let begin = if i == 0 {
+            Some(start)
+        } else {
+            inner(3 + 2 * (i - 1))
+        };
+        let finish = if i + 1 == passes {
+            Some(end)
+        } else {
+            inner(2 + 2 * i)
+        };
+        match (begin, finish) {
+            (Some(b), Some(f)) => *slot = Some((b, f)),
+            // One stamp missing makes the split meaningless: report none of it.
+            _ => return [None; MAX_TIMED_PASSES],
+        }
+    }
+    out
+}
+
 /// GPU timestamps of the frames of a run.
 pub struct GpuTimer {
     query_set: wgpu::QuerySet,
@@ -271,6 +342,7 @@ pub struct GpuTimer {
     next: AtomicUsize,
     shared: Arc<Shared>,
     built_for: u64,
+    detail: AtomicBool,
 }
 
 impl GpuTimer {
@@ -317,7 +389,19 @@ impl GpuTimer {
                 tally: Mutex::new(StampTally::default()),
             }),
             built_for: gpu.generation(),
+            detail: AtomicBool::new(false),
         })
+    }
+
+    /// Times every pass of a frame on its own as well (a diagnostic; off by default). Takes
+    /// effect from the next frame that reserves a slot.
+    pub fn set_pass_detail(&self, on: bool) {
+        self.detail.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether every pass is timed on its own.
+    pub fn pass_detail(&self) -> bool {
+        self.detail.load(Ordering::Relaxed)
     }
 
     /// Whether the timer was built for the current device (it must be recreated after
@@ -362,20 +446,43 @@ impl GpuTimer {
         self.slots[slot.0].state.store(FREE, Ordering::Release);
     }
 
-    /// Timestamp writes of a pass: `first` writes the frame's start, `last` its end. A frame
-    /// with one pass sets both.
+    /// Timestamp writes of pass `index` of a frame of `count` passes: the first pass writes the
+    /// frame's start, the last its end, and with pass detail every pass writes both. `None` for a
+    /// pass that writes nothing (wgpu refuses timestamp writes with neither index set).
     pub fn pass_writes(
         &self,
         slot: TimerSlot,
-        first: bool,
-        last: bool,
-    ) -> wgpu::RenderPassTimestampWrites<'_> {
+        index: usize,
+        count: usize,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         let base = slot.0 as u32 * QUERIES_PER_SLOT;
-        wgpu::RenderPassTimestampWrites {
-            query_set: &self.query_set,
-            beginning_of_pass_write_index: first.then_some(base),
-            end_of_pass_write_index: last.then_some(base + 1),
+        let detail = self.pass_detail() && (2..=MAX_TIMED_PASSES).contains(&count);
+        if index == 0
+            && let Ok(mut data) = self.slots[slot.0].data.lock()
+        {
+            data.detail_passes = if detail { count } else { 0 };
         }
+        // `index < MAX_TIMED_PASSES` whenever `detail` holds, so the indices stay in the slot.
+        let inner = |at: usize| u32::try_from(at).ok().map(|at| base + at);
+        let begin = if index == 0 {
+            Some(base)
+        } else if detail {
+            inner(3 + 2 * (index - 1))
+        } else {
+            None
+        };
+        let end = if index + 1 == count {
+            Some(base + 1)
+        } else if detail {
+            inner(2 + 2 * index)
+        } else {
+            None
+        };
+        (begin.is_some() || end.is_some()).then_some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: begin,
+            end_of_pass_write_index: end,
+        })
     }
 
     /// Arms the completion callback of a frame. Call right after the frame's `queue.submit`.
@@ -586,6 +693,40 @@ mod tests {
             classify_against(&[10], 0, 1, 1.0, None).0,
             StampClass::Missing
         );
+    }
+
+    #[test]
+    fn pass_detail_splits_a_frame_and_refuses_stamps_from_outside_it() {
+        // Two passes: begin 100, map end 160, ui begin 150 (the stages overlap), end 200.
+        let ticks = [100, 200, 160, 150, 0, 0, 0, 0];
+        let split = pass_detail(&ticks, 2, 100, 200);
+        assert_eq!(split[0], Some((100, 160)));
+        assert_eq!(split[1], Some((150, 200)));
+        assert_eq!(split[2], None);
+        // A stamp left over from the slot's previous use is before the frame: no split at all.
+        let stale = [100, 200, 40, 150, 0, 0, 0, 0];
+        assert_eq!(pass_detail(&stale, 2, 100, 200), [None; MAX_TIMED_PASSES]);
+        // Without detail there is nothing to split.
+        assert_eq!(pass_detail(&ticks, 0, 100, 200), [None; MAX_TIMED_PASSES]);
+        // Three passes use the inner stamps in order.
+        let three = [10, 90, 30, 35, 60, 62, 0, 0];
+        assert_eq!(
+            pass_detail(&three, 3, 10, 90),
+            [Some((10, 30)), Some((35, 60)), Some((62, 90)), None]
+        );
+    }
+
+    #[test]
+    fn signed_milliseconds_between_ticks() {
+        let time = GpuFrameTime {
+            tag: 0,
+            ms: 0.0,
+            ticks: (0, 0),
+            period_ns: 1.0,
+            passes: [None; MAX_TIMED_PASSES],
+        };
+        assert!((time.ms_between(1_000_000, 3_500_000) - 2.5).abs() < 1e-12);
+        assert!((time.ms_between(3_500_000, 1_000_000) + 2.5).abs() < 1e-12);
     }
 
     #[test]

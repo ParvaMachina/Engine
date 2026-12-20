@@ -212,15 +212,16 @@ pub fn write_palette_rows(
     rows
 }
 
-/// Builds a render pipeline for one of the two passes.
+/// Builds a render pipeline for one of the two draws (fill, borders); `vertex` and `fragment`
+/// are the shader's entry points.
 pub fn make_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    vertex: &str,
-    fragment: &str,
+    [vertex, fragment]: [&str; 2],
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
+    topology: wgpu::PrimitiveTopology,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(vertex),
@@ -231,7 +232,10 @@ pub fn make_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[],
         },
-        primitive: wgpu::PrimitiveState::default(),
+        primitive: wgpu::PrimitiveState {
+            topology,
+            ..wgpu::PrimitiveState::default()
+        },
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {

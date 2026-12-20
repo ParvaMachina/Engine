@@ -131,6 +131,8 @@ struct Recorder {
     overlay_failure: Option<String>,
     last_frame_times: Option<FrameTimes>,
     events: Vec<UiEvent>,
+    split_passes: bool,
+    gpu_times: Vec<parva_gfx::GpuFrameTime>,
 }
 
 impl GameModule for Recorder {
@@ -142,6 +144,7 @@ impl GameModule for Recorder {
     fn update(&mut self, cx: &mut FrameCx<'_>) {
         self.updates += 1;
         self.overlay_failure = cx.overlay_failure.map(str::to_owned);
+        *cx.split_passes = self.split_passes;
         if Some(cx.frame) == self.exit_at {
             cx.request_exit();
         }
@@ -156,6 +159,7 @@ impl GameModule for Recorder {
     fn frame_done(&mut self, _cx: &mut FrameCx<'_>, times: &FrameTimes) {
         self.frames_done += 1;
         self.last_frame_times = Some(times.clone());
+        self.gpu_times.extend(times.gpu_arrived.iter().copied());
     }
 }
 
@@ -213,6 +217,49 @@ fn the_loop_builds_once_updates_every_frame_and_draws_the_map() {
     assert!(
         pixels.as_chunks::<4>().0.iter().any(|pixel| pixel != first),
         "the frame is one flat colour"
+    );
+}
+
+#[test]
+fn one_pass_and_two_timed_passes_draw_the_same_picture() {
+    let Some(one) = run(Recorder::default(), None, 6) else {
+        return;
+    };
+    let split = Recorder {
+        split_passes: true,
+        ..Recorder::default()
+    };
+    let Some(two) = run(split, None, 6) else {
+        return;
+    };
+    assert_eq!(one.gpu_errors.0, 0, "{:?}", one.gpu_errors);
+    assert_eq!(two.gpu_errors.0, 0, "{:?}", two.gpu_errors);
+    assert_eq!(
+        one.pixels.expect("a capture"),
+        two.pixels.expect("a capture"),
+        "the split is a diagnostic: the picture must not change"
+    );
+    // The CPU phases are recorded; the split frames carry a stamp pair per pass when the device
+    // can time them, the one-pass frames none.
+    let times = one.module.last_frame_times.expect("frame times");
+    assert!(times.phases.total() > Duration::ZERO);
+    assert!(times.phases.total() <= times.cpu_work);
+    let all_one: Vec<_> = one.module.gpu_times.iter().chain(&one.gpu_times).collect();
+    assert!(all_one.iter().all(|t| t.passes.iter().all(Option::is_none)));
+    let all_two: Vec<_> = two.module.gpu_times.iter().chain(&two.gpu_times).collect();
+    for time in &all_two {
+        let (map, ui) = (
+            time.passes[0].expect("map pass"),
+            time.passes[1].expect("ui pass"),
+        );
+        assert_eq!(map.0, time.ticks.0);
+        assert_eq!(ui.1, time.ticks.1);
+        assert!(map.0 <= map.1 && ui.0 <= ui.1);
+    }
+    eprintln!(
+        "timed frames: one pass {}, two passes {}",
+        all_one.len(),
+        all_two.len()
     );
 }
 

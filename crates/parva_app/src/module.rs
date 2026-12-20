@@ -50,6 +50,20 @@ pub struct FrameCx<'a> {
     pub mode: RunMode,
     /// Why the overlay was switched off, if it was.
     pub overlay_failure: Option<&'a str>,
+    /// Whether the map's border pass is drawn (on by default). A diagnostic switch: a run that
+    /// turns it off measures what the borders cost.
+    pub draw_borders: &'a mut bool,
+    /// Whether the map may draw its borders at a simplified level of detail (on by default).
+    /// A diagnostic switch for comparing with the baked geometry.
+    pub border_lod: &'a mut bool,
+    /// Draw the map and the UI in two render passes and time each on its own (off by default:
+    /// one pass). A diagnostic switch: the frame's GPU time can then be split into the map, the
+    /// gap between the passes and the UI ([`parva_gfx::GpuFrameTime::passes`]).
+    pub split_passes: &'a mut bool,
+    /// Render passes of untimed extra GPU work submitted after each presented frame (`0`, the
+    /// default: none). A diagnostic switch: it keeps the GPU busy, so a run with it shows how
+    /// much of the frame's GPU time is the GPU's power state.
+    pub gpu_filler: &'a mut u32,
     pub(crate) exit: &'a mut bool,
 }
 
@@ -78,6 +92,34 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
+/// Where the CPU work of a frame went (diagnostics). The phases follow each other; what is left
+/// of [`FrameTimes::cpu_work`] after them is the frame's start and end (polling, timestamp
+/// collection).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuPhases {
+    /// UI events delivered and the module's `update`.
+    pub update: std::time::Duration,
+    /// UI layout.
+    pub layout: std::time::Duration,
+    /// GPU resource sync and the map renderer's `prepare`.
+    pub map: std::time::Duration,
+    /// The UI renderer's `prepare` (batching and uploads).
+    pub ui: std::time::Duration,
+    /// The overlay's `prepare`.
+    pub overlay: std::time::Duration,
+    /// Recording the passes and submitting them.
+    pub record: std::time::Duration,
+    /// Presenting the frame (zero offscreen).
+    pub present: std::time::Duration,
+}
+
+impl CpuPhases {
+    /// The sum of the phases.
+    pub fn total(&self) -> std::time::Duration {
+        self.update + self.layout + self.map + self.ui + self.overlay + self.record + self.present
+    }
+}
+
 /// How long the parts of one frame took.
 #[derive(Clone, Debug, Default)]
 pub struct FrameTimes {
@@ -96,6 +138,25 @@ pub struct FrameTimes {
     /// GPU times that arrived since the previous frame. Each carries the index of the frame it
     /// belongs to (results come back a few frames late).
     pub gpu_arrived: Vec<parva_gfx::GpuFrameTime>,
+    /// What the map renderer uploaded and drew for this frame.
+    pub map: parva_map_render::FrameStats,
+    /// Quads, mesh vertices and mesh indices the UI recorded for this frame.
+    pub ui_quads: u32,
+    /// See `ui_quads`.
+    pub ui_vertices: u32,
+    /// See `ui_quads`.
+    pub ui_indices: u32,
+    /// Glyphs rasterised and uploaded to the atlas since the start of the run (cumulative: each
+    /// new glyph is one texture write).
+    pub glyphs_rasterized: u64,
+    /// Texts shaped since the start of the run (cumulative; cache misses).
+    pub text_shapes: u64,
+    /// Where the CPU work went.
+    pub phases: CpuPhases,
+    /// The adapter's presentation clock (nanoseconds; `mach_absolute_time` on Metal) right after
+    /// the frame was submitted; `None` when the backend has no such clock. On Apple GPUs the
+    /// timestamps share that clock, so it places the frame's GPU work against its submission.
+    pub submitted_ns: Option<u128>,
 }
 
 /// A game on top of the client loop.

@@ -376,6 +376,80 @@ fn a_two_pass_frame_is_timed_from_the_first_to_the_last_pass() {
     assert_eq!(tally.ok() + tally.rejected(), 8, "{:?}", tally.measured);
 }
 
+/// Regression: a pass between the first and the last writes no stamp unless pass detail is on;
+/// it must then carry no timestamp writes at all (wgpu rejects writes with neither index set and
+/// drops the command buffer). With pass detail every pass writes its own pair.
+#[test]
+fn a_three_pass_frame_is_timed_with_and_without_pass_detail() {
+    let Some(gpu) = gpu_or_skip("a_three_pass_frame_is_timed_with_and_without_pass_detail") else {
+        return;
+    };
+    let Some(timer) = GpuTimer::new(&gpu) else {
+        eprintln!("SKIP three-pass timing: adapter has no TIMESTAMP_QUERY");
+        return;
+    };
+    let target = OffscreenTarget::new(&gpu, "three pass", 8, 8, FORMAT).expect("target");
+    const FRAMES: u64 = 8;
+    for detail in [false, true] {
+        timer.set_pass_detail(detail);
+        for frame in 0..FRAMES {
+            let mut passes = PassList::new("three pass");
+            passes.pass(
+                "first",
+                PassTarget::Offscreen(&target),
+                Some(Color::BLACK),
+                |_| {},
+            );
+            passes.pass("middle", PassTarget::Offscreen(&target), None, |_| {});
+            passes.pass("last", PassTarget::Offscreen(&target), None, |_| {});
+            let tag = u64::from(detail) * FRAMES + frame;
+            let submission = passes.submit(&gpu, Some((&timer, tag))).expect("submit");
+            assert!(submission.timed);
+            assert_eq!(submission.passes, 3);
+            gpu.poll(false);
+            timer.collect(&gpu);
+        }
+        timer.drain(&gpu);
+        assert_eq!(
+            gpu.uncaptured_error_count(),
+            0,
+            "pass detail {detail}: {:?}",
+            gpu.last_uncaptured_error()
+        );
+    }
+    let tally = timer.tally();
+    assert_eq!(
+        tally.ok() + tally.rejected(),
+        usize::try_from(2 * FRAMES).expect("small"),
+        "{:?}",
+        tally.measured
+    );
+    let results = timer.take_results();
+    assert!(
+        !results.is_empty(),
+        "no frame time was measured; classes: {:?}",
+        tally.measured
+    );
+    for time in &results {
+        let split = time.passes.iter().filter(|p| p.is_some()).count();
+        if time.tag < FRAMES {
+            assert_eq!(split, 0, "no detail asked for: {time:?}");
+        } else if split > 0 {
+            // A split is all or nothing, spans the frame and keeps the pass order.
+            assert_eq!(split, 3, "{time:?}");
+            let first = time.passes[0].expect("first pass");
+            let last = time.passes[2].expect("last pass");
+            assert_eq!((first.0, last.1), time.ticks, "{time:?}");
+            assert!(time.passes[3].is_none());
+        }
+    }
+    eprintln!(
+        "three-pass frames timed: {}, split: {}",
+        results.len(),
+        results.iter().filter(|t| t.passes[0].is_some()).count()
+    );
+}
+
 #[test]
 fn shader_errors_are_reported_not_panicked() {
     let Some(gpu) = gpu_or_skip("shader_errors_are_reported_not_panicked") else {

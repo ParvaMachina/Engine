@@ -256,7 +256,7 @@ impl<M: GameModule> App<M> {
             core.begin_frame();
             core.prepare((width, height))?;
             let drawn = core.draw(PassTarget::Offscreen(&target))?;
-            core.end_frame(Duration::ZERO, &drawn);
+            core.end_frame(Duration::ZERO, Duration::ZERO, &drawn);
             if !options.frame_interval.is_zero() {
                 std::thread::sleep(options.frame_interval);
             }
@@ -383,9 +383,13 @@ impl<M: GameModule> Runner<M> {
         match acquired {
             Acquire::Frame(frame) => {
                 let drawn = core.draw(PassTarget::Surface(&frame))?;
+                let presenting = Instant::now();
                 ctx.window().pre_present_notify();
                 frame.present(&core.engine.gpu);
-                core.end_frame(acquire, &drawn);
+                let present = presenting.elapsed();
+                core.end_frame(acquire, present, &drawn);
+                // Diagnostic only (off by default); outside the frame's work time.
+                core.gpu_filler()?;
             }
             Acquire::Skip(reason) => {
                 if matches!(reason, SkipReason::Occluded | SkipReason::Timeout) {

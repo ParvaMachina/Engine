@@ -225,7 +225,8 @@ pub struct Submission {
 ///
 /// Each pass names its target, an optional clear colour (otherwise the target's contents are
 /// kept) and a closure that records draws. With a [`GpuTimer`] the first pass writes the frame's
-/// start timestamp and the last pass its end.
+/// start timestamp and the last pass its end (with the timer's pass detail on, every pass writes
+/// its own pair as well).
 pub struct PassList<'a> {
     label: &'a str,
     passes: Vec<PassEntry<'a>>,
@@ -300,7 +301,7 @@ impl<'a> PassList<'a> {
         for (i, pass) in self.passes.into_iter().enumerate() {
             let writes = slot
                 .as_ref()
-                .map(|(timer, slot)| timer.pass_writes(*slot, i == 0, i + 1 == count));
+                .and_then(|(timer, slot)| timer.pass_writes(*slot, i, count));
             let load = match pass.clear {
                 Some(color) => wgpu::LoadOp::Clear(color.to_wgpu()),
                 None => wgpu::LoadOp::Load,

@@ -1,9 +1,12 @@
 //! One frame of the client: the presentation state and the steps that make a picture.
 //!
 //! A frame goes: deliver the UI events and let the module update (`update`), lay the UI out,
-//! sync GPU resources, prepare the map, the UI and the overlay, then record two passes (the map;
-//! the UI and the overlay over it) into one command buffer. The first pass writes the GPU start
-//! stamp and the last one the end stamp, so the GPU time of a frame covers both.
+//! sync GPU resources, prepare the map, the UI and the overlay, then record one render pass (the
+//! map, then the UI and the overlay over it) and submit it. The pass writes the GPU start and end
+//! stamps. One pass rather than two: on a tile-based GPU (Apple) every pass stores the whole
+//! target to memory and the next loads it back, and a second pass leaves a gap in which other
+//! work can run between the stamps. The diagnostic switch [`FrameCx::split_passes`] restores two
+//! passes (the map; the UI and the overlay) with a stamp pair each.
 //!
 //! The window and the offscreen driver share everything here; they differ in where the target
 //! comes from and in what happens around the frame (acquire and present, or a read-back).
@@ -12,14 +15,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parva_gfx::wgpu;
-use parva_gfx::{Color, Gpu, GpuFrameTime, GpuTimer, PassList, PassTarget, Resources, Submission};
+use parva_gfx::{
+    Color, Gpu, GpuFrameTime, GpuTimer, OffscreenTarget, PassList, PassTarget, Resources,
+    Submission,
+};
 use parva_map::{BakedMap, ProvinceId};
 use parva_map_render::{Camera, MapFrame, MapRenderer, MapTheme, Viewport};
 use parva_platform::{InputEvent, Key, NamedKey, PointerButton, ScrollDelta, Window};
 use parva_text::TextSystem;
 use parva_ui::{Ui, UiRenderer};
 
-use crate::module::{FrameProfile, KeyPress, OverlayCx};
+use crate::module::{CpuPhases, FrameProfile, KeyPress, OverlayCx};
 use crate::{AppError, FrameCx, FrameTimes, GameModule, HostHandle, Overlay, RunMode};
 
 /// Pointer travel, in physical pixels, under which a press and release is a click.
@@ -46,6 +52,11 @@ pub(crate) struct Engine {
     pub(crate) viewport: (u32, u32),
     pub(crate) frame: u64,
     pub(crate) theme_background: Color,
+    pub(crate) draw_borders: bool,
+    pub(crate) border_lod: bool,
+    pub(crate) split_passes: bool,
+    pub(crate) gpu_filler: u32,
+    filler_target: Option<OffscreenTarget>,
 }
 
 impl Engine {
@@ -78,6 +89,11 @@ impl Engine {
             viewport,
             frame: 0,
             theme_background,
+            draw_borders: true,
+            border_lod: true,
+            split_passes: false,
+            gpu_filler: 0,
+            filler_target: None,
         })
     }
 }
@@ -102,6 +118,7 @@ pub(crate) struct Core<M: GameModule> {
     pub(crate) overlay: Option<Box<dyn Overlay>>,
     pub(crate) overlay_failure: Option<String>,
     overlay_has_content: bool,
+    last_map_stats: parva_map_render::FrameStats,
     pub(crate) mode: RunMode,
     pub(crate) exit: bool,
     pub(crate) window: Option<Window>,
@@ -112,6 +129,10 @@ pub(crate) struct Core<M: GameModule> {
     previous_frame_started: Option<Instant>,
     /// GPU times that arrived and were not handed to the module yet.
     gpu_arrived: Vec<GpuFrameTime>,
+    /// Where the CPU work of the frame in progress went so far.
+    phases: CpuPhases,
+    /// The presentation clock right after the frame in progress was submitted.
+    submitted_ns: Option<u128>,
 }
 
 impl<M: GameModule> Core<M> {
@@ -130,6 +151,7 @@ impl<M: GameModule> Core<M> {
             overlay,
             overlay_failure: None,
             overlay_has_content: false,
+            last_map_stats: parva_map_render::FrameStats::default(),
             mode,
             exit: false,
             window,
@@ -139,6 +161,8 @@ impl<M: GameModule> Core<M> {
             frame_started: None,
             previous_frame_started: None,
             gpu_arrived: Vec::new(),
+            phases: CpuPhases::default(),
+            submitted_ns: None,
         }
     }
 
@@ -164,6 +188,10 @@ impl<M: GameModule> Core<M> {
             frame: engine.frame,
             mode: *mode,
             overlay_failure: overlay_failure.as_deref(),
+            draw_borders: &mut engine.draw_borders,
+            border_lod: &mut engine.border_lod,
+            split_passes: &mut engine.split_passes,
+            gpu_filler: &mut engine.gpu_filler,
             exit,
         };
         f(module, &mut cx)
@@ -335,12 +363,21 @@ impl<M: GameModule> Core<M> {
     pub(crate) fn begin_frame(&mut self) {
         self.previous_frame_started = self.frame_started;
         self.frame_started = Some(Instant::now());
+        self.phases = CpuPhases::default();
+        self.submitted_ns = None;
         self.engine.text.begin_frame();
     }
 
     /// Everything before the picture: events, module update, layout, uploads.
     pub(crate) fn prepare(&mut self, size: (u32, u32)) -> Result<(), AppError> {
         profiling::scope!("frame::prepare");
+        let mut lap = Instant::now();
+        let mut split = || {
+            let now = Instant::now();
+            let took = now - lap;
+            lap = now;
+            took
+        };
         let events = self.engine.ui.drain_events();
         self.with_cx(|module, cx| {
             for event in events {
@@ -348,7 +385,9 @@ impl<M: GameModule> Core<M> {
             }
             module.update(cx);
         });
+        self.phases.update = split();
         self.engine.ui.layout(&mut self.engine.text);
+        self.phases.layout = split();
 
         let Engine {
             gpu,
@@ -361,20 +400,25 @@ impl<M: GameModule> Core<M> {
             format,
             scale,
             frame,
+            draw_borders,
+            border_lod,
             ..
         } = &mut self.engine;
+        map.set_lod_enabled(*border_lod);
         resources.sync(gpu)?;
 
-        map.prepare(
+        self.last_map_stats = map.prepare(
             gpu,
             &MapFrame {
                 camera: *camera,
                 viewport: size,
                 dpi: *scale,
-                draw_borders: true,
+                draw_borders: *draw_borders,
             },
         )?;
+        self.phases.map = split();
         ui_renderer.prepare(gpu, resources, ui, text)?;
+        self.phases.ui = split();
 
         self.overlay_has_content = false;
         if let Some(overlay) = self.overlay.as_mut() {
@@ -409,13 +453,16 @@ impl<M: GameModule> Core<M> {
                 }
             }
         }
+        self.phases.overlay = split();
         Ok(())
     }
 
-    /// Records the two passes (the map; the UI and the overlay over it) into `target` and submits
-    /// them. The target must have the size the frame was prepared for.
+    /// Records the frame's pass (the map; the UI and the overlay over it) into `target` and
+    /// submits it; two passes with [`FrameCx::split_passes`]. The target must have the size the
+    /// frame was prepared for.
     pub(crate) fn draw(&mut self, target: PassTarget<'_>) -> Result<Drawn, AppError> {
         profiling::scope!("frame::draw");
+        let started = Instant::now();
         let engine = &self.engine;
         let map = &engine.map;
         let ui_renderer = &engine.ui_renderer;
@@ -426,17 +473,10 @@ impl<M: GameModule> Core<M> {
         };
         let overlay_panic = std::cell::Cell::new(None::<(String, String)>);
         let mut passes = PassList::new("client frame");
-        passes.pass("map", target, Some(engine.theme_background), move |pass| {
-            map.draw(pass);
-        });
-        // The UI and the overlay share one pass: with the frame timer a pass in the middle of the
-        // list would carry timestamp writes with neither index set, which wgpu refuses. Two
-        // passes (map, then everything drawn over it) keep the first and last stamps where they
-        // belong.
         // A panic while the overlay records its draws is caught here, like one in `prepare`: the
         // overlay is switched off after the frame and the game's own draws are unaffected.
         let overlay_panic_slot = &overlay_panic;
-        passes.pass("ui", target, None, move |pass| {
+        let draw_over = move |pass: &mut wgpu::RenderPass<'_>| {
             ui_renderer.draw(pass);
             if let Some(overlay) = overlay {
                 let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -449,9 +489,31 @@ impl<M: GameModule> Core<M> {
                     )));
                 }
             }
-        });
+        };
+        if engine.split_passes {
+            passes.pass("map", target, Some(engine.theme_background), move |pass| {
+                map.draw(pass);
+            });
+            passes.pass("ui", target, None, draw_over);
+        } else {
+            passes.pass(
+                "frame",
+                target,
+                Some(engine.theme_background),
+                move |pass| {
+                    map.draw(pass);
+                    draw_over(pass);
+                },
+            );
+        }
+        if let Some(timer) = &engine.timer {
+            timer.set_pass_detail(engine.split_passes);
+        }
         let timing = engine.timer.as_ref().map(|timer| (timer, engine.frame));
         let submission = passes.submit(&engine.gpu, timing);
+        let clock = engine.gpu.adapter().get_presentation_timestamp().0;
+        self.submitted_ns = (clock != u128::MAX && clock != 0).then_some(clock);
+        self.phases.record = started.elapsed();
         if let Some((name, message)) = overlay_panic.take() {
             tracing::error!(overlay = %name, %message, "the overlay panicked while drawing and is off");
             self.overlay_failure = Some(format!("{name} panicked while drawing: {message}"));
@@ -463,7 +525,9 @@ impl<M: GameModule> Core<M> {
     }
 
     /// Lets wgpu run callbacks, collects GPU timestamps and tells the module the frame is done.
-    pub(crate) fn end_frame(&mut self, acquire: Duration, drawn: &Drawn) {
+    /// `present` is how long presenting took (zero offscreen).
+    pub(crate) fn end_frame(&mut self, acquire: Duration, present: Duration, drawn: &Drawn) {
+        self.phases.present = present;
         let engine = &mut self.engine;
         engine.gpu.poll(false);
         if let Some(timer) = &engine.timer {
@@ -492,9 +556,70 @@ impl<M: GameModule> Core<M> {
             cpu_work,
             gpu_timed: drawn.submission.timed,
             gpu_arrived: std::mem::take(&mut self.gpu_arrived),
+            map: self.last_map_stats,
+            ui_quads: u32::try_from(self.engine.ui_renderer.batcher().instances().len())
+                .unwrap_or(u32::MAX),
+            ui_vertices: u32::try_from(self.engine.ui_renderer.batcher().vertices().len())
+                .unwrap_or(u32::MAX),
+            ui_indices: u32::try_from(self.engine.ui_renderer.batcher().indices().len())
+                .unwrap_or(u32::MAX),
+            glyphs_rasterized: self.engine.ui_renderer.atlas().stats().glyphs_rasterized,
+            text_shapes: self.engine.text.stats().shapes,
+            phases: self.phases,
+            submitted_ns: self.submitted_ns,
         };
         self.with_cx(|module, cx| module.frame_done(cx, &times));
         self.engine.frame += 1;
+    }
+
+    /// The diagnostic GPU filler ([`FrameCx::gpu_filler`]): after a presented frame, draws the
+    /// map again `gpu_filler` times into an offscreen target and submits that untimed. Nothing
+    /// when the switch is `0`.
+    pub(crate) fn gpu_filler(&mut self) -> Result<(), AppError> {
+        let engine = &mut self.engine;
+        if engine.gpu_filler == 0 {
+            engine.filler_target = None;
+            return Ok(());
+        }
+        let (width, height) = engine.viewport;
+        let fits = engine
+            .filler_target
+            .as_ref()
+            .is_some_and(|t| t.size() == (width, height) && t.format() == engine.format);
+        if !fits {
+            engine.filler_target = Some(OffscreenTarget::new(
+                &engine.gpu,
+                "gpu filler",
+                width,
+                height,
+                engine.format,
+            )?);
+        }
+        let Engine {
+            gpu,
+            map,
+            filler_target,
+            gpu_filler,
+            theme_background,
+            ..
+        } = engine;
+        let Some(target) = filler_target.as_mut() else {
+            return Ok(());
+        };
+        target.ensure(gpu);
+        let target: &OffscreenTarget = target;
+        let map: &MapRenderer = map;
+        let mut passes = PassList::new("gpu filler");
+        for _ in 0..*gpu_filler {
+            passes.pass(
+                "gpu filler",
+                PassTarget::Offscreen(target),
+                Some(*theme_background),
+                move |pass| map.draw(pass),
+            );
+        }
+        passes.submit(gpu, None)?;
+        Ok(())
     }
 
     /// Waits for the GPU and returns the timestamps that were still in flight.

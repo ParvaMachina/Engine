@@ -109,6 +109,34 @@ fn the_command_line_tells_the_client_from_the_commands() {
     assert!(parse_args(&args(&["--frames"])).is_err());
     assert!(parse_args(&args(&["--frames", "many"])).is_err());
     assert!(parse_args(&args(&["--nonsense"])).is_err());
+
+    // The bench's diagnostic switches and its dump.
+    let bench = parse_args(&args(&[
+        "--bench",
+        "--bench-split-passes",
+        "--bench-gpu-filler",
+        "4",
+        "--bench-no-vsync",
+        "--bench-dump",
+        "/tmp/bench.csv",
+    ]))
+    .expect("valid bench flags");
+    assert_eq!(bench.mode, ClientMode::Bench);
+    assert!(bench.bench.split_passes && bench.bench.no_vsync);
+    assert_eq!(bench.bench.gpu_filler, 4);
+    assert!(bench.bench.is_ablation());
+    assert_eq!(
+        bench.bench_dump.as_deref(),
+        Some(std::path::Path::new("/tmp/bench.csv"))
+    );
+    assert!(
+        !parse_args(&args(&["--bench"]))
+            .expect("bench")
+            .bench
+            .is_ablation()
+    );
+    assert!(parse_args(&args(&["--bench-gpu-filler", "0"])).is_err());
+    assert!(parse_args(&args(&["--bench-gpu-filler", "lots"])).is_err());
 }
 
 #[test]

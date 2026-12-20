@@ -8,9 +8,10 @@
 //!
 //! - [`App`] runs the loop in a window ([`App::run`]) or offscreen ([`App::run_offscreen`]), the
 //!   latter for smoke runs and tests on machines without a display.
-//! - Each frame draws two passes into one command buffer: the map, then the UI and an optional
-//!   [`Overlay`] (the developer tools) over it. The GPU timestamps of the first and last pass give
-//!   the frame's GPU time; [`FrameTimes`] splits the CPU time into work and the `acquire` wait.
+//! - Each frame draws one render pass: the map, then the UI and an optional [`Overlay`] (the
+//!   developer tools) over it. The GPU timestamps of the pass give the frame's GPU time;
+//!   [`FrameTimes`] splits the CPU time into work and the `acquire` wait. A diagnostic switch
+//!   ([`FrameCx::split_passes`]) draws the map and the UI in two passes timed one by one.
 //! - An overlay is its own failure domain: a panic or a returned error while it prepares its
 //!   frame, and a panic while it records its draws, switch it off and the game goes on. A wgpu
 //!   validation error that its draws cause is not attributed to it: wgpu reports those
@@ -28,5 +29,5 @@ mod module;
 pub use app::{App, AppConfig, AppError, AppOutcome, OffscreenOptions, OffscreenOutcome};
 pub use host::HostHandle;
 pub use module::{
-    FrameCx, FrameProfile, FrameTimes, GameModule, KeyPress, Overlay, OverlayCx, RunMode,
+    CpuPhases, FrameCx, FrameProfile, FrameTimes, GameModule, KeyPress, Overlay, OverlayCx, RunMode,
 };

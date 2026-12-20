@@ -37,7 +37,7 @@ pub use resources::{
 };
 pub use shader::{ShaderLibrary, ShaderSource, compile_wgsl};
 pub use surface::{Acquire, SkipReason, SurfaceFrame, SurfaceOptions, WindowSurface, open_window};
-pub use timing::{GpuFrameTime, GpuTimer, StampClass, StampTally, TimerSlot};
+pub use timing::{GpuFrameTime, GpuTimer, MAX_TIMED_PASSES, StampClass, StampTally, TimerSlot};
 pub use types::{Color, Rect};
 pub use wgpu;
 

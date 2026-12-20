@@ -28,8 +28,12 @@
 //! [`parva_gfx::Gpu::generation`] changed, the next `prepare` rebuilds the textures, buffers,
 //! bind group and pipelines and uploads everything again.
 //!
-//! Not here yet: curved labels, overlays, fog of war and the 3D surface (M3, M6), and border level
-//! of detail (the prototype's Douglas-Peucker levels are not needed for the M1 map).
+//! Border level of detail: [`MapRenderer`] keeps simplified copies of every border polyline
+//! (see the [`BorderLayout`] documentation) and draws the coarsest one whose error on the screen
+//! stays within [`LOD_MAX_ERROR_PX`]; zoomed out, a quarter of a million sub-pixel segments become
+//! a fifth of that. [`FrameStats::lod_level`] says which level a frame used.
+//!
+//! Not here yet: curved labels, overlays, fog of war and the 3D surface (M3, M6).
 
 mod borders;
 mod fill;
@@ -50,7 +54,10 @@ use parva_gfx::{
 };
 use parva_map::{BakedMap, ProvinceId, ProvinceKind};
 
-pub use borders::{BorderLayout, GpuSegment, STYLE_COUNTRY, STYLE_PROVINCE, SegmentTiles, TILE};
+pub use borders::{
+    BorderLayout, GpuSegment, LOD_MAX_ERROR_PX, LOD_TOLERANCES, LodLevel, STYLE_COUNTRY,
+    STYLE_PROVINCE, SegmentTiles, TILE, choose_level, simplify,
+};
 pub use camera::{Camera, DEFAULT_MAX_SCALE, MIN_SCALE_FLOOR, Viewport};
 pub use fill::{GLOBALS_SIZE, Globals};
 pub use labels::{LabelLayer, LabelStyle, PlacedLabel};
@@ -157,6 +164,9 @@ pub struct FrameStats {
     pub segments_drawn: u32,
     /// Border draw calls.
     pub draw_calls: u32,
+    /// The level of detail of the border segments drawn (`0`: the baked geometry; see
+    /// [`MapRenderer::lod_levels`]).
+    pub lod_level: u32,
 }
 
 struct CopyDraw {
@@ -190,6 +200,10 @@ pub struct MapRenderer {
     overrides: BTreeMap<u32, [u8; 4]>,
     palette: Palette,
     layout: BorderLayout,
+    /// The border level of detail drawn last (kept for the hysteresis of the choice).
+    lod: usize,
+    /// Whether the simplified levels may be used (off: always the baked geometry).
+    lod_enabled: bool,
     selected: u16,
     shaders: ShaderLibrary,
     state: Option<GpuState>,
@@ -234,6 +248,8 @@ impl MapRenderer {
             facts: vec![ProvinceFacts::default(); count],
             overrides: BTreeMap::new(),
             layout,
+            lod: 0,
+            lod_enabled: true,
             selected: 0,
             shaders,
             state: None,
@@ -322,6 +338,22 @@ impl MapRenderer {
     /// Highlights a province (or none).
     pub fn select(&mut self, province: Option<ProvinceId>) {
         self.selected = province.map_or(0, |id| id.0);
+    }
+
+    /// Allows (the default) or forbids the simplified border levels; forbidden, every frame
+    /// draws the baked geometry. For comparisons and diagnostics.
+    pub fn set_lod_enabled(&mut self, enabled: bool) {
+        self.lod_enabled = enabled;
+    }
+
+    /// The levels of detail of the border geometry: for each, its tolerance in map pixels and its
+    /// number of segments. Level `0` is the baked geometry.
+    pub fn lod_levels(&self) -> Vec<(f32, usize)> {
+        self.layout
+            .levels()
+            .iter()
+            .map(|level| (level.tolerance(), level.segment_count()))
+            .collect()
     }
 
     /// The highlighted province.
@@ -510,19 +542,20 @@ impl MapRenderer {
             device,
             &pipeline_layout,
             &map_module,
-            "vs_fill",
-            "fs_fill",
+            ["vs_fill", "fs_fill"],
             self.format,
             None,
+            wgpu::PrimitiveTopology::TriangleList,
         );
         let border_pipeline = fill::make_pipeline(
             device,
             &pipeline_layout,
             &border_module,
-            "vs_border",
-            "fs_border",
+            ["vs_border", "fs_border"],
             self.format,
             Some(wgpu::BlendState::ALPHA_BLENDING),
+            // One four-vertex strip per segment instance (`border.wgsl`).
+            wgpu::PrimitiveTopology::TriangleStrip,
         );
         Ok(GpuState {
             built_for: gpu.generation(),
@@ -614,7 +647,14 @@ impl MapRenderer {
         write_slot(0, globals(0.0));
         let mut slots = 1;
         if frame.draw_borders {
-            let tiles = self.layout.tiles();
+            self.lod = if self.lod_enabled {
+                self.layout.choose_level(camera.scale, self.lod)
+            } else {
+                0
+            };
+            stats.lod_level = self.lod as u32;
+            let level = &self.layout.levels()[self.lod];
+            let (tiles, base) = (level.tiles(), level.base());
             let copies = camera.visible_copies(viewport, tiles.x_extent());
             let [x_lo, x_hi, y_lo, y_hi] = camera.view_rect(viewport);
             // Widest line half width plus anti-aliasing, generously, in map pixels.
@@ -630,6 +670,10 @@ impl MapRenderer {
                 let mut ranges = Vec::new();
                 // A copy shifted by `k` widths shows the segments at `x - k * width`.
                 tiles.ranges([x_lo - shift, x_hi - shift, y_lo, y_hi], reach, &mut ranges);
+                // The ranges are relative to the level; the segment buffer holds every level.
+                for range in &mut ranges {
+                    *range = range.start + base..range.end + base;
+                }
                 if ranges.is_empty() {
                     continue;
                 }
@@ -664,7 +708,7 @@ impl MapRenderer {
         for copy in &self.plan {
             pass.set_bind_group(0, &state.bind_group, &[copy.offset]);
             for range in &copy.ranges {
-                pass.draw(0..6, range.clone());
+                pass.draw(0..4, range.clone());
             }
         }
     }

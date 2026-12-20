@@ -1,7 +1,8 @@
 // Border pass: baked province-pair polylines, one instance per line segment, expanded to a
-// screen-space quad with analytic edge coverage. Segments live in map space; the draw is
-// repeated per visible wrap copy through `wrap_offset`, which the dynamic-offset uniform slot
-// carries.
+// screen-space quad with analytic edge coverage. The quad is a four-vertex triangle strip: the
+// same two triangles a six-vertex list gives, with a third fewer vertex shader runs. Segments
+// live in map space; the draw is repeated per visible wrap copy through `wrap_offset`, which the
+// dynamic-offset uniform slot carries.
 
 struct Globals {
     center: vec2<f32>,
@@ -36,8 +37,6 @@ struct VsOut {
     @location(1) @interpolate(flat) half_width: f32,
     @location(2) @interpolate(flat) color: vec4<f32>,
 };
-
-const CORNERS: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
 
 @vertex
 fn vs_border(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
@@ -83,7 +82,8 @@ fn vs_border(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     }
     let nrm = vec2<f32>(-dir.y, dir.x);
 
-    let corner = CORNERS[vi];
+    // Strip order 0, 1, 2, 3: triangles (0, 1, 2) and (2, 1, 3).
+    let corner = vi & 3u;
     let t = f32(corner & 1u);
     let side = f32(corner >> 1u) * 2.0 - 1.0;
     // Ends overshoot only a little: translucent overlaps at joints would show as beads.

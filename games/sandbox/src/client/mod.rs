@@ -111,6 +111,12 @@ pub struct ClientOptions {
     pub content: Vec<PathBuf>,
     /// Whether to attach the developer tools.
     pub devtools: bool,
+    /// The diagnostic switches of a bench run (all off by default; any of them makes the
+    /// verdict `INVALID`).
+    pub bench: bench::BenchSwitches,
+    /// Where a bench run writes one CSV row per measured frame (a diagnostic; it does not change
+    /// the verdict).
+    pub bench_dump: Option<PathBuf>,
     /// Where a smoke run leaves a picture of its last frame (`PARVA_DUMP_DIR` also sets it).
     pub screenshot: Option<PathBuf>,
 }
@@ -124,6 +130,8 @@ impl Default for ClientOptions {
             save_path: None,
             content: Vec::new(),
             devtools: true,
+            bench: bench::BenchSwitches::default(),
+            bench_dump: None,
             screenshot: None,
         }
     }
@@ -141,6 +149,13 @@ options:
   --save FILE       the file Save writes and Load reads (default sandbox.prvs)
   --content DIR     a content layer, base first; repeat for more
   --screenshot FILE write the last frame of a smoke run as a PNG
+  --bench-dump FILE with --bench: write one CSV row per measured frame (the verdict stands)
+diagnostic switches of --bench (each makes the verdict INVALID):
+  --bench-no-lod    draw the baked border geometry at every zoom
+  --bench-no-borders  do not draw the border pass
+  --bench-split-passes  draw the map and the UI in two passes and time each
+  --bench-gpu-filler N  after each frame, N untimed extra map passes keep the GPU busy
+  --bench-no-vsync  present without waiting for the display
   --no-devtools     leave the developer tools off (F12 toggles them in a window)
 the command line commands (run, validate, replay, bisect, schema, bench) are unchanged";
 
@@ -178,6 +193,20 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
             "--smoke-offscreen" => options.mode = ClientMode::SmokeOffscreen,
             "--bench" => options.mode = ClientMode::Bench,
             "--no-devtools" => options.devtools = false,
+            "--bench-no-borders" => options.bench.no_borders = true,
+            "--bench-no-lod" => options.bench.no_lod = true,
+            "--bench-split-passes" => options.bench.split_passes = true,
+            "--bench-no-vsync" => options.bench.no_vsync = true,
+            "--bench-gpu-filler" => {
+                options.bench.gpu_filler = value("--bench-gpu-filler")?
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or_else(|| {
+                        "--bench-gpu-filler needs a whole number from 1 to 64".to_owned()
+                    })?;
+            }
+            "--bench-dump" => options.bench_dump = Some(PathBuf::from(value("--bench-dump")?)),
             "--frames" => {
                 options.frames = Some(
                     value("--frames")?
@@ -373,7 +402,7 @@ pub enum Script {
     /// The smoke script of `--smoke-offscreen`.
     Smoke(smoke::SmokeScript),
     /// The measurement script of `--bench`.
-    Bench(bench::BenchScript),
+    Bench(Box<bench::BenchScript>),
 }
 
 impl Script {
