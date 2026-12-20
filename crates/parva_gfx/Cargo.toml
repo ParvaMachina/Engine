@@ -15,8 +15,6 @@ pollster.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 profiling.workspace = true
-
-[dev-dependencies]
 png.workspace = true
 
 [lints]

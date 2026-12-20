@@ -9,6 +9,9 @@
 //! - `check-headless -p <package>`: verifies that the package, built with
 //!   `--no-default-features`, does not reach any forbidden presentation crate
 //!   through its normal or build dependencies (ADR-022, criterion 5).
+//! - `package` and `package-smoke`: the M2 release archive and its smoke test (ADR-022). The
+//!   commands are registered here; until the packaging phase implements them they report
+//!   that and fail, so no script can mistake them for a passing check.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::{Command, ExitCode};
@@ -48,6 +51,8 @@ fn main() -> ExitCode {
     match args.next().as_deref() {
         Some("check-layers") => check_layers(),
         Some("check-headless") => check_headless(args),
+        Some("package") => not_implemented("package"),
+        Some("package-smoke") => not_implemented("package-smoke"),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`");
             usage()
@@ -59,7 +64,16 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("usage: cargo xtask check-layers");
     eprintln!("       cargo xtask check-headless -p <package>");
+    eprintln!("       cargo xtask package           (not implemented yet)");
+    eprintln!("       cargo xtask package-smoke     (not implemented yet)");
     ExitCode::from(2)
+}
+
+/// A registered command whose body arrives in a later phase. It fails loudly: a packaging step
+/// that exits 0 without producing an archive would be worse than a missing command.
+fn not_implemented(command: &str) -> ExitCode {
+    eprintln!("{command}: not implemented yet (release packaging is added in the packaging phase)");
+    ExitCode::FAILURE
 }
 
 fn check_layers() -> ExitCode {
@@ -495,6 +509,17 @@ mod tests {
         ]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("not in layers 0-3"));
+    }
+
+    #[test]
+    fn simulation_layers_may_not_depend_on_the_localization_and_watch_crates() {
+        for closed in ["parva_l10n", "parva_watch"] {
+            for layered in ["parva_det", "parva_sim", "parva_content", "parva_host"] {
+                let (_, found) = violations(&[(layered, true, &[closed]), (closed, true, &[])]);
+                assert_eq!(found.len(), 1, "{layered} -> {closed}: {found:?}");
+                assert!(found[0].contains("not in layers 0-3"), "{}", found[0]);
+            }
+        }
     }
 
     #[test]

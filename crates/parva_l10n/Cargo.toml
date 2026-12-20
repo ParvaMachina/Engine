@@ -1,0 +1,25 @@
+[package]
+name = "parva_l10n"
+description = "Localization: Fluent messages, locale fallback, number formatting and case mapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+parva_det.workspace = true
+fluent-bundle.workspace = true
+unic-langid.workspace = true
+icu_casemap.workspace = true
+icu_decimal.workspace = true
+icu_locale_core.workspace = true
+fixed_decimal.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+
+[lints]
+workspace = true

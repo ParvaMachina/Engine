@@ -1,0 +1,23 @@
+[package]
+name = "parva_fuzz"
+description = "cargo-fuzz targets for the parsers and decoders that read untrusted bytes"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+parva_det = { path = "../crates/parva_det" }
+parva_sim = { path = "../crates/parva_sim" }
+parva_rules = { path = "../crates/parva_rules" }
+parva_map = { path = "../crates/parva_map" }
+parva_content = { path = "../crates/parva_content" }
+parva_save = { path = "../crates/parva_save" }
+
+# A workspace of its own: the root workspace excludes this directory, so cargo-fuzz and its
+# nightly toolchain never touch the main build or its Cargo.lock.
+[workspace]
