@@ -1,0 +1,13 @@
+// Province definitions of the `tiny` fixture; the raster values are the ids.
+{
+  "provinces": [
+    { "id": 1, "key": "alpha", "kind": "land" },
+    { "id": 2, "key": "beta", "kind": "land" },
+    { "id": 3, "key": "gamma", "kind": "land" },
+    { "id": 4, "key": "delta", "kind": "land" },
+    { "id": 5, "key": "north_sea", "kind": "water" },
+    { "id": 6, "key": "islet", "kind": "land" },
+    { "id": 7, "key": "ice", "kind": "impassable" },
+    { "id": 8, "key": "channel", "kind": "water" },
+  ],
+}
