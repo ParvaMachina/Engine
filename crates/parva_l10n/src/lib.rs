@@ -1,11 +1,43 @@
 //! Localization for the presentation layer and the tools: Fluent messages, locale fallback,
-//! locale-aware number formatting and case mapping.
+//! locale-aware number formatting, case mapping and the rich-text tag language.
 //!
 //! This crate sits outside the simulation layers on purpose. Fluent carries numbers as `f64`
 //! and formatting needs the locale, neither of which may reach deterministic code, so
 //! `cargo xtask check-layers` rejects any layer 0-3 crate that depends on it. The simulation
-//! only ever produces a message key and its parameters; turning them into text happens here,
-//! after the snapshot has left the simulation.
+//! only ever produces a message key and its parameters ([`Arg`]); turning them into text
+//! happens here, after the snapshot has left the simulation.
 //!
-//! The crate depends on `fluent-bundle` and `unic-langid` for messages and locale identifiers,
-//! and on `icu_decimal`, `fixed_decimal` and `icu_casemap` for numbers and letter case.
+//! * [`Localization`] holds the Fluent bundles, one per locale, and formats a key with
+//!   parameters through the fallback chain requested locale, its parents, base locale. It
+//!   never fails: a missing message shows its key and is listed by
+//!   [`Localization::missing`].
+//! * Numbers are written by `icu_decimal` for the locale; [`Arg::Fx`] reaches the digits
+//!   without a float conversion. Plural forms work for [`Arg::Int`] and [`Arg::Fx`].
+//! * Letter case ([`casing`], also on [`Localization`]) follows the locale: Turkish `i` and
+//!   `İ`, `ı` and `I`.
+//! * [`markup`] is the tag language translators use for bold, colour, icons and links; the
+//!   grammar is defined and checked here so that the UI and `validate` agree.
+//! * [`check`] compares a locale with the base locale and validates syntax and markup.
+//!
+//! Dates are not formatted by ICU: the game calendar is its own, so a date is spelled out by
+//! messages (see [`DateParts`]). Unicode isolation marks around parameters are off, which is
+//! right until a right-to-left locale arrives.
+//!
+//! The crate reads no files. Callers pass `(locale, layer, path, text)` to
+//! [`Localization::add_source`] in layer order.
+
+mod arg;
+pub mod casing;
+mod check;
+mod error;
+mod locale;
+mod localization;
+pub mod markup;
+mod numbers;
+mod scan;
+
+pub use arg::{Arg, DateParts, MessageRef};
+pub use check::{Report, check};
+pub use error::{DiagKind, L10nDiag, L10nError};
+pub use locale::Locale;
+pub use localization::{Localization, MissingMode};

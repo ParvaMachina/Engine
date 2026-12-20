@@ -8,7 +8,10 @@ use parva_gfx::wgpu;
 use parva_gfx::{
     Batcher2d, Color, Gpu, GpuConfig, OffscreenTarget, PassList, PassTarget, Rect, Resources,
 };
-use parva_text::{FamilyChoice, GlyphAtlas, GlyphRasterizer, ShapedText, TextStyle, TextSystem};
+use parva_text::{
+    FamilyChoice, GlyphAtlas, GlyphRasterizer, InlineBox, RichText, ShapedText, SpanStyle,
+    TextStyle, TextSystem,
+};
 
 const TURKISH_LOWER: &str = "ç ğ ı i ö ş ü";
 const TURKISH_UPPER: &str = "Ç Ğ I İ Ö Ş Ü";
@@ -501,4 +504,400 @@ fn the_atlas_keeps_the_sync_report_for_the_frame_sync() {
     );
     // And the frame that follows draws the same pixels as before the loss.
     assert_eq!(frame.render(&gpu, &shaped, None), first);
+}
+
+// ---- rich text ---------------------------------------------------------------------------
+
+const DEJAVU_DIR: &str = "/usr/share/fonts/truetype/dejavu";
+
+/// A text system that sees only DejaVu Sans (regular and bold), when the files are installed.
+fn dejavu_only() -> Option<TextSystem> {
+    let regular = std::fs::read(format!("{DEJAVU_DIR}/DejaVuSans.ttf")).ok()?;
+    let bold = std::fs::read(format!("{DEJAVU_DIR}/DejaVuSans-Bold.ttf")).ok()?;
+    let mut system = TextSystem::without_system_fonts();
+    system.fonts.register_font(regular).ok()?;
+    system.fonts.register_font(bold).ok()?;
+    Some(system)
+}
+
+/// The system for the rich-text tests: DejaVu only when available (the same fonts on every
+/// machine), otherwise the system fonts.
+fn rich_system(test: &str) -> Option<(TextSystem, TextStyle)> {
+    if let Some(system) = dejavu_only() {
+        let style =
+            TextStyle::system_ui(16.0).with_family(FamilyChoice::Named("DejaVu Sans".into()));
+        return Some((system, style));
+    }
+    text_or_skip(test).map(|system| (system, style()))
+}
+
+fn two_styles() -> RichText {
+    RichText::new()
+        .plain("Roma ")
+        .bold("düştü ve çok güçlü")
+        .plain(" İstanbul'a doğru ilerliyor")
+}
+
+#[test]
+fn a_line_in_two_styles_breaks_correctly() {
+    let Some((mut system, style)) = rich_system("a_line_in_two_styles_breaks_correctly") else {
+        return;
+    };
+    let rich = two_styles();
+    let natural = system.shape_rich(&rich, &style, None, 1.0).clone();
+    assert_eq!(natural.line_count(), 1);
+    assert_eq!(natural.missing_glyph_count(), 0);
+    assert!(
+        natural.runs().len() >= 3,
+        "three styled pieces make three runs"
+    );
+    let plain = system.shape(&rich.text, &style, None, 1.0).clone();
+    assert_eq!(natural.glyph_count(), plain.glyph_count());
+    assert!(
+        natural.width() >= plain.width(),
+        "bold is not narrower than regular"
+    );
+
+    for fraction in [0.75, 0.5, 0.3] {
+        let max_width = (natural.width() * fraction).floor();
+        let shaped = system
+            .shape_rich(&rich, &style, Some(max_width), 1.0)
+            .clone();
+        assert!(shaped.line_count() >= 2, "width {max_width} must wrap");
+        let lines = shaped.lines();
+        assert_eq!(lines[0].text_range.start, 0);
+        assert_eq!(lines[lines.len() - 1].text_range.end, rich.text.len());
+        for (index, pair) in lines.windows(2).enumerate() {
+            assert_eq!(
+                pair[0].text_range.end, pair[1].text_range.start,
+                "lines are contiguous"
+            );
+            assert!(
+                rich.text[..pair[0].text_range.end].ends_with(' '),
+                "line {index} breaks inside a word: {:?}",
+                &rich.text[pair[0].text_range.clone()]
+            );
+        }
+        for line in lines {
+            assert!(
+                line.width <= max_width + 0.5,
+                "a line of {} is wider than {max_width}",
+                line.width
+            );
+        }
+        assert_eq!(shaped.glyph_count(), plain.glyph_count());
+        assert_eq!(shaped.missing_glyph_count(), 0);
+    }
+}
+
+#[test]
+fn bold_and_regular_text_use_their_own_fonts() {
+    let Some(mut system) = dejavu_only() else {
+        assert!(
+            !env_is_one("PARVA_REQUIRE_FONTS"),
+            "PARVA_REQUIRE_FONTS=1 but DejaVu Sans is not installed in {DEJAVU_DIR}"
+        );
+        eprintln!("SKIP bold_and_regular_text_use_their_own_fonts: DejaVu Sans not installed");
+        return;
+    };
+    assert_eq!(system.fonts.family_count(), 1);
+    assert!(system.fonts.has_family("DejaVu Sans"));
+    let style = TextStyle::system_ui(16.0).with_family(FamilyChoice::Named("DejaVu Sans".into()));
+    let shaped = system.shape_rich(&two_styles(), &style, None, 1.0).clone();
+    let fonts: Vec<_> = shaped.runs().iter().map(|run| run.font.data.id()).collect();
+    assert_eq!(fonts[0], fonts[2], "the regular pieces share a font");
+    assert_ne!(fonts[0], fonts[1], "the bold piece is another font");
+    // Nothing is discovered on the system: the generic families have no fonts.
+    let generic = system
+        .shape("abc", &TextStyle::system_ui(16.0), None, 1.0)
+        .clone();
+    assert!(
+        generic.glyph_count() == 0 || generic.missing_glyph_count() == generic.glyph_count(),
+        "no system font may be used"
+    );
+    // The same input shapes to the same glyphs in a second, independent system.
+    let mut second = dejavu_only().expect("installed a moment ago");
+    let again = second
+        .shape_rich(&two_styles(), &style, Some(120.0), 1.0)
+        .clone();
+    let first = system
+        .shape_rich(&two_styles(), &style, Some(120.0), 1.0)
+        .clone();
+    assert_eq!(first.lines(), again.lines());
+    assert_eq!(glyph_signature(&first), glyph_signature(&again));
+}
+
+#[test]
+fn a_system_without_fonts_stays_empty() {
+    let mut system = TextSystem::without_system_fonts();
+    assert_eq!(system.fonts.family_count(), 0);
+    assert!(system.fonts.register_font(vec![1, 2, 3]).is_err());
+    assert_eq!(system.fonts.family_count(), 0);
+}
+
+#[test]
+fn a_link_across_a_line_break_gets_a_rectangle_per_line() {
+    let Some((mut system, style)) =
+        rich_system("a_link_across_a_line_break_gets_a_rectangle_per_line")
+    else {
+        return;
+    };
+    let rich = RichText::new()
+        .plain("Bkz. ")
+        .link(
+            "kararlılık göstergesi ve ilgili kavramların tam açıklaması",
+            7,
+        )
+        .plain(" sayfasında.");
+    let link_range = 5..rich.spans[0].0.end as usize;
+    let max_width = 170.0;
+    let shaped = system
+        .shape_rich(&rich, &style, Some(max_width), 1.0)
+        .clone();
+    assert!(shaped.line_count() >= 3, "the link must wrap over lines");
+    let touched: Vec<_> = shaped
+        .lines()
+        .iter()
+        .filter(|line| {
+            line.text_range.start < link_range.end && line.text_range.end > link_range.start
+        })
+        .collect();
+    let rects = shaped.link_rects();
+    assert_eq!(rects.len(), touched.len(), "{rects:?}");
+    assert!(rects.iter().all(|rect| rect.link == 7));
+    for pair in rects.windows(2) {
+        assert!(
+            pair[1].y > pair[0].y,
+            "one rectangle per line, top to bottom"
+        );
+    }
+    for rect in rects {
+        assert!(rect.width > 0.0 && rect.height > 0.0);
+        assert!(
+            rect.x >= 0.0 && rect.x + rect.width <= max_width + 1.0,
+            "{rect:?}"
+        );
+    }
+    // The first line starts with plain text, so the left edge is no link; the middle is.
+    assert_eq!(shaped.link_at(1.0, 1.0), None);
+    let middle = &rects[1];
+    assert_eq!(
+        shaped.link_at(
+            middle.x + middle.width / 2.0,
+            middle.y + middle.height / 2.0
+        ),
+        Some(7)
+    );
+    assert_eq!(shaped.link_at(-5.0, -5.0), None);
+    assert!(shaped.underlines().len() >= rects.len());
+    for underline in shaped.underlines() {
+        assert!(underline.width > 0.0 && underline.thickness > 0.0);
+    }
+}
+
+#[test]
+fn inline_boxes_sit_in_the_line_like_characters() {
+    let Some((mut system, style)) = rich_system("inline_boxes_sit_in_the_line_like_characters")
+    else {
+        return;
+    };
+    let rich = RichText::new()
+        .plain("Altın ")
+        .inline_box(InlineBox {
+            id: 9,
+            width: 20.0,
+            height: 24.0,
+        })
+        .plain(" 5");
+    let shaped = system.shape_rich(&rich, &style, None, 2.0).clone();
+    assert_eq!(shaped.missing_glyph_count(), 0);
+    let [placed] = shaped.inline_boxes() else {
+        panic!("one box expected: {:?}", shaped.inline_boxes());
+    };
+    assert_eq!(placed.id, 9);
+    assert_eq!((placed.width, placed.height), (40.0, 48.0));
+    let glyph_xs: Vec<f32> = shaped
+        .runs()
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| glyph.x)
+        .collect();
+    let before = glyph_xs.iter().filter(|x| **x < placed.x).count();
+    let after = glyph_xs
+        .iter()
+        .filter(|x| **x >= placed.x + placed.width - 0.5)
+        .count();
+    assert_eq!(before, "Altın ".chars().count());
+    assert_eq!(after, " 5".chars().count());
+    assert!(shaped.lines()[0].height >= placed.height - 0.5);
+}
+
+#[test]
+fn spans_that_do_not_fit_the_text_are_ignored() {
+    let Some((mut system, style)) = rich_system("spans_that_do_not_fit_the_text_are_ignored")
+    else {
+        return;
+    };
+    let bold = SpanStyle {
+        weight: Some(700),
+        ..SpanStyle::default()
+    };
+    let rich = RichText {
+        text: "İstanbul".to_owned(),
+        spans: vec![
+            (0..100, bold),                               // past the end
+            (std::ops::Range { start: 3, end: 2 }, bold), // reversed
+            (4..4, bold),                                 // empty
+            (1..5, bold),                                 // starts inside the two-byte `İ`
+        ],
+        inline: vec![
+            (
+                0,
+                InlineBox {
+                    id: 1,
+                    width: 5.0,
+                    height: 5.0,
+                },
+            ),
+            (
+                99,
+                InlineBox {
+                    id: 2,
+                    width: 5.0,
+                    height: 5.0,
+                },
+            ),
+        ],
+    };
+    let shaped = system.shape_rich(&rich, &style, None, 1.0).clone();
+    let plain = system.shape("İstanbul", &style, None, 1.0).clone();
+    assert_eq!(glyph_signature(&shaped), glyph_signature(&plain));
+    assert!(shaped.inline_boxes().is_empty());
+    assert!(shaped.link_rects().is_empty());
+}
+
+#[test]
+fn colours_travel_with_the_runs_and_split_into_layers() {
+    let Some((mut system, style)) =
+        rich_system("colours_travel_with_the_runs_and_split_into_layers")
+    else {
+        return;
+    };
+    let red = parva_gfx::Color::rgba(1.0, 0.0, 0.0, 1.0);
+    let rich = RichText::new()
+        .plain("normal ")
+        .colored("kırmızı", red)
+        .plain(" yine normal");
+    let shaped = system.shape_rich(&rich, &style, None, 1.0).clone();
+    let colours: Vec<_> = shaped.runs().iter().map(|run| run.color).collect();
+    assert_eq!(colours, [None, Some(red), None]);
+    let layers = shaped.color_layers();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].0, None);
+    assert_eq!(layers[1].0, Some(red));
+    let total: usize = layers.iter().map(|(_, layer)| layer.glyph_count()).sum();
+    assert_eq!(total, shaped.glyph_count());
+    for (_, layer) in &layers {
+        assert_eq!(layer.size(), shaped.size());
+    }
+    // A coloured word inside a link keeps both.
+    let nested = RichText {
+        text: "ab cd ef".to_owned(),
+        spans: vec![
+            (
+                0..8,
+                SpanStyle {
+                    link: Some(3),
+                    ..SpanStyle::default()
+                },
+            ),
+            (
+                3..5,
+                SpanStyle {
+                    color: Some(red),
+                    ..SpanStyle::default()
+                },
+            ),
+        ],
+        inline: vec![],
+    };
+    let shaped = system.shape_rich(&nested, &style, None, 1.0).clone();
+    assert!(shaped.runs().iter().all(|run| run.link == Some(3)));
+    assert_eq!(
+        shaped
+            .runs()
+            .iter()
+            .filter(|run| run.color == Some(red))
+            .count(),
+        1
+    );
+    assert_eq!(shaped.link_rects().len(), 1);
+}
+
+#[test]
+fn underlines_sit_below_the_baseline() {
+    let Some((mut system, style)) = rich_system("underlines_sit_below_the_baseline") else {
+        return;
+    };
+    let rich = RichText::new().plain("a ").link("bağlantı", 1);
+    let shaped = system.shape_rich(&rich, &style, None, 1.0).clone();
+    let [underline] = shaped.underlines() else {
+        panic!("one underline expected: {:?}", shaped.underlines());
+    };
+    let line = &shaped.lines()[0];
+    assert!(
+        underline.y >= line.baseline && underline.y <= line.baseline + style.size,
+        "underline at {} for a baseline at {}",
+        underline.y,
+        line.baseline
+    );
+    let link = shaped.link_rects()[0];
+    assert!((underline.x - link.x).abs() < 1.0 && (underline.width - link.width).abs() < 1.0);
+}
+
+#[test]
+fn the_cache_keys_rich_text_by_its_spans() {
+    let Some((mut system, style)) = rich_system("the_cache_keys_rich_text_by_its_spans") else {
+        return;
+    };
+    let rich = two_styles();
+    system.shape_rich(&rich, &style, Some(200.0), 1.0);
+    system.shape_rich(&rich, &style, Some(200.0), 1.0);
+    assert_eq!(system.stats().shapes, 1);
+    assert_eq!(system.stats().hits, 1);
+    // Same text, different styling: a new entry, not a hit.
+    let plain = RichText::from_text(rich.text.clone());
+    system.shape_rich(&plain, &style, Some(200.0), 1.0);
+    assert_eq!(system.stats().shapes, 2);
+    // The plain entry for the same string is separate from the rich one.
+    system.shape(&rich.text, &style, Some(200.0), 1.0);
+    assert_eq!(system.stats().shapes, 3);
+    assert_eq!(system.cached(), 3);
+}
+
+#[test]
+fn two_pieces_of_one_link_on_a_line_get_two_rectangles() {
+    let Some((mut system, style)) =
+        rich_system("two_pieces_of_one_link_on_a_line_get_two_rectangles")
+    else {
+        return;
+    };
+    let rich = RichText::new()
+        .link("aaa", 1)
+        .plain(" orta metin ")
+        .link("bbb", 1);
+    let shaped = system.shape_rich(&rich, &style, None, 1.0).clone();
+    assert_eq!(shaped.line_count(), 1);
+    let rects = shaped.link_rects();
+    assert_eq!(rects.len(), 2, "{rects:?}");
+    assert!(rects[0].x + rects[0].width < rects[1].x, "{rects:?}");
+    let gap = (rects[0].x + rects[0].width + rects[1].x) / 2.0;
+    let y = rects[0].y + rects[0].height / 2.0;
+    assert_eq!(shaped.link_at(rects[0].x + 1.0, y), Some(1));
+    assert_eq!(
+        shaped.link_at(gap, y),
+        None,
+        "plain text between is no link"
+    );
+    assert_eq!(shaped.link_at(rects[1].x + 1.0, y), Some(1));
 }
