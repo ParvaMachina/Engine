@@ -53,6 +53,15 @@ Notes:
 - `replay.diverged` and `replay.commands_differ` mean the replay did not reproduce. `sandbox bisect` is the tool that finds out where; bisect itself exits `0` when it finds a divergence, because that is its result.
 - `game.panicked` is a bug in the game's own code (its simulation builder, content compiler or save registry); `internal.error` is a bug in the tool.
 
+## Validate diagnostics
+
+`validate` adds two diagnostics of its own to the content compiler's, in the same `diagnostics` list. They are listed by `schema errors` under `validate_diagnostics`. Warnings fail the command only under `--warnings-as-errors`.
+
+| Code | Severity | Meaning |
+|---|---|---|
+| `layer.empty` | warning | a content layer holds no `.json` or `.jsonc` file, so it changes nothing |
+| `setup.invalid` | error | the content compiled but the game cannot start from it (a name the game's own data lacks, a value the simulation refuses) |
+
 ## Content diagnostics
 
 `validate` (and every command that builds content) reports problems as diagnostics inside the result, each with a code, a severity, `file`, `line`, `column` and a `help` text. They are listed by `schema errors` under `content_diagnostics`. `content.cache` and `content.conflict` are warnings; the rest are errors. Warnings fail the command only under `validate --warnings-as-errors`.

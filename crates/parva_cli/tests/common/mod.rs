@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use parva_cli::game::SetupFinding;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb, KindRegistry};
 use parva_rules::Schema;
@@ -18,6 +19,8 @@ use parva_sim::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+/// The highest income the test game's setup check accepts.
+pub const MAX_INCOME: i64 = 1_000;
 pub const GLITCH_TICK: u64 = 40;
 pub const PANIC_TICK: u64 = 40;
 
@@ -225,6 +228,27 @@ impl Game for TestGame {
 
     fn map_fingerprint(&self) -> [u8; 32] {
         [9; 32]
+    }
+
+    fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
+        let Some(regions) = content.kind("region") else {
+            return Vec::new();
+        };
+        regions
+            .iter()
+            .filter_map(|definition| {
+                let def: RegionDef = definition.parse().ok()?;
+                (def.income > MAX_INCOME).then(|| {
+                    SetupFinding::new(format!(
+                        "region `{}` has an income of {}, above {MAX_INCOME}",
+                        definition.id(),
+                        def.income
+                    ))
+                    .at(definition.origin().cloned())
+                    .with_help("lower the income")
+                })
+            })
+            .collect()
     }
 
     fn build_sim(

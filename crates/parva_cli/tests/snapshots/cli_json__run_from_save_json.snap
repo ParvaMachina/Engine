@@ -1,0 +1,63 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "run",
+  "error": null,
+  "ok": true,
+  "result": {
+    "commands": {
+      "applied": 0,
+      "rejected": 0
+    },
+    "content": {
+      "conflicts": 0,
+      "fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "kinds": [
+        {
+          "definitions": 3,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "base"
+      ]
+    },
+    "end_date": "0001-03-12",
+    "end_tick": 70,
+    "files": [
+      {
+        "bytes": 1801,
+        "kind": "replay",
+        "path": "<tmp>/resumed.prvr"
+      },
+      {
+        "bytes": 1046,
+        "kind": "save",
+        "path": "<tmp>/resumed.prva"
+      }
+    ],
+    "final_hash": "0x4426eb8389a3bb05",
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "metrics": {
+      "chunks": null,
+      "commands_applied": 0,
+      "commands_rejected": 0,
+      "effects_applied": 80,
+      "events_run": 0,
+      "systems": null,
+      "tick_time": null,
+      "ticks": 40
+    },
+    "scenario": "",
+    "seed": 7,
+    "start": "save",
+    "start_tick": 30,
+    "ticks_run": 40
+  },
+  "schema_version": 1
+}

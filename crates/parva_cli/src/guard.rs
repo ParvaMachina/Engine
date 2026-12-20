@@ -28,7 +28,7 @@ use parva_save::TableRegistry;
 use parva_sim::Sim;
 
 use crate::codes;
-use crate::game::{BoxError, ContentLayer, Game, SimStart};
+use crate::game::{BoxError, ContentLayer, Game, SetupFinding, SimStart};
 use crate::output::{CliError, Format, Io, emit_error};
 
 thread_local! {
@@ -169,6 +169,10 @@ impl Game for Guarded<'_> {
 
     fn map_fingerprint(&self) -> [u8; 32] {
         call("map_fingerprint", || self.0.map_fingerprint())
+    }
+
+    fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
+        call("check_setup", || self.0.check_setup(content))
     }
 
     fn build_sim(

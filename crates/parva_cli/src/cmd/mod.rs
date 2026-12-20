@@ -470,6 +470,9 @@ pub(crate) fn identity(game: &dyn Game, db: &ContentDb) -> SaveIdentity {
 pub(crate) fn save_error(path: &Path, error: SaveError) -> CliError {
     let code = match &error {
         SaveError::Io(_) => codes::IO_READ,
+        SaveError::GameMismatch { .. } | SaveError::ContentMismatch | SaveError::MapMismatch => {
+            codes::IDENTITY_MISMATCH
+        }
         _ => codes::SAVE_INVALID,
     };
     CliError::new(code, format!("{}: {error}", path.display()))

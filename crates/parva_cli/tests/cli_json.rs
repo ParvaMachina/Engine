@@ -273,6 +273,186 @@ fn run_measure_adds_tick_time_statistics() {
     assert!(untimed["result"]["metrics"]["chunks"].is_null());
 }
 
+/// `run` of `args`, in JSON; the result of a run that succeeded.
+fn run_ok(args: &[&str]) -> Value {
+    let mut argv = vec!["run", "--format", "json"];
+    argv.extend_from_slice(args);
+    let out = game(&clean(), &argv);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    envelope(&out, OutputCommand::Run)
+}
+
+#[test]
+fn run_resumes_a_save_to_the_hash_of_the_uninterrupted_run() {
+    let dir = scratch("run_from_save");
+    let (save, replay, second_save) = (
+        dir.join("half.prva"),
+        dir.join("resumed.prvr"),
+        dir.join("resumed.prva"),
+    );
+    let first = run_ok(&["--ticks", "30", "--seed", SEED, "--save-out", p(&save)]);
+    assert_eq!(first["result"]["start"], "scenario");
+
+    // 30 + 40 ticks equal 70 in one go; the seed is the save's own.
+    let resumed = run_ok(&[
+        "--ticks",
+        "40",
+        "--from-save",
+        p(&save),
+        "--replay-out",
+        p(&replay),
+        "--save-out",
+        p(&second_save),
+    ]);
+    let whole = run_ok(&["--ticks", "70", "--seed", SEED]);
+    assert_eq!(
+        resumed["result"]["final_hash"],
+        whole["result"]["final_hash"]
+    );
+    assert_eq!(resumed["result"]["start"], "save");
+    assert_eq!(resumed["result"]["scenario"], "");
+    assert_eq!(resumed["result"]["start_tick"], 30);
+    assert_eq!(resumed["result"]["end_tick"], 70);
+    assert_eq!(resumed["result"]["ticks_run"], 40);
+    assert_eq!(resumed["result"]["seed"].to_string(), SEED);
+    snapshot("run_from_save_json", resumed, Some(&dir));
+
+    // The replay of a resumed run carries the save, and reproduces.
+    let out = game(&clean(), &["replay", p(&replay), "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Replay);
+    assert_eq!(value["result"]["start"], "save");
+    assert_eq!(value["result"]["ticks_run"], 40);
+    assert_eq!(value["result"]["verified"], true);
+
+    // And the save it wrote resumes again: three legs equal one.
+    let third = run_ok(&["--ticks", "30", "--from-save", p(&second_save)]);
+    let whole = run_ok(&["--ticks", "100", "--seed", SEED]);
+    assert_eq!(third["result"]["final_hash"], whole["result"]["final_hash"]);
+}
+
+#[test]
+fn run_text_says_when_it_resumed_a_save() {
+    let dir = scratch("run_from_save_text");
+    let save = dir.join("a.prva");
+    run_ok(&["--ticks", "10", "--seed", SEED, "--save-out", p(&save)]);
+    let out = game(&clean(), &["run", "--ticks", "5", "--from-save", p(&save)]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(
+        out.stdout.contains("seed 7, from save, content"),
+        "{}",
+        out.stdout
+    );
+    let fresh = game(&clean(), &["run", "--ticks", "5", "--seed", SEED]);
+    assert!(
+        fresh.stdout.contains("seed 7, scenario default, content"),
+        "{}",
+        fresh.stdout
+    );
+}
+
+#[test]
+fn run_from_a_save_counts_years_from_the_save() {
+    let dir = scratch("run_from_save_years");
+    let save = dir.join("year.prva");
+    run_ok(&["--years", "1", "--seed", SEED, "--save-out", p(&save)]);
+    let resumed = run_ok(&["--years", "1", "--from-save", p(&save)]);
+    let whole = run_ok(&["--years", "2", "--seed", SEED]);
+    assert_eq!(
+        resumed["result"]["final_hash"],
+        whole["result"]["final_hash"]
+    );
+    assert_eq!(resumed["result"]["ticks_run"], 365);
+}
+
+#[test]
+fn run_from_a_save_refuses_what_it_cannot_resume() {
+    let dir = scratch("run_from_save_refused");
+    let save = dir.join("a.prva");
+    run_ok(&["--ticks", "10", "--seed", SEED, "--save-out", p(&save)]);
+    let fail = |args: &[&str], code: &str| {
+        let mut argv = vec!["run", "--format", "json"];
+        argv.extend_from_slice(args);
+        let out = game(&clean(), &argv);
+        let value = envelope(&out, OutputCommand::Run);
+        assert_failure(&out, &value, code);
+        value
+    };
+
+    // Other content than the save was made with.
+    let alt = fixtures().join("content_alt");
+    fail(
+        &[
+            "--ticks",
+            "5",
+            "--from-save",
+            p(&save),
+            "--content",
+            p(&alt),
+        ],
+        "save.identity_mismatch",
+    );
+    // A file that is not a save, a replay in place of a save, and one that is not there.
+    let junk = dir.join("junk.prva");
+    std::fs::write(&junk, b"definitely not a save").unwrap();
+    fail(&["--ticks", "5", "--from-save", p(&junk)], "save.invalid");
+    let (replay, _) = recorded_run(&dir, &[]);
+    fail(&["--ticks", "5", "--from-save", p(&replay)], "save.invalid");
+    fail(
+        &["--ticks", "5", "--from-save", p(&dir.join("missing.prva"))],
+        "io.read_failed",
+    );
+
+    // A save carries its seed and a scenario names a new game: neither goes with it.
+    for extra in [["--seed", "3"], ["--scenario", "rich"]] {
+        let mut argv = vec![
+            "run",
+            "--ticks",
+            "5",
+            "--from-save",
+            p(&save),
+            "--format",
+            "json",
+        ];
+        argv.extend(extra);
+        let out = game(&clean(), &argv);
+        assert_eq!(out.code, exit::USAGE, "{}", out.stdout);
+    }
+}
+
+#[test]
+fn run_lengths_have_an_upper_bound() {
+    use parva_cli::cmd::run::{MAX_TICKS, MAX_YEARS};
+    let usage = |flag: &str, value: String| {
+        let out = game(&clean(), &["run", flag, &value, "--format", "json"]);
+        assert_eq!(out.code, exit::USAGE, "{flag} {value}: {}", out.stdout);
+        let value = envelope(&out, OutputCommand::Run);
+        assert_eq!(value["error"]["code"], "usage.invalid_arguments");
+        assert!(
+            value["error"]["message"].as_str().unwrap().contains(flag),
+            "{value}"
+        );
+    };
+    usage("--ticks", (MAX_TICKS + 1).to_string());
+    usage("--ticks", u64::MAX.to_string());
+    usage("--years", (MAX_YEARS + 1).to_string());
+    usage("--years", u32::MAX.to_string());
+    // The bound itself is the largest value that parses; running it is another matter,
+    // so only the parser is asked (a bad flag next to it makes the run end at parsing).
+    for args in [
+        ["--ticks", "4000000", "--no-such-flag"],
+        ["--years", "10000", "--no-such-flag"],
+    ] {
+        let mut argv = vec!["run", "--format", "json"];
+        argv.extend(args);
+        let out = game(&clean(), &argv);
+        let value: Value = serde_json::from_str(&out.stdout).unwrap();
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains("--no-such-flag"), "{message}");
+        assert!(!message.contains("not in"), "{message}");
+    }
+}
+
 #[test]
 fn run_text_is_for_people() {
     let out = game(&clean(), &["run", "--ticks", "30", "--seed", SEED]);
@@ -429,6 +609,141 @@ fn validate_can_treat_warnings_as_errors() {
     let strict = game(&clean(), &args);
     let value = envelope(&strict, OutputCommand::Validate);
     assert_failure(&strict, &value, "content.invalid");
+    assert_eq!(value["result"]["valid"], false);
+}
+
+#[test]
+fn validate_runs_the_games_setup_check() {
+    // Compiles, but the game cannot start from it: an error, with the position of
+    // the definition, exactly like a compile error.
+    let bad = fixtures().join("setup_bad");
+    let out = game(
+        &clean(),
+        &["validate", "--content", p(&bad), "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Validate);
+    assert_failure(&out, &value, "content.invalid");
+    assert_eq!(value["result"]["valid"], false);
+    assert_eq!(value["result"]["errors"], 1);
+    assert!(
+        value["result"]["content"].is_object(),
+        "the content did build"
+    );
+    let diagnostics = value["result"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert_eq!(diagnostics[0]["code"], "setup.invalid");
+    assert_eq!(diagnostics[0]["severity"], "error");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gold_rush")
+    );
+    assert!(
+        diagnostics[0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("regions.jsonc")
+    );
+    assert_eq!(diagnostics[0]["line"], 6);
+    assert_eq!(diagnostics[0]["help"], "lower the income");
+    snapshot("validate_setup_error_json", value, None);
+
+    // The text form prints it like any other finding.
+    let text = game(&clean(), &["validate", "--content", p(&bad)]);
+    assert_eq!(text.code, exit::CONTENT);
+    assert!(
+        text.stdout.contains("error[setup.invalid]"),
+        "{}",
+        text.stdout
+    );
+
+    // Good content passes the check.
+    let good = game(&clean(), &["validate", "--format", "json"]);
+    assert_eq!(good.code, 0);
+}
+
+#[test]
+fn validate_warns_about_a_layer_without_content_files() {
+    let dir = scratch("empty_layer");
+    let empty = dir.join("empty_mod");
+    std::fs::create_dir_all(empty.join("notes")).unwrap();
+    std::fs::write(empty.join("notes").join("readme.txt"), "not content").unwrap();
+    let base = fixtures().join("content");
+    let args = [
+        "validate",
+        "--content",
+        p(&base),
+        "--content",
+        p(&empty),
+        "--format",
+        "json",
+    ];
+
+    let out = game(&clean(), &args);
+    assert_eq!(out.code, 0, "a warning alone does not fail: {}", out.stdout);
+    let value = envelope(&out, OutputCommand::Validate);
+    assert_eq!(value["result"]["valid"], true);
+    assert_eq!(value["result"]["warnings"], 1);
+    assert_eq!(value["result"]["errors"], 0);
+    let diagnostics = value["result"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"], "layer.empty");
+    assert_eq!(diagnostics[0]["severity"], "warning");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("empty_mod")
+    );
+    snapshot("validate_empty_layer_json", value, Some(&dir));
+
+    // A patch-only layer is not empty, and a layer is looked at in its sub-directories.
+    let mod_a = fixtures().join("mod_a");
+    let patch_only = [
+        "validate",
+        "--content",
+        p(&base),
+        "--content",
+        p(&mod_a),
+        "--format",
+        "json",
+    ];
+    let out = game(&clean(), &patch_only);
+    assert_eq!(
+        envelope(&out, OutputCommand::Validate)["result"]["warnings"],
+        0
+    );
+    let nested = dir.join("nested_mod");
+    std::fs::create_dir_all(nested.join("deep").join("deeper")).unwrap();
+    std::fs::write(
+        nested.join("deep").join("deeper").join("more.json"),
+        r#"{"definitions": []}"#,
+    )
+    .unwrap();
+    let out = game(
+        &clean(),
+        &[
+            "validate",
+            "--content",
+            p(&base),
+            "--content",
+            p(&nested),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        envelope(&out, OutputCommand::Validate)["result"]["warnings"],
+        0
+    );
+
+    // Under `--warnings-as-errors` it fails like any warning.
+    let mut strict = args.to_vec();
+    strict.push("--warnings-as-errors");
+    let out = game(&clean(), &strict);
+    let value = envelope(&out, OutputCommand::Validate);
+    assert_failure(&out, &value, "content.invalid");
     assert_eq!(value["result"]["valid"], false);
 }
 
@@ -954,6 +1269,10 @@ fn schema_errors_lists_the_catalogue_and_the_exit_codes() {
             .unwrap()
             .is_empty()
     );
+    assert_eq!(
+        document["validate_diagnostics"].as_array().unwrap().len(),
+        codes::DIAGNOSTICS.len()
+    );
     snapshot("schema_errors_json", value, None);
 }
 
@@ -1298,6 +1617,38 @@ fn the_catalogue_is_consistent() {
     let mut sorted = names.clone();
     sorted.sort_unstable();
     assert_eq!(names, sorted, "the catalogue is sorted by code");
+
+    let mut diagnostics = std::collections::BTreeSet::new();
+    for entry in codes::DIAGNOSTICS {
+        assert!(
+            diagnostics.insert(entry.code),
+            "{} appears twice",
+            entry.code
+        );
+        assert!(
+            entry.code.contains('.'),
+            "{} is not area.problem",
+            entry.code
+        );
+        assert!(matches!(entry.severity, "error" | "warning"));
+        assert!(!entry.summary.is_empty());
+        assert!(
+            codes::find(entry.code).is_none(),
+            "{} is a command error code too",
+            entry.code
+        );
+        assert!(
+            !parva_content::catalogue()
+                .iter()
+                .any(|(code, _)| *code == entry.code),
+            "{} is a content code too",
+            entry.code
+        );
+    }
+    let listed: Vec<&str> = codes::DIAGNOSTICS.iter().map(|entry| entry.code).collect();
+    let mut sorted = listed.clone();
+    sorted.sort_unstable();
+    assert_eq!(listed, sorted, "the diagnostics are sorted by code");
 
     assert_eq!(exit::DOCUMENTED[0].0, 0);
     let exits: Vec<u8> = exit::DOCUMENTED.iter().map(|entry| entry.0).collect();

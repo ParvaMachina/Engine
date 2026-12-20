@@ -140,6 +140,11 @@ fn errors_document() -> Value {
             "name": name,
             "meaning": meaning,
         })).collect::<Vec<_>>(),
+        "validate_diagnostics": codes::DIAGNOSTICS.iter().map(|entry| json!({
+            "code": entry.code,
+            "severity": entry.severity,
+            "summary": entry.summary,
+        })).collect::<Vec<_>>(),
         "content_diagnostics": parva_content::catalogue().iter().map(|(code, summary)| json!({
             "code": code,
             "summary": summary,

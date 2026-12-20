@@ -60,6 +60,7 @@ expression: value
     },
     "scenario": "default",
     "seed": 7,
+    "start": "scenario",
     "start_tick": 0,
     "ticks_run": 120
   },

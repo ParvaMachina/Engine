@@ -286,7 +286,19 @@ expression: value
           "name": "budget"
         }
       ],
-      "unparsed_command": "a command line that does not parse is reported with the `command` it was aimed at, or `parse` when no command could be told"
+      "unparsed_command": "a command line that does not parse is reported with the `command` it was aimed at, or `parse` when no command could be told",
+      "validate_diagnostics": [
+        {
+          "code": "layer.empty",
+          "severity": "warning",
+          "summary": "a content layer holds no `.json` or `.jsonc` file, so it changes nothing"
+        },
+        {
+          "code": "setup.invalid",
+          "severity": "error",
+          "summary": "the content compiled but the game cannot start from it (a name the game's own data lacks, a value the simulation refuses)"
+        }
+      ]
     },
     "target": "errors"
   },

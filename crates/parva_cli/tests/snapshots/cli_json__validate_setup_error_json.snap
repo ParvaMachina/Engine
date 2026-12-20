@@ -1,0 +1,48 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "validate",
+  "error": {
+    "code": "content.invalid",
+    "details": null,
+    "exit_code": 4,
+    "message": "content has 1 error(s)"
+  },
+  "ok": false,
+  "result": {
+    "content": {
+      "conflicts": 0,
+      "fingerprint": "500c014babc6fe94556c4a9643375ae0074effdc408c03582495ebd8aef85365",
+      "kinds": [
+        {
+          "definitions": 2,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "setup_bad"
+      ]
+    },
+    "diagnostics": [
+      {
+        "code": "setup.invalid",
+        "column": 31,
+        "file": "setup_bad/regions.jsonc",
+        "help": "lower the income",
+        "line": 6,
+        "message": "region `gold_rush` has an income of 5000, above 1000",
+        "severity": "error"
+      }
+    ],
+    "errors": 1,
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "valid": false,
+    "warnings": 0
+  },
+  "schema_version": 1
+}

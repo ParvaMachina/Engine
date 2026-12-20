@@ -22,4 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `games/sandbox`, the reference game, with golden hashes of a simulated century checked on Linux, macOS and Windows.
 - Documentation: `AGENTS.md`, `docs/` (architecture, command line, error codes, extending the engine) and a `README.md` for every crate and for the sandbox.
 
+### Changed
+
+- `validate` now also asks the game whether the content can start a game (`Game::check_setup`): a capital that is not a land province of the map, a capital that another country owns, a bad country tag, or an event that writes a column content may not write is a `setup.invalid` error with the position of the definition, and exits `4`. The same capital checks stop `run` as well.
+- `validate` warns (`layer.empty`) about a content layer that holds no `.json` or `.jsonc` file.
+- `run --ticks` is bounded at `4000000` and `run --years` at `10000`; a larger value is a usage error (exit `2`).
+- `--smoke-offscreen --frames N` needs `N` of at least `60`; a smaller value is a usage error (exit `2`).
+- A save of another game, content or map is now reported as `save.identity_mismatch` (it was `save.invalid`).
+- `run` output has a new `start` field (`scenario` or `save`); `scenario` is empty after `--from-save`.
+
+### Added (command line)
+
+- `run --from-save <FILE>` resumes the world of a save; the run reaches the hash the uninterrupted run reaches, and `--replay-out` embeds the save.
+- `schema errors` lists `validate_diagnostics`; a test keeps `docs/error-codes.md` equal to the catalogues in code.
+- Archive of the M1 build: `games/sandbox/tests/fixtures/m1/` holds the save and replay of seed 1 at year 10 written by the M1 binary.
+
 [Unreleased]: https://github.com/ParvaMachina/Engine/commits/main

@@ -13,6 +13,7 @@
 
 use std::path::PathBuf;
 
+use parva_cli::game::SetupFinding;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::Fx;
@@ -233,6 +234,10 @@ impl Game for SandboxGame {
 
     fn map_fingerprint(&self) -> [u8; 32] {
         map::map_fingerprint()
+    }
+
+    fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
+        setup::check_content(content)
     }
 
     fn build_sim(

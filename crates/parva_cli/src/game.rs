@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use parva_content::{ContentCompiler, ContentDb};
+use parva_content::{ContentCompiler, ContentDb, Location};
 use parva_save::TableRegistry;
 use parva_sim::{Sim, World};
 
@@ -50,6 +50,44 @@ pub enum SimStart<'a> {
     },
 }
 
+/// A problem a game finds in content that compiled but cannot start a game:
+/// a reference to the game's own data (a map, a table) that does not resolve, or
+/// a value the simulation refuses. `validate` reports each as an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupFinding {
+    /// What is wrong.
+    pub message: String,
+    /// The definition the problem is in, when it has a position.
+    pub location: Option<Location>,
+    /// A suggested fix.
+    pub help: Option<String>,
+}
+
+impl SetupFinding {
+    /// A finding without a position or help.
+    pub fn new(message: impl Into<String>) -> SetupFinding {
+        SetupFinding {
+            message: message.into(),
+            location: None,
+            help: None,
+        }
+    }
+
+    /// Points the finding at `location`.
+    #[must_use]
+    pub fn at(mut self, location: Option<Location>) -> SetupFinding {
+        self.location = location;
+        self
+    }
+
+    /// Adds a suggested fix.
+    #[must_use]
+    pub fn with_help(mut self, help: impl Into<String>) -> SetupFinding {
+        self.help = Some(help.into());
+        self
+    }
+}
+
 /// What the commands need from a game.
 pub trait Game {
     /// Identifier of the game, as written into saves and replays.
@@ -69,6 +107,19 @@ pub trait Game {
 
     /// Fingerprint of the baked map the game runs on (all zeroes for none).
     fn map_fingerprint(&self) -> [u8; 32];
+
+    /// Checks that `content`, which compiled, can start a game of this game's
+    /// default scenario: what the content names in the game's own data (a
+    /// province on the map, say) exists, and what the simulation refuses is not
+    /// asked of it. `validate` reports every finding as an error, so what
+    /// validates here builds in `run`.
+    ///
+    /// The default finds nothing: a game with no such checks gains nothing from
+    /// overriding it.
+    fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
+        let _ = content;
+        Vec::new()
+    }
 
     /// Builds a simulation: the world from `content` (or the loaded world) with
     /// the game's systems, handlers, commands and invariants, seeded with `seed`.

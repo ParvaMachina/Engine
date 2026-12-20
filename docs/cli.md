@@ -57,10 +57,11 @@ Runs the simulation without a window.
 | Option | Meaning |
 |---|---|
 | `--headless` | Accepted so that game binaries whose `run` can open a window share the command line; always on in this build. |
-| `--years <YEARS>` | Simulated years to run. |
-| `--ticks <TICKS>` | Ticks to run. Exactly one of `--years` and `--ticks` is required, and they exclude each other. |
-| `--seed <SEED>` | World seed (default `1`). |
-| `--scenario <SCENARIO>` | Scenario to start from (default: the game's ordinary new game). |
+| `--years <YEARS>` | Simulated years to run, at most `10000`; with `--from-save`, counted from the date of the save. |
+| `--ticks <TICKS>` | Ticks to run, at most `4000000`. Exactly one of `--years` and `--ticks` is required, and they exclude each other. A value above the bound is a usage error (exit `2`). |
+| `--seed <SEED>` | World seed (default `1`). Not with `--from-save`: a save carries its seed. |
+| `--scenario <SCENARIO>` | Scenario to start from (default: the game's ordinary new game). Not with `--from-save`. |
+| `--from-save <FILE>` | Resume the world of a save (written by `--save-out`) instead of starting a new game. The save must come from this game, content and map, or the command exits `5` with `save.identity_mismatch`; a file that is not a save exits `5` with `save.invalid`. `--replay-out` then embeds the save, so the replay reproduces from it. |
 | `--content <DIR>` | A content layer directory; repeat for more layers, base first. Without any, the game's default layers are used. |
 | `--replay-out <FILE>` | Write the run as a replay file. |
 | `--hash-interval <N>` | Keep every N-th tick hash in the replay (default `1`; the last is always kept). |
@@ -76,11 +77,13 @@ seed 1, scenario default, content cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95
 commands: 0 applied, 0 rejected
 ```
 
-The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario`, `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, and the files written.
+A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
+
+The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, and the files written.
 
 ### `sandbox validate`
 
-Compiles the content and reports every problem.
+Compiles the content and reports every problem. Content that compiles is then checked by the game for what only the game knows (for the sandbox: every country's capital is a land province of the map that no other country owns, every event writes only columns content may write), so what validates here starts a game in `run`.
 
 | Option | Meaning |
 |---|---|
@@ -93,7 +96,7 @@ content is valid: 0 error(s), 0 warning(s)
 layers [base], 19 country, 4 modifier, 8 event; fingerprint cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6
 ```
 
-Content errors exit `4` with `content.invalid`; the diagnostics, each with its own `content.*` or `rules.*` code, a severity, `file`, `line`, `column` and a `help` text, are in `result.diagnostics` (the error itself says how many errors there are). A layer directory that cannot be opened exits `3` with `content.layer_unreadable`.
+Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no `.json` or `.jsonc` file is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path. The diagnostics, each with its own `content.*`, `rules.*`, `setup.*` or `layer.*` code, a severity, `file`, `line`, `column` and a `help` text, are in `result.diagnostics` (the error itself says how many errors there are). A layer directory that cannot be opened exits `3` with `content.layer_unreadable`.
 
 ### `sandbox replay <FILE>`
 
@@ -208,7 +211,7 @@ A file that is corrupt, truncated, above a limit or of an unsupported version ex
 | Flag | Meaning |
 |---|---|
 | (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches the map mode. |
-| `--smoke-offscreen [--frames N]` | The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
+| `--smoke-offscreen [--frames N]` | `N` is at least `60` (default `120`); a smaller value is a command line error (exit `2`), because the script needs about 25 frames and its result would depend on the machine. The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
 | `--bench` | The frame-time measurement, in a window, on a 1920 by 1080 logical window. The verdict is the `RESULT:` line (`PASS`, `FAIL` or `INVALID`). |
 
 Modifiers: `--seed <N>`, `--save <FILE>` (where Save writes and Load reads; default `sandbox.prvs`), `--content <DIR>` (repeatable), `--no-devtools`, `--screenshot <FILE>` (writes the last frame of a smoke run as a PNG), `--frames <N>`.

@@ -95,6 +95,14 @@ pub enum ClientMode {
     Bench,
 }
 
+/// The fewest frames `--smoke-offscreen --frames` accepts. The smoke script needs about 25 frames
+/// on a software adapter (it waits for the simulation thread, so the exact number depends on the
+/// machine); this leaves room, and a value below it is a command line error (exit 2) instead of a
+/// run that fails its own script.
+pub const MIN_SMOKE_FRAMES: u64 = 60;
+
+const _: () = assert!(smoke::DEFAULT_FRAMES >= MIN_SMOKE_FRAMES);
+
 /// What the command line asked for.
 #[derive(Clone, Debug)]
 pub struct ClientOptions {
@@ -144,7 +152,7 @@ sandbox client:
   sandbox --smoke-offscreen        draw frames without a window and check them
   sandbox --bench                  measure the frame work time (ADR-023)
 options:
-  --frames N        frames of a smoke or bench run
+  --frames N        frames of a smoke or bench run (a smoke run needs at least 60; default 120)
   --seed N          world seed of a new game (default 1)
   --save FILE       the file Save writes and Load reads (default sandbox.prvs)
   --content DIR     a content layer, base first; repeat for more
@@ -224,6 +232,15 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
             "--screenshot" => options.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             other => return Err(format!("unknown option `{other}`")),
         }
+    }
+    if options.mode == ClientMode::SmokeOffscreen
+        && let Some(frames) = options.frames
+        && frames < MIN_SMOKE_FRAMES
+    {
+        return Err(format!(
+            "--frames needs at least {MIN_SMOKE_FRAMES} for --smoke-offscreen (got {frames}); \
+             the smoke script cannot finish in fewer"
+        ));
     }
     Ok(options)
 }

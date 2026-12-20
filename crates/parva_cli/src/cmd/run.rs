@@ -1,23 +1,28 @@
 //! `run`: run the simulation headlessly.
 //!
-//! Builds the content, builds the game's simulation from it, runs it to the
-//! requested tick without waiting for any clock, and reports the final hash.
-//! The same seed, content and scenario give the same hash on every machine.
-//! Optionally records the run as a replay, a save, or a per-tick hash trace.
+//! Builds the content, builds the game's simulation from it (a new game of a
+//! scenario, or the world of a save: `--from-save`), runs it to the requested
+//! tick without waiting for any clock, and reports the final hash. The same seed,
+//! content and scenario give the same hash on every machine, and a run resumed
+//! from a save reaches the hash the uninterrupted run reaches. Optionally records
+//! the run as a replay, a save, or a per-tick hash trace.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::Args;
 use parva_host::{HeadlessError, HeadlessOptions, MetricsSnapshot, Until, run_headless_with};
-use parva_save::{Replay, ReplayStart, SaveOptions, encode_replay, encode_sim};
+use parva_save::{
+    Expect, Limits, Replay, ReplayStart, SaveOptions, encode_replay, encode_sim, load_save,
+};
 use parva_sim::Stage;
 use parva_sim::{CommandOutcome, Sim, TickReport};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ContentArgs, ContentInfo, GameInfo, hash, identity, load_content, path_text, write_file,
+    ContentArgs, ContentInfo, GameInfo, hash, identity, load_content, path_text, read_file,
+    save_error, write_file,
 };
 use crate::codes;
 use crate::game::{DEFAULT_SCENARIO, Game, SimStart};
@@ -26,6 +31,13 @@ use crate::output::{CliError, Done, Render};
 /// Format tag of trace files.
 pub const TRACE_FORMAT: &str = "parva-trace-1";
 
+/// The most years `run --years` accepts: far more than any game spans, so a
+/// value above it is a typo and not a request for a run that never ends.
+pub const MAX_YEARS: u32 = 10_000;
+
+/// The most ticks `run --ticks` accepts: [`MAX_YEARS`] years of daily ticks, rounded up.
+pub const MAX_TICKS: u64 = 4_000_000;
+
 /// Arguments of `run`.
 #[derive(Args, Clone, Debug)]
 pub struct RunArgs {
@@ -33,18 +45,28 @@ pub struct RunArgs {
     /// binaries whose `run` can open a window share the command line.
     #[arg(long)]
     pub headless: bool,
-    /// Simulated years to run.
-    #[arg(long, conflicts_with = "ticks", required_unless_present = "ticks")]
+    /// Simulated years to run (at most 10000); counted from the start, or from
+    /// the date of the save with `--from-save`.
+    #[arg(
+        long,
+        conflicts_with = "ticks",
+        required_unless_present = "ticks",
+        value_parser = clap::value_parser!(u32).range(..=i64::from(MAX_YEARS))
+    )]
     pub years: Option<u32>,
-    /// Ticks to run.
-    #[arg(long)]
+    /// Ticks to run (at most 4000000).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(..=MAX_TICKS))]
     pub ticks: Option<u64>,
-    /// World seed.
-    #[arg(long, default_value_t = 1)]
+    /// World seed (a save carries its own).
+    #[arg(long, default_value_t = 1, conflicts_with = "from_save")]
     pub seed: u64,
     /// Scenario to start from.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from_save")]
     pub scenario: Option<String>,
+    /// Resume the world of a save file instead of starting a new game. The save
+    /// must come from this game, content and map.
+    #[arg(long, value_name = "FILE")]
+    pub from_save: Option<PathBuf>,
     /// Content layers.
     #[command(flatten)]
     pub content: ContentArgs,
@@ -200,10 +222,12 @@ pub struct RunResult {
     pub game: GameInfo,
     /// The content the run used.
     pub content: ContentInfo,
-    /// World seed.
+    /// World seed (the save's, with `--from-save`).
     pub seed: u64,
-    /// Scenario.
+    /// Scenario; empty when the run resumed a save.
     pub scenario: String,
+    /// `scenario` for a new game, `save` for a run resumed with `--from-save`.
+    pub start: String,
     /// Tick the run started at.
     pub start_tick: u64,
     /// Tick the run ended at.
@@ -244,8 +268,13 @@ pub struct WrittenFile {
 
 impl Render for RunResult {
     fn text(&self) -> String {
+        let origin = if self.start == "save" {
+            "from save".to_owned()
+        } else {
+            format!("scenario {}", self.scenario)
+        };
         let mut text = format!(
-            "{} {}: ran {} tick(s), tick {} -> {} ({})\nfinal hash {}\nseed {}, scenario {}, content {}",
+            "{} {}: ran {} tick(s), tick {} -> {} ({})\nfinal hash {}\nseed {}, {}, content {}",
             self.game.id,
             self.game.version,
             self.ticks_run,
@@ -254,7 +283,7 @@ impl Render for RunResult {
             self.end_date,
             self.final_hash,
             self.seed,
-            self.scenario,
+            origin,
             self.content.fingerprint,
         );
         text.push_str(&format!(
@@ -298,7 +327,7 @@ pub struct Trace {
     pub game_id: String,
     /// The seed of the run.
     pub seed: u64,
-    /// The scenario of the run.
+    /// The scenario of the run; empty when it resumed a save.
     pub scenario: String,
     /// Fingerprint of the content the run used (hex).
     pub content_fingerprint: String,
@@ -384,17 +413,71 @@ pub fn run(game: &dyn Game, args: &RunArgs) -> Done<RunResult> {
     }
 }
 
+/// Where a run starts and what a replay of it must start from.
+struct Started {
+    sim: Sim,
+    /// The scenario, empty for a save.
+    scenario: String,
+    replay_start: ReplayStart,
+}
+
+fn setup_failed(error: &dyn std::fmt::Display) -> CliError {
+    CliError::new(
+        codes::GAME_SETUP,
+        format!("building the simulation: {error}"),
+    )
+}
+
+/// Builds the simulation a run starts from: a new game, or the world of a save.
+fn start_sim(
+    game: &dyn Game,
+    args: &RunArgs,
+    db: &parva_content::ContentDb,
+) -> Result<Started, CliError> {
+    let Some(path) = &args.from_save else {
+        let scenario = args.scenario.as_deref().unwrap_or(DEFAULT_SCENARIO);
+        let sim = game
+            .build_sim(db, args.seed, SimStart::New { scenario })
+            .map_err(|error| setup_failed(&error))?;
+        return Ok(Started {
+            sim,
+            scenario: scenario.to_owned(),
+            replay_start: ReplayStart::Scenario {
+                id: scenario.to_owned(),
+            },
+        });
+    };
+    let limits = Limits::default();
+    let bytes = read_file(path, limits.max_file_len)?;
+    let registry = game
+        .table_registry()
+        .map_err(|error| CliError::new(codes::GAME_SETUP, format!("save registry: {error}")))?;
+    let expect = Expect {
+        game_id: Some(game.id().to_owned()),
+        content_fingerprint: Some(*db.fingerprint().as_bytes()),
+        map_fingerprint: Some(game.map_fingerprint()),
+    };
+    let save = load_save(bytes.clone(), &registry, &expect, &limits)
+        .map_err(|error| save_error(path, error))?;
+    let mut sim = game
+        .build_sim(db, save.resume.seed, SimStart::Loaded { world: save.world })
+        .map_err(|error| setup_failed(&error))?;
+    save.resume.apply_to(&mut sim);
+    Ok(Started {
+        sim,
+        scenario: String::new(),
+        replay_start: ReplayStart::Save(bytes),
+    })
+}
+
 fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
     let loaded = load_content(game, &args.content)?;
-    let scenario = args.scenario.as_deref().unwrap_or(DEFAULT_SCENARIO);
-    let mut sim = game
-        .build_sim(&loaded.db, args.seed, SimStart::New { scenario })
-        .map_err(|error| {
-            CliError::new(
-                codes::GAME_SETUP,
-                format!("building the simulation: {error}"),
-            )
-        })?;
+    let Started {
+        mut sim,
+        scenario,
+        replay_start,
+    } = start_sim(game, args, &loaded.db)?;
+    let seed = sim.config().seed;
     let start_tick = sim.tick();
     let ticks = length(&sim, args.years, args.ticks)?;
     let identity = identity(game, &loaded.db);
@@ -402,8 +485,8 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
     let mut trace = args.trace_out.as_ref().map(|_| Trace {
         format: TRACE_FORMAT.to_owned(),
         game_id: game.id().to_owned(),
-        seed: args.seed,
-        scenario: scenario.to_owned(),
+        seed,
+        scenario: scenario.clone(),
         content_fingerprint: loaded.db.fingerprint().to_hex(),
         start_tick,
         ticks: Vec::new(),
@@ -415,9 +498,6 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
         }
     });
 
-    let replay_start = ReplayStart::Scenario {
-        id: scenario.to_owned(),
-    };
     let mut files = Vec::new();
     let report = match outcome {
         Ok(report) => report,
@@ -425,8 +505,13 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
             // The logs of a failed run reproduce the failure: keep them.
             let mut failure = sim_error(&error);
             if let Some(path) = &args.replay_out {
-                let replay =
-                    Replay::record(&sim, identity, replay_start, start_tick, args.hash_interval);
+                let replay = Replay::record(
+                    &sim,
+                    identity,
+                    replay_start.clone(),
+                    start_tick,
+                    args.hash_interval,
+                );
                 let written = encode_replay(&replay, &SaveOptions::default())
                     .map_err(|error| {
                         CliError::new(codes::SAVE_INVALID, format!("encoding the replay: {error}"))
@@ -503,8 +588,14 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
     Ok(RunResult {
         game: GameInfo::of(game),
         content: ContentInfo::of(&loaded.db),
-        seed: args.seed,
-        scenario: scenario.to_owned(),
+        seed,
+        start: if args.from_save.is_some() {
+            "save"
+        } else {
+            "scenario"
+        }
+        .to_owned(),
+        scenario,
         start_tick: report.start_tick,
         end_tick: report.end_tick,
         ticks_run: report.ticks_run,

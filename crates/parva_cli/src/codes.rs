@@ -7,7 +7,8 @@
 //!
 //! Content problems keep their own catalogue (`content.*` and rule-language
 //! codes of `parva_content`); they appear as diagnostics inside an error's
-//! details, and `schema errors` lists both catalogues.
+//! details, and `schema errors` lists both catalogues. `validate` adds two
+//! diagnostics of its own on top of the content ones ([`DIAGNOSTICS`]).
 
 use crate::exit;
 
@@ -168,3 +169,31 @@ pub const CATALOGUE: &[ErrorCode] = &[
 pub fn find(code: &str) -> Option<&'static ErrorCode> {
     CATALOGUE.iter().find(|entry| entry.code == code)
 }
+
+/// A diagnostic `validate` reports besides the content compiler's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagnosticCode {
+    /// The stable code, `area.problem`.
+    pub code: &'static str,
+    /// `error` or `warning`.
+    pub severity: &'static str,
+    /// What the code means.
+    pub summary: &'static str,
+}
+
+/// Content compiled, but the game cannot start a game from it
+/// ([`Game::check_setup`](crate::Game::check_setup)).
+pub const SETUP_INVALID: DiagnosticCode = DiagnosticCode {
+    code: "setup.invalid",
+    severity: "error",
+    summary: "the content compiled but the game cannot start from it (a name the game's own data lacks, a value the simulation refuses)",
+};
+/// A content layer holds no content file.
+pub const LAYER_EMPTY: DiagnosticCode = DiagnosticCode {
+    code: "layer.empty",
+    severity: "warning",
+    summary: "a content layer holds no `.json` or `.jsonc` file, so it changes nothing",
+};
+
+/// The diagnostics `validate` adds to the content compiler's, sorted by code.
+pub const DIAGNOSTICS: &[DiagnosticCode] = &[LAYER_EMPTY, SETUP_INVALID];

@@ -1,12 +1,13 @@
 //! A new world: the map's provinces, the content's countries and their armies.
 
 use parva_cli::DEFAULT_SCENARIO;
-use parva_content::ContentDb;
+use parva_cli::game::SetupFinding;
+use parva_content::{ContentDb, Definition, KindTable};
 use parva_det::Fx;
-use parva_map::ProvinceKind;
+use parva_map::{MapGraph, ProvinceKind};
 use parva_sim::{World, WorldError};
 
-use super::content::{CountryDef, KIND_COUNTRY};
+use super::content::{CountryDef, KIND_COUNTRY, Runtime};
 use super::map::{MapError, graph};
 use super::tables::{
     Army, ArmyTable, Country, CountryId, CountryTable, Province, ProvinceId, ProvinceTable, Setup,
@@ -45,6 +46,16 @@ pub enum SetupError {
         /// The key it names.
         key: String,
     },
+    /// A capital is a province another country of the content owns.
+    #[error("country `{country}`: `{key}` is a province of country `{owner}`")]
+    ForeignCapital {
+        /// The country.
+        country: String,
+        /// The key it names.
+        key: String,
+        /// The country the key belongs to.
+        owner: String,
+    },
     /// A table has no room for another row.
     #[error("the {0} table is full")]
     TableFull(&'static str),
@@ -73,6 +84,95 @@ pub fn unpack_tag(tag: u32) -> String {
         .skip_while(|byte| **byte == 0)
         .map(|byte| char::from(*byte))
         .collect()
+}
+
+/// A country definition that fits the map.
+struct ResolvedCountry {
+    def: CountryDef,
+    tag: u32,
+    capital: ProvinceId,
+}
+
+/// Parses a country definition and ties it to the map: its tag, and its capital,
+/// which must be a land province of the map that no other country of the content
+/// owns (a province belongs to the country whose id its key starts with).
+fn resolve_country(
+    graph: &MapGraph,
+    countries: &KindTable,
+    definition: &Definition,
+) -> Result<ResolvedCountry, SetupError> {
+    let id = definition.id();
+    let def: CountryDef = definition.parse().map_err(|source| SetupError::Parse {
+        id: id.to_owned(),
+        source,
+    })?;
+    let tag = pack_tag(id).ok_or_else(|| SetupError::BadTag(id.to_owned()))?;
+    let (row, info) = graph
+        .provinces()
+        .iter()
+        .enumerate()
+        .find(|(_, info)| info.key == def.capital && info.kind == ProvinceKind::Land)
+        .ok_or_else(|| SetupError::UnknownCapital {
+            country: id.to_owned(),
+            key: def.capital.clone(),
+        })?;
+    let prefix = info.key.split('_').next().unwrap_or("");
+    if prefix != id && countries.by_id(prefix).is_some() {
+        return Err(SetupError::ForeignCapital {
+            country: id.to_owned(),
+            key: def.capital.clone(),
+            owner: prefix.to_owned(),
+        });
+    }
+    let capital = u32::try_from(row)
+        .map(|row| ProvinceId::new(row, 0))
+        .map_err(|_| SetupError::UnknownCapital {
+            country: id.to_owned(),
+            key: def.capital.clone(),
+        })?;
+    Ok(ResolvedCountry { def, tag, capital })
+}
+
+/// Everything about `content` that keeps it from starting a game, found without
+/// building the world: the content the systems cannot run on (an event writing a
+/// column content may not write, a definition that does not parse) and every
+/// country that does not fit the map. `validate` reports these; `run` would stop
+/// at the first of them.
+pub fn check_content(content: &ContentDb) -> Vec<SetupFinding> {
+    let mut findings = Vec::new();
+    if let Err(error) = Runtime::build(content) {
+        let at = error
+            .definition()
+            .and_then(|(kind, id)| content.kind(kind)?.by_id(id)?.origin().cloned());
+        findings.push(SetupFinding::new(error.to_string()).at(at));
+    }
+    let Some(countries) = content.kind(KIND_COUNTRY) else {
+        findings.push(SetupFinding::new(SetupError::NoCountries.to_string()));
+        return findings;
+    };
+    let graph = match graph() {
+        Ok(graph) => graph,
+        Err(error) => {
+            findings.push(SetupFinding::new(error.to_string()));
+            return findings;
+        }
+    };
+    for definition in countries.iter() {
+        if let Err(error) = resolve_country(graph, countries, definition) {
+            let finding = SetupFinding::new(error.to_string()).at(definition.origin().cloned());
+            findings.push(match error {
+                SetupError::UnknownCapital { .. } | SetupError::ForeignCapital { .. } => finding
+                    .with_help(
+                        "name a land province of the map whose key starts with the country's id",
+                    ),
+                SetupError::BadTag(_) => {
+                    finding.with_help("a country id is one to four lowercase ASCII letters")
+                }
+                _ => finding,
+            });
+        }
+    }
+    findings
 }
 
 /// Builds the world of a new game of `scenario` from `content`, tied to the
@@ -126,21 +226,8 @@ pub fn build_world(
     let mut armies = ArmyTable::new();
     for definition in definitions.iter() {
         let id = definition.id();
-        let def: CountryDef = definition.parse().map_err(|source| SetupError::Parse {
-            id: id.to_owned(),
-            source,
-        })?;
-        let tag = pack_tag(id).ok_or_else(|| SetupError::BadTag(id.to_owned()))?;
-        let capital = graph
-            .provinces()
-            .iter()
-            .position(|info| info.key == def.capital && info.kind == ProvinceKind::Land)
-            .and_then(|row| u32::try_from(row).ok())
-            .map(|row| ProvinceId::new(row, 0))
-            .ok_or_else(|| SetupError::UnknownCapital {
-                country: id.to_owned(),
-                key: def.capital.clone(),
-            })?;
+        let ResolvedCountry { def, tag, capital } =
+            resolve_country(graph, definitions, definition)?;
         let country = countries
             .insert(Country {
                 tag,

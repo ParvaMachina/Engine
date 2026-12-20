@@ -197,6 +197,19 @@ pub enum ContentSetupError {
     Schema(#[from] RulesSchemaError),
 }
 
+impl ContentSetupError {
+    /// The kind and id of the definition the problem is in, when it is in one.
+    pub fn definition(&self) -> Option<(&'static str, &str)> {
+        match self {
+            ContentSetupError::Parse { kind, id, .. }
+            | ContentSetupError::MissingProgram { kind, id, .. } => Some((kind, id)),
+            ContentSetupError::UnwritableColumn { id, .. } => Some((KIND_EVENT, id)),
+            ContentSetupError::Modifier { id, .. } => Some((KIND_MODIFIER, id)),
+            ContentSetupError::MissingKind(_) | ContentSetupError::Schema(_) => None,
+        }
+    }
+}
+
 /// An event, compiled.
 #[derive(Clone, Debug)]
 pub struct EventRule {

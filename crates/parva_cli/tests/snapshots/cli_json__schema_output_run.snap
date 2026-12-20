@@ -295,14 +295,18 @@ expression: run
           "description": "Counters and timings."
         },
         "scenario": {
-          "description": "Scenario.",
+          "description": "Scenario; empty when the run resumed a save.",
           "type": "string"
         },
         "seed": {
-          "description": "World seed.",
+          "description": "World seed (the save's, with `--from-save`).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "start": {
+          "description": "`scenario` for a new game, `save` for a run resumed with `--from-save`.",
+          "type": "string"
         },
         "start_tick": {
           "description": "Tick the run started at.",
@@ -322,6 +326,7 @@ expression: run
         "content",
         "seed",
         "scenario",
+        "start",
         "start_tick",
         "end_tick",
         "ticks_run",

@@ -6,6 +6,7 @@
 mod common;
 
 use std::fs;
+use std::path::PathBuf;
 
 use common::*;
 use serde_json::Value;
@@ -265,5 +266,294 @@ fn bench_times_every_system_of_the_game() {
         .collect();
     for name in ["march", "combat", "siege", "economy", "draw_events", "ai"] {
         assert!(names.contains(&name), "{name} is not timed: {names:?}");
+    }
+}
+
+// --- what `validate` knows about the game ------------------------------------------
+
+/// The `setup.invalid` diagnostics of a `validate` of the base layer plus `extra`.
+fn setup_findings(extra: &std::path::Path) -> Vec<Value> {
+    let out = with_base(extra, &["validate"]);
+    assert_eq!(out.code, parva_cli::exit::CONTENT, "{}", out.stdout);
+    let value = document(&out);
+    assert_eq!(value["error"]["code"], "content.invalid");
+    assert_eq!(value["result"]["valid"], false);
+    value["result"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|item| item["code"] == "setup.invalid")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn validate_refuses_a_capital_that_is_not_on_the_map() {
+    let extra = layer_with(
+        "validate_lost_capital",
+        r#"
+        { "kind": "country", "id": "xyz",
+          "data": { "name": "country.xyz.name", "capital": "xyz_nowhere", "treasury": 1,
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+        "#,
+    );
+    let findings = setup_findings(&extra);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let finding = &findings[0];
+    assert_eq!(finding["severity"], "error");
+    assert!(
+        finding["message"].as_str().unwrap().contains("xyz_nowhere"),
+        "{finding}"
+    );
+    // It points at the definition, like any other diagnostic.
+    assert!(
+        finding["file"].as_str().unwrap().ends_with("extra.jsonc"),
+        "{finding}"
+    );
+    assert!(finding["line"].is_u64() && finding["column"].is_u64());
+    assert!(finding["help"].is_string());
+
+    // `run` stops on the same content, so what validates runs.
+    let out = with_base(&extra, &["run", "--headless", "--years", "1"]);
+    assert_eq!(document(&out)["error"]["code"], "game.setup_failed");
+}
+
+#[test]
+fn validate_refuses_the_capital_of_another_country() {
+    // `ita_roma` is a province of `ita`.
+    let extra = layer_with(
+        "validate_foreign_capital",
+        r#"
+        { "kind": "country", "id": "xyz",
+          "data": { "name": "country.xyz.name", "capital": "ita_roma", "treasury": 1,
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+        "#,
+    );
+    let findings = setup_findings(&extra);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("ita_roma") && message.contains("`ita`"),
+        "{message}"
+    );
+
+    let out = with_base(&extra, &["run", "--headless", "--years", "1"]);
+    let value = document(&out);
+    assert_eq!(value["error"]["code"], "game.setup_failed");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("province of country `ita`"),
+        "{value}"
+    );
+}
+
+#[test]
+fn validate_refuses_an_id_that_is_not_a_tag_and_an_event_that_writes_what_it_may_not() {
+    let bad_tag = layer_with(
+        "validate_bad_tag",
+        r#"
+        { "kind": "country", "id": "toolong",
+          "data": { "name": "country.toolong.name", "capital": "toolong_nowhere", "treasury": 1,
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+        "#,
+    );
+    let findings = setup_findings(&bad_tag);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert!(
+        findings[0]["message"].as_str().unwrap().contains("toolong"),
+        "{findings:#?}"
+    );
+    assert!(findings[0]["help"].as_str().unwrap().contains("four"));
+
+    let cheat = layer_with(
+        "validate_unwritable",
+        r#"
+        { "kind": "event", "id": "cheat",
+          "data": { "title": "event.cheat.title", "trigger": "true",
+                    "chance_permille": 10, "delay_days": 0,
+                    "effects": [ { "op": "set", "target": "actor.at_war", "value": "true" } ] } }
+        "#,
+    );
+    let findings = setup_findings(&cheat);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains("country.at_war"), "{message}");
+    assert!(
+        findings[0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("extra.jsonc")
+    );
+}
+
+#[test]
+fn every_mistake_is_reported_not_only_the_first() {
+    let extra = layer_with(
+        "validate_many",
+        r#"
+        { "kind": "country", "id": "aaa",
+          "data": { "name": "country.aaa.name", "capital": "aaa_nowhere", "treasury": 1,
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } },
+        { "kind": "country", "id": "bbb",
+          "data": { "name": "country.bbb.name", "capital": "fra_paris", "treasury": 1,
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+        "#,
+    );
+    let findings = setup_findings(&extra);
+    assert_eq!(findings.len(), 2, "{findings:#?}");
+    assert_eq!(
+        document(&with_base(&extra, &["validate"]))["result"]["errors"],
+        2
+    );
+}
+
+#[test]
+fn the_shipped_content_passes_the_setup_check() {
+    let out = sandbox(&["validate", "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = document(&out);
+    assert_eq!(value["result"]["errors"], 0);
+    assert_eq!(value["result"]["warnings"], 0);
+    // The test mod only patches the base: no setup problem and no empty layer.
+    let mod_out = sandbox(&[
+        "validate",
+        "--content",
+        text(&base_layer()),
+        "--content",
+        text(&test_mod_layer()),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(mod_out.code, 0, "{}", mod_out.stdout);
+    assert_eq!(document(&mod_out)["result"]["warnings"], 0);
+}
+
+// --- resuming a save ----------------------------------------------------------------
+
+fn fixture(name: &str) -> PathBuf {
+    manifest_dir().join("tests/fixtures/m1").join(name)
+}
+
+#[test]
+fn a_run_resumed_from_a_save_ends_where_the_uninterrupted_run_ends() {
+    let dir = scratch("resume");
+    let save = dir.join("ten.prvs");
+    let first = sandbox(&[
+        "run",
+        "--years",
+        "10",
+        "--seed",
+        "3",
+        "--save-out",
+        text(&save),
+        "--format",
+        "json",
+    ]);
+    hash_of(&first);
+    let resumed = sandbox(&[
+        "run",
+        "--years",
+        "10",
+        "--from-save",
+        text(&save),
+        "--format",
+        "json",
+    ]);
+    let whole = sandbox(&run_args("20", "3"));
+    assert_eq!(hash_of(&resumed), hash_of(&whole));
+    let value = document(&resumed);
+    assert_eq!(value["result"]["start"], "save");
+    assert_eq!(value["result"]["start_tick"], ticks_for_years(10));
+    assert_eq!(value["result"]["end_tick"], ticks_for_years(20));
+    assert_eq!(value["result"]["end_date"], "1420-01-01");
+    assert_eq!(value["result"]["seed"], 3, "the seed is the save's");
+}
+
+#[test]
+fn a_save_from_other_content_is_refused_when_resuming() {
+    let dir = scratch("resume_mismatch");
+    let save = dir.join("modded.prvs");
+    let modded = sandbox(&[
+        "run",
+        "--years",
+        "1",
+        "--content",
+        text(&base_layer()),
+        "--content",
+        text(&test_mod_layer()),
+        "--save-out",
+        text(&save),
+        "--format",
+        "json",
+    ]);
+    hash_of(&modded);
+    let out = sandbox(&[
+        "run",
+        "--years",
+        "1",
+        "--from-save",
+        text(&save),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
+    assert_eq!(document(&out)["error"]["code"], "save.identity_mismatch");
+}
+
+#[test]
+fn the_m1_archive_holds_the_golden_state_of_year_ten_and_resumes() {
+    // Written by the M1 binary: `run --years 10 --seed 1 --save-out ... --replay-out ...`.
+    let save = fixture("seed1-y10.prvs");
+    let header = parva_save::state::read_save_header(&save, &parva_save::Limits::default())
+        .expect("the archived save has a readable header");
+    assert_eq!(header.game_id, "sandbox");
+    assert_eq!(header.seed, 1);
+    assert_eq!(header.tick, ticks_for_years(10));
+    // The golden hash of seed 1 after ten years (`tests/golden.rs`).
+    assert_eq!(header.world_hash, 0x81b1_d755_8a76_294d);
+
+    // The same state, built by this build.
+    let fresh = hash_of(&sandbox(&run_args("10", "1")));
+    assert_eq!(fresh, "0x81b1d7558a76294d");
+
+    // And the archive resumes into the run that the same build makes in one go.
+    let resumed = sandbox(&[
+        "run",
+        "--years",
+        "10",
+        "--from-save",
+        text(&save),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(hash_of(&resumed), hash_of(&sandbox(&run_args("20", "1"))));
+}
+
+#[test]
+fn the_m1_replay_archive_still_reproduces() {
+    let out = sandbox(&[
+        "replay",
+        text(&fixture("seed1-y10.prvr")),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = document(&out);
+    assert_eq!(value["result"]["verified"], true);
+    assert_eq!(value["result"]["ticks_run"], ticks_for_years(10));
+    assert_eq!(value["result"]["final_hash"], "0x81b1d7558a76294d");
+}
+
+// --- the bounds of a run --------------------------------------------------------------
+
+#[test]
+fn a_run_length_above_the_bound_is_a_usage_error_before_anything_runs() {
+    for (flag, value) in [("--years", "10001"), ("--ticks", "4000001")] {
+        let out = sandbox(&["run", flag, value, "--format", "json"]);
+        assert_eq!(out.code, parva_cli::exit::USAGE, "{flag} {value}");
+        let value = document(&out);
+        assert_eq!(value["error"]["code"], "usage.invalid_arguments");
     }
 }

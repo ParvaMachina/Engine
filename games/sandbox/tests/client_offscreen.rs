@@ -25,8 +25,8 @@ use sandbox::client::province_panel::ProvincePanel;
 use sandbox::client::smoke::{self, SmokeError};
 use sandbox::client::world::SimView;
 use sandbox::client::{
-    ClientMode, ClientOptions, ProvinceInputs, explain, parse_args, province_view, save,
-    wants_client,
+    ClientMode, ClientOptions, MIN_SMOKE_FRAMES, ProvinceInputs, explain, parse_args,
+    province_view, save, wants_client,
 };
 use sandbox::sim::map::{baked_map, graph};
 use sandbox::sim::tables::{CountryTable, ProvinceTable};
@@ -109,6 +109,33 @@ fn the_command_line_tells_the_client_from_the_commands() {
     assert!(parse_args(&args(&["--frames"])).is_err());
     assert!(parse_args(&args(&["--frames", "many"])).is_err());
     assert!(parse_args(&args(&["--nonsense"])).is_err());
+
+    // A smoke run needs a minimum number of frames; below it is a command line error, in
+    // either order of the flags, and the message names the minimum.
+    assert_eq!(MIN_SMOKE_FRAMES, 60);
+    let below = (MIN_SMOKE_FRAMES - 1).to_string();
+    for list in [
+        ["--smoke-offscreen", "--frames", below.as_str()],
+        ["--frames", below.as_str(), "--smoke-offscreen"],
+    ] {
+        let message = parse_args(&args(&list)).expect_err("too few frames for a smoke run");
+        assert!(message.contains("--frames needs at least 60"), "{message}");
+    }
+    assert!(parse_args(&args(&["--smoke-offscreen", "--frames", "0"])).is_err());
+    let at_minimum = MIN_SMOKE_FRAMES.to_string();
+    assert_eq!(
+        parse_args(&args(&[
+            "--smoke-offscreen",
+            "--frames",
+            at_minimum.as_str()
+        ]))
+        .expect("the minimum is accepted")
+        .frames,
+        Some(MIN_SMOKE_FRAMES)
+    );
+    // The default is above the minimum, and other modes are not bound by it.
+    assert!(parse_args(&args(&["--smoke-offscreen"])).is_ok());
+    assert!(parse_args(&args(&["--bench", "--frames", "10"])).is_ok());
 
     // The bench's diagnostic switches and its dump.
     let bench = parse_args(&args(&[
