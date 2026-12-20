@@ -1,6 +1,6 @@
 [package]
 name = "parva_app"
-description = "Client loop: platform, host, render and UI wiring (skeleton)"
+description = "Client loop: platform, host, render and UI wiring"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

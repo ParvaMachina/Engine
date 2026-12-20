@@ -1,6 +1,6 @@
 [package]
 name = "parva_save"
-description = "Sectioned save container, migrations and replay format (skeleton)"
+description = "Sectioned save container and replay format"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

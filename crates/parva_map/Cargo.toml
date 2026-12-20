@@ -1,6 +1,6 @@
 [package]
 name = "parva_map"
-description = "Baked map reader, province graph, pathfinding and picking raster (skeleton)"
+description = "Baked map reader, province graph, pathfinding and picking raster"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

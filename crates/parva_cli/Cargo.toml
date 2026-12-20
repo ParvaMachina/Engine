@@ -1,6 +1,6 @@
 [package]
 name = "parva_cli"
-description = "Command line library behind the `parva` binary and game binaries (skeleton)"
+description = "Command line library behind the `parva` binary and game binaries"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

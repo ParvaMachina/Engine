@@ -1,6 +1,6 @@
 [package]
 name = "parva_host"
-description = "Simulation thread, command queue, snapshot publishing and headless runner (skeleton)"
+description = "Simulation thread, command queue, snapshot publishing and headless runner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

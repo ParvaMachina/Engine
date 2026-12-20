@@ -1,6 +1,6 @@
 [package]
 name = "parva_ui"
-description = "Retained UI: node tree, layout, widgets and tooltips (skeleton)"
+description = "Retained UI: node tree, layout, widgets and tooltips"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

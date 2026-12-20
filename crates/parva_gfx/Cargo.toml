@@ -1,6 +1,6 @@
 [package]
 name = "parva_gfx"
-description = "wgpu wrapper: resources, pass list, shaders and batchers (skeleton)"
+description = "wgpu wrapper: resources, pass list, shaders and batchers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

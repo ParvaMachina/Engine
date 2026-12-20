@@ -1,6 +1,6 @@
 [package]
 name = "sandbox"
-description = "Sandbox Realm: the minimal reference game that drives the engine (skeleton)"
+description = "Sandbox Realm: the minimal reference game that drives the engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

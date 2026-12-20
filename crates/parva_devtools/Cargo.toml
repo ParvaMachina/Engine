@@ -1,6 +1,6 @@
 [package]
 name = "parva_devtools"
-description = "egui-based inspector, explain viewer and profiler (skeleton)"
+description = "egui-based inspector and system profile panel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "parva_platform"
-description = "winit wrapper with the engine's own input event types (skeleton)"
+description = "winit wrapper with the engine's own input event types"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

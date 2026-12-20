@@ -1,6 +1,6 @@
 [package]
 name = "parva_sim"
-description = "Simulation core (skeleton; tables, tick and commands arrive in M1)"
+description = "Simulation core: tables, tick loop, systems, commands and calendar"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

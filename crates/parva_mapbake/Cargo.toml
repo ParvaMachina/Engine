@@ -1,6 +1,6 @@
 [package]
 name = "parva_mapbake"
-description = "Offline map baker: map source contract to baked artifact (skeleton)"
+description = "Offline map baker: map source contract to baked artifact"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

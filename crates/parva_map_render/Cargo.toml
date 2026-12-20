@@ -1,6 +1,6 @@
 [package]
 name = "parva_map_render"
-description = "Map rendering: ID raster, palette, borders, labels and camera (skeleton)"
+description = "Map rendering: ID raster, palette, borders, labels and camera"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

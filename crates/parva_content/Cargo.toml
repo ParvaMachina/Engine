@@ -1,6 +1,6 @@
 [package]
 name = "parva_content"
-description = "Content VFS, JSONC parsing, schema validation and layer merging (skeleton)"
+description = "Content VFS, JSONC parsing, schema validation and layer merging"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

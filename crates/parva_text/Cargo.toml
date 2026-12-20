@@ -1,6 +1,6 @@
 [package]
 name = "parva_text"
-description = "Font loading, text shaping and glyph atlas (skeleton)"
+description = "Font loading, text shaping and glyph atlas"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

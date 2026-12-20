@@ -1,6 +1,6 @@
 [package]
 name = "parva_table_derive"
-description = "Derive macro for simulation tables (skeleton; #[derive(Table)] arrives in M1)"
+description = "Derive macro for simulation tables"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
