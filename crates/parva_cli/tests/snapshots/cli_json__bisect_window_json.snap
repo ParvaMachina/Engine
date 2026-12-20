@@ -1,0 +1,26 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "bisect",
+  "error": null,
+  "ok": true,
+  "result": {
+    "actual_hash": "0x05a4a329f60ec950",
+    "compared_against": "replay_hashes",
+    "diverged": true,
+    "exact": false,
+    "expected_hash": "0xce933ae3e9a4f51f",
+    "file": "<tmp>/run.prvr",
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "hashes_checked": 4,
+    "tables": null,
+    "tick": 40,
+    "window_start": 31
+  },
+  "schema_version": 1
+}

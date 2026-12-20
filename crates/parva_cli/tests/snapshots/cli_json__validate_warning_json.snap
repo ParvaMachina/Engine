@@ -1,0 +1,45 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "validate",
+  "error": null,
+  "ok": true,
+  "result": {
+    "content": {
+      "conflicts": 1,
+      "fingerprint": "72e3b5469f1093b132fa223e870ca30b9a05abe8fff06fcd6d7e273e5b0ed38a",
+      "kinds": [
+        {
+          "definitions": 3,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "content",
+        "mod_a",
+        "mod_b"
+      ]
+    },
+    "diagnostics": [
+      {
+        "code": "content.conflict",
+        "column": 5,
+        "file": "mod_b/patch.jsonc",
+        "help": "the later layer wins; if that is intended, nothing to do",
+        "line": 4,
+        "message": "layer `mod_b` overrides layer `mod_a` on `region/north` at `/income` (patched_twice)",
+        "severity": "warning"
+      }
+    ],
+    "errors": 0,
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "valid": true,
+    "warnings": 1
+  },
+  "schema_version": 1
+}

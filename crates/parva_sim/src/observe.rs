@@ -1,0 +1,168 @@
+//! Observing the tick without touching it.
+//!
+//! A [`TickObserver`] is told where each system's work begins and ends. It gets
+//! the system's identity and the boundary, nothing else: no clock (the
+//! simulation never reads one, ADR-010), no access to the world, and no way to
+//! change what the tick does. A host that wants per-system timings reads its
+//! own clock inside the callbacks; the simulation's state, tick results and
+//! hashes are the same with an observer installed and without one.
+//!
+//! No observer is installed by default and the check for one is a single
+//! `Option` test per boundary, so an unobserved simulation pays nothing else.
+//!
+//! The other half of the module is [`ChunkHashes`]: the hash of every chunk of
+//! every canonical column at one moment. Comparing two of them says how many
+//! chunks changed between two points in time, which is what a host reports as
+//! the per-tick dirty chunk count.
+
+use std::collections::BTreeMap;
+
+use crate::column::AnyColumn;
+use crate::reflect::ColumnMeta;
+use crate::visit::TableVisitor;
+
+/// Where in a system's work a notification is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    /// The work is about to start.
+    Begin,
+    /// The work just finished (also reported when it failed).
+    End,
+}
+
+/// Which part of a system's work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// A decide system reading the snapshot and emitting effects.
+    Decide,
+    /// The effects a decide system emitted being applied.
+    Effects,
+    /// An exclusive system running.
+    Exclusive,
+}
+
+/// Told where each system's work begins and ends. See the [module docs](self).
+///
+/// Every method has an empty default; implement what you need. Callbacks run on
+/// the simulation's thread, inside the tick, so keep them short.
+pub trait TickObserver: Send {
+    /// A tick is about to run (`Begin`) or has completed (`End`, only after a
+    /// tick that succeeded).
+    fn tick(&mut self, tick: u64, boundary: Boundary) {
+        let _ = (tick, boundary);
+    }
+
+    /// One stage of the system `system` (its registration id) named `name`.
+    fn system(&mut self, system: u32, name: &'static str, stage: Stage, boundary: Boundary) {
+        let _ = (system, name, stage, boundary);
+    }
+}
+
+/// The observer slot of a simulation, with the one-branch fast path.
+#[derive(Default)]
+pub(crate) struct Observers {
+    observer: Option<Box<dyn TickObserver>>,
+}
+
+impl Observers {
+    pub(crate) fn replace(
+        &mut self,
+        observer: Option<Box<dyn TickObserver>>,
+    ) -> Option<Box<dyn TickObserver>> {
+        std::mem::replace(&mut self.observer, observer)
+    }
+
+    pub(crate) fn is_installed(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn tick(&mut self, tick: u64, boundary: Boundary) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer.tick(tick, boundary);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn system(
+        &mut self,
+        system: u32,
+        name: &'static str,
+        stage: Stage,
+        boundary: Boundary,
+    ) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer.system(system, name, stage, boundary);
+        }
+    }
+}
+
+/// The hash of every chunk of every canonical column, taken at one moment.
+///
+/// Chunk hashes are cached by the columns (the world hash needs them anyway),
+/// so taking one is a walk over the chunks, not a rehash of the state. A value
+/// holds no reference to the world: keeping the previous one does not make the
+/// next writes copy chunks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChunkHashes {
+    columns: BTreeMap<(&'static str, &'static str), Vec<u64>>,
+}
+
+impl ChunkHashes {
+    pub(crate) fn collector<'a>(
+        table: &'static str,
+        into: &'a mut ChunkHashes,
+    ) -> ChunkCollector<'a> {
+        ChunkCollector { table, into }
+    }
+
+    /// Chunks in all, over every column.
+    pub fn total(&self) -> u64 {
+        self.columns
+            .values()
+            .map(|chunks| chunks.len() as u64)
+            .sum()
+    }
+
+    /// Chunks whose hash differs from `previous`: the chunks written since then
+    /// with a different result. Chunks that exist only on one side (a column
+    /// that grew, shrank or appeared) count as changed.
+    pub fn changed_since(&self, previous: &ChunkHashes) -> u64 {
+        let mut changed = 0u64;
+        for (key, chunks) in &self.columns {
+            match previous.columns.get(key) {
+                Some(before) => {
+                    changed += chunks
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, hash)| before.get(*index) != Some(*hash))
+                        .count() as u64;
+                    changed += before.len().saturating_sub(chunks.len()) as u64;
+                }
+                None => changed += chunks.len() as u64,
+            }
+        }
+        for (key, before) in &previous.columns {
+            if !self.columns.contains_key(key) {
+                changed += before.len() as u64;
+            }
+        }
+        changed
+    }
+}
+
+pub(crate) struct ChunkCollector<'a> {
+    table: &'static str,
+    into: &'a mut ChunkHashes,
+}
+
+impl TableVisitor for ChunkCollector<'_> {
+    fn column(&mut self, meta: &ColumnMeta, column: &dyn AnyColumn) {
+        let hashes = (0..column.chunk_count())
+            .map(|chunk| column.chunk_hash(chunk))
+            .collect();
+        self.into.columns.insert((self.table, meta.name), hashes);
+    }
+
+    fn scalar(&mut self, _name: &'static str, _value: u64) {}
+}

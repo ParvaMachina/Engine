@@ -1,0 +1,154 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "schema",
+  "error": null,
+  "ok": true,
+  "result": {
+    "document": {
+      "$defs": {
+        "region": {
+          "additionalProperties": false,
+          "properties": {
+            "income": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "open": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "income",
+            "open"
+          ],
+          "title": "RegionDef",
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "definitions": {
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "aliases": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "data": {
+                    "$ref": "#/$defs/region"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "region"
+                  },
+                  "op": {
+                    "const": "add"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "data"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "aliases": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "data": {
+                    "$ref": "#/$defs/region"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "region"
+                  },
+                  "op": {
+                    "const": "replace"
+                  }
+                },
+                "required": [
+                  "op",
+                  "kind",
+                  "id",
+                  "data"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "region"
+                  },
+                  "op": {
+                    "const": "patch"
+                  },
+                  "patch": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "op",
+                  "kind",
+                  "id",
+                  "patch"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "region"
+                  },
+                  "op": {
+                    "const": "remove"
+                  }
+                },
+                "required": [
+                  "op",
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "definitions"
+      ],
+      "title": "ParvaMachina content file",
+      "type": "object"
+    },
+    "target": "content"
+  },
+  "schema_version": 1
+}

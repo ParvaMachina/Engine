@@ -1,0 +1,6 @@
+// A mod that retunes the north.
+{
+  "definitions": [
+    { "op": "patch", "kind": "region", "id": "north", "patch": { "income": 6 } },
+  ],
+}

@@ -1,0 +1,240 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "save-dump",
+  "error": null,
+  "ok": true,
+  "result": {
+    "dump": {
+      "applied_seqs": [],
+      "events": {
+        "next_seq": 0,
+        "queue": []
+      },
+      "header": {
+        "content_fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+        "format_version": 1,
+        "game_id": "test-game",
+        "game_version": "0.1.0",
+        "kind": "save",
+        "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909",
+        "sections": [
+          {
+            "codec": "zstd",
+            "crc32": "0xa04cb981",
+            "name": "table/ledger/meta",
+            "raw_len": 76,
+            "schema_version": 1,
+            "stored_len": 75
+          },
+          {
+            "codec": "raw",
+            "crc32": "0x2144df1c",
+            "name": "table/ledger/col/$generations",
+            "raw_len": 4,
+            "schema_version": 1,
+            "stored_len": 4
+          },
+          {
+            "codec": "raw",
+            "crc32": "0x4743989a",
+            "name": "table/ledger/col/$links",
+            "raw_len": 4,
+            "schema_version": 1,
+            "stored_len": 4
+          },
+          {
+            "codec": "raw",
+            "crc32": "0x2144df1c",
+            "name": "table/ledger/col/grants",
+            "raw_len": 4,
+            "schema_version": 1,
+            "stored_len": 4
+          },
+          {
+            "codec": "zstd",
+            "crc32": "0xca998c08",
+            "name": "table/region/meta",
+            "raw_len": 103,
+            "schema_version": 1,
+            "stored_len": 100
+          },
+          {
+            "codec": "raw",
+            "crc32": "0x7bd5c66f",
+            "name": "table/region/col/$generations",
+            "raw_len": 12,
+            "schema_version": 1,
+            "stored_len": 12
+          },
+          {
+            "codec": "raw",
+            "crc32": "0x542ad41e",
+            "name": "table/region/col/$links",
+            "raw_len": 12,
+            "schema_version": 1,
+            "stored_len": 12
+          },
+          {
+            "codec": "raw",
+            "crc32": "0x0f14d66d",
+            "name": "table/region/col/income",
+            "raw_len": 24,
+            "schema_version": 1,
+            "stored_len": 24
+          },
+          {
+            "codec": "raw",
+            "crc32": "0x3efbd589",
+            "name": "table/region/col/wealth",
+            "raw_len": 24,
+            "schema_version": 1,
+            "stored_len": 24
+          },
+          {
+            "codec": "raw",
+            "crc32": "0xe7988264",
+            "name": "table/region/col/open",
+            "raw_len": 3,
+            "schema_version": 1,
+            "stored_len": 3
+          },
+          {
+            "codec": "raw",
+            "crc32": "0xecbb4b55",
+            "name": "sim/events",
+            "raw_len": 16,
+            "schema_version": 1,
+            "stored_len": 16
+          },
+          {
+            "codec": "raw",
+            "crc32": "0xd202ef8d",
+            "name": "sim/state",
+            "raw_len": 1,
+            "schema_version": 1,
+            "stored_len": 1
+          }
+        ],
+        "seed": 7,
+        "tick": 30,
+        "world_hash": "0x43c96ca24d9436f6"
+      },
+      "tables": {
+        "ledger": {
+          "columns": [
+            {
+              "chunk_rows": 1024,
+              "name": "$generations",
+              "relation": null,
+              "rows": 1,
+              "ty": "u32",
+              "values": [
+                0
+              ]
+            },
+            {
+              "chunk_rows": 1024,
+              "name": "$links",
+              "relation": null,
+              "rows": 1,
+              "ty": "u32",
+              "values": [
+                4294967294
+              ]
+            },
+            {
+              "chunk_rows": 1024,
+              "name": "grants",
+              "relation": null,
+              "rows": 1,
+              "ty": "u32",
+              "values": [
+                0
+              ]
+            }
+          ],
+          "scalars": {
+            "$free_head": 4294967295,
+            "$live": 1
+          }
+        },
+        "region": {
+          "columns": [
+            {
+              "chunk_rows": 1024,
+              "name": "$generations",
+              "relation": null,
+              "rows": 3,
+              "ty": "u32",
+              "values": [
+                0,
+                0,
+                0
+              ]
+            },
+            {
+              "chunk_rows": 1024,
+              "name": "$links",
+              "relation": null,
+              "rows": 3,
+              "ty": "u32",
+              "values": [
+                4294967294,
+                4294967294,
+                4294967294
+              ]
+            },
+            {
+              "chunk_rows": 1024,
+              "fx_scale": 10000,
+              "name": "income",
+              "relation": null,
+              "rows": 3,
+              "ty": "Fx",
+              "values": [
+                30000,
+                50000,
+                20000
+              ]
+            },
+            {
+              "chunk_rows": 1024,
+              "fx_scale": 10000,
+              "name": "wealth",
+              "relation": null,
+              "rows": 3,
+              "ty": "Fx",
+              "values": [
+                1190000,
+                1830000,
+                0
+              ]
+            },
+            {
+              "chunk_rows": 1024,
+              "name": "open",
+              "relation": null,
+              "rows": 3,
+              "ty": "bool",
+              "values": [
+                true,
+                true,
+                false
+              ]
+            }
+          ],
+          "scalars": {
+            "$free_head": 4294967295,
+            "$live": 3
+          }
+        }
+      }
+    },
+    "file": "<tmp>/run.prva",
+    "kind": "save"
+  },
+  "schema_version": 1
+}

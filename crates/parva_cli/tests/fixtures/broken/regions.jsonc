@@ -1,0 +1,7 @@
+// Two mistakes: a wrong type and an unknown field.
+{
+  "definitions": [
+    { "kind": "region", "id": "north", "data": { "income": "lots", "open": true } },
+    { "kind": "region", "id": "south", "data": { "income": 5, "open": true, "bogus": 1 } },
+  ],
+}

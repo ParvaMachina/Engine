@@ -1,0 +1,55 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "replay",
+  "error": {
+    "code": "replay.diverged",
+    "details": null,
+    "exit_code": 6,
+    "message": "<tmp>/run.prvr: diverged at tick 40: recorded hash 0xce933ae3e9a4f51f, got 0x05a4a329f60ec950"
+  },
+  "ok": false,
+  "result": {
+    "commands_replayed": 0,
+    "content": {
+      "conflicts": 0,
+      "fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "kinds": [
+        {
+          "definitions": 3,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "base"
+      ]
+    },
+    "divergence": {
+      "actual_hash": "0x05a4a329f60ec950",
+      "expected_hash": "0xce933ae3e9a4f51f",
+      "tick": 40
+    },
+    "end_tick": 100,
+    "file": "<tmp>/run.prvr",
+    "final_hash": null,
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "hashes_checked": 0,
+    "recorded_by": {
+      "content_fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "game_id": "test-game",
+      "game_version": "0.1.0",
+      "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909"
+    },
+    "seed": 7,
+    "start": "scenario",
+    "start_tick": 0,
+    "ticks_run": 0,
+    "verified": false
+  },
+  "schema_version": 1
+}

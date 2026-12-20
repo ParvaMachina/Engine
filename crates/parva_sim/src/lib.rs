@@ -21,7 +21,9 @@
 //! - [`Command`], [`Denial`], [`CommandLog`]: the only way to change state from
 //!   outside, validated twice and replayable;
 //! - [`EventQueue`]: the scheduled-event queue, part of the world state;
-//! - [`Calendar`], [`DayCalendar`], [`Clock`]: the game-provided time mapping.
+//! - [`Calendar`], [`DayCalendar`], [`Clock`]: the game-provided time mapping;
+//! - [`TickObserver`], [`ChunkHashes`]: read-only observation of the tick (system
+//!   boundaries for a host's timings, chunk changes between two moments).
 //!
 //! The crate root enforces the determinism rules of ADR-010: no floating-point
 //! arithmetic here, and `clippy.toml` bans `f32`, `f64`, `HashMap`, `HashSet`,
@@ -42,6 +44,7 @@ pub mod hash;
 pub mod id;
 pub mod invariant;
 pub mod log;
+pub mod observe;
 pub mod reflect;
 pub mod restore;
 pub mod schedule;
@@ -72,6 +75,7 @@ pub use hash::HashVisitor;
 pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
 pub use log::{CommandLog, CommandOutcome, CommandRecord, TickHash, TickHashLog};
+pub use observe::{Boundary, ChunkHashes, Stage, TickObserver};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
 pub use reflect::{ColumnMeta, Reflect, TableKind, TableMeta};

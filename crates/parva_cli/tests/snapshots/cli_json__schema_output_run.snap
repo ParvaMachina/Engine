@@ -1,0 +1,505 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: run
+---
+{
+  "$defs": {
+    "ChunksOut": {
+      "description": "How many chunks of simulation state each tick changed (the dirty chunk count).",
+      "properties": {
+        "changed_total": {
+          "description": "Chunks changed over the whole run, summed over ticks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max": {
+          "description": "Most in one tick.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mean": {
+          "description": "Mean per tick.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p50": {
+          "description": "Median per tick.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p99": {
+          "description": "99th percentile per tick.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "description": "Chunks in the world, over every canonical column.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "changed_total",
+        "p50",
+        "p99",
+        "max",
+        "mean"
+      ],
+      "type": "object"
+    },
+    "CommandCounts": {
+      "description": "Commands that reached a tick boundary.",
+      "properties": {
+        "applied": {
+          "description": "Applied.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rejected": {
+          "description": "Refused by the authoritative check.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "applied",
+        "rejected"
+      ],
+      "type": "object"
+    },
+    "ContentInfo": {
+      "description": "What was loaded as content.",
+      "properties": {
+        "conflicts": {
+          "description": "Layer conflicts found (reported by `validate`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fingerprint": {
+          "description": "Semantic fingerprint (hex, 32 bytes): comments, whitespace and key order do not change it.",
+          "type": "string"
+        },
+        "kinds": {
+          "description": "Definitions per kind, in registration order.",
+          "items": {
+            "$ref": "#/$defs/KindCount"
+          },
+          "type": "array"
+        },
+        "layers": {
+          "description": "Layer names, base first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "layers",
+        "kinds",
+        "conflicts"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "The error part of an envelope.",
+      "properties": {
+        "code": {
+          "description": "A code of the catalogue (`schema errors` lists them).",
+          "type": "string"
+        },
+        "details": {
+          "description": "Structured detail, shaped by the code."
+        },
+        "exit_code": {
+          "description": "The exit code the process ends with.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "description": "What went wrong, for people.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "exit_code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "GameInfo": {
+      "description": "Which game produced a result.",
+      "properties": {
+        "id": {
+          "description": "The game's id.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The game's version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ],
+      "type": "object"
+    },
+    "KindCount": {
+      "description": "Definitions of one kind.",
+      "properties": {
+        "definitions": {
+          "description": "How many definitions it has.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "description": "The kind.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "definitions"
+      ],
+      "type": "object"
+    },
+    "MetricsOut": {
+      "description": "Counters and timings of a run.",
+      "properties": {
+        "chunks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChunksOut"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Chunk change counts; present only when the run was measured."
+        },
+        "commands_applied": {
+          "description": "Commands applied at tick boundaries.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "commands_rejected": {
+          "description": "Commands refused at a tick boundary.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "effects_applied": {
+          "description": "Effects applied.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "events_run": {
+          "description": "Scheduled events run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "systems": {
+          "description": "Time per system stage; present only when the run was measured.",
+          "items": {
+            "$ref": "#/$defs/SystemTimeOut"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tick_time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TickTimeOut"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Tick time statistics; present only when the run was measured."
+        },
+        "ticks": {
+          "description": "Ticks run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ticks",
+        "commands_applied",
+        "commands_rejected",
+        "events_run",
+        "effects_applied"
+      ],
+      "type": "object"
+    },
+    "RunResult": {
+      "description": "Result of `run`.",
+      "properties": {
+        "commands": {
+          "$ref": "#/$defs/CommandCounts",
+          "description": "Commands applied and refused, from the command log."
+        },
+        "content": {
+          "$ref": "#/$defs/ContentInfo",
+          "description": "The content the run used."
+        },
+        "end_date": {
+          "description": "The game's date at the end, as its calendar prints it.",
+          "type": "string"
+        },
+        "end_tick": {
+          "description": "Tick the run ended at.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "description": "Files written.",
+          "items": {
+            "$ref": "#/$defs/WrittenFile"
+          },
+          "type": "array"
+        },
+        "final_hash": {
+          "description": "World hash at the end (`0x` and 16 hex digits).",
+          "type": "string"
+        },
+        "game": {
+          "$ref": "#/$defs/GameInfo",
+          "description": "The game."
+        },
+        "metrics": {
+          "$ref": "#/$defs/MetricsOut",
+          "description": "Counters and timings."
+        },
+        "scenario": {
+          "description": "Scenario.",
+          "type": "string"
+        },
+        "seed": {
+          "description": "World seed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_tick": {
+          "description": "Tick the run started at.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ticks_run": {
+          "description": "Ticks run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "game",
+        "content",
+        "seed",
+        "scenario",
+        "start_tick",
+        "end_tick",
+        "ticks_run",
+        "end_date",
+        "final_hash",
+        "commands",
+        "metrics",
+        "files"
+      ],
+      "type": "object"
+    },
+    "SystemTimeOut": {
+      "description": "Wall-clock time per run of one stage of one system.",
+      "properties": {
+        "max_ns": {
+          "description": "Longest run, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mean_ns": {
+          "description": "Mean, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "p50_ns": {
+          "description": "Median, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p99_ns": {
+          "description": "99th percentile, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runs": {
+          "description": "Times the stage ran.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stage": {
+          "description": "`decide` (reading the snapshot), `effects` (applying what it decided) or `exclusive`.",
+          "type": "string"
+        },
+        "system": {
+          "description": "Registration id of the system.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "system",
+        "name",
+        "stage",
+        "runs",
+        "p50_ns",
+        "p99_ns",
+        "max_ns",
+        "mean_ns"
+      ],
+      "type": "object"
+    },
+    "TickTimeOut": {
+      "description": "Wall-clock time per tick.",
+      "properties": {
+        "max_ns": {
+          "description": "Longest tick, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mean_ns": {
+          "description": "Mean, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p50_ns": {
+          "description": "Median, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p99_ns": {
+          "description": "99th percentile, nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "p50_ns",
+        "p99_ns",
+        "max_ns",
+        "mean_ns"
+      ],
+      "type": "object"
+    },
+    "WrittenFile": {
+      "description": "A file a command wrote.",
+      "properties": {
+        "bytes": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "description": "`replay`, `save` or `trace`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "path",
+        "bytes"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The document every command prints with `--format json`.",
+  "properties": {
+    "command": {
+      "description": "The command that produced the document.",
+      "type": "string"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorBody"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Why the command failed."
+    },
+    "ok": {
+      "description": "Whether the process exits `0`.",
+      "type": "boolean"
+    },
+    "result": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the command found or produced."
+    },
+    "schema_version": {
+      "description": "[`SCHEMA_VERSION`].",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "command",
+    "ok"
+  ],
+  "title": "Envelope",
+  "type": "object"
+}

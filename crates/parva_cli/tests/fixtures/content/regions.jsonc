@@ -1,0 +1,8 @@
+// The regions of the test game.
+{
+  "definitions": [
+    { "kind": "region", "id": "north", "data": { "income": 3, "open": true } },
+    { "kind": "region", "id": "south", "data": { "income": 5, "open": true } },
+    { "kind": "region", "id": "east", "data": { "income": 2, "open": false } },
+  ],
+}

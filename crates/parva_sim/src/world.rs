@@ -20,6 +20,7 @@ use std::sync::Arc;
 use parva_det::{CanonWriter, StableHasher};
 
 use crate::events::{EventHandle, EventKind, EventQueue};
+use crate::observe::ChunkHashes;
 use crate::table::{AnyTable, Table};
 use crate::visit::CanonDump;
 
@@ -181,6 +182,16 @@ impl World {
             .collect()
     }
 
+    /// The hash of every chunk of every canonical column, for counting what
+    /// changed between two moments ([`ChunkHashes::changed_since`]).
+    pub fn chunk_hashes(&self) -> ChunkHashes {
+        let mut hashes = ChunkHashes::default();
+        for (name, table) in &self.tables {
+            table.visit_dyn(&mut ChunkHashes::collector(name, &mut hashes));
+        }
+        hashes
+    }
+
     /// Canonical bytes of the whole state: what a save is made of.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut writer = CanonWriter::new_vec();
@@ -246,5 +257,10 @@ impl Snapshot {
     /// Canonical bytes (see [`World::canonical_bytes`]).
     pub fn canonical_bytes(&self) -> Vec<u8> {
         self.world.canonical_bytes()
+    }
+
+    /// Chunk hashes (see [`World::chunk_hashes`]).
+    pub fn chunk_hashes(&self) -> ChunkHashes {
+        self.world.chunk_hashes()
     }
 }

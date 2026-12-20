@@ -32,6 +32,7 @@ use crate::effect::{ApplyCtx, EffectSink, Origin, PendingEffect};
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, TickHash, TickHashLog};
+use crate::observe::{Boundary, Observers, Stage, TickObserver};
 use crate::schedule::Slice;
 use crate::system::{
     DecideCtx, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn, SystemRegistry,
@@ -283,6 +284,7 @@ impl SimBuilder {
             queue: CommandQueue::default(),
             command_log: CommandLog::new(),
             hash_log: TickHashLog::new(),
+            observers: Observers::default(),
             halted: false,
         })
     }
@@ -300,6 +302,7 @@ pub struct Sim {
     queue: CommandQueue,
     command_log: CommandLog,
     hash_log: TickHashLog,
+    observers: Observers,
     halted: bool,
 }
 
@@ -308,6 +311,7 @@ impl std::fmt::Debug for Sim {
         f.debug_struct("Sim")
             .field("tick", &self.world.tick())
             .field("halted", &self.halted)
+            .field("observed", &self.observers.is_installed())
             .finish_non_exhaustive()
     }
 }
@@ -356,6 +360,27 @@ impl Sim {
     /// The registered command types.
     pub fn command_registry(&self) -> &CommandRegistry {
         &self.commands
+    }
+
+    /// Installs `observer`, which is told where every system's work begins and
+    /// ends from the next tick on. Returns the observer it replaces. The
+    /// observer cannot change the simulation: state, tick results and hashes are
+    /// the same with and without one.
+    pub fn set_observer(
+        &mut self,
+        observer: Box<dyn TickObserver>,
+    ) -> Option<Box<dyn TickObserver>> {
+        self.observers.replace(Some(observer))
+    }
+
+    /// Removes and returns the installed observer.
+    pub fn take_observer(&mut self) -> Option<Box<dyn TickObserver>> {
+        self.observers.replace(None)
+    }
+
+    /// Whether an observer is installed.
+    pub fn has_observer(&self) -> bool {
+        self.observers.is_installed()
     }
 
     /// Whether an error stopped the simulation.
@@ -509,6 +534,7 @@ impl Sim {
             exclusive_systems_run: 0,
         };
 
+        self.observers.tick(tick, Boundary::Begin);
         self.run_commands(&info, &mut report);
         self.run_events(&info, &mut report)?;
         self.run_systems(&info, &mut report)?;
@@ -527,6 +553,7 @@ impl Sim {
                 hash: report.hash,
             });
         }
+        self.observers.tick(tick, Boundary::End);
         Ok(report)
     }
 
@@ -635,7 +662,12 @@ impl Sim {
                     seed: self.config.seed,
                 };
                 let mut sink = EffectSink::new(system.id());
-                run(&ctx, &mut sink).map_err(|source| TickError::System {
+                self.observers
+                    .system(system.id(), system.name(), Stage::Decide, Boundary::Begin);
+                let ran = run(&ctx, &mut sink);
+                self.observers
+                    .system(system.id(), system.name(), Stage::Decide, Boundary::End);
+                ran.map_err(|source| TickError::System {
                     name: system.name(),
                     source,
                 })?;
@@ -647,10 +679,21 @@ impl Sim {
 
         // Apply: effects in a total order, then the exclusive systems.
         pending.sort_by_key(|effect| (effect.system, effect.entity, effect.seq));
+        // Effects of one system are contiguous: report each run as one stage.
+        let mut open: Option<(u32, &'static str)> = None;
         for effect in &pending {
             let Some(system) = self.systems.get(effect.system) else {
                 continue;
             };
+            if open.map(|(id, _)| id) != Some(system.id()) {
+                if let Some((id, name)) = open {
+                    self.observers
+                        .system(id, name, Stage::Effects, Boundary::End);
+                }
+                open = Some((system.id(), system.name()));
+                self.observers
+                    .system(system.id(), system.name(), Stage::Effects, Boundary::Begin);
+            }
             let mut ctx = ApplyCtx::new(
                 &mut self.world,
                 Some(system.access()),
@@ -659,14 +702,20 @@ impl Sim {
                 self.config.seed,
                 Origin::system(system.id()),
             );
-            effect
-                .effect
-                .apply(&mut ctx)
-                .map_err(|source| TickError::System {
+            let applied = effect.effect.apply(&mut ctx);
+            if let Err(source) = applied {
+                self.observers
+                    .system(system.id(), system.name(), Stage::Effects, Boundary::End);
+                return Err(TickError::System {
                     name: system.name(),
                     source,
-                })?;
+                });
+            }
             report.effects_applied += 1;
+        }
+        if let Some((id, name)) = open {
+            self.observers
+                .system(id, name, Stage::Effects, Boundary::End);
         }
         for (system, _) in &due {
             let SystemFn::Exclusive(run) = system.run else {
@@ -680,7 +729,16 @@ impl Sim {
                 self.config.seed,
                 Origin::system(system.id()),
             );
-            run(&mut ctx).map_err(|source| TickError::System {
+            self.observers.system(
+                system.id(),
+                system.name(),
+                Stage::Exclusive,
+                Boundary::Begin,
+            );
+            let ran = run(&mut ctx);
+            self.observers
+                .system(system.id(), system.name(), Stage::Exclusive, Boundary::End);
+            ran.map_err(|source| TickError::System {
                 name: system.name(),
                 source,
             })?;

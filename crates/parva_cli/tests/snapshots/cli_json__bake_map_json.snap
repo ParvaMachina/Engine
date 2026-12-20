@@ -1,0 +1,34 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "bake-map",
+  "error": null,
+  "ok": true,
+  "result": {
+    "artifact": "<tmp>/tiny.pmap",
+    "artifact_bytes": 615,
+    "artifact_fingerprint": "90ebb3e148007aa16f0d3effde5c8fec9b90de252ea1d7cc794b14232b87381e",
+    "baked": true,
+    "diagnostics": [],
+    "errors": 0,
+    "source": "<crate>/../parva_mapbake/tests/fixtures/tiny",
+    "source_hash": "0xbdae2432d4892fb7",
+    "stats": {
+      "border_links": 16,
+      "height": 6,
+      "impassable": 1,
+      "land": 5,
+      "links": 17,
+      "override_links": 2,
+      "polyline_points": 64,
+      "polylines": 16,
+      "provinces": 8,
+      "water": 2,
+      "width": 12
+    },
+    "warnings": 0
+  },
+  "schema_version": 1
+}
