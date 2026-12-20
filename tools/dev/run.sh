@@ -29,7 +29,8 @@ SCOPE=$(printf '%s' "$REPO_ROOT" | cksum | cut -d' ' -f1)
 CARGO_VOLUME=parva-engine-cargo-home-$SCOPE
 TARGET_VOLUME=parva-engine-target-$SCOPE
 
-MEMORY_LIMIT=${PARVA_DEV_MEMORY:-8g}
+MEMORY_LIMIT=${PARVA_DEV_MEMORY:-16g}
+BUILD_JOBS=${PARVA_DEV_JOBS:-2}
 PIDS_LIMIT=${PARVA_DEV_PIDS:-4096}
 
 usage() {
@@ -183,6 +184,7 @@ exec docker run --rm --init -i $tty_flag \
     --pids-limit "$PIDS_LIMIT" \
     --memory "$MEMORY_LIMIT" \
     -e "CARGO_TARGET_DIR=/target/$target_key" \
+    -e "CARGO_BUILD_JOBS=$BUILD_JOBS" \
     -v "$CARGO_VOLUME:/cargo" \
     -v "$TARGET_VOLUME:/target" \
     -v "$REPO_ROOT:/work:ro" \
