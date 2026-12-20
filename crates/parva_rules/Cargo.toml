@@ -1,6 +1,6 @@
 [package]
 name = "parva_rules"
-description = "Expression language, effect IR and explain tree (skeleton)"
+description = "Expression language, effect IR, modifier aggregation and explain tree"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
