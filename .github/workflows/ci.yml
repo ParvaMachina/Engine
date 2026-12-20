@@ -78,3 +78,29 @@ jobs:
       - name: Test
         run: |
           cargo test --all-targets
+
+  # The sandbox simulation without any presentation crate, and the golden hashes
+  # of its century-long run: the same world hash on every operating system
+  # (ADR-010, ADR-022). The hash constants live in games/sandbox/tests/golden.rs.
+  sandbox:
+    name: sandbox (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Check headless
+        run: |
+          cargo xtask check-headless -p sandbox
+      # The debug build of the golden test runs in `test` and `test-os` already.
+      - name: Golden hashes (release)
+        run: |
+          cargo test --release -p sandbox --no-default-features --test golden

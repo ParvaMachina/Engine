@@ -1,0 +1,15 @@
+// Contributions to the tax efficiency of every country (the sandbox's modifier
+// key). `amount` is a number expression, `when` an optional condition; an item
+// whose condition is false is still listed, as inactive, in the explanation.
+{
+  "definitions": [
+    { "kind": "modifier", "id": "orderly_realm",
+      "data": { "name": "modifier.orderly_realm.name", "amount": "0.10", "when": "actor.stability >= 70" } },
+    { "kind": "modifier", "id": "restless_realm",
+      "data": { "name": "modifier.restless_realm.name", "amount": "-0.15", "when": "actor.stability < 30" } },
+    { "kind": "modifier", "id": "war_weariness",
+      "data": { "name": "modifier.war_weariness.name", "amount": "-0.10", "when": "actor.at_war" } },
+    { "kind": "modifier", "id": "capital_trade",
+      "data": { "name": "modifier.capital_trade.name", "amount": "actor.capital.development / 100" } },
+  ],
+}

@@ -46,6 +46,14 @@ cargo xtask check-layers
 cargo test --all-targets
 ```
 
+```bash
+cargo xtask check-headless -p sandbox
+```
+
+```bash
+cargo test --release -p sandbox --no-default-features --test golden
+```
+
 `cargo deny check` also queries the advisory database and needs network access. Offline, run `cargo deny check licenses bans sources` instead.
 
 ## Commit Messages

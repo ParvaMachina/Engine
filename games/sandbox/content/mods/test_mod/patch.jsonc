@@ -1,0 +1,9 @@
+// A test mod: a richer Italy and a harsher harvest failure. It changes two
+// definitions of the base layer and adds nothing, so the base content with and
+// without it differ in exactly these values.
+{
+  "definitions": [
+    { "op": "patch", "kind": "country", "id": "ita", "patch": { "treasury": 500 } },
+    { "op": "patch", "kind": "event", "id": "harvest_failure", "patch": { "chance_permille": 120 } },
+  ],
+}

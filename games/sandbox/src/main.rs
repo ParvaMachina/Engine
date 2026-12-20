@@ -1,7 +1,10 @@
-//! The `sandbox` binary.
-//!
-//! Skeleton only: the headless commands and the windowed client arrive in later phases.
+//! The `sandbox` binary: the engine's command line (`run`, `validate`, `replay`,
+//! `bisect`, `schema`, `bench`) bound to the sandbox game.
 
-fn main() {
-    println!("sandbox {}", env!("CARGO_PKG_VERSION"));
+use std::process::ExitCode;
+
+use sandbox::SandboxGame;
+
+fn main() -> ExitCode {
+    parva_cli::game_main(&SandboxGame)
 }

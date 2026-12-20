@@ -1,0 +1,26 @@
+// The countries of the Sandbox Realm. A country owns the land provinces of the
+// map whose key starts with its id (`ita_roma` belongs to `ita`); the rest of the
+// map starts without an owner.
+{
+  "definitions": [
+    { "kind": "country", "id": "ita", "data": { "name": "country.ita.name", "capital": "ita_roma", "treasury": 150, "tax_permille": 200, "armies": 3, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "fra", "data": { "name": "country.fra.name", "capital": "fra_paris", "treasury": 200, "tax_permille": 200, "armies": 3, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "esp", "data": { "name": "country.esp.name", "capital": "esp_madrid", "treasury": 150, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "deu", "data": { "name": "country.deu.name", "capital": "deu_berlin", "treasury": 180, "tax_permille": 200, "armies": 3, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "pol", "data": { "name": "country.pol.name", "capital": "pol_masovian", "treasury": 100, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "hun", "data": { "name": "country.hun.name", "capital": "hun_budapest", "treasury": 100, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "che", "data": { "name": "country.che.name", "capital": "che_bern", "treasury": 120, "tax_permille": 250, "armies": 1, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "aut", "data": { "name": "country.aut.name", "capital": "aut_wien", "treasury": 110, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "cze", "data": { "name": "country.cze.name", "capital": "cze_prague", "treasury": 90, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "svk", "data": { "name": "country.svk.name", "capital": "svk_bratislavsky", "treasury": 70, "tax_permille": 200, "armies": 1, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "hrv", "data": { "name": "country.hrv.name", "capital": "hrv_grad_zagreb", "treasury": 80, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "srb", "data": { "name": "country.srb.name", "capital": "srb_grad_beograd", "treasury": 80, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "bih", "data": { "name": "country.bih.name", "capital": "bih_sarajevo", "treasury": 60, "tax_permille": 200, "armies": 1, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "mne", "data": { "name": "country.mne.name", "capital": "mne_cetinje", "treasury": 50, "tax_permille": 200, "armies": 1, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "alb", "data": { "name": "country.alb.name", "capital": "alb_tirane", "treasury": 50, "tax_permille": 200, "armies": 1, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "grc", "data": { "name": "country.grc.name", "capital": "grc_attiki", "treasury": 100, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "prt", "data": { "name": "country.prt.name", "capital": "prt_lisboa", "treasury": 100, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "nld", "data": { "name": "country.nld.name", "capital": "nld_noord_holland", "treasury": 130, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+    { "kind": "country", "id": "bel", "data": { "name": "country.bel.name", "capital": "bel_brussels", "treasury": 110, "tax_permille": 200, "armies": 2, "army_strength": 100, "ai": true } },
+  ],
+}

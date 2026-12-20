@@ -1,0 +1,247 @@
+//! The simulation of the sandbox: tables, calendar, systems, commands, AI,
+//! events and the game that ties them to the engine's command line.
+//!
+//! [`SandboxGame`] implements [`parva_cli::Game`], so the same code runs under
+//! `sandbox run --headless`, in the tests, and (later) in the windowed client.
+//! [`assemble`] is the one place a simulation is put together; a test that needs
+//! to change it (say, to inject a fault for `bisect`) takes the builder from it.
+//!
+//! Fractions are `Fx` everywhere in here: float arithmetic is denied for the
+//! module, as the world hash must be the same on every platform.
+
+#![deny(clippy::float_arithmetic)]
+
+use std::path::PathBuf;
+
+use parva_cli::{BoxError, ContentLayer, Game, SimStart};
+use parva_content::{ContentCompiler, ContentDb};
+use parva_det::Fx;
+use parva_save::TableRegistry;
+use parva_sim::{Access, Schedule, Sim, SimBuilder, SimConfig, SystemSpec, World};
+
+pub mod ai;
+pub mod calendar;
+pub mod commands;
+pub mod content;
+pub mod events;
+pub mod map;
+pub mod setup;
+pub mod systems;
+pub mod tables;
+pub mod view;
+
+use tables::{ArmyTable, CountryTable, ProvinceTable, SetupId, SetupTable};
+
+/// [`tables::Province::kind`] of a land province.
+pub const KIND_LAND: u8 = 0;
+/// [`tables::Province::kind`] of a water province.
+pub const KIND_WATER: u8 = 1;
+/// [`tables::Province::kind`] of an impassable province.
+pub const KIND_IMPASSABLE: u8 = 2;
+
+/// Highest tax rate a country may set.
+pub const MAX_TAX_RATE: Fx = Fx::from_ratio(6, 10);
+/// Stability is a percentage.
+pub const MAX_STABILITY: Fx = Fx::from_int(100);
+/// A province cannot be developed past this.
+pub const MAX_DEVELOPMENT: Fx = Fx::from_int(15);
+/// Stability of a country at the start.
+pub const START_STABILITY: Fx = Fx::from_int(60);
+/// Stability a country settles at with the neutral tax rate, in peace and in credit.
+pub const BASE_STABILITY: Fx = Fx::from_int(60);
+/// The tax rate that neither raises nor lowers the stability target.
+pub const TAX_RATE_NEUTRAL: Fx = Fx::from_ratio(2, 10);
+/// Stability target points lost per whole point of tax rate above neutral.
+pub const STABILITY_PER_TAX_POINT: Fx = Fx::from_int(150);
+/// Share of the way to its target that stability moves in a month.
+pub const STABILITY_SMOOTHING: Fx = Fx::from_ratio(2, 10);
+/// Stability target points a war costs.
+pub const WAR_STABILITY_COST: Fx = Fx::from_int(15);
+/// Stability target points a negative treasury costs.
+pub const TREASURY_DEBT_STABILITY_COST: Fx = Fx::from_int(20);
+/// Stability the aggressor loses on the day it declares war.
+pub const WAR_DECLARATION_STABILITY_COST: Fx = Fx::from_int(5);
+/// Share of the tax base a month's collection yields at a tax rate of one.
+pub const MONTHLY_TAX_FACTOR: Fx = Fx::from_ratio(1, 2);
+/// Monthly upkeep of an army, per point of strength.
+pub const UPKEEP_PER_STRENGTH: Fx = Fx::from_ratio(4, 100);
+/// Development a province gains in a month at full stability.
+pub const GROWTH_PER_MONTH: Fx = Fx::from_ratio(2, 100);
+/// Strength an army cannot grow past.
+pub const ARMY_MAX_STRENGTH: Fx = Fx::from_int(100);
+/// Strength a paid army recovers in a month.
+pub const ARMY_RECOVERY: Fx = Fx::from_int(2);
+/// Strength an unpaid army loses in a month.
+pub const ARMY_DEBT_LOSS: Fx = Fx::from_int(3);
+/// Share of the enemy's strength an army loses in a day of battle.
+pub const BATTLE_ATTRITION: Fx = Fx::from_ratio(3, 100);
+/// Days a province must be besieged before it falls.
+pub const SIEGE_DAYS: u32 = 30;
+/// The shortest a war lasts, in days.
+pub const WAR_MIN_DAYS: u64 = 240;
+/// A war lasts this many days longer than the minimum at most.
+pub const WAR_SPREAD_DAYS: u64 = 360;
+/// Days after a peace before either country may be drawn into a new war.
+pub const TRUCE_DAYS: u64 = 1095;
+
+/// The AI never sets a tax rate above this.
+pub const AI_MAX_TAX_RATE: Fx = Fx::from_ratio(4, 10);
+/// The AI never sets a tax rate below this.
+pub const AI_MIN_TAX_RATE: Fx = Fx::from_ratio(5, 100);
+/// How much the AI moves its tax rate at once.
+pub const AI_TAX_STEP: Fx = Fx::from_ratio(2, 100);
+/// The treasury an AI country wants before it considers a war.
+pub const AI_MIN_TREASURY_FOR_WAR: Fx = Fx::from_int(100);
+/// The army strength an AI country wants before it considers a war.
+pub const AI_MIN_ARMY_STRENGTH_FOR_WAR: Fx = Fx::from_int(50);
+/// The utility a war must reach for the AI to declare it.
+pub const AI_WAR_THRESHOLD: Fx = Fx::from_int(10);
+
+/// Puts a simulation together: the world (new, or the loaded one), the systems,
+/// the event handlers, the commands and the invariants.
+///
+/// Returns the builder and the world instead of a finished [`Sim`], so that a
+/// caller can still add to it. [`SandboxGame::build_sim`] finishes it.
+///
+/// # Errors
+///
+/// Fails when the content cannot drive the simulation, the scenario is unknown,
+/// a loaded world was built from other content, or the simulation cannot be
+/// assembled.
+pub fn assemble(
+    content: &ContentDb,
+    seed: u64,
+    start: SimStart<'_>,
+) -> Result<(SimBuilder, World), BoxError> {
+    let key = content::register(content)?;
+    let world = match start {
+        SimStart::New { scenario } => setup::build_world(content, key, scenario)?,
+        SimStart::Loaded { world } => {
+            let saved = world
+                .table::<SetupTable>()
+                .and_then(|setup| setup.get_content_key(SetupId::new(0, 0)));
+            if saved != Some(key) {
+                return Err(
+                    "the loaded world was built from other content than the one given".into(),
+                );
+            }
+            world
+        }
+    };
+
+    let mut builder = SimBuilder::new(calendar::calendar()).config(SimConfig {
+        seed,
+        start_day: calendar::start_day(),
+        ..SimConfig::default()
+    });
+    builder
+        .add_system(SystemSpec::decide(
+            "march",
+            Schedule::daily(),
+            Access::new().write::<ArmyTable>(),
+            systems::march,
+        ))?
+        .add_system(SystemSpec::decide(
+            "combat",
+            Schedule::daily(),
+            Access::new().read::<CountryTable>().write::<ArmyTable>(),
+            systems::combat,
+        ))?
+        .add_system(SystemSpec::decide(
+            "siege",
+            Schedule::daily(),
+            Access::new()
+                .read::<ArmyTable>()
+                .read::<CountryTable>()
+                .write::<ProvinceTable>(),
+            systems::siege,
+        ))?
+        .add_system(SystemSpec::decide(
+            "economy",
+            Schedule::monthly().staggered(),
+            Access::new()
+                .read::<SetupTable>()
+                .write::<CountryTable>()
+                .write::<ProvinceTable>()
+                .write::<ArmyTable>(),
+            systems::economy,
+        ))?
+        .add_system(SystemSpec::decide(
+            "draw_events",
+            Schedule::monthly().staggered(),
+            Access::new()
+                .read::<SetupTable>()
+                .read::<CountryTable>()
+                .read::<ProvinceTable>(),
+            events::draw_events,
+        ))?
+        .add_system(SystemSpec::decide(
+            "ai",
+            Schedule::monthly().staggered(),
+            Access::new()
+                .read::<ProvinceTable>()
+                .write::<CountryTable>()
+                .write::<ArmyTable>(),
+            ai::think,
+        ))?;
+    for handler in events::handlers() {
+        builder.add_event_handler(handler)?;
+    }
+    builder
+        .register_command::<commands::SetTaxRate>()?
+        .register_command::<commands::MoveArmy>()?
+        .register_command::<commands::DeclareWar>()?;
+    for invariant in systems::invariants() {
+        builder.add_invariant(invariant)?;
+    }
+    Ok((builder, world))
+}
+
+/// The sandbox as a game of the engine's command line.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SandboxGame;
+
+impl Game for SandboxGame {
+    fn id(&self) -> &str {
+        "sandbox"
+    }
+
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn content_compiler(&self) -> Result<ContentCompiler, BoxError> {
+        content::compiler()
+    }
+
+    fn default_content_layers(&self) -> Vec<ContentLayer> {
+        vec![ContentLayer {
+            name: "base".to_owned(),
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("content/base"),
+        }]
+    }
+
+    fn table_registry(&self) -> Result<TableRegistry, BoxError> {
+        let mut registry = TableRegistry::new();
+        registry
+            .register::<tables::SetupTable>()?
+            .register::<tables::ProvinceTable>()?
+            .register::<tables::CountryTable>()?
+            .register::<tables::ArmyTable>()?;
+        Ok(registry)
+    }
+
+    fn map_fingerprint(&self) -> [u8; 32] {
+        map::map_fingerprint()
+    }
+
+    fn build_sim(
+        &self,
+        content: &ContentDb,
+        seed: u64,
+        start: SimStart<'_>,
+    ) -> Result<Sim, BoxError> {
+        let (builder, world) = assemble(content, seed, start)?;
+        Ok(builder.build(world)?)
+    }
+}
