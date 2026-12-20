@@ -176,8 +176,22 @@ fn scale_factor_scales_the_physical_size() {
     let two = system.shape(SENTENCE, &style(), None, 2.0).clone();
     let ratio = two.width() / one.width();
     assert!((1.9..=2.1).contains(&ratio), "width ratio {ratio}");
-    let ratio = two.height() / one.height();
-    assert!((1.9..=2.1).contains(&ratio), "height ratio {ratio}");
+    // Heights are not exactly proportional: the shaper quantizes line metrics (ascent, descent)
+    // to whole device pixels at the scale it shapes for, and the layout height is rounded up.
+    // Each of those rounds is under one pixel, so per line the doubled 1x height and the 2x
+    // height differ by a few pixels at most (a system font whose 1x line is 18 px comes out at 38
+    // px at 2x, a ratio of 2.11). Compare the heights with that allowance instead of as a ratio,
+    // which would be wrong for any font whose metrics are not a multiple of one pixel.
+    let slack = 4.0 * one.line_count() as f32;
+    let drift = (two.height() - 2.0 * one.height()).abs();
+    assert!(
+        drift <= slack,
+        "height at 2x is {} for {} at 1x ({} line(s)): off by {drift}, allowed {slack}",
+        two.height(),
+        one.height(),
+        one.line_count()
+    );
+    assert_eq!(one.line_count(), two.line_count());
     assert!((two.scale() - 2.0).abs() < f32::EPSILON);
     // Bold is a different shape, not the same layout.
     let bold = system.shape(SENTENCE, &style().bold(), None, 1.0).clone();

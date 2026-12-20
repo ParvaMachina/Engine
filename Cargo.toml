@@ -93,3 +93,9 @@ unused_dependencies = "allow"
 [workspace.lints.clippy]
 # The banned type list lives in clippy.toml (ADR-010).
 disallowed_types = "deny"
+
+[profile.dev]
+# Full debug info makes the link of every sandbox test binary (the client pulls in wgpu, egui and
+# the text stack) need more memory than the 7.7 GiB development container VM has. Line tables keep
+# backtraces and profiler output readable.
+debug = "line-tables-only"

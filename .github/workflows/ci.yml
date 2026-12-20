@@ -28,6 +28,12 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: rustfmt, clippy
+      # `parley` finds system fonts through fontconfig, whose build script needs pkg-config and the
+      # development files on Linux (macOS and Windows have no such step).
+      - name: Install fontconfig development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config
       - name: Lint
         run: |
           cargo fmt --all --check && cargo clippy --all-targets -- -D warnings
@@ -54,6 +60,12 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: rustfmt, clippy
+      # `parley` finds system fonts through fontconfig, whose build script needs pkg-config and the
+      # development files on Linux (macOS and Windows have no such step).
+      - name: Install fontconfig development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config
       - name: Test
         run: |
           cargo test --all-targets
@@ -104,3 +116,20 @@ jobs:
       - name: Golden hashes (release)
         run: |
           cargo test --release -p sandbox --no-default-features --test golden
+      # The windowed client without a window: the whole frame loop drawn offscreen on a software
+      # rasteriser (lavapipe), driven by a script that checks the map, the UI, a tax command, the
+      # explanation tooltip and save and load. Linux only: the other runners have no software
+      # Vulkan driver to install the same way.
+      # fontconfig: the client links `parley` (see the lint job); a font: the developer tools
+      # need one to draw text.
+      - name: Install a software Vulkan driver, fontconfig and a font
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libfontconfig1-dev pkg-config fonts-dejavu-core
+      - name: Offscreen smoke (Linux)
+        if: runner.os == 'Linux'
+        env:
+          PARVA_REQUIRE_GPU: "1"
+        run: |
+          cargo run --release -p sandbox -- --smoke-offscreen --frames 120

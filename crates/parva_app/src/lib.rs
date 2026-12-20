@@ -1,3 +1,32 @@
 //! Client application loop: the `App` builder and the `GameModule` trait tying platform, host, rendering and UI together (layer 4).
 //!
-//! Skeleton only.
+//! The loop owns the window, the GPU, the map renderer ([`parva_map_render`]), the retained UI
+//! ([`parva_ui`]) and a simulation session ([`parva_host`]). A game is a [`GameModule`]: it builds
+//! its panels, feeds them from the newest published snapshot and turns clicks into commands. The
+//! simulation is reached only through [`HostHandle`]: snapshots to read and `submit` to change
+//! (ADR-008, ADR-011); nothing here can write the world.
+//!
+//! - [`App`] runs the loop in a window ([`App::run`]) or offscreen ([`App::run_offscreen`]), the
+//!   latter for smoke runs and tests on machines without a display.
+//! - Each frame draws two passes into one command buffer: the map, then the UI and an optional
+//!   [`Overlay`] (the developer tools) over it. The GPU timestamps of the first and last pass give
+//!   the frame's GPU time; [`FrameTimes`] splits the CPU time into work and the `acquire` wait.
+//! - An overlay is its own failure domain: a panic or a returned error while it prepares its
+//!   frame, and a panic while it records its draws, switch it off and the game goes on. A wgpu
+//!   validation error that its draws cause is not attributed to it: wgpu reports those
+//!   asynchronously and without saying which pass caused them, so they only show up in the
+//!   `gpu_errors` of the run's outcome.
+//!
+//! Wall-clock time and floats are legitimate here (presentation layer); none of it reaches the
+//! simulation.
+
+mod app;
+mod frame;
+mod host;
+mod module;
+
+pub use app::{App, AppConfig, AppError, AppOutcome, OffscreenOptions, OffscreenOutcome};
+pub use host::HostHandle;
+pub use module::{
+    FrameCx, FrameProfile, FrameTimes, GameModule, KeyPress, Overlay, OverlayCx, RunMode,
+};

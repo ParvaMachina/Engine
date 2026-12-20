@@ -1,0 +1,356 @@
+//! The client loop with a trivial game: the module's callbacks, the session restart, and an overlay
+//! that fails.
+//!
+//! The loop tests run offscreen (lavapipe in the container); without a usable adapter they skip
+//! with a message, and `PARVA_REQUIRE_GPU=1` turns the missing adapter into a failure. The session
+//! test needs no GPU.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parva_app::{
+    App, AppConfig, AppError, FrameCx, FrameTimes, GameModule, HostHandle, OffscreenOptions,
+    Overlay, OverlayCx,
+};
+use parva_gfx::{GfxError, wgpu};
+use parva_host::{HostConfig, Speed};
+use parva_map::{
+    BakedMap, BorderPolyline, Borders, IdRaster, MapGraph, MapSize, Province, ProvinceId,
+    ProvinceKind,
+};
+use parva_sim::{DayCalendar, Sim, SimBuilder, World};
+use parva_ui::UiEvent;
+
+fn env_is_one(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// A 12 x 6 map of two land provinces and a sea, built by hand.
+fn tiny_map() -> Arc<BakedMap> {
+    let size = MapSize::new(12, 6).expect("size");
+    let mut ids = vec![3u16; 12];
+    for _ in 1..5 {
+        let mut row = vec![1u16; 6];
+        row.extend(vec![2u16; 6]);
+        ids.extend(row);
+    }
+    ids.extend(vec![3u16; 12]);
+    let provinces = [
+        (1u16, "alpha", ProvinceKind::Land),
+        (2, "beta", ProvinceKind::Land),
+        (3, "sea", ProvinceKind::Water),
+    ]
+    .iter()
+    .map(|&(id, key, kind)| {
+        let mut aabb = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        let mut count = 0;
+        for (i, &value) in ids.iter().enumerate() {
+            if value == id {
+                let (x, y) = ((i % 12) as i32, (i / 12) as i32);
+                aabb = [
+                    aabb[0].min(x),
+                    aabb[1].min(y),
+                    aabb[2].max(x),
+                    aabb[3].max(y),
+                ];
+                count += 1;
+            }
+        }
+        Province {
+            id: ProvinceId(id),
+            key: key.to_owned(),
+            kind,
+            center: [(aabb[0] + aabb[2]) / 2, (aabb[1] + aabb[3]) / 2],
+            aabb,
+            pixel_count: count,
+        }
+    })
+    .collect();
+    let graph = MapGraph::from_links(provinces, &[]).expect("graph");
+    // One polyline per unit pixel edge between different provinces, in corner coordinates.
+    let at = |x: usize, y: usize| ids[y * 12 + x % 12];
+    let mut edges: BTreeMap<(u16, u16), Vec<[[i32; 2]; 2]>> = BTreeMap::new();
+    for y in 0..6usize {
+        for x in 0..12usize {
+            let (id, right) = (at(x, y), at(x + 1, y));
+            if id != right {
+                edges
+                    .entry((id.min(right), id.max(right)))
+                    .or_default()
+                    .push([[x as i32 + 1, y as i32], [x as i32 + 1, y as i32 + 1]]);
+            }
+            if y + 1 < 6 {
+                let below = at(x, y + 1);
+                if id != below {
+                    edges
+                        .entry((id.min(below), id.max(below)))
+                        .or_default()
+                        .push([[x as i32, y as i32 + 1], [x as i32 + 1, y as i32 + 1]]);
+                }
+            }
+        }
+    }
+    let (mut polylines, mut points) = (Vec::new(), Vec::new());
+    for ((a, b), list) in edges {
+        for edge in list {
+            polylines.push(BorderPolyline {
+                a: ProvinceId(a),
+                b: ProvinceId(b),
+                start: points.len() as u32,
+                len: 2,
+            });
+            points.extend(edge);
+        }
+    }
+    let borders = Borders::new(polylines, points).expect("borders");
+    let raster = IdRaster::new(size, ids).expect("raster");
+    Arc::new(BakedMap::new(1, graph, borders, raster).expect("map"))
+}
+
+fn empty_sim() -> Sim {
+    SimBuilder::new(Arc::new(DayCalendar))
+        .build(World::new())
+        .expect("an empty simulation")
+}
+
+fn paused() -> HostConfig {
+    HostConfig {
+        speed: Speed::Paused,
+        ..HostConfig::default()
+    }
+}
+
+/// Counts what the loop does to it.
+#[derive(Default)]
+struct Recorder {
+    builds: u32,
+    updates: u64,
+    frames_done: u64,
+    exit_at: Option<u64>,
+    overlay_failure: Option<String>,
+    last_frame_times: Option<FrameTimes>,
+    events: Vec<UiEvent>,
+}
+
+impl GameModule for Recorder {
+    fn build(&mut self, _cx: &mut FrameCx<'_>) -> Result<(), AppError> {
+        self.builds += 1;
+        Ok(())
+    }
+
+    fn update(&mut self, cx: &mut FrameCx<'_>) {
+        self.updates += 1;
+        self.overlay_failure = cx.overlay_failure.map(str::to_owned);
+        if Some(cx.frame) == self.exit_at {
+            cx.request_exit();
+        }
+    }
+
+    fn ui_event(&mut self, _cx: &mut FrameCx<'_>, event: UiEvent) {
+        self.events.push(event);
+    }
+
+    fn map_clicked(&mut self, _cx: &mut FrameCx<'_>, _province: Option<parva_map::ProvinceId>) {}
+
+    fn frame_done(&mut self, _cx: &mut FrameCx<'_>, times: &FrameTimes) {
+        self.frames_done += 1;
+        self.last_frame_times = Some(times.clone());
+    }
+}
+
+fn run(
+    module: Recorder,
+    overlay: Option<Box<dyn Overlay>>,
+    frames: u64,
+) -> Option<parva_app::OffscreenOutcome<Recorder>> {
+    let mut app = App::new(AppConfig::default(), tiny_map(), empty_sim(), module);
+    if let Some(overlay) = overlay {
+        app = app.with_overlay(overlay);
+    }
+    let options = OffscreenOptions {
+        size: (96, 48),
+        scale: 1.0,
+        frames,
+        frame_interval: Duration::ZERO,
+        capture: true,
+    };
+    match app.run_offscreen(&options) {
+        Ok(outcome) => Some(outcome),
+        Err(AppError::Gfx(GfxError::NoAdapter(why))) => {
+            assert!(
+                !env_is_one("PARVA_REQUIRE_GPU"),
+                "PARVA_REQUIRE_GPU=1 but no adapter is available: {why}"
+            );
+            eprintln!("SKIP: no GPU adapter ({why})");
+            None
+        }
+        Err(other) => panic!("the offscreen run failed: {other}"),
+    }
+}
+
+#[test]
+fn the_loop_builds_once_updates_every_frame_and_draws_the_map() {
+    let Some(outcome) = run(Recorder::default(), None, 12) else {
+        return;
+    };
+    assert_eq!(outcome.frames, 12);
+    assert_eq!(outcome.module.builds, 1);
+    assert_eq!(outcome.module.updates, 12);
+    assert_eq!(outcome.module.frames_done, 12);
+    assert!(outcome.gpu_errors.0 == 0, "{:?}", outcome.gpu_errors);
+
+    let times = outcome.module.last_frame_times.expect("frame times");
+    assert_eq!(times.index, 11);
+    assert!(
+        times.acquire.is_zero(),
+        "an offscreen frame waits for no drawable"
+    );
+    // The map fills the target: the pixels are not all one colour.
+    let pixels = outcome.pixels.expect("a capture");
+    assert_eq!(pixels.len(), 96 * 48 * 4);
+    let first = &pixels[..4];
+    assert!(
+        pixels.as_chunks::<4>().0.iter().any(|pixel| pixel != first),
+        "the frame is one flat colour"
+    );
+}
+
+#[test]
+fn a_module_can_end_the_run_early() {
+    let module = Recorder {
+        exit_at: Some(4),
+        ..Recorder::default()
+    };
+    let Some(outcome) = run(module, None, 50) else {
+        return;
+    };
+    assert_eq!(outcome.frames, 5, "frames 0 to 4 were drawn");
+    assert_eq!(outcome.module.updates, 5);
+}
+
+/// An overlay that panics on its third frame.
+struct Panicky {
+    frames: u32,
+}
+
+impl Overlay for Panicky {
+    fn prepare(&mut self, _cx: &mut OverlayCx<'_>) -> Result<bool, GfxError> {
+        self.frames += 1;
+        assert!(self.frames < 3, "the overlay breaks");
+        Ok(false)
+    }
+
+    fn draw(&self, _pass: &mut wgpu::RenderPass<'_>) {}
+
+    fn name(&self) -> &str {
+        "panicky"
+    }
+}
+
+/// An overlay whose GPU work fails.
+struct Failing;
+
+impl Overlay for Failing {
+    fn prepare(&mut self, _cx: &mut OverlayCx<'_>) -> Result<bool, GfxError> {
+        Err(GfxError::Invalid("no good".to_owned()))
+    }
+
+    fn draw(&self, _pass: &mut wgpu::RenderPass<'_>) {}
+}
+
+#[test]
+fn an_overlay_that_panics_is_switched_off_and_the_game_goes_on() {
+    let Some(outcome) = run(
+        Recorder::default(),
+        Some(Box::new(Panicky { frames: 0 })),
+        10,
+    ) else {
+        return;
+    };
+    assert_eq!(outcome.frames, 10, "every frame was still drawn");
+    assert_eq!(outcome.module.updates, 10);
+    let failure = outcome.overlay_failure.expect("the failure is recorded");
+    assert!(failure.contains("panicky panicked"), "{failure}");
+    assert!(failure.contains("the overlay breaks"), "{failure}");
+    // The module is told, so a HUD can say so.
+    assert_eq!(
+        outcome.module.overlay_failure.as_deref(),
+        Some(failure.as_str())
+    );
+}
+
+/// An overlay that has something to draw and panics when it records the draw.
+struct PanickyDraw;
+
+impl Overlay for PanickyDraw {
+    fn prepare(&mut self, _cx: &mut OverlayCx<'_>) -> Result<bool, GfxError> {
+        Ok(true)
+    }
+
+    fn draw(&self, _pass: &mut wgpu::RenderPass<'_>) {
+        panic!("the overlay cannot draw");
+    }
+
+    fn name(&self) -> &str {
+        "drawer"
+    }
+}
+
+#[test]
+fn an_overlay_that_panics_while_drawing_is_switched_off_and_the_map_is_still_drawn() {
+    let Some(outcome) = run(Recorder::default(), Some(Box::new(PanickyDraw)), 8) else {
+        return;
+    };
+    assert_eq!(outcome.frames, 8, "every frame was still drawn");
+    let failure = outcome.overlay_failure.expect("the failure is recorded");
+    assert!(
+        failure.contains("drawer panicked while drawing"),
+        "{failure}"
+    );
+    assert!(failure.contains("the overlay cannot draw"), "{failure}");
+    assert_eq!(outcome.gpu_errors.0, 0, "{:?}", outcome.gpu_errors);
+    let pixels = outcome.pixels.expect("a capture");
+    let first = &pixels[..4];
+    assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel != first));
+}
+
+#[test]
+fn an_overlay_whose_gpu_work_fails_is_switched_off_too() {
+    let Some(outcome) = run(Recorder::default(), Some(Box::new(Failing)), 6) else {
+        return;
+    };
+    assert_eq!(outcome.frames, 6);
+    let failure = outcome.overlay_failure.expect("the failure is recorded");
+    assert!(failure.contains("no good"), "{failure}");
+}
+
+#[test]
+fn a_session_restarted_around_its_simulation_keeps_the_state_and_counts_restarts() {
+    let mut sim = empty_sim();
+    sim.run(5).expect("five ticks");
+    let hash = sim.world().hash();
+    let mut host = HostHandle::spawn(sim, paused()).expect("a session");
+    assert_eq!(host.generation(), 0);
+    assert!(host.speed().is_paused());
+    assert_eq!(host.latest().tick, 5);
+
+    // The simulation is lent to a closure and goes back under a new session.
+    let seen = host
+        .swap(|sim| (sim.tick(), sim.world().hash()))
+        .expect("the swap works");
+    assert_eq!(seen, (5, hash));
+    assert_eq!(host.generation(), 1);
+    assert_eq!(host.latest().tick, 5);
+    assert!(host.is_alive());
+
+    // Replacing it starts another simulation; the speed is kept.
+    host.set_speed(Speed::running(100).expect("a speed"))
+        .expect("set");
+    let mut other = empty_sim();
+    other.run(9).expect("nine ticks");
+    host.replace(other).expect("the replacement starts");
+    assert_eq!(host.generation(), 2);
+    assert_eq!(host.speed(), Speed::running(100).expect("a speed"));
+    assert!(host.latest().tick >= 9);
+}

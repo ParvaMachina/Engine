@@ -1,0 +1,452 @@
+//! The `App` builder and the two ways to run it: in a window, and offscreen.
+//!
+//! [`App::run`] opens a window and drives the frame loop until the window closes or the module
+//! asks to exit. [`App::run_offscreen`] runs the same loop for a fixed number of frames into an
+//! offscreen target, which is how the smoke run and the tests exercise the whole client without
+//! a display.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parva_gfx::wgpu;
+use parva_gfx::{
+    Acquire, AdapterSummary, GfxError, Gpu, GpuConfig, GpuFrameTime, OffscreenTarget, PassTarget,
+    SkipReason, StampTally, SurfaceOptions, WindowSurface, open_window,
+};
+use parva_host::HostConfig;
+use parva_map::BakedMap;
+use parva_map_render::{MapRenderError, MapTheme};
+use parva_platform::winit::event::WindowEvent;
+use parva_platform::{
+    Context, Handler, InputEvent, PlatformError, Window, WindowConfig, run as run_window,
+};
+use parva_sim::Sim;
+use parva_ui::UiError;
+
+use crate::frame::{Core, Engine};
+use crate::{GameModule, HostHandle, Overlay, RunMode};
+
+/// Everything that can end a run.
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    /// The graphics layer failed (no adapter, device lost for good, shader error, ...).
+    #[error(transparent)]
+    Gfx(#[from] GfxError),
+    /// The window or the event loop failed.
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+    /// The simulation session could not start, stop or be controlled.
+    #[error(transparent)]
+    Host(#[from] parva_host::HostError),
+    /// The map renderer failed.
+    #[error(transparent)]
+    Map(#[from] MapRenderError),
+    /// The UI layer failed.
+    #[error(transparent)]
+    Ui(#[from] UiError),
+    /// The game module refused to start.
+    #[error("{0}")]
+    Module(String),
+}
+
+/// How the client is configured.
+#[derive(Clone, Debug, Default)]
+pub struct AppConfig {
+    /// The window (title, size, vsync).
+    pub window: WindowConfig,
+    /// How the simulation session runs.
+    pub host: HostConfig,
+    /// The map's colours.
+    pub theme: MapTheme,
+    /// Adapter selection and device features.
+    pub gpu: GpuConfig,
+}
+
+/// How an offscreen run is set up.
+#[derive(Clone, Debug)]
+pub struct OffscreenOptions {
+    /// Target size in physical pixels.
+    pub size: (u32, u32),
+    /// Physical pixels per logical pixel.
+    pub scale: f32,
+    /// Frames to draw (the run ends earlier when the module asks to exit).
+    pub frames: u64,
+    /// Pause after each frame, so the simulation thread gets time to run; zero for none.
+    pub frame_interval: Duration,
+    /// Read the last frame back.
+    pub capture: bool,
+}
+
+impl Default for OffscreenOptions {
+    fn default() -> Self {
+        OffscreenOptions {
+            size: (1280, 720),
+            scale: 1.0,
+            frames: 120,
+            frame_interval: Duration::from_millis(5),
+            capture: true,
+        }
+    }
+}
+
+/// What a windowed run leaves behind.
+pub struct AppOutcome<M> {
+    /// The module, with whatever state it gathered.
+    pub module: M,
+    /// Frames drawn.
+    pub frames: u64,
+    /// GPU times still in flight when the loop ended.
+    pub gpu_tail: Vec<GpuFrameTime>,
+    /// How the GPU timestamps came back; `None` without timestamp support.
+    pub stamps: Option<StampTally>,
+    /// The adapter that drew.
+    pub adapter: Option<AdapterSummary>,
+    /// Why the overlay was switched off, if it was.
+    pub overlay_failure: Option<String>,
+    /// How many errors wgpu reported that no call returned (validation errors), and the last one.
+    pub gpu_errors: (u64, Option<String>),
+}
+
+/// What an offscreen run leaves behind.
+pub struct OffscreenOutcome<M> {
+    /// The module, with whatever state it gathered.
+    pub module: M,
+    /// Frames drawn.
+    pub frames: u64,
+    /// Target size in pixels.
+    pub size: (u32, u32),
+    /// The last frame as RGBA8 rows without padding, when [`OffscreenOptions::capture`] was set.
+    pub pixels: Option<Vec<u8>>,
+    /// Quad instances the UI recorded in the last frame.
+    pub ui_instances: usize,
+    /// GPU times of the frames (as many as arrived).
+    pub gpu_times: Vec<GpuFrameTime>,
+    /// The adapter that drew.
+    pub adapter: AdapterSummary,
+    /// Why the overlay was switched off, if it was.
+    pub overlay_failure: Option<String>,
+    /// How many errors wgpu reported that no call returned (validation errors), and the last one.
+    pub gpu_errors: (u64, Option<String>),
+}
+
+/// The client: a map, a simulation, a game module and optionally an overlay.
+pub struct App<M: GameModule> {
+    config: AppConfig,
+    map: Arc<BakedMap>,
+    sim: Sim,
+    module: M,
+    overlay: Option<Box<dyn Overlay>>,
+}
+
+impl<M: GameModule> App<M> {
+    /// A client for `sim` on `map`, driven by `module`.
+    pub fn new(config: AppConfig, map: Arc<BakedMap>, sim: Sim, module: M) -> App<M> {
+        App {
+            config,
+            map,
+            sim,
+            module,
+            overlay: None,
+        }
+    }
+
+    /// Adds an overlay (the developer tools).
+    #[must_use]
+    pub fn with_overlay(mut self, overlay: Box<dyn Overlay>) -> App<M> {
+        self.overlay = Some(overlay);
+        self
+    }
+
+    /// Opens a window and runs until it closes. Must be called on the main thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the window, the GPU or the simulation session cannot start, or the module's
+    /// `build` fails.
+    pub fn run(self) -> Result<AppOutcome<M>, AppError> {
+        let App {
+            config,
+            map,
+            sim,
+            module,
+            overlay,
+        } = self;
+        let host = HostHandle::spawn(sim, config.host.clone())?;
+        let runner = Runner {
+            setup: Some(Setup {
+                gpu: config.gpu,
+                map,
+                theme: config.theme,
+                host,
+                module,
+                overlay,
+            }),
+            core: None,
+            surface: None,
+            error: None,
+            adapter: None,
+            gpu_tail: Vec::new(),
+            stamps: None,
+        };
+        let runner = run_window(config.window, runner)?;
+        if let Some(error) = runner.error {
+            return Err(error);
+        }
+        let core = runner
+            .core
+            .ok_or_else(|| AppError::Module("the window never became ready".to_owned()))?;
+        Ok(AppOutcome {
+            frames: core.engine.frame,
+            gpu_errors: (
+                core.engine.gpu.uncaptured_error_count(),
+                core.engine.gpu.last_uncaptured_error(),
+            ),
+            overlay_failure: core.overlay_failure,
+            module: core.module,
+            gpu_tail: runner.gpu_tail,
+            stamps: runner.stamps,
+            adapter: runner.adapter,
+        })
+    }
+
+    /// Runs the frame loop without a window.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no GPU adapter is available (callers that can skip say so), or the module's
+    /// `build` fails, or a frame fails.
+    pub fn run_offscreen(
+        self,
+        options: &OffscreenOptions,
+    ) -> Result<OffscreenOutcome<M>, AppError> {
+        let App {
+            config,
+            map,
+            sim,
+            module,
+            overlay,
+        } = self;
+        let host = HostHandle::spawn(sim, config.host.clone())?;
+        let gpu = Gpu::new(config.gpu)?;
+        let adapter = gpu.summary().clone();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (width, height) = (options.size.0.max(1), options.size.1.max(1));
+        let target = OffscreenTarget::new(&gpu, "client offscreen", width, height, format)?;
+        let engine = Engine::new(
+            gpu,
+            format,
+            (width, height),
+            options.scale,
+            map,
+            config.theme,
+        )?;
+        let mut core = Core::new(module, engine, host, overlay, RunMode::Offscreen, None);
+        core.build()?;
+
+        let mut target = target;
+        for _ in 0..options.frames {
+            if core.exit {
+                break;
+            }
+            if core.engine.gpu.is_lost() {
+                core.engine.gpu.recover(None)?;
+                target.ensure(&core.engine.gpu);
+                core.device_recovered();
+            }
+            core.begin_frame();
+            core.prepare((width, height))?;
+            let drawn = core.draw(PassTarget::Offscreen(&target))?;
+            core.end_frame(Duration::ZERO, &drawn);
+            if !options.frame_interval.is_zero() {
+                std::thread::sleep(options.frame_interval);
+            }
+        }
+        core.engine.gpu.poll(true);
+        let pixels = if options.capture {
+            Some(target.read_pixels(&core.engine.gpu)?)
+        } else {
+            None
+        };
+        let gpu_times = core.drain_gpu();
+        Ok(OffscreenOutcome {
+            frames: core.engine.frame,
+            size: (width, height),
+            pixels,
+            ui_instances: core.engine.ui_renderer.batcher().instances().len(),
+            gpu_times,
+            adapter,
+            gpu_errors: (
+                core.engine.gpu.uncaptured_error_count(),
+                core.engine.gpu.last_uncaptured_error(),
+            ),
+            overlay_failure: core.overlay_failure,
+            module: core.module,
+        })
+    }
+}
+
+/// What the window handler needs to create the GPU state once the window exists.
+struct Setup<M: GameModule> {
+    gpu: GpuConfig,
+    map: Arc<BakedMap>,
+    theme: MapTheme,
+    host: HostHandle,
+    module: M,
+    overlay: Option<Box<dyn Overlay>>,
+}
+
+struct Runner<M: GameModule> {
+    setup: Option<Setup<M>>,
+    core: Option<Core<M>>,
+    surface: Option<WindowSurface>,
+    error: Option<AppError>,
+    adapter: Option<AdapterSummary>,
+    gpu_tail: Vec<GpuFrameTime>,
+    stamps: Option<StampTally>,
+}
+
+impl<M: GameModule> Runner<M> {
+    fn fail(&mut self, ctx: &Context<'_>, error: AppError) {
+        tracing::error!(%error, "the client stops");
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+        ctx.exit();
+    }
+
+    fn start(&mut self, window: &Window) -> Result<(), AppError> {
+        let Some(setup) = self.setup.take() else {
+            return Ok(());
+        };
+        let size = window.size();
+        let (gpu, surface) = open_window(
+            setup.gpu,
+            window.clone(),
+            size,
+            SurfaceOptions {
+                vsync: window.vsync(),
+                ..SurfaceOptions::default()
+            },
+        )?;
+        self.adapter = Some(gpu.summary().clone());
+        let scale = window.scale_factor() as f32;
+        let engine = Engine::new(
+            gpu,
+            surface.format(),
+            (size.0.max(1), size.1.max(1)),
+            scale,
+            setup.map,
+            setup.theme,
+        )?;
+        let mut core = Core::new(
+            setup.module,
+            engine,
+            setup.host,
+            setup.overlay,
+            RunMode::Windowed,
+            Some(window.clone()),
+        );
+        core.build()?;
+        window.set_title(&core.module.title());
+        self.core = Some(core);
+        self.surface = Some(surface);
+        Ok(())
+    }
+
+    fn draw_frame(&mut self, ctx: &Context<'_>) -> Result<(), AppError> {
+        let (Some(core), Some(surface)) = (self.core.as_mut(), self.surface.as_mut()) else {
+            return Ok(());
+        };
+        if core.exit {
+            ctx.exit();
+            return Ok(());
+        }
+        if core.engine.gpu.is_lost() {
+            surface.recover(&mut core.engine.gpu)?;
+            core.device_recovered();
+        }
+        let size = surface.size();
+        if size.0 == 0 || size.1 == 0 {
+            // Minimised: nothing to draw, nothing to spin on.
+            std::thread::sleep(Duration::from_millis(16));
+            return Ok(());
+        }
+        if core.engine.viewport != size {
+            core.resize(size.0, size.1);
+        }
+        core.begin_frame();
+        core.prepare(size)?;
+
+        let waited = Instant::now();
+        let acquired = surface.acquire(&core.engine.gpu)?;
+        let acquire = waited.elapsed();
+        match acquired {
+            Acquire::Frame(frame) => {
+                let drawn = core.draw(PassTarget::Surface(&frame))?;
+                ctx.window().pre_present_notify();
+                frame.present(&core.engine.gpu);
+                core.end_frame(acquire, &drawn);
+            }
+            Acquire::Skip(reason) => {
+                if matches!(reason, SkipReason::Occluded | SkipReason::Timeout) {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<M: GameModule> Handler for Runner<M> {
+    fn window_ready(&mut self, ctx: &mut Context<'_>) {
+        let window = ctx.window().clone();
+        if let Err(error) = self.start(&window) {
+            self.fail(ctx, error);
+            return;
+        }
+        ctx.set_continuous(true);
+        ctx.request_redraw();
+    }
+
+    fn raw_event(&mut self, ctx: &mut Context<'_>, event: &WindowEvent) -> bool {
+        match self.core.as_mut().and_then(|core| core.overlay.as_mut()) {
+            Some(overlay) => overlay.raw_event(ctx.window(), event),
+            None => false,
+        }
+    }
+
+    fn input(&mut self, ctx: &mut Context<'_>, event: InputEvent) {
+        if matches!(event, InputEvent::CloseRequested) {
+            ctx.exit();
+            return;
+        }
+        if let (InputEvent::Resized { width, height }, Some(surface)) =
+            (&event, self.surface.as_mut())
+        {
+            surface.resize(*width, *height);
+        }
+        let Some(core) = self.core.as_mut() else {
+            return;
+        };
+        if let Err(error) = core.input(&event) {
+            self.fail(ctx, error);
+        }
+    }
+
+    fn redraw(&mut self, ctx: &mut Context<'_>) {
+        if let Err(error) = self.draw_frame(ctx) {
+            self.fail(ctx, error);
+        }
+    }
+
+    fn idle(&mut self, ctx: &mut Context<'_>) {
+        ctx.request_redraw();
+    }
+
+    fn exiting(&mut self) {
+        if let Some(core) = self.core.as_mut() {
+            self.gpu_tail = core.drain_gpu();
+            self.stamps = core.engine.timer.as_ref().map(|timer| timer.tally());
+        }
+    }
+}
