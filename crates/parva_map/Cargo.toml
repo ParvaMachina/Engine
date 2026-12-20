@@ -15,7 +15,6 @@ postcard.workspace = true
 crc32fast.workspace = true
 lz4_flex.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

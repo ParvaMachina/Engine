@@ -2093,14 +2093,12 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
- "parva_content",
  "parva_det",
  "parva_gfx",
  "parva_host",
  "parva_map",
  "parva_map_render",
  "parva_platform",
- "parva_save",
  "parva_sim",
  "parva_text",
  "parva_ui",
@@ -2147,7 +2145,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -2168,7 +2165,6 @@ dependencies = [
  "parva_gfx",
  "parva_host",
  "parva_platform",
- "parva_rules",
  "parva_sim",
  "parva_ui",
  "profiling",
@@ -2195,14 +2191,9 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
- "parva_content",
  "parva_det",
- "parva_map",
- "parva_rules",
- "parva_save",
  "parva_sim",
  "profiling",
- "serde",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -2218,7 +2209,6 @@ dependencies = [
  "postcard",
  "serde",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -2250,7 +2240,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -2270,7 +2259,6 @@ dependencies = [
  "parva_det",
  "parva_sim",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -2286,7 +2274,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
  "zstd",
 ]
 
@@ -2297,10 +2284,8 @@ dependencies = [
  "insta",
  "parva_det",
  "parva_table_derive",
- "profiling",
  "proptest",
  "thiserror 2.0.21",
- "tracing",
  "trybuild",
 ]
 

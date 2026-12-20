@@ -15,7 +15,6 @@ parva_gfx.workspace = true
 parva_platform.workspace = true
 parva_host.workspace = true
 parva_sim.workspace = true
-parva_rules.workspace = true
 parva_det.workspace = true
 egui.workspace = true
 egui-winit.workspace = true

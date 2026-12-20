@@ -12,8 +12,6 @@ publish.workspace = true
 parva_det.workspace = true
 parva_table_derive.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
-profiling.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

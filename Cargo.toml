@@ -84,12 +84,6 @@ trybuild = "1"
 unsafe_code = "forbid"
 missing_docs = "warn"
 
-[workspace.lints.cargo]
-# M1 declares every crate's dependencies up front (Faz 01) and later phases consume them
-# without touching manifests, so unused declarations are expected until the plan closes.
-# Remove this allow once M1 is done.
-unused_dependencies = "allow"
-
 [workspace.lints.clippy]
 # The banned type list lives in clippy.toml (ADR-010).
 disallowed_types = "deny"
