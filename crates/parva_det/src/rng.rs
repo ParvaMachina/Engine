@@ -42,3 +42,90 @@ const fn stream_key(seed: u64, stream: u64) -> u64 {
 pub const fn rng_u64(seed: u64, stream: u64, counter: u64) -> u64 {
     splitmix64_at(stream_key(seed, stream), counter)
 }
+
+const TICK_TAG: u64 = 0x5449_434B_5F50_4152; // "TICK_PAR"
+const SYSTEM_TAG: u64 = 0x5359_535F_5F50_4152; // "SYS__PAR"
+const ENTITY_TAG: u64 = 0x454E_545F_5F50_4152; // "ENT__PAR"
+const PURPOSE_TAG: u64 = 0x5055_5250_5F50_4152; // "PURP_PAR"
+
+/// Packs the simulation coordinates of a random draw into one `stream` value.
+///
+/// A draw is identified by *when* (`tick`), *who asks* (`system`), *about what*
+/// (`entity`, a raw row id or any stable `u64`) and *why* (`purpose`, so one
+/// system can take independent draws for the same entity). The fold is
+/// order-sensitive: swapping two coordinates gives a different stream.
+pub const fn stream_for(tick: u64, system: u32, entity: u64, purpose: u32) -> u64 {
+    let mut key = mix64(tick ^ TICK_TAG);
+    key = mix64(key ^ mix64(system as u64 ^ SYSTEM_TAG));
+    key = mix64(key ^ mix64(entity ^ ENTITY_TAG));
+    mix64(key ^ mix64(purpose as u64 ^ PURPOSE_TAG))
+}
+
+/// A sequence of draws for one `(tick, system, entity, purpose)` key.
+///
+/// The only state is a counter, so a stream can be rebuilt anywhere from its
+/// key and replayed to the same values; nothing needs to be saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RngStream {
+    seed: u64,
+    stream: u64,
+    counter: u64,
+}
+
+impl RngStream {
+    /// Stream for the given world `seed` and draw coordinates, counter at zero.
+    pub const fn new(seed: u64, tick: u64, system: u32, entity: u64, purpose: u32) -> Self {
+        RngStream {
+            seed,
+            stream: stream_for(tick, system, entity, purpose),
+            counter: 0,
+        }
+    }
+
+    /// Number of draws taken so far.
+    pub const fn counter(&self) -> u64 {
+        self.counter
+    }
+
+    /// Next 64 random bits.
+    pub fn next_u64(&mut self) -> u64 {
+        let value = rng_u64(self.seed, self.stream, self.counter);
+        self.counter = self.counter.wrapping_add(1);
+        value
+    }
+
+    /// Uniform value in `0..bound` without modulo bias (`0` when `bound` is `0`).
+    ///
+    /// Rejection sampling: the number of draws consumed depends only on the
+    /// stream, so replays stay in step.
+    pub fn next_below(&mut self, bound: u64) -> u64 {
+        if bound == 0 {
+            return 0;
+        }
+        let limit = (u64::MAX / bound) * bound;
+        loop {
+            let value = self.next_u64();
+            if value < limit {
+                return value % bound;
+            }
+        }
+    }
+
+    /// `true` with probability `numerator / denominator` (`false` when the
+    /// denominator is `0`, `true` when `numerator >= denominator`).
+    pub fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        if denominator == 0 {
+            return false;
+        }
+        if numerator >= denominator {
+            return true;
+        }
+        self.next_below(denominator) < numerator
+    }
+
+    /// Uniform fixed-point value in `[0, 1)`, in steps of `0.0001`.
+    pub fn next_unit(&mut self) -> crate::fx::Fx {
+        // The bound is the scale (10^4), so the cast is lossless.
+        crate::fx::Fx::from_raw(self.next_below(crate::fx::SCALE as u64) as i64)
+    }
+}

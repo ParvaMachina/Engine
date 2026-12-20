@@ -1,6 +1,56 @@
 //! `#[derive(Table)]` procedural macro (layer 0).
 //!
-//! Skeleton only: the derive itself arrives with the table storage phase of M1. The
-//! crate root already enforces the determinism rules of ADR-010.
+//! The derive turns a row struct into a column table (ADR-007):
+//!
+//! ```ignore
+//! #[derive(Table)]
+//! #[table(name = "province", id = ProvinceId, kind = Static)]
+//! struct Province {
+//!     #[relation]
+//!     owner: CountryId,
+//!     population: Fx,
+//!     #[save(skip)]
+//!     #[derived]
+//!     supply: Fx,
+//! }
+//! ```
+//!
+//! generates, next to the struct:
+//!
+//! - the typed generational id (`ProvinceId`, `index` + `generation`);
+//! - the column table (`ProvinceTable`, one `parva_sim::Column` per field, a
+//!   generational arena, and a reverse index per `#[relation]` field);
+//! - `parva_sim::Table` and `parva_sim::Reflect` implementations: the
+//!   canonical visitor that saves and hashes share, and the column metadata.
+//!
+//! Struct attribute `#[table(..)]`: `name = "..."` (required, lowercase
+//! snake case), `id = Ident` (default `<Struct>Id`), `table = Ident` (default
+//! `<Struct>Table`), `kind = Static | Dynamic` (default `Static`; only dynamic
+//! tables get `remove`).
+//!
+//! Field attributes: `#[relation]` (the field is an id of another table; keep a
+//! reverse index), `#[save(skip)]` (not saved, not hashed), `#[derived]`
+//! (recomputed from other state; implies not saved, not hashed).
+//!
+//! Fields of type `usize`, `isize`, `f32` or `f64` are rejected at compile time
+//! (ADR-010). The crate root enforces the determinism rules of ADR-010 on its
+//! own code too.
 
 #![deny(clippy::float_arithmetic)]
+
+mod expand;
+mod parse;
+
+use proc_macro::TokenStream;
+use syn::{DeriveInput, parse_macro_input};
+
+/// Derives a column table, its id type and its reflection metadata.
+/// See the [crate docs](crate).
+#[proc_macro_derive(Table, attributes(table, relation, save, derived))]
+pub fn derive_table(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match parse::parse(&input) {
+        Ok(table) => expand::expand(&table).into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}

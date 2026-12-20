@@ -35,6 +35,33 @@ const fn saturate(value: i128) -> i64 {
     }
 }
 
+/// Integer square root: the largest `r` with `r * r <= n`. Exact, no floating point.
+pub const fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut remainder = n;
+    let mut result = 0u128;
+    // Highest power of four that does not exceed `n`.
+    let mut bit = 1u128 << ((127 - n.leading_zeros()) & !1);
+    while bit != 0 {
+        if remainder >= result + bit {
+            remainder -= result + bit;
+            result = (result >> 1) + bit;
+        } else {
+            result >>= 1;
+        }
+        bit >>= 2;
+    }
+    result
+}
+
+/// Integer square root of a `u64`: the largest `r` with `r * r <= n`.
+pub const fn isqrt_u64(n: u64) -> u64 {
+    // The root of a `u64` always fits in 32 bits.
+    isqrt_u128(n as u128) as u64
+}
+
 /// Result of dividing by zero: the largest value of the dividend's sign.
 const fn div_by_zero(dividend_raw: i64) -> Fx {
     if dividend_raw > 0 {
@@ -127,6 +154,18 @@ impl Fx {
             return div_by_zero(self.0);
         }
         Fx(saturate(self.0 as i128 / divisor as i128))
+    }
+
+    /// Square root, truncated toward zero. Negative values give [`Fx::ZERO`].
+    ///
+    /// Exact integer arithmetic: the result is the largest raw value `r` with
+    /// `r * r <= raw * SCALE`, so it is identical on every platform.
+    pub const fn sqrt(self) -> Fx {
+        if self.0 <= 0 {
+            return Fx::ZERO;
+        }
+        // `raw * SCALE` is below 2^77 and its root below 2^39, so both casts are lossless.
+        Fx(isqrt_u128(self.0 as u128 * SCALE as u128) as i64)
     }
 
     /// Saturating negation (`MIN` becomes `MAX`).

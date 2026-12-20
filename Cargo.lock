@@ -2298,6 +2298,7 @@ dependencies = [
  "parva_det",
  "parva_table_derive",
  "profiling",
+ "proptest",
  "thiserror 2.0.21",
  "tracing",
  "trybuild",

@@ -1,0 +1,5 @@
+error: a `#[relation]` column is authoritative state and cannot be `#[derived]` or `#[save(skip)]`
+  --> tests/ui/relation_derived.rs:14:5
+   |
+14 |     owner: CountryId,
+   |     ^^^^^
