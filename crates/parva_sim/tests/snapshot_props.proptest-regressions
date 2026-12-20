@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8b72939f7c7e8d59382d57dad0467f21021bdbfecd06a29ae82c3f4d7820715f # shrinks to shift = 1, initial = [], ops = [Push(0), Set(0, 1)]
+cc 4a2ee92c1fd57f6eef5bbe2494e09c847e786759e4efb9b24e08a9fd274343a2 # shrinks to ops = [Insert { owner: 0, strength: 0, morale: 0 }, Remove(0), Snapshot, Insert { owner: 0, strength: 0, morale: 0 }]
+cc 7ce0f69042ce364d441194eba27125d2f0384c55afb0d17af773f1737d5c5f5b # shrinks to ops = [Insert { owner: 0, strength: 0, morale: 0 }, Remove(0)]
