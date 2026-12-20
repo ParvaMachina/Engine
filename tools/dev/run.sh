@@ -19,7 +19,7 @@
 # workspace gets its own target directory, selected from --manifest-path.
 set -eu
 
-WRITABLE_DIRS="crates xtask prototypes"
+WRITABLE_DIRS="crates xtask prototypes games"
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 DOCKERFILE=$REPO_ROOT/tools/dev/Dockerfile
