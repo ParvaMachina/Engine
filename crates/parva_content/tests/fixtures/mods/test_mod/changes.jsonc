@@ -1,0 +1,21 @@
+// A mod that retunes one country, adds a technology and drops another.
+{
+  "definitions": [
+    {
+      "op": "patch",
+      "kind": "country",
+      "id": "freedonia",
+      "patch": {
+        "start_treasury": 250,
+        "tags": { "$append": ["fortified"] },
+        "armies": { "$remove_where": { "name": "second" } },
+      },
+    },
+    {
+      "kind": "technology",
+      "id": "printing",
+      "data": { "label": "tech.printing", "cost": 90, "requires": ["engineering"] },
+    },
+    { "op": "remove", "kind": "technology", "id": "obsolete" },
+  ],
+}

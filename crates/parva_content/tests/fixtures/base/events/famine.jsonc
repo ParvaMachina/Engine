@@ -1,0 +1,29 @@
+{
+  "definitions": [
+    {
+      "kind": "event",
+      "id": "famine",
+      "data": {
+        "title": "event.famine.title",
+        "trigger": "actor.stability < 40 and province.coastal",
+        "weight": "10 + actor.stability / 10",
+        "severity": "major",
+        "owner": "sylvania_old", // an alias keeps working
+        "options": [
+          {
+            "label": "event.famine.import",
+            "effects": [
+              { "op": "add", "target": "actor.treasury", "value": "0 - 20" },
+              {
+                "op": "if",
+                "condition": "actor.treasury > 100",
+                "then": [{ "op": "set", "target": "actor.stability", "value": "actor.stability + 5" }]
+              }
+            ]
+          },
+          { "label": "event.famine.ignore" }
+        ]
+      }
+    }
+  ]
+}
