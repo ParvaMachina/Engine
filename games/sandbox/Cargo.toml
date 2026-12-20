@@ -35,6 +35,7 @@ parva_content.workspace = true
 parva_save.workspace = true
 parva_host.workspace = true
 parva_cli.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

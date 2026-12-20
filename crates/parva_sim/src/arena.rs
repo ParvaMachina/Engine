@@ -10,8 +10,8 @@
 //!
 //! - `generations[i]`: the generation the *next* (or current) occupant of slot
 //!   `i` carries;
-//! - `links[i]`: [`ALIVE`] while occupied, otherwise the next slot of the free
-//!   list ([`NIL`] at its end) or [`RETIRED`].
+//! - `links[i]`: `ALIVE` while occupied, otherwise the next slot of the free
+//!   list (`NIL` at its end) or `RETIRED`.
 //!
 //! The free list is intrusive (threaded through `links`), so it needs only the
 //! `free_head` scalar. A slot whose generation reaches the last value is

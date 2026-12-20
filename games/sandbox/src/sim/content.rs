@@ -1,6 +1,9 @@
 //! Content of the sandbox: the kinds of definitions, their schemas, and the
 //! compiled runtime the systems read.
 //!
+//! Each kind is a Rust type deriving `Deserialize` and `JsonSchema` (ADR-016);
+//! its JSON Schema is generated from the type, so the two cannot drift apart.
+//!
 //! Three kinds exist (ADR-016, ADR-017):
 //!
 //! - `country`: a country and where it starts;
@@ -29,8 +32,8 @@ use parva_rules::{
     PlannedWrite, Program, Schema, SchemaError as RulesSchemaError, Value, WriteOp,
 };
 use parva_sim::{ApplyCtx, Reflect, SystemError};
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value as Json, json};
 
 use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable, SetupId, SetupTable};
 use super::view::View;
@@ -52,27 +55,32 @@ pub const TAX_EFFICIENCY: ModifierKey = ModifierKey(0);
 pub const SOURCE_CONTENT_MODIFIER: u32 = 1;
 
 /// A country definition (kind `country`).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CountryDef {
     /// Localisation key of the name.
     pub name: TextKey,
     /// Key of the capital province on the map.
+    #[schemars(length(min = 1, max = 128))]
     pub capital: String,
     /// Starting treasury.
+    #[schemars(range(min = -1_000_000, max = 1_000_000))]
     pub treasury: i64,
     /// Starting tax rate in thousandths (`200` is 0.2).
+    #[schemars(range(min = 0, max = 600))]
     pub tax_permille: u32,
     /// Armies the country starts with, all in the capital.
+    #[schemars(range(min = 0, max = 8))]
     pub armies: u32,
     /// Strength of each starting army.
+    #[schemars(range(min = 1, max = 100))]
     pub army_strength: u32,
     /// Whether the AI plays the country.
     pub ai: bool,
 }
 
 /// A modifier definition (kind `modifier`).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModifierDef {
     /// Localisation key of the name.
@@ -80,12 +88,21 @@ pub struct ModifierDef {
     /// How much it adds to the tax efficiency of the country it applies to.
     pub amount: NumberExpr,
     /// When it applies; always, when absent.
+    // `with` keeps `null` out of the type (the field is absent or a condition) and
+    // `serde(default)` keeps it optional; the `null` default that implies would
+    // contradict the type, so the transform drops it.
     #[serde(default)]
+    #[schemars(with = "ConditionExpr", transform = drop_default)]
     pub when: Option<ConditionExpr>,
 }
 
+/// Removes the `default` keyword from a field schema.
+fn drop_default(schema: &mut schemars::Schema) {
+    schema.remove("default");
+}
+
 /// An event definition (kind `event`).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EventDef {
     /// Localisation key of the title.
@@ -93,110 +110,13 @@ pub struct EventDef {
     /// Who it can happen to.
     pub trigger: ConditionExpr,
     /// Monthly chance in thousandths while the trigger holds.
+    #[schemars(range(min = 1, max = 1000))]
     pub chance_permille: u32,
     /// Days between the draw and the effects.
+    #[schemars(range(min = 0, max = 365))]
     pub delay_days: u32,
     /// What it does.
     pub effects: EffectList,
-}
-
-/// JSON Schema of a `country` definition.
-fn country_schema() -> Json {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CountryDef",
-        "description": "A country and where it starts.",
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["name", "capital", "treasury", "tax_permille", "armies", "army_strength", "ai"],
-        "properties": {
-            "name": { "type": "string", "x-parva-text-key": true },
-            "capital": { "type": "string", "minLength": 1, "maxLength": 128,
-                "description": "Key of the capital province on the map." },
-            "treasury": { "type": "integer", "minimum": -1_000_000, "maximum": 1_000_000 },
-            "tax_permille": { "type": "integer", "minimum": 0, "maximum": 600 },
-            "armies": { "type": "integer", "minimum": 0, "maximum": 8 },
-            "army_strength": { "type": "integer", "minimum": 1, "maximum": 100 },
-            "ai": { "type": "boolean" }
-        }
-    })
-}
-
-/// JSON Schema of a `modifier` definition.
-fn modifier_schema() -> Json {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "ModifierDef",
-        "description": "A contribution to the tax efficiency of every country it applies to.",
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["name", "amount"],
-        "properties": {
-            "name": { "type": "string", "x-parva-text-key": true },
-            "amount": { "type": "string", "x-parva-expr": "number" },
-            "when": { "type": "string", "x-parva-expr": "condition" }
-        }
-    })
-}
-
-/// JSON Schema of an `event` definition.
-fn event_schema() -> Json {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "EventDef",
-        "description": "Something that can happen to a country each month.",
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["title", "trigger", "chance_permille", "delay_days", "effects"],
-        "properties": {
-            "title": { "type": "string", "x-parva-text-key": true },
-            "trigger": { "type": "string", "x-parva-expr": "condition" },
-            "chance_permille": { "type": "integer", "minimum": 1, "maximum": 1000 },
-            "delay_days": { "type": "integer", "minimum": 0, "maximum": 365 },
-            "effects": {
-                "type": "array",
-                "x-parva-effects": true,
-                "items": { "$ref": "#/$defs/EffectDef" }
-            }
-        },
-        "$defs": {
-            "EffectDef": {
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["op", "target", "value"],
-                        "properties": {
-                            "op": { "const": "set" },
-                            "target": { "type": "string" },
-                            "value": { "type": "string" }
-                        }
-                    },
-                    {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["op", "target", "value"],
-                        "properties": {
-                            "op": { "const": "add" },
-                            "target": { "type": "string" },
-                            "value": { "type": "string" }
-                        }
-                    },
-                    {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["op", "condition", "then"],
-                        "properties": {
-                            "op": { "const": "if" },
-                            "condition": { "type": "string" },
-                            "then": { "type": "array", "items": { "$ref": "#/$defs/EffectDef" } },
-                            "otherwise": { "type": "array", "items": { "$ref": "#/$defs/EffectDef" } }
-                        }
-                    }
-                ]
-            }
-        }
-    })
 }
 
 /// The kinds of the sandbox, in the order their definitions are numbered.
@@ -206,9 +126,9 @@ fn event_schema() -> Json {
 /// Fails if a schema does not compile (a bug in this file).
 pub fn kinds() -> Result<KindRegistry, SchemaError> {
     KindRegistry::new()
-        .register_schema(KIND_COUNTRY, country_schema())?
-        .register_schema(KIND_MODIFIER, modifier_schema())?
-        .register_schema(KIND_EVENT, event_schema())
+        .register::<CountryDef>(KIND_COUNTRY)?
+        .register::<ModifierDef>(KIND_MODIFIER)?
+        .register::<EventDef>(KIND_EVENT)
 }
 
 /// The tables and scopes expressions are checked against: `actor` is a country.
@@ -566,4 +486,73 @@ pub fn runtime_of<V: View + ?Sized>(view: &V) -> Result<Arc<Runtime>, SystemErro
     runtime(key).ok_or_else(|| {
         SystemError::Failed(format!("no content is registered under key {key:#018x}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use schemars::JsonSchema;
+    use schemars::generate::SchemaSettings;
+    use serde_json::Value as Json;
+
+    use super::{CountryDef, EventDef, ModifierDef};
+
+    fn schema_of<T: JsonSchema>() -> Json {
+        SchemaSettings::draft2020_12()
+            .into_generator()
+            .into_root_schema_for::<T>()
+            .to_value()
+    }
+
+    /// Whether `schema` admits `null` as a value.
+    fn admits_null(schema: &Json) -> bool {
+        match schema.get("type") {
+            Some(Json::String(name)) => name == "null",
+            Some(Json::Array(names)) => names.iter().any(|name| name == "null"),
+            _ => true,
+        }
+    }
+
+    /// Finds every subschema whose `default` is `null` but whose type excludes it.
+    fn contradictory_defaults(schema: &Json, path: &str, found: &mut Vec<String>) {
+        match schema {
+            Json::Object(map) => {
+                if map.get("default") == Some(&Json::Null) && !admits_null(schema) {
+                    found.push(path.to_owned());
+                }
+                for (key, value) in map {
+                    contradictory_defaults(value, &format!("{path}/{key}"), found);
+                }
+            }
+            Json::Array(items) => {
+                for (index, value) in items.iter().enumerate() {
+                    contradictory_defaults(value, &format!("{path}/{index}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn no_schema_defaults_null_for_a_type_that_excludes_null() {
+        let mut found = Vec::new();
+        contradictory_defaults(&schema_of::<CountryDef>(), "country", &mut found);
+        contradictory_defaults(&schema_of::<ModifierDef>(), "modifier", &mut found);
+        contradictory_defaults(&schema_of::<EventDef>(), "event", &mut found);
+        assert!(
+            found.is_empty(),
+            "null default on a non-null type: {found:?}"
+        );
+    }
+
+    #[test]
+    fn an_optional_modifier_condition_stays_optional_and_never_null() {
+        let schema = schema_of::<ModifierDef>();
+        let required = schema["required"].as_array().expect("required list");
+        assert!(!required.iter().any(|name| name == "when"));
+        assert_eq!(schema["properties"]["when"]["type"], "string");
+        let parsed: ModifierDef =
+            serde_json::from_str(r#"{"name": "modifier.a.name", "amount": "1"}"#)
+                .expect("a modifier without `when` parses");
+        assert!(parsed.when.is_none());
+    }
 }

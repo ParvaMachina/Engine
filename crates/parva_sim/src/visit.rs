@@ -1,7 +1,7 @@
 //! The canonical visitor.
 //!
 //! A table exposes its canonical state exactly once, through
-//! [`Table::visit`](crate::Table::visit): every canonical column, then the
+//! [`Table::visit`]: every canonical column, then the
 //! scalars that complete the state. Saves and hashes are both built on that
 //! single traversal, so a column can never be saved but not hashed or the other
 //! way round:

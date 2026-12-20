@@ -2827,6 +2827,7 @@ dependencies = [
  "parva_table_derive",
  "parva_text",
  "parva_ui",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
