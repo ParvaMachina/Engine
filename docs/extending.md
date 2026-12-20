@@ -94,7 +94,7 @@ Register it in `assemble` (`sim/mod.rs`):
 
 Rules of thumb:
 
-- `Access` must name every table the system and its effects touch. Touching an undeclared table is a runtime error, which halts the simulation.
+- `Access` must name every table the system and its effects touch, every [resource](#add-a-resource) it reads and every event kind it may cancel (`Access::events(&[KIND])`). Touching an undeclared table, resource or event kind is a runtime error, which halts the simulation.
 - `Schedule::daily()`, `monthly()`, `yearly()`; `.staggered()` spreads entities over the period (a system with 200 countries then handles a fraction of them each day).
 - The `u64` passed to `emit` is the entity key; effects are ordered by `(system, entity, seq)`, so use a stable key (a row's `to_raw()`), never a loop counter that depends on iteration order of something unordered.
 - For randomness use `ctx.rng(entity, purpose)`: a stateless stream keyed by tick, system, entity and a purpose number. Give every kind of draw its own purpose.
@@ -137,10 +137,46 @@ impl Command for CloseRoute {
 
 Then register it: `builder.register_command::<commands::CloseRoute>()?` in `assemble`.
 
-- Keep one `check` function that both `validate` and `apply` call. The sandbox does this with its `Act` trait, so that the AI, which sends the same commands through `Dispatch`, is held to exactly the rules the player is.
+- Keep one `check` function that both `validate` and `apply` call. The sandbox does this with its `Act` trait, so that the AI, which sends the same commands, is held to exactly the rules the player is.
 - A refusal is a `Denial` with a localisation key and parameters (`Denial::new("route.not_yours").with_param(...)`), not a string. The UI turns it into text and into a tree of "why not" causes; add the key to the game's text.
 - The payload encoding is part of the command log and of replays. Changing it breaks old replays; add a new command `KIND` instead.
 - The issuer is a plain `u32` the game assigns meaning to. The engine only orders by it and keeps the idempotency mark per issuer.
+
+### Commands from a system (the AI)
+
+A decide system sends a command with `out.command(issuer, command)` (see `sim/ai.rs`). The command does not run in that tick: it runs at the **next tick boundary**, in the engine's *internal lane*, after the commands that came from outside, in `(system, issuer, emission order)` order. It is validated against the state of that boundary, applied if it passes, and logged with the system as its source (`CommandSource::Internal`), exactly like a player's command, so an order the rules refuse is a `Rejected` record with its reason, not a vanished effect, and costs the tick nothing.
+
+- The AI's decisions therefore take effect one day after they are made. A system must not assume otherwise; the order is checked again when it runs.
+- The system needs no table access for the commands it sends: commands run with the rules' own access, not the system's. Declare only what the system itself reads.
+- An internal command has no idempotency key (`seq` in the log is its position among the internal commands of that boundary) and a replay never feeds it: the simulation derives it again, and `verify_replay` checks that it derives exactly what was recorded (the replay keeps them apart in `Replay::derived`).
+- While it waits for its boundary the command sits in the world's event queue (kind `EventKind::INTERNAL_COMMAND`, reserved), so a save taken in between carries it and the world hash covers it. A system that asks for more than `SimConfig::internal_commands_per_system` commands in one tick has the excess refused with `engine.internal_queue_full`.
+
+## Add a resource
+
+Systems are plain function pointers and cannot capture what they need: the compiled content, the map. Give it to the simulation as a **resource**:
+
+```rust
+pub struct Rates { /* compiled from the content */ }
+
+impl Resource for Rates {
+    const NAME: &'static str = "mygame.rates";
+    // Equal fingerprints mean equal data; the game writes it into save and replay headers.
+    fn fingerprint(&self) -> [u8; 32] { /* ... */ }
+}
+
+builder.resource(Arc::new(rates))?;                       // in `assemble`
+Access::new().resource::<Rates>().write::<CountryTable>() // in a system's declaration
+let rates = ctx.resource::<Rates>()?;                     // in the system, an effect or a handler
+```
+
+- A resource lives in the `World` next to the tables, so a `Snapshot` carries the very resources that were current when it was taken: a UI or an explain tree reading a snapshot sees the content of *that* moment, even after the live simulation moved on. `Snapshot::resource::<R>()` reads it.
+- It is **not state**. It is left out of the world hash, the canonical bytes and every save, and a loaded world has none until `SimBuilder::build` binds the game's. Which content a world was built from is told by the fingerprints in the headers of its saves and replays, not by the world.
+- It is immutable. The one tolerated interior state is a pure memo of a function of the resource itself (the sandbox's route cache in `sim/map.rs`): it may change how long an answer takes, never the answer.
+- A borrowed resource holds the context borrowed. An effect that must write a table with it first reads what it needs from the resource, lets the borrow end, and only then calls `table_mut` (see `Step` in `sim/systems.rs`).
+
+## `ApplyCtx` and the tick's snapshot
+
+The effects and exclusive systems of the Apply phase see the **live** state, left by what ran before them, not the snapshot the Decide phase read. The engine deliberately does not keep the tick's snapshot alive through Apply: while a snapshot shares a chunk, every write to that chunk copies it, and a tick that holds one through all its effects pays for it everywhere. What an effect needs from "the moment of the decision" it is handed by the system that emitted it (a value computed in Decide and stored in the effect). Commands are the other way round: they do not see the Decide snapshot either; they validate against the state of their own boundary, which is why an AI order is checked again when it runs. If a use case ever needs the old state in Apply, an opt-in `Access` declaration is the place to add it; none exists today.
 
 Check with: the tests in `games/sandbox/tests/commands.rs` show how to submit commands and assert a denial; a replay that contains the command (`run` with commands, `replay`) must reproduce.
 

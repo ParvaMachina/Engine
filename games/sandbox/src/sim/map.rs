@@ -3,14 +3,17 @@
 //!
 //! The map is a constant of the game, like the code: it is compiled in, never
 //! changes while the process runs, and its fingerprint is written into every save
-//! and replay. Systems are plain function pointers, so they reach it through a
-//! process-wide cell instead of through the world.
+//! and replay. The decoded graph is a plain read-only value, shared by anything
+//! that wants to look at the map (the interface, the setup of a new world). The
+//! route lookups are a [resource](MapRoutes) the systems declare: their memo
+//! belongs to one simulation, not to the process.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use parva_det::{Fx, StableHasher};
 use parva_map::{BakedMap, FormatError, MapGraph, Mobility, shortest_path};
+use parva_sim::Resource;
 
 /// The committed baked map (`games/sandbox/map/baked/sandbox.pmap`).
 const MAP_BYTES: &[u8] = include_bytes!("../../map/baked/sandbox.pmap");
@@ -68,24 +71,46 @@ pub struct Hop {
 
 type HopKey = (u32, u32);
 
-/// Next steps already worked out. The answer is a pure function of the constant
-/// map, so remembering it cannot change a result, only how long one takes.
-static HOPS: Mutex<BTreeMap<HopKey, Option<Hop>>> = Mutex::new(BTreeMap::new());
-
-/// The first step of the shortest land route from province row `from` to row `to`.
+/// The route lookups of the map, as a resource of the simulation.
 ///
-/// `None` when no land route exists, or either end is not a land province.
-pub fn next_hop(from: u32, to: u32) -> Option<Hop> {
-    if from == to {
-        return None;
+/// The first step of a route is a pure function of the constant map, so the
+/// answers are remembered: a memo can change how long an answer takes, never the
+/// answer. It is the one interior state a resource may have (see
+/// [`parva_sim::resource`]) and it is never part of the world state.
+#[derive(Debug, Default)]
+pub struct MapRoutes {
+    hops: Mutex<BTreeMap<HopKey, Option<Hop>>>,
+}
+
+impl Resource for MapRoutes {
+    const NAME: &'static str = "sandbox.map";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        map_fingerprint()
     }
-    let mut cache = HOPS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(known) = cache.get(&(from, to)) {
-        return *known;
+}
+
+impl MapRoutes {
+    /// Route lookups with nothing remembered yet.
+    pub fn new() -> MapRoutes {
+        MapRoutes::default()
     }
-    let computed = compute_hop(from, to);
-    cache.insert((from, to), computed);
-    computed
+
+    /// The first step of the shortest land route from province row `from` to row `to`.
+    ///
+    /// `None` when no land route exists, or either end is not a land province.
+    pub fn next_hop(&self, from: u32, to: u32) -> Option<Hop> {
+        if from == to {
+            return None;
+        }
+        let mut memo = self.hops.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = memo.get(&(from, to)) {
+            return *known;
+        }
+        let computed = compute_hop(from, to);
+        memo.insert((from, to), computed);
+        computed
+    }
 }
 
 fn compute_hop(from: u32, to: u32) -> Option<Hop> {

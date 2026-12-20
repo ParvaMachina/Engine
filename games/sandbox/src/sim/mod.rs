@@ -19,6 +19,7 @@ use parva_content::{ContentCompiler, ContentDb};
 use parva_det::Fx;
 use parva_save::TableRegistry;
 use parva_sim::{Access, Schedule, Sim, SimBuilder, SimConfig, SystemSpec, World};
+use std::sync::Arc;
 
 pub mod ai;
 pub mod calendar;
@@ -26,12 +27,15 @@ pub mod commands;
 pub mod content;
 pub mod events;
 pub mod map;
+pub mod resources;
 pub mod setup;
 pub mod systems;
 pub mod tables;
 pub mod view;
 
-use tables::{ArmyTable, CountryTable, ProvinceTable, SetupId, SetupTable};
+use content::Runtime;
+use map::MapRoutes;
+use tables::{ArmyTable, CountryTable, ProvinceTable};
 
 /// [`tables::Province::kind`] of a land province.
 pub const KIND_LAND: u8 = 0;
@@ -98,8 +102,9 @@ pub const AI_MIN_ARMY_STRENGTH_FOR_WAR: Fx = Fx::from_int(50);
 /// The utility a war must reach for the AI to declare it.
 pub const AI_WAR_THRESHOLD: Fx = Fx::from_int(10);
 
-/// Puts a simulation together: the world (new, or the loaded one), the systems,
-/// the event handlers, the commands and the invariants.
+/// Puts a simulation together: the world (new, or the loaded one), the resources
+/// (the compiled content and the map's routes), the systems, the event handlers,
+/// the commands and the invariants.
 ///
 /// Returns the builder and the world instead of a finished [`Sim`], so that a
 /// caller can still add to it. [`SandboxGame::build_sim`] finishes it.
@@ -107,27 +112,19 @@ pub const AI_WAR_THRESHOLD: Fx = Fx::from_int(10);
 /// # Errors
 ///
 /// Fails when the content cannot drive the simulation, the scenario is unknown,
-/// a loaded world was built from other content, or the simulation cannot be
-/// assembled.
+/// or the simulation cannot be assembled. A loaded world is trusted to match
+/// `content`: the loader checks the fingerprints in the save's header.
 pub fn assemble(
     content: &ContentDb,
     seed: u64,
     start: SimStart<'_>,
 ) -> Result<(SimBuilder, World), BoxError> {
-    let key = content::register(content)?;
+    let runtime = Arc::new(Runtime::build(content)?);
     let world = match start {
-        SimStart::New { scenario } => setup::build_world(content, key, scenario)?,
-        SimStart::Loaded { world } => {
-            let saved = world
-                .table::<SetupTable>()
-                .and_then(|setup| setup.get_content_key(SetupId::new(0, 0)));
-            if saved != Some(key) {
-                return Err(
-                    "the loaded world was built from other content than the one given".into(),
-                );
-            }
-            world
+        SimStart::New { scenario } => {
+            setup::build_world(content, content::content_key(content), scenario)?
         }
+        SimStart::Loaded { world } => world,
     };
 
     let mut builder = SimBuilder::new(calendar::calendar()).config(SimConfig {
@@ -136,10 +133,12 @@ pub fn assemble(
         ..SimConfig::default()
     });
     builder
+        .resource(runtime)?
+        .resource(Arc::new(MapRoutes::new()))?
         .add_system(SystemSpec::decide(
             "march",
             Schedule::daily(),
-            Access::new().write::<ArmyTable>(),
+            Access::new().write::<ArmyTable>().resource::<MapRoutes>(),
             systems::march,
         ))?
         .add_system(SystemSpec::decide(
@@ -161,7 +160,7 @@ pub fn assemble(
             "economy",
             Schedule::monthly().staggered(),
             Access::new()
-                .read::<SetupTable>()
+                .resource::<Runtime>()
                 .write::<CountryTable>()
                 .write::<ProvinceTable>()
                 .write::<ArmyTable>(),
@@ -171,18 +170,21 @@ pub fn assemble(
             "draw_events",
             Schedule::monthly().staggered(),
             Access::new()
-                .read::<SetupTable>()
+                .resource::<Runtime>()
                 .read::<CountryTable>()
-                .read::<ProvinceTable>(),
+                .read::<ProvinceTable>()
+                .events(&[events::EVENT_CONTENT]),
             events::draw_events,
         ))?
         .add_system(SystemSpec::decide(
             "ai",
             Schedule::monthly().staggered(),
+            // The AI writes nothing itself: it asks for commands.
             Access::new()
+                .resource::<MapRoutes>()
                 .read::<ProvinceTable>()
-                .write::<CountryTable>()
-                .write::<ArmyTable>(),
+                .read::<CountryTable>()
+                .read::<ArmyTable>(),
             ai::think,
         ))?;
     for handler in events::handlers() {

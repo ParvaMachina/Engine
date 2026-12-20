@@ -23,6 +23,15 @@ use crate::system::{Access, AccessError, SystemError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventKind(pub u32);
 
+impl EventKind {
+    /// The kind the engine keeps commands of the **internal lane** under between
+    /// the tick that emitted them and the boundary they run at (see
+    /// [`EffectSink::command`](crate::EffectSink::command)). They are queued as
+    /// events so that a save carries them and the world hash covers them. No
+    /// handler may be registered for it and a game must not schedule it.
+    pub const INTERNAL_COMMAND: EventKind = EventKind(u32::MAX);
+}
+
 /// Identifies a queued event; also its sort key. Returned when scheduling and
 /// accepted by [`EventQueue::cancel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -113,6 +122,11 @@ impl EventQueue {
         self.entries.contains_key(&handle)
     }
 
+    /// The kind of the queued event `handle`, `None` when it is not queued.
+    pub fn kind_of(&self, handle: EventHandle) -> Option<EventKind> {
+        self.entries.get(&handle).map(|body| body.kind)
+    }
+
     /// Queued events in firing order.
     pub fn iter(&self) -> impl Iterator<Item = ScheduledEvent<'_>> + '_ {
         self.entries.iter().map(|(handle, body)| ScheduledEvent {
@@ -166,6 +180,22 @@ impl EventQueue {
         let (handle, body) = self.entries.pop_first()?;
         self.hash_cache = OnceLock::new();
         Some((handle, body.kind, body.payload))
+    }
+
+    /// The first event of `kind` due at or before `now`.
+    pub(crate) fn find_due_of(&self, now: u64, kind: EventKind) -> Option<EventHandle> {
+        self.entries
+            .iter()
+            .take_while(|(handle, _)| handle.tick <= now)
+            .find(|(_, body)| body.kind == kind)
+            .map(|(handle, _)| *handle)
+    }
+
+    /// Removes the queued event `handle` and returns its payload.
+    pub(crate) fn take(&mut self, handle: EventHandle) -> Option<Vec<u8>> {
+        let body = self.entries.remove(&handle)?;
+        self.hash_cache = OnceLock::new();
+        Some(body.payload)
     }
 
     /// Writes the canonical form: the sequence counter, then every event in order.
@@ -252,6 +282,18 @@ pub enum EventError {
         /// What is wrong with its declaration.
         source: AccessError,
     },
+    /// The kind belongs to the engine ([`EventKind::INTERNAL_COMMAND`]).
+    #[error("event kind {0:?} is reserved by the engine")]
+    ReservedKind(EventKind),
+}
+
+/// A system or handler cancelled an event of a kind it did not declare
+/// ([`Access::events`]). A bug in the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("event kind {kind:?} was not declared for scheduling or cancelling")]
+pub struct EventAccessError {
+    /// The kind that was refused.
+    pub kind: EventKind,
 }
 
 /// The registered handler of every event kind.
@@ -277,6 +319,9 @@ impl EventHandlers {
             })?;
         if self.handlers.contains_key(&handler.kind) {
             return Err(EventError::DuplicateKind(handler.kind));
+        }
+        if handler.kind == EventKind::INTERNAL_COMMAND {
+            return Err(EventError::ReservedKind(handler.kind));
         }
         self.handlers.insert(handler.kind, handler);
         Ok(())

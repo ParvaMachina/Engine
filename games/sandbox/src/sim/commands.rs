@@ -9,17 +9,20 @@
 //!
 //! Every command validates twice, as the engine requires: on submission against a
 //! snapshot, and again when its tick boundary comes. Both go through one `check`
-//! function, so the AI, which sends the same commands (see [`Dispatch`]), is held
-//! to exactly the rules the player is.
+//! function. The AI sends these very commands (a decide system asks for them with
+//! `EffectSink::command` and they run at the next tick boundary, in the engine's
+//! internal lane), so it is held to exactly the rules the player is, and a
+//! command the rules refuse is a refusal in the log, not a lost order.
 
 use parva_det::Fx;
 use parva_sim::{
-    ApplyCtx, ByteReader, CanonWriter, Command, DecodeError, Denial, DenialValue, Effect, Issuer,
-    RowId, Snapshot, SystemError, TableAccessError,
+    ApplyCtx, ByteReader, CanonWriter, Command, DecodeError, Denial, DenialValue, Issuer,
+    ResourceError, RowId, Snapshot, TableAccessError,
 };
 
 use super::events::{EVENT_PEACE, encode_peace};
-use super::map::next_hop;
+use super::map::{Hop, MapRoutes};
+use super::resources::Resources;
 use super::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::View;
 use super::{
@@ -46,23 +49,31 @@ fn denied(key: &str) -> Denial {
     Denial::new(key)
 }
 
-/// Localisation key of a denial that is no rule's refusal but a table access the
-/// system or command did not declare: a bug in the wiring, not an outcome of play.
+/// Localisation key of a denial that is no rule's refusal but a table the world
+/// does not have: a bug in the wiring, not an outcome of play. It is a refusal in
+/// the log like any other and does not stop the simulation.
 const TABLE_UNAVAILABLE: &str = "sandbox.table_unavailable";
+
+/// As [`TABLE_UNAVAILABLE`], for a resource.
+const RESOURCE_UNAVAILABLE: &str = "sandbox.resource_unavailable";
 
 fn table_denial(error: TableAccessError) -> Denial {
     Denial::new(TABLE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
 }
 
-/// A command the AI can also send: its check and its effect on the world, apart
-/// from the engine's plumbing.
+fn resource_denial(error: ResourceError) -> Denial {
+    Denial::new(RESOURCE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
+}
+
+/// A command of the sandbox: its check and its effect on the world, apart from
+/// the engine's plumbing.
 pub trait Act: Command {
     /// Whether `issuer` may do this now.
     ///
     /// # Errors
     ///
     /// The reason it may not.
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial>;
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial>;
 
     /// Checks, then does it. Every refusal happens before the first write, so a
     /// refused command leaves the world as it was.
@@ -71,40 +82,6 @@ pub trait Act: Command {
     ///
     /// The reason it was refused.
     fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial>;
-}
-
-/// Sends a command from inside a tick: a decide system emits it as an effect and
-/// it runs, checked, with the other effects of the tick.
-///
-/// The AI uses it, so that it only ever reads a snapshot and only ever changes
-/// the world through the commands' own rules. A command the rules refuse is
-/// dropped, as the engine has no way to hand a refusal back to a system; one that
-/// could not even reach its tables is a wiring bug and fails the tick.
-pub struct Dispatch<C> {
-    issuer: Issuer,
-    command: C,
-}
-
-impl<C: Act> Dispatch<C> {
-    /// `command`, sent by `issuer`.
-    pub fn new(issuer: Issuer, command: C) -> Dispatch<C> {
-        Dispatch { issuer, command }
-    }
-}
-
-impl<C: Act> Effect for Dispatch<C> {
-    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
-        match self.command.execute(ctx, self.issuer) {
-            Ok(()) => Ok(()),
-            // A table the issuing system did not declare: surface it instead of
-            // letting every command of that system vanish as a "refusal".
-            Err(denial) if denial.keys().contains(&TABLE_UNAVAILABLE) => Err(SystemError::Failed(
-                format!("dispatched command lost its tables: {denial:?}"),
-            )),
-            // A refusal by the rules is an ordinary outcome, not a failure.
-            Err(_) => Ok(()),
-        }
-    }
 }
 
 // --- SetTaxRate -----------------------------------------------------------------
@@ -119,7 +96,7 @@ pub struct SetTaxRate {
 }
 
 impl Act for SetTaxRate {
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
         let countries = view.table::<CountryTable>().map_err(table_denial)?;
         if !countries.contains(self.country) {
             return Err(denied("tax.unknown_country"));
@@ -176,11 +153,10 @@ pub struct MoveArmy {
     pub destination: ProvinceId,
 }
 
-/// Starts the next leg of the march of `army` from province row `from` towards
-/// `destination`, or ends the march when no route exists. Returns whether a leg
-/// began.
-pub fn start_leg(armies: &mut ArmyTable, army: ArmyId, from: u32, destination: ProvinceId) -> bool {
-    match next_hop(from, destination.index()) {
+/// Starts the next leg of the march of `army` with `hop`, the first step of its
+/// route, or ends the march when there is none. Returns whether a leg began.
+pub fn start_leg(armies: &mut ArmyTable, army: ArmyId, hop: Option<Hop>) -> bool {
+    match hop {
         Some(hop) => {
             armies.set_next_stop(army, ProvinceId::new(hop.next, 0));
             armies.set_leg_days(army, hop.days);
@@ -194,9 +170,10 @@ pub fn start_leg(armies: &mut ArmyTable, army: ArmyId, from: u32, destination: P
 }
 
 impl Act for MoveArmy {
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
         let armies = view.table::<ArmyTable>().map_err(table_denial)?;
         let provinces = view.table::<ProvinceTable>().map_err(table_denial)?;
+        let routes = view.resource::<MapRoutes>().map_err(resource_denial)?;
         let Some(army) = armies.get(self.army) else {
             return Err(denied("move.unknown_army"));
         };
@@ -216,7 +193,10 @@ impl Act for MoveArmy {
             if army.next_stop.is_none() {
                 return Err(denied("move.already_there"));
             }
-        } else if next_hop(start.index(), self.destination.index()).is_none() {
+        } else if routes
+            .next_hop(start.index(), self.destination.index())
+            .is_none()
+        {
             return Err(denied("move.no_route"));
         }
         Ok(())
@@ -224,13 +204,26 @@ impl Act for MoveArmy {
 
     fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial> {
         self.check(&*ctx, issuer)?;
-        let armies = ctx.table_mut::<ArmyTable>().map_err(table_denial)?;
-        let Some(army) = armies.get(self.army) else {
+        let Some(army) = ctx
+            .table::<ArmyTable>()
+            .map_err(table_denial)?
+            .get(self.army)
+        else {
             return Err(denied("move.unknown_army"));
         };
+        // An army already on a leg finishes it first; the march system takes the
+        // next leg when it arrives.
+        let hop = if army.next_stop.is_none() {
+            ctx.resource::<MapRoutes>()
+                .map_err(resource_denial)?
+                .next_hop(army.location.index(), self.destination.index())
+        } else {
+            None
+        };
+        let armies = ctx.table_mut::<ArmyTable>().map_err(table_denial)?;
         armies.set_destination(self.army, self.destination);
         if army.next_stop.is_none() {
-            start_leg(armies, self.army, army.location.index(), self.destination);
+            start_leg(armies, self.army, hop);
         }
         Ok(())
     }
@@ -273,7 +266,7 @@ pub struct DeclareWar {
 }
 
 impl Act for DeclareWar {
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
         let countries = view.table::<CountryTable>().map_err(table_denial)?;
         let (Some(aggressor), Some(target)) =
             (countries.get(self.aggressor), countries.get(self.target))

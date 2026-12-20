@@ -6,11 +6,12 @@
 
 use parva_sim::{Fx, Table};
 
-/// The row that ties a world to the content it was built from.
+/// The row that records which content a world was built from.
 ///
-/// Systems are plain function pointers and cannot capture the compiled content,
-/// so they find it through this key (see [`super::content`]). The key is part of
-/// the world state: a save made with other content does not load.
+/// Nothing reads it any more: the systems get the compiled content as a resource
+/// (see [`super::content`]), and a save's header carries the content fingerprint.
+/// The row stays in the world, and in the world hash, until a save migration
+/// drops it.
 #[derive(Table)]
 #[table(name = "setup", id = SetupId, kind = Static)]
 pub struct Setup {

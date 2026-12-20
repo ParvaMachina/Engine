@@ -8,11 +8,21 @@
 //!
 //! A replay is a container of its own kind (`PRVR`) with these sections:
 //! `replay/meta`, `replay/start` (the embedded save, when the start is a save),
-//! `replay/commands` and `replay/hashes`.
+//! `replay/commands`, `replay/hashes` and, when the run had any, `replay/derived`.
+//!
+//! The command log has two lanes (ADR-011). The **external** commands (players,
+//! peers, scripts) are what a replay *feeds*: they sit in `commands`. The
+//! **internal** ones, which decide systems asked for (the AI's orders), are
+//! *derived* by the simulation itself, so a replay never feeds them; it keeps them
+//! in `derived` with the system that asked, and checks that the simulation derives
+//! exactly those again. A replay without internal commands has no `derived`
+//! section and is byte for byte what it was before the lane existed.
 
 use std::path::Path;
 
-use parva_sim::{CommandOutcome, CommandRecord, Issuer, Sim, SubmitError, TickError};
+use parva_sim::{
+    CommandOutcome, CommandRecord, CommandSource, Issuer, Sim, SubmitError, TickError,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_atomic;
@@ -94,6 +104,19 @@ impl ReplayCommand {
     }
 }
 
+/// An internal-lane command of the log: what the simulation derived, and the
+/// system that asked for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedCommand {
+    /// Registration index of the system that asked for the command.
+    pub system: u32,
+    /// The command as logged.
+    pub command: ReplayCommand,
+}
+
+/// Name of the section that holds the derived commands.
+const REPLAY_DERIVED: &str = "replay/derived";
+
 /// A recorded run. See the [module docs](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replay {
@@ -107,8 +130,12 @@ pub struct Replay {
     pub start_tick: u64,
     /// The tick the run ended at (ticks `start_tick..end_tick` ran).
     pub end_tick: u64,
-    /// Every command that reached a tick boundary, in execution order.
+    /// Every external command that reached a tick boundary, in execution order:
+    /// the ones a replay feeds.
     pub commands: Vec<ReplayCommand>,
+    /// Every internal command that reached a tick boundary, in execution order:
+    /// the ones the simulation derives and a replay only checks.
+    pub derived: Vec<DerivedCommand>,
     /// `(tick, world hash after the tick)`, in tick order.
     pub tick_hashes: Vec<(u64, u64)>,
 }
@@ -128,18 +155,26 @@ impl Replay {
         let interval = hash_interval.max(1);
         let entries = sim.hash_log().entries();
         let last = entries.last().map(|entry| entry.tick);
+        let mut commands = Vec::new();
+        let mut derived = Vec::new();
+        for (record, source) in sim.command_log().sourced() {
+            let command = ReplayCommand::from_record(record);
+            match source {
+                CommandSource::Internal { system } => {
+                    derived.push(DerivedCommand { system, command })
+                }
+                // External, and any lane that is fed rather than derived.
+                _ => commands.push(command),
+            }
+        }
         Replay {
             identity,
             seed: sim.config().seed,
             start,
             start_tick,
             end_tick: sim.tick(),
-            commands: sim
-                .command_log()
-                .records()
-                .iter()
-                .map(ReplayCommand::from_record)
-                .collect(),
+            commands,
+            derived,
             tick_hashes: entries
                 .iter()
                 .filter(|entry| entry.tick % interval == 0 || Some(entry.tick) == last)
@@ -180,6 +215,13 @@ pub fn encode_replay(replay: &Replay, options: &SaveOptions) -> Result<Vec<u8>, 
         options.codec,
         encode_payload(names::REPLAY_COMMANDS, &replay.commands)?,
     ));
+    if !replay.derived.is_empty() {
+        sections.push(Section::new(
+            REPLAY_DERIVED,
+            options.codec,
+            encode_payload(REPLAY_DERIVED, &replay.derived)?,
+        ));
+    }
     let mut hashes = Vec::with_capacity(8 + replay.tick_hashes.len() * 16);
     hashes.extend_from_slice(&(replay.tick_hashes.len() as u64).to_le_bytes());
     for (tick, hash) in &replay.tick_hashes {
@@ -227,6 +269,7 @@ pub(crate) fn decode_replay_with(
                 | names::REPLAY_START
                 | names::REPLAY_COMMANDS
                 | names::REPLAY_HASHES
+                | REPLAY_DERIVED
         ) {
             return Err(SaveError::UnknownSection(entry.name.clone()));
         }
@@ -256,6 +299,18 @@ pub(crate) fn decode_replay_with(
             dump_values_each: VALUES_PER_COMMAND,
         }),
     )?;
+    let derived: Vec<DerivedCommand> = if reader.has(REPLAY_DERIVED) {
+        reader.postcard(
+            REPLAY_DERIVED,
+            limits.max_section_len,
+            Some(Count {
+                max: limits.max_records,
+                dump_values_each: VALUES_PER_COMMAND,
+            }),
+        )?
+    } else {
+        Vec::new()
+    };
     let hash_bytes = reader.bytes(
         names::REPLAY_HASHES,
         limits.max_records.saturating_mul(16).saturating_add(8),
@@ -274,6 +329,7 @@ pub(crate) fn decode_replay_with(
         start_tick: meta.start_tick,
         end_tick: meta.end_tick,
         commands,
+        derived,
         tick_hashes,
     };
     if header.tick != replay.start_tick {
@@ -333,28 +389,17 @@ fn decode_hashes(bytes: &[u8], limits: &Limits) -> Result<Vec<(u64, u64)>, SaveE
         .collect())
 }
 
-/// Structural checks shared by writing and reading.
-fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
+/// Checks one lane of the command log: each record fits the limits, and the
+/// ticks are ordered and inside the replay.
+fn check_lane<'a>(
+    replay: &Replay,
+    limits: &Limits,
+    what: &str,
+    commands: impl Iterator<Item = &'a ReplayCommand>,
+) -> Result<(), SaveError> {
     let bad = |reason: String| SaveError::Replay(reason);
-    if replay.end_tick < replay.start_tick {
-        return Err(bad("the replay ends before it starts".into()));
-    }
-    if replay.commands.len() as u64 > limits.max_records {
-        return Err(SaveError::limit(
-            "command log records",
-            limits.max_records,
-            replay.commands.len() as u64,
-        ));
-    }
-    if replay.tick_hashes.len() as u64 > limits.max_records {
-        return Err(SaveError::limit(
-            "tick hashes",
-            limits.max_records,
-            replay.tick_hashes.len() as u64,
-        ));
-    }
     let mut previous_tick = replay.start_tick;
-    for (index, command) in replay.commands.iter().enumerate() {
+    for (index, command) in commands.enumerate() {
         if command.payload.len() as u64 > limits.max_payload_len {
             return Err(SaveError::limit(
                 "command payload length",
@@ -371,12 +416,43 @@ fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
         }
         if command.tick < previous_tick || command.tick >= replay.end_tick {
             return Err(bad(format!(
-                "command {index} is at tick {}, outside the ordered range {previous_tick}..{}",
+                "{what} {index} is at tick {}, outside the ordered range {previous_tick}..{}",
                 command.tick, replay.end_tick
             )));
         }
         previous_tick = command.tick;
     }
+    Ok(())
+}
+
+/// Structural checks shared by writing and reading.
+fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
+    let bad = |reason: String| SaveError::Replay(reason);
+    if replay.end_tick < replay.start_tick {
+        return Err(bad("the replay ends before it starts".into()));
+    }
+    let logged = replay.commands.len() as u64 + replay.derived.len() as u64;
+    if logged > limits.max_records {
+        return Err(SaveError::limit(
+            "command log records",
+            limits.max_records,
+            logged,
+        ));
+    }
+    if replay.tick_hashes.len() as u64 > limits.max_records {
+        return Err(SaveError::limit(
+            "tick hashes",
+            limits.max_records,
+            replay.tick_hashes.len() as u64,
+        ));
+    }
+    check_lane(replay, limits, "command", replay.commands.iter())?;
+    check_lane(
+        replay,
+        limits,
+        "derived command",
+        replay.derived.iter().map(|derived| &derived.command),
+    )?;
     let mut previous_hash_tick: Option<u64> = None;
     for (tick, _) in &replay.tick_hashes {
         if *tick < replay.start_tick
@@ -442,6 +518,7 @@ pub enum ReplayError {
         actual: u64,
     },
     /// A command ran differently than recorded (payload, order or outcome).
+    /// `index` counts the external commands first, then the derived ones.
     #[error("command {index} of the log ran differently than recorded")]
     CommandMismatch {
         /// Index in the log.
@@ -456,17 +533,20 @@ pub struct ReplayReport {
     pub ticks_run: u64,
     /// Tick hashes compared.
     pub hashes_checked: u64,
-    /// Commands replayed.
+    /// External commands replayed (fed to the simulation).
     pub commands_replayed: u64,
+    /// Internal commands the simulation derived again, exactly as recorded.
+    pub derived_commands: u64,
 }
 
 /// Replays `replay` on `sim`, which must be built from the replay's start (same
 /// seed, same tick) with the game's systems and commands registered.
 ///
-/// Every recorded command is queued at its tick boundary; after every tick the
+/// Every recorded external command is queued at its tick boundary (the internal
+/// ones are derived by the simulation, not fed); after every tick the
 /// world hash is compared with the recorded one, and the first difference is
 /// reported as [`ReplayError::Diverged`]. At the end the commands the run
-/// actually executed must equal the recorded log, outcomes included.
+/// actually executed must equal the recorded log, outcomes included, in each lane.
 pub fn verify_replay(sim: &mut Sim, replay: &Replay) -> Result<ReplayReport, ReplayError> {
     if sim.tick() != replay.start_tick {
         return Err(ReplayError::StartMismatch {
@@ -510,20 +590,44 @@ pub fn verify_replay(sim: &mut Sim, replay: &Replay) -> Result<ReplayReport, Rep
             }
         }
     }
-    let ran = sim.command_log().records();
-    if ran.len() != replay.commands.len() {
+    // What the run executed, by lane, must equal what was recorded, outcomes
+    // included. A mismatch among the derived commands is reported after the
+    // external ones, at `commands.len() + position`.
+    let mut external = Vec::new();
+    let mut internal = Vec::new();
+    for (record, source) in sim.command_log().sourced() {
+        match source {
+            CommandSource::Internal { system } => internal.push((system, record)),
+            _ => external.push(record),
+        }
+    }
+    if external.len() != replay.commands.len() {
         return Err(ReplayError::CommandMismatch {
-            index: ran.len().min(replay.commands.len()),
+            index: external.len().min(replay.commands.len()),
         });
     }
-    for (index, (ran, recorded)) in ran.iter().zip(&replay.commands).enumerate() {
-        if *ran != recorded.to_record() {
+    for (index, (ran, recorded)) in external.iter().zip(&replay.commands).enumerate() {
+        if **ran != recorded.to_record() {
             return Err(ReplayError::CommandMismatch { index });
+        }
+    }
+    let offset = replay.commands.len();
+    if internal.len() != replay.derived.len() {
+        return Err(ReplayError::CommandMismatch {
+            index: offset + internal.len().min(replay.derived.len()),
+        });
+    }
+    for (index, ((system, ran), recorded)) in internal.iter().zip(&replay.derived).enumerate() {
+        if *system != recorded.system || **ran != recorded.command.to_record() {
+            return Err(ReplayError::CommandMismatch {
+                index: offset + index,
+            });
         }
     }
     Ok(ReplayReport {
         ticks_run: replay.end_tick - replay.start_tick,
         hashes_checked,
         commands_replayed: replay.commands.len() as u64,
+        derived_commands: replay.derived.len() as u64,
     })
 }

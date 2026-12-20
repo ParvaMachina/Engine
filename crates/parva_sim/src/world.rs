@@ -13,6 +13,10 @@
 //! are not tables: the **tick counter** and the **scheduled event queue**. Both
 //! are part of the hash and of the canonical bytes, and snapshots carry them
 //! (the queue is shared copy-on-write, like a table).
+//!
+//! A world also carries its [resources](crate::resource): shared, immutable game
+//! data (compiled content, a map) that is **not** state. They are left out of the
+//! hash and of the canonical bytes, and a snapshot carries them by pointer.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,6 +25,7 @@ use parva_det::{CanonWriter, StableHasher};
 
 use crate::events::{EventHandle, EventKind, EventQueue};
 use crate::observe::ChunkHashes;
+use crate::resource::{Resource, ResourceSet};
 use crate::table::{AnyTable, Table};
 use crate::visit::CanonDump;
 
@@ -38,6 +43,7 @@ pub struct World {
     tables: BTreeMap<&'static str, Arc<dyn AnyTable>>,
     tick: u64,
     events: Arc<EventQueue>,
+    resources: Arc<ResourceSet>,
 }
 
 impl std::fmt::Debug for World {
@@ -46,6 +52,7 @@ impl std::fmt::Debug for World {
             .field("tables", &self.tables.keys().collect::<Vec<_>>())
             .field("tick", &self.tick)
             .field("events", &self.events.len())
+            .field("resources", &self.resources)
             .finish()
     }
 }
@@ -106,6 +113,22 @@ impl World {
         self.tick = self.tick.wrapping_add(1);
     }
 
+    /// The resource of type `R`, if the world carries one.
+    pub fn resource<R: Resource>(&self) -> Option<&R> {
+        self.resources.get::<R>()
+    }
+
+    /// `(name, fingerprint)` of every resource, in name order.
+    pub fn resource_fingerprints(&self) -> Vec<(&'static str, [u8; 32])> {
+        self.resources.fingerprints()
+    }
+
+    /// Replaces the resources. A world comes out of a save without any;
+    /// [`SimBuilder::build`](crate::SimBuilder::build) binds the game's.
+    pub(crate) fn bind_resources(&mut self, resources: ResourceSet) {
+        self.resources = Arc::new(resources);
+    }
+
     /// The scheduled event queue.
     pub fn events(&self) -> &EventQueue {
         &self.events
@@ -139,6 +162,13 @@ impl World {
     pub(crate) fn pop_due_event(&mut self, now: u64) -> Option<(EventHandle, EventKind, Vec<u8>)> {
         self.events.peek_due(now)?;
         Arc::make_mut(&mut self.events).pop_due(now)
+    }
+
+    /// Removes the first internal-lane command due at or before `now`.
+    pub(crate) fn pop_due_internal(&mut self, now: u64) -> Option<(EventHandle, Vec<u8>)> {
+        let handle = self.events.find_due_of(now, EventKind::INTERNAL_COMMAND)?;
+        let payload = Arc::make_mut(&mut self.events).take(handle)?;
+        Some((handle, payload))
     }
 
     /// Takes a snapshot: a pointer copy that later writes never affect.
@@ -237,6 +267,16 @@ impl Snapshot {
     /// The event queue as it was.
     pub fn events(&self) -> &EventQueue {
         self.world.events()
+    }
+
+    /// The resource of type `R` the world carried when the snapshot was taken.
+    pub fn resource<R: Resource>(&self) -> Option<&R> {
+        self.world.resource::<R>()
+    }
+
+    /// `(name, fingerprint)` of the resources the snapshot carries.
+    pub fn resource_fingerprints(&self) -> Vec<(&'static str, [u8; 32])> {
+        self.world.resource_fingerprints()
     }
 
     /// World hash (see [`World::hash`]).

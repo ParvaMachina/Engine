@@ -8,7 +8,10 @@ use parva_save::{
     SaveError, SaveOptions, decode_replay, encode_replay, encode_sim, load_save, read_replay_file,
     verify_replay, write_replay_file,
 };
-use parva_sim::{Fx, Issuer};
+use parva_sim::{
+    Access, CommandOutcome, CommandSource, DecideCtx, EffectSink, Fx, Issuer, Schedule, Sim,
+    SystemError, SystemSpec,
+};
 
 use common::*;
 
@@ -436,4 +439,215 @@ fn the_dump_does_not_charge_its_budget_for_the_embedded_start_save() {
     };
     let dump = parva_save::dump_json(bytes, &limits).unwrap();
     assert_eq!(dump["start"]["save_bytes"], save.len());
+}
+
+// --- the internal lane ------------------------------------------------------------
+
+/// Every 50 ticks a system asks for a gift for a live agent, and every third time
+/// for one that does not exist, which the rules refuse.
+fn ask_gifts(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() % 50 == 7 {
+        let round = ctx.tick() / 50;
+        let slot = if round % 3 == 2 {
+            49_000
+        } else {
+            (round % 20) as u32
+        };
+        out.command(
+            Issuer(3),
+            Gift {
+                agent: AgentId::new(slot, 0),
+                amount: Fx::from_int(2),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Registration index of `ask_gifts`: it follows the four systems of `full_builder`.
+const ASKING_SYSTEM: u32 = 4;
+
+fn asking_sim() -> Sim {
+    let mut builder = full_builder(SEED);
+    builder
+        .add_system(SystemSpec::decide(
+            "ask_gifts",
+            Schedule::daily(),
+            Access::new(),
+            ask_gifts,
+        ))
+        .unwrap();
+    builder.build(world_with_plague()).unwrap()
+}
+
+fn recorded_with_internal_commands() -> Replay {
+    let mut sim = asking_sim();
+    run_script(&mut sim, 0, 600);
+    Replay::record(
+        &sim,
+        identity(),
+        ReplayStart::Scenario {
+            id: "test-world".into(),
+        },
+        0,
+        1,
+    )
+}
+
+#[test]
+fn a_replay_keeps_internal_commands_apart_and_derives_them_again() {
+    let replay = recorded_with_internal_commands();
+    assert!(!replay.derived.is_empty(), "the system asked for commands");
+    assert!(
+        replay
+            .derived
+            .iter()
+            .all(|derived| derived.command.kind == "test.gift"),
+        "only what the system asked for"
+    );
+    assert!(
+        replay
+            .derived
+            .iter()
+            .any(|derived| matches!(derived.command.outcome, ReplayOutcome::Rejected(_))),
+        "a refused internal command is recorded with its reason"
+    );
+    assert!(
+        replay
+            .derived
+            .iter()
+            .all(|derived| derived.system == ASKING_SYSTEM)
+    );
+    // None of them is fed: the external list has the script's commands only.
+    assert!(
+        replay.commands.iter().all(|command| command.issuer != 3),
+        "no internal command leaked into the fed lane"
+    );
+
+    let bytes = encode_replay(&replay, &SaveOptions::default()).unwrap();
+    let decoded = decode_replay(bytes, &Limits::default()).unwrap();
+    assert_eq!(decoded, replay);
+
+    let mut fresh = asking_sim();
+    let report = verify_replay(&mut fresh, &decoded).unwrap();
+    assert_eq!(report.commands_replayed, replay.commands.len() as u64);
+    assert_eq!(report.derived_commands, replay.derived.len() as u64);
+    let derived_again = fresh
+        .command_log()
+        .sourced()
+        .filter(|(_, source)| matches!(source, CommandSource::Internal { .. }))
+        .count();
+    assert_eq!(derived_again, replay.derived.len());
+}
+
+#[test]
+fn a_derived_command_that_ran_differently_is_a_mismatch() {
+    let replay = recorded_with_internal_commands();
+    let external = replay.commands.len();
+
+    let mut other_outcome = replay.clone();
+    let position = other_outcome
+        .derived
+        .iter()
+        .position(|derived| derived.command.outcome == ReplayOutcome::Applied)
+        .expect("an applied internal command");
+    other_outcome.derived[position].command.outcome = ReplayOutcome::Rejected("x.y".into());
+    assert!(matches!(
+        verify_replay(&mut asking_sim(), &other_outcome).unwrap_err(),
+        ReplayError::CommandMismatch { index } if index == external + position
+    ));
+
+    let mut missing = replay.clone();
+    missing.derived.pop();
+    assert!(matches!(
+        verify_replay(&mut asking_sim(), &missing).unwrap_err(),
+        ReplayError::CommandMismatch { .. }
+    ));
+
+    let mut other_system = replay.clone();
+    other_system.derived[0].system += 1;
+    assert!(matches!(
+        verify_replay(&mut asking_sim(), &other_system).unwrap_err(),
+        ReplayError::CommandMismatch { index } if index == external
+    ));
+}
+
+#[test]
+fn a_run_without_internal_commands_writes_no_derived_section() {
+    let replay = recorded_from_scenario(1);
+    assert!(replay.derived.is_empty());
+    let bytes = encode_replay(&replay, &SaveOptions::default()).unwrap();
+    let container =
+        parva_save::container::Container::parse(bytes, ContainerKind::Replay, &Limits::default())
+            .unwrap();
+    assert!(!container.has_section("replay/derived"));
+    assert!(container.has_section("replay/commands"));
+
+    let with = recorded_with_internal_commands();
+    let bytes = encode_replay(&with, &SaveOptions::default()).unwrap();
+    let container =
+        parva_save::container::Container::parse(bytes, ContainerKind::Replay, &Limits::default())
+            .unwrap();
+    assert!(container.has_section("replay/derived"));
+}
+
+#[test]
+fn derived_commands_are_held_to_the_same_checks_as_fed_ones() {
+    let options = SaveOptions::default();
+    let mut outside = recorded_with_internal_commands();
+    outside.derived[0].command.tick = outside.end_tick + 10;
+    assert!(matches!(
+        encode_replay(&outside, &options),
+        Err(SaveError::Replay(_))
+    ));
+
+    let tiny = SaveOptions {
+        limits: Limits {
+            max_records: 3,
+            ..Limits::default()
+        },
+        ..SaveOptions::default()
+    };
+    assert!(matches!(
+        encode_replay(&recorded_with_internal_commands(), &tiny),
+        Err(SaveError::LimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn an_internal_command_waiting_in_a_save_survives_the_load() {
+    // Stop right after the tick that asked: the command is queued, not yet run.
+    let mut first = asking_sim();
+    first.run_until(8).unwrap();
+    assert!(first.command_log().is_empty());
+    let save = encode_sim(&first, &identity(), &registry(), &SaveOptions::default()).unwrap();
+    let loaded = load_save(save, &registry(), &Expect::default(), &Limits::default()).unwrap();
+    let mut resumed = {
+        let mut builder = full_builder(loaded.resume.seed);
+        builder
+            .add_system(SystemSpec::decide(
+                "ask_gifts",
+                Schedule::daily(),
+                Access::new(),
+                ask_gifts,
+            ))
+            .unwrap();
+        builder.build(loaded.world).unwrap()
+    };
+    loaded.resume.apply_to(&mut resumed);
+    first.run_until(100).unwrap();
+    resumed.run_until(100).unwrap();
+    assert_eq!(first.world().hash(), resumed.world().hash());
+    assert_eq!(
+        first.command_log().records(),
+        resumed.command_log().records()
+    );
+    assert!(
+        resumed
+            .command_log()
+            .records()
+            .iter()
+            .any(|record| record.outcome == CommandOutcome::Applied),
+        "the command that was waiting in the save ran after the load"
+    );
 }

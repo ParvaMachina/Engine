@@ -13,14 +13,12 @@
 //!   trigger and effects written in the rule language.
 //!
 //! Systems are plain function pointers, so they cannot capture the compiled
-//! content. The content is compiled into a [`Runtime`] once, kept in a
-//! process-wide registry under a key derived from the content fingerprint, and
-//! the world's `setup` row names the key. Two worlds built from the same content
-//! share one runtime; one process can hold many.
-
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-use std::sync::{Arc, Mutex, PoisonError};
+//! content. The content is compiled into a [`Runtime`], which is a
+//! [resource](parva_sim::resource) of the simulation: the systems that need it
+//! declare it, and the world and every snapshot carry it. Two simulations in one
+//! process each hold their own, and a snapshot keeps the runtime it was taken with.
+//! Which content a world was built from is told by the fingerprint in the headers
+//! of its saves and replays.
 
 use parva_content::{
     ConditionExpr, ContentCompiler, ContentDb, EffectList, KindRegistry, NumberExpr, SchemaError,
@@ -31,12 +29,12 @@ use parva_rules::{
     ColumnRef, EffectProgram, Modifier, ModifierKey, ModifierSet, ModifierSource, ModifierTarget,
     PlannedWrite, Program, Schema, SchemaError as RulesSchemaError, Value, WriteOp,
 };
-use parva_sim::{ApplyCtx, Reflect, SystemError};
+use parva_sim::{ApplyCtx, Reflect, Resource, ResourceError, SystemError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable, SetupId, SetupTable};
-use super::view::View;
+use super::resources::Resources;
+use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::{MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE};
 
 /// The kind of country definitions.
@@ -234,6 +232,16 @@ pub struct Runtime {
     pub modifiers: ModifierSet,
     /// Index of the `actor` scope in the rule schema.
     pub actor_scope: usize,
+    /// Fingerprint of the content it was compiled from.
+    fingerprint: [u8; 32],
+}
+
+impl Resource for Runtime {
+    const NAME: &'static str = "sandbox.content";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
 }
 
 /// Columns content may write.
@@ -369,45 +377,20 @@ impl Runtime {
             events,
             modifiers,
             actor_scope,
+            fingerprint: *db.fingerprint().as_bytes(),
         })
     }
 }
 
-/// The registry key of `db`: the first eight bytes of its fingerprint.
+/// The short form of the fingerprint of `db` the `setup` row records: the first
+/// eight bytes. Nothing reads it back; it stays in the world state until a
+/// migration drops the row.
 pub fn content_key(db: &ContentDb) -> u64 {
     let fingerprint = db.fingerprint();
     let bytes = fingerprint.as_bytes();
     let mut head = [0u8; 8];
     head.copy_from_slice(&bytes[..8]);
     u64::from_le_bytes(head)
-}
-
-/// Process-wide registry of compiled runtimes, one per content fingerprint. It is
-/// never emptied: fine for the CLI and the tests, but a client that hot-reloads
-/// content would leak one runtime per edit and needs eviction first.
-static RUNTIMES: Mutex<BTreeMap<u64, Arc<Runtime>>> = Mutex::new(BTreeMap::new());
-
-/// Compiles the runtime of `db` (once per fingerprint) and returns its key.
-///
-/// # Errors
-///
-/// As [`Runtime::build`].
-pub fn register(db: &ContentDb) -> Result<u64, ContentSetupError> {
-    let key = content_key(db);
-    let mut runtimes = RUNTIMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Entry::Vacant(slot) = runtimes.entry(key) {
-        slot.insert(Arc::new(Runtime::build(db)?));
-    }
-    Ok(key)
-}
-
-/// The runtime registered under `key`.
-pub fn runtime(key: u64) -> Option<Arc<Runtime>> {
-    RUNTIMES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .cloned()
 }
 
 /// Applies the writes an effect list planned, clamping what a rule could push out
@@ -489,16 +472,10 @@ fn apply_write(ctx: &mut ApplyCtx<'_>, write: &PlannedWrite) -> Result<(), Syste
 ///
 /// # Errors
 ///
-/// Fails when the world has no `setup` row or no runtime was registered for its
-/// key (the world was built or loaded without registering its content).
-pub fn runtime_of<V: View + ?Sized>(view: &V) -> Result<Arc<Runtime>, SystemError> {
-    let setup = view.table::<SetupTable>()?;
-    let key = setup
-        .get_content_key(SetupId::new(0, 0))
-        .ok_or_else(|| SystemError::Failed("the world has no setup row".to_owned()))?;
-    runtime(key).ok_or_else(|| {
-        SystemError::Failed(format!("no content is registered under key {key:#018x}"))
-    })
+/// Fails when the caller did not declare the [`Runtime`] resource, or the
+/// simulation was built without one.
+pub fn runtime_of<V: Resources + ?Sized>(view: &V) -> Result<&Runtime, ResourceError> {
+    view.resource::<Runtime>()
 }
 
 #[cfg(test)]

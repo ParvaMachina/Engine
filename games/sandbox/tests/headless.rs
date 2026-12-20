@@ -48,9 +48,9 @@ fn a_run_exits_zero_and_reports_what_it_simulated() {
     // Things happened: events fired, effects were applied.
     assert!(result["metrics"]["events_run"].as_u64().unwrap_or(0) > 0);
     assert!(result["metrics"]["effects_applied"].as_u64().unwrap_or(0) > 0);
-    // The AI acts through the commands' own rules inside the tick, so no command
-    // from outside is logged.
-    assert_eq!(result["commands"]["applied"], 0);
+    // The AI's orders are commands of the engine's internal lane, run by the
+    // commands' own rules and counted like any other.
+    assert!(result["commands"]["applied"].as_u64().unwrap_or(0) > 0);
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn a_save_from_other_content_is_refused_when_resuming() {
 }
 
 #[test]
-fn the_m1_archive_holds_the_golden_state_of_year_ten_and_resumes() {
+fn the_m1_archive_is_still_read_and_its_state_resumes() {
     // Written by the M1 binary: `run --years 10 --seed 1 --save-out ... --replay-out ...`.
     let save = fixture("seed1-y10.prvs");
     let header = parva_save::state::read_save_header(&save, &parva_save::Limits::default())
@@ -511,14 +511,15 @@ fn the_m1_archive_holds_the_golden_state_of_year_ten_and_resumes() {
     assert_eq!(header.game_id, "sandbox");
     assert_eq!(header.seed, 1);
     assert_eq!(header.tick, ticks_for_years(10));
-    // The golden hash of seed 1 after ten years (`tests/golden.rs`).
+    // M1's golden hash of seed 1 after ten years: what the header says it holds.
     assert_eq!(header.world_hash, 0x81b1_d755_8a76_294d);
 
-    // The same state, built by this build.
+    // M2 plays the AI's orders one boundary later, so a fresh run no longer arrives
+    // at M1's state: the golden moved on purpose (`tests/golden.rs`).
     let fresh = hash_of(&sandbox(&run_args("10", "1")));
-    assert_eq!(fresh, "0x81b1d7558a76294d");
+    assert_ne!(fresh, "0x81b1d7558a76294d");
 
-    // And the archive resumes into the run that the same build makes in one go.
+    // The archived state is still valid state: this build loads it and plays on.
     let resumed = sandbox(&[
         "run",
         "--years",
@@ -528,22 +529,35 @@ fn the_m1_archive_holds_the_golden_state_of_year_ten_and_resumes() {
         "--format",
         "json",
     ]);
-    assert_eq!(hash_of(&resumed), hash_of(&sandbox(&run_args("20", "1"))));
+    assert_eq!(resumed.code, 0, "{}", resumed.stdout);
+    let value = document(&resumed);
+    assert_eq!(value["result"]["start_tick"], ticks_for_years(10));
+    assert_eq!(value["result"]["end_tick"], ticks_for_years(20));
 }
 
 #[test]
-fn the_m1_replay_archive_still_reproduces() {
+fn the_m1_replay_archive_is_still_read_but_no_longer_reproduces() {
+    let replay =
+        parva_save::read_replay_file(&fixture("seed1-y10.prvr"), &parva_save::Limits::default())
+            .expect("the archived replay is readable");
+    assert_eq!(replay.seed, 1);
+    assert_eq!(replay.end_tick, ticks_for_years(10));
+    assert!(replay.commands.is_empty());
+    assert!(replay.derived.is_empty(), "M1 had no internal lane");
+    assert_eq!(
+        replay.tick_hashes.last().map(|(_, hash)| *hash),
+        Some(0x81b1_d755_8a76_294d)
+    );
+
+    // M2 does not play M1's game: running it says where the two part ways.
     let out = sandbox(&[
         "replay",
         text(&fixture("seed1-y10.prvr")),
         "--format",
         "json",
     ]);
-    assert_eq!(out.code, 0, "{}", out.stdout);
-    let value = document(&out);
-    assert_eq!(value["result"]["verified"], true);
-    assert_eq!(value["result"]["ticks_run"], ticks_for_years(10));
-    assert_eq!(value["result"]["final_hash"], "0x81b1d7558a76294d");
+    assert_eq!(out.code, parva_cli::exit::DIVERGED, "{}", out.stdout);
+    assert_eq!(document(&out)["error"]["code"], "replay.diverged");
 }
 
 // --- the bounds of a run --------------------------------------------------------------

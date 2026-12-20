@@ -9,6 +9,14 @@
 //!
 //! CI runs this file on Linux, macOS and Windows; the three must agree with
 //! these constants, which were produced on Linux.
+//!
+//! **M2, phase 05:** the AI's orders became commands of the engine's internal
+//! lane (`EffectSink::command`): they run one tick boundary after the decision,
+//! take part in the world's event queue while they wait, and draw their random
+//! numbers as commands do. That moved every value below, on purpose. The values of
+//! M1 (seed 1 after a hundred years: `0xdcd7_2158_6899_e464`; after ten:
+//! `0x81b1_d755_8a76_294d`) live on in `tests/fixtures/m1`, read through the save
+//! migration of a later phase.
 
 mod common;
 
@@ -18,26 +26,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0xdcd7_2158_6899_e464;
+const GOLDEN_SEED_1: u64 = 0x5f43_19d4_4258_2cd3;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0x203f_62e9_a21c_472f;
+const GOLDEN_SEED_2: u64 = 0xdb56_92a6_8f49_d8cf;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0xfd6f_a150_6fef_506e),
-    (10, 0x81b1_d755_8a76_294d),
-    (50, 0xf781_3552_4ea8_55d1),
-    (100, 0xdcd7_2158_6899_e464),
+    (1, 0x1040_bf7f_8881_e75f),
+    (10, 0x1212_534c_442c_c142),
+    (50, 0x8f04_edda_25b6_5f2d),
+    (100, 0x5f43_19d4_4258_2cd3),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x7685_ee6b_c61f_8608),
-    (10, 0x8b93_a9bd_626f_5a83),
-    (50, 0x04db_ca9a_7343_5e94),
-    (100, 0x203f_62e9_a21c_472f),
+    (1, 0xe797_bc04_629a_5940),
+    (10, 0xc4e4_03c3_94af_ef62),
+    (50, 0x23ca_e41d_d755_0ba4),
+    (100, 0xdb56_92a6_8f49_d8cf),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {

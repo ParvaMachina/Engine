@@ -9,7 +9,7 @@ use parva_save::{
     Expect, Limits, SaveIdentity, SaveOptions, SimResume, encode_sim, load_save, load_save_file,
     read_save_header,
 };
-use parva_sim::Sim;
+use parva_sim::{EventKind, Sim};
 use sandbox::SandboxGame;
 
 fn identity(db: &parva_content::ContentDb) -> SaveIdentity {
@@ -180,10 +180,13 @@ fn a_save_does_not_load_into_other_content() {
     );
     assert!(refused.is_err(), "a save of other content must not load");
 
-    // ...and the game refuses to run a world on content that is not its own.
+    // The loader is the one that checks: the save's header names the content and
+    // the map it was made on. A world that got past it runs on the content the
+    // simulation is built with, as resources are bound at build time and are no
+    // part of the world.
     let loaded = load_save(bytes, &registry, &Expect::default(), &Limits::default())
         .expect("the save loads when nothing is expected");
-    let error = SandboxGame
+    let mut sim = SandboxGame
         .build_sim(
             &other,
             SEED,
@@ -191,8 +194,15 @@ fn a_save_does_not_load_into_other_content() {
                 world: loaded.world,
             },
         )
-        .expect_err("a world built from other content does not run");
-    assert!(error.to_string().contains("other content"), "{error}");
+        .expect("the game does not second-guess the loader");
+    let snapshot = sim.snapshot();
+    let fingerprints = snapshot.resource_fingerprints();
+    let content = fingerprints
+        .iter()
+        .find(|(name, _)| *name == "sandbox.content")
+        .expect("the content is a resource");
+    assert_eq!(content.1, *other.fingerprint().as_bytes());
+    sim.step().expect("a day runs on the new content");
 }
 
 #[test]
@@ -211,4 +221,56 @@ fn a_damaged_save_is_refused_without_a_panic() {
 
     let truncated = bytes[..bytes.len() / 3].to_vec();
     assert!(load_save(truncated, &registry, &Expect::default(), &Limits::default()).is_err());
+}
+
+/// The AI's orders wait one tick boundary in the world's event queue, so a save
+/// taken in between carries them: the game it resumes is the one that never stopped.
+#[test]
+fn a_save_taken_while_ai_orders_wait_for_their_boundary_plays_on_the_same() {
+    let db = base_db();
+    let mut original = new_sim(&db, SEED);
+    original.run_until(ticks_for_years(1)).expect("a year runs");
+    let waiting = |sim: &Sim| {
+        sim.world()
+            .events()
+            .iter()
+            .any(|event| event.kind == EventKind::INTERNAL_COMMAND)
+    };
+    while !waiting(&original) {
+        original.step().expect("the days run");
+        assert!(original.tick() < ticks_for_years(2), "the AI never asked");
+    }
+    let logged = original.command_log().len();
+    let registry = SandboxGame.table_registry().expect("the registry builds");
+    let bytes = encode_sim(
+        &original,
+        &identity(&db),
+        &registry,
+        &SaveOptions::default(),
+    )
+    .expect("the save encodes");
+    let loaded =
+        load_save(bytes, &registry, &expect(&db), &Limits::default()).expect("the save loads");
+    assert!(
+        loaded
+            .world
+            .events()
+            .iter()
+            .any(|event| event.kind == EventKind::INTERNAL_COMMAND),
+        "the waiting orders came back with the world"
+    );
+    let mut resumed = resume(&db, loaded);
+
+    original
+        .run_until(ticks_for_years(3))
+        .expect("the original plays on");
+    resumed
+        .run_until(ticks_for_years(3))
+        .expect("the resumed game plays on");
+    assert_eq!(original.world().hash(), resumed.world().hash());
+    assert_eq!(
+        &original.command_log().records()[logged..],
+        resumed.command_log().records(),
+        "the orders that were waiting in the save ran after the load"
+    );
 }

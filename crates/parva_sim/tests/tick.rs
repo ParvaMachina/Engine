@@ -993,3 +993,93 @@ fn the_plague_runs_on_its_schedule_and_reschedules_itself() {
     // Staggered monthly tax: collected in whole passes over the live agents.
     assert!(ledgers.get_collected(ledger_id()).unwrap() > 0);
 }
+
+// --- event access (H5) ----------------------------------------------------------
+
+/// The handle of the event the tests queue first: tick 5, order key 0.
+const QUEUED_PING: parva_sim::EventHandle = parva_sim::EventHandle {
+    tick: 5,
+    order_key: 0,
+    seq: 0,
+};
+
+/// Cancels the queued ping, reporting whether it was still there.
+fn cancel_ping(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    let cancelled = ctx.cancel_event(QUEUED_PING)?;
+    let ledgers = ctx.table_mut::<LedgerTable>()?;
+    ledgers.set_collected(ledger_id(), u32::from(cancelled));
+    Ok(())
+}
+
+fn cancelling_sim(access: Access) -> parva_sim::Sim {
+    let mut builder = ping_builder();
+    builder
+        .add_system(SystemSpec::exclusive(
+            "cancel_ping",
+            Schedule::daily(),
+            access.write::<LedgerTable>(),
+            cancel_ping,
+        ))
+        .unwrap();
+    let mut world = common::test_world();
+    assert_eq!(world.schedule_event(5, 0, PING, vec![1]), QUEUED_PING);
+    builder.build(world).unwrap()
+}
+
+#[test]
+fn a_system_cancels_only_the_event_kinds_it_declared() {
+    let mut sim = cancelling_sim(Access::new());
+    let error = sim.step().unwrap_err();
+    assert_eq!(
+        error,
+        TickError::System {
+            name: "cancel_ping",
+            source: SystemError::EventAccess(parva_sim::EventAccessError { kind: PING }),
+        }
+    );
+    assert!(sim.is_halted());
+    assert!(
+        sim.world().events().contains(QUEUED_PING),
+        "the refused cancel left the event queued"
+    );
+
+    let mut allowed = cancelling_sim(Access::new().events(&[PING]));
+    allowed.step().unwrap();
+    assert!(!allowed.world().events().contains(QUEUED_PING));
+    let collected = allowed
+        .world()
+        .table::<LedgerTable>()
+        .unwrap()
+        .get_collected(ledger_id());
+    assert_eq!(collected, Some(1));
+}
+
+#[test]
+fn cancelling_an_event_that_is_gone_is_not_a_declaration_matter() {
+    // The handle names nothing: there is no kind to check, and `false` is the answer.
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder
+        .add_system(SystemSpec::exclusive(
+            "cancel_ping",
+            Schedule::daily(),
+            Access::new().write::<LedgerTable>(),
+            cancel_ping,
+        ))
+        .unwrap();
+    let mut sim = builder.build(common::test_world()).unwrap();
+    sim.step().unwrap();
+    let collected = sim
+        .world()
+        .table::<LedgerTable>()
+        .unwrap()
+        .get_collected(ledger_id());
+    assert_eq!(collected, Some(0));
+}
+
+#[test]
+fn an_event_kind_is_declared_once() {
+    assert_eq!(
+        Access::new().events(&[PING, PING]).validate(),
+        Err(AccessError::DuplicateEvent(PING))
+    );
+}

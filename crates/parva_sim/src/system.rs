@@ -8,16 +8,23 @@
 //! - an exclusive system ([`SystemSpec::exclusive`], an [`ExclusiveFn`]) runs after the effects were applied and mutates the
 //!   world through an [`ApplyCtx`].
 //!
-//! Every system declares an [`Access`] (the tables it reads and writes) when it
-//! is registered. The declaration is enforced: a context refuses a table it
-//! was not declared for. A decide system's `writes` are the tables its
-//! *effects* may write. Systems are plain `fn` pointers, so they cannot carry
-//! hidden state outside the world.
+//! Every system declares an [`Access`] (the tables it reads and writes, the
+//! [resources](crate::resource) it uses and the event kinds it may cancel) when
+//! it is registered. The declaration is enforced: a context refuses a table, a
+//! resource or an event kind it was not declared for. A decide system's `writes`
+//! are the tables its *effects* may write. Systems are plain `fn` pointers, so
+//! they cannot carry hidden state outside the world.
+//!
+//! A decide system never changes the world, and it never runs a command: it
+//! asks for one ([`EffectSink::command`]), and the command is validated and
+//! applied at the next tick boundary like any other (ADR-011).
 
 use parva_det::RngStream;
 
 use crate::calendar::{Date, TickInfo};
 use crate::effect::{ApplyCtx, EffectSink};
+use crate::events::{EventAccessError, EventKind};
+use crate::resource::{Resource, ResourceError};
 use crate::schedule::{Schedule, ScheduleError, Slice};
 use crate::table::Table;
 use crate::world::Snapshot;
@@ -57,6 +64,12 @@ pub enum SystemError {
     /// A table access outside the declaration (a bug in the system).
     #[error(transparent)]
     Table(#[from] TableAccessError),
+    /// A resource access outside the declaration, or of a missing resource.
+    #[error(transparent)]
+    Resource(#[from] ResourceError),
+    /// An event kind used outside the declaration (a bug in the system).
+    #[error(transparent)]
+    EventAccess(#[from] EventAccessError),
     /// Any other failure.
     #[error("{0}")]
     Failed(String),
@@ -74,13 +87,23 @@ pub enum AccessError {
     /// A table is declared both for reading and writing; writing includes reading.
     #[error("table `{0}` is declared for reading and writing; a write includes the read")]
     ReadAndWrite(&'static str),
+    /// A resource is listed twice.
+    #[error("resource `{0}` is declared twice")]
+    DuplicateResource(&'static str),
+    /// An event kind is listed twice.
+    #[error("event kind {0:?} is declared twice")]
+    DuplicateEvent(EventKind),
 }
 
-/// The tables a system reads and writes. A write includes the read.
+/// What a system or handler may touch: the tables it reads and writes (a write
+/// includes the read), the [resources](crate::resource) it uses, and the event
+/// kinds it may cancel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Access {
     reads: Vec<&'static str>,
     writes: Vec<&'static str>,
+    resources: Vec<&'static str>,
+    events: Vec<EventKind>,
 }
 
 impl Access {
@@ -109,6 +132,46 @@ impl Access {
     pub fn write_named(mut self, table: &'static str) -> Access {
         self.writes.push(table);
         self
+    }
+
+    /// Adds the resource of type `R`. Resources are immutable, so they never
+    /// conflict with anything.
+    pub fn resource<R: Resource>(self) -> Access {
+        self.resource_named(R::NAME)
+    }
+
+    /// Adds a resource by name.
+    pub fn resource_named(mut self, name: &'static str) -> Access {
+        self.resources.push(name);
+        self
+    }
+
+    /// Adds the event kinds the system or handler may cancel
+    /// ([`ApplyCtx::cancel_event`]). A context built for a command is not
+    /// restricted.
+    pub fn events(mut self, kinds: &[EventKind]) -> Access {
+        self.events.extend_from_slice(kinds);
+        self
+    }
+
+    /// Resources declared.
+    pub fn resources(&self) -> &[&'static str] {
+        &self.resources
+    }
+
+    /// Event kinds declared.
+    pub fn event_kinds(&self) -> &[EventKind] {
+        &self.events
+    }
+
+    /// Whether the resource `name` may be used.
+    pub fn can_use_resource(&self, name: &str) -> bool {
+        self.resources.contains(&name)
+    }
+
+    /// Whether events of `kind` may be cancelled.
+    pub fn can_cancel_event(&self, kind: EventKind) -> bool {
+        self.events.contains(&kind)
     }
 
     /// Tables declared for reading only.
@@ -149,6 +212,16 @@ impl Access {
         for (index, table) in self.writes.iter().enumerate() {
             if self.writes[..index].contains(table) {
                 return Err(AccessError::DuplicateWrite(table));
+            }
+        }
+        for (index, resource) in self.resources.iter().enumerate() {
+            if self.resources[..index].contains(resource) {
+                return Err(AccessError::DuplicateResource(resource));
+            }
+        }
+        for (index, kind) in self.events.iter().enumerate() {
+            if self.events[..index].contains(kind) {
+                return Err(AccessError::DuplicateEvent(*kind));
             }
         }
         Ok(())
@@ -194,6 +267,16 @@ impl DecideCtx<'_> {
         self.snapshot
             .table::<T>()
             .ok_or(TableAccessError::Missing { table: name })
+    }
+
+    /// The resource of type `R` the snapshot carries.
+    pub fn resource<R: Resource>(&self) -> Result<&R, ResourceError> {
+        if !self.access.can_use_resource(R::NAME) {
+            return Err(ResourceError::Undeclared { resource: R::NAME });
+        }
+        self.snapshot
+            .resource::<R>()
+            .ok_or(ResourceError::Missing { resource: R::NAME })
     }
 
     /// The tick being processed.

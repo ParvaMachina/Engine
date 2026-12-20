@@ -3,9 +3,11 @@
 //! Both are what replay and desync bisection are built on:
 //!
 //! - the [`CommandLog`] records every command that reached a tick boundary,
-//!   with its payload and whether it was applied or refused. Feeding it back
-//!   (in any order) to a fresh simulation with the same seed and start state
-//!   reproduces the run, refusals included;
+//!   with its payload, whether it was applied or refused, and where it came from
+//!   ([`CommandSource`]). Feeding the external ones back (in any order) to a fresh
+//!   simulation with the same seed and start state reproduces the run, refusals
+//!   included; the internal ones the simulation derives again by itself, which
+//!   makes them a determinism check as well;
 //! - the [`TickHashLog`] records the world hash after every tick, so two runs
 //!   can be compared tick by tick to find the first divergence.
 
@@ -22,6 +24,22 @@ pub enum CommandOutcome {
     Rejected {
         /// Localisation key of the reason.
         key: String,
+    },
+}
+
+/// Where a command came from. The engine runs the lanes at a boundary in this
+/// order: external, then internal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum CommandSource {
+    /// Submitted from outside the tick: a player, a network peer, a script, a
+    /// replay. The only lane a replay has to feed.
+    External,
+    /// Asked for by a decide system ([`EffectSink::command`](crate::EffectSink::command))
+    /// in the tick before the boundary it ran at. Derived by the simulation itself.
+    Internal {
+        /// Registration index of the system that asked.
+        system: u32,
     },
 }
 
@@ -46,6 +64,8 @@ pub struct CommandRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandLog {
     records: Vec<CommandRecord>,
+    /// Where each record came from; always as long as `records`.
+    sources: Vec<CommandSource>,
 }
 
 impl CommandLog {
@@ -54,18 +74,36 @@ impl CommandLog {
         CommandLog::default()
     }
 
-    /// Log of `records`, as loaded from a save.
+    /// Log of `records`, as loaded from a save; all of them external.
     pub fn from_records(records: Vec<CommandRecord>) -> CommandLog {
-        CommandLog { records }
+        let sources = vec![CommandSource::External; records.len()];
+        CommandLog { records, sources }
     }
 
-    pub(crate) fn push(&mut self, record: CommandRecord) {
+    /// Log of `records` with the lane each came from.
+    pub fn from_sourced(sourced: Vec<(CommandRecord, CommandSource)>) -> CommandLog {
+        let (records, sources) = sourced.into_iter().unzip();
+        CommandLog { records, sources }
+    }
+
+    pub(crate) fn push(&mut self, record: CommandRecord, source: CommandSource) {
         self.records.push(record);
+        self.sources.push(source);
     }
 
     /// The records in execution order.
     pub fn records(&self) -> &[CommandRecord] {
         &self.records
+    }
+
+    /// The lane record `index` came from.
+    pub fn source(&self, index: usize) -> Option<CommandSource> {
+        self.sources.get(index).copied()
+    }
+
+    /// The records in execution order, each with the lane it came from.
+    pub fn sourced(&self) -> impl Iterator<Item = (&CommandRecord, CommandSource)> + '_ {
+        self.records.iter().zip(self.sources.iter().copied())
     }
 
     /// Number of records.
@@ -82,7 +120,11 @@ impl CommandLog {
     pub fn hash(&self) -> u64 {
         let mut writer = CanonWriter::new(StableHasher::new());
         writer.write_len(self.records.len());
-        for record in &self.records {
+        for (record, source) in self.sourced() {
+            match source {
+                CommandSource::External => writer.write_u8(0),
+                CommandSource::Internal { system } => writer.write_u8(1).write_u32(system),
+            };
             writer
                 .write_u64(record.tick)
                 .write_u32(record.issuer.0)

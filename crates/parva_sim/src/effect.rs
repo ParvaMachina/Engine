@@ -11,13 +11,20 @@
 //! handlers, commands) does so through an [`ApplyCtx`]. A context created for a
 //! system or handler is restricted to its declared [`Access`]; the one a
 //! command gets is not, because commands are the authority on state changes.
+//!
+//! A decide system that wants something done *as a command* (the AI sending the
+//! orders a player would send) says so with [`EffectSink::command`]. The command
+//! does not run in the tick that asked for it: it runs at the next tick
+//! boundary, in the engine's **internal lane**, after the commands that came from
+//! outside, validated and applied exactly like theirs and logged with its source.
 
 use parva_det::RngStream;
 use parva_det::rng::mix64;
 
 use crate::calendar::{Date, TickInfo};
-use crate::command::Issuer;
-use crate::events::{EventHandle, EventHandlers, EventKind};
+use crate::command::{Command, DynCommand, Issuer};
+use crate::events::{EventAccessError, EventHandle, EventHandlers, EventKind};
+use crate::resource::{Resource, ResourceError};
 use crate::system::{Access, AccessMode, SystemError, TableAccessError};
 use crate::table::Table;
 use crate::world::World;
@@ -28,6 +35,7 @@ const COMMAND_STREAM: u32 = u32::MAX;
 const EVENT_STREAM: u32 = u32::MAX - 1;
 
 const COMMAND_SALT_TAG: u64 = 0x434D_445F_5341_4C54; // "CMD_SALT"
+const INTERNAL_SALT_TAG: u64 = 0x494E_545F_5341_4C54; // "INT_SALT"
 const EVENT_SALT_TAG: u64 = 0x4556_545F_5341_4C54; // "EVT_SALT"
 
 /// Salt that keeps the random draws of two commands of one tick apart.
@@ -67,6 +75,18 @@ impl Origin {
         }
     }
 
+    /// An internal-lane command of `issuer` at position `seq` of its boundary.
+    ///
+    /// Keyed apart from [`Origin::command`]: an issuer's external command and its
+    /// internal one may share `(issuer, seq)` and must not replay each other's draws.
+    pub(crate) fn internal_command(issuer: Issuer, seq: u64) -> Origin {
+        Origin {
+            stream: COMMAND_STREAM,
+            salt: mix64(command_salt(issuer, seq) ^ INTERNAL_SALT_TAG),
+            issuer: Some(issuer),
+        }
+    }
+
     /// An event handler running the event with sequence number `seq`.
     pub(crate) fn event(seq: u64) -> Origin {
         Origin {
@@ -91,11 +111,28 @@ pub(crate) struct PendingEffect {
     pub(crate) effect: Box<dyn Effect>,
 }
 
-/// Where a decide system puts its effects.
+/// A command a decide system asked for; queued for the next tick boundary.
+pub(crate) struct PendingCommand {
+    pub(crate) system: u32,
+    pub(crate) entity: u64,
+    pub(crate) seq: u64,
+    pub(crate) issuer: Issuer,
+    pub(crate) kind: &'static str,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// What a decide system emitted in one run.
+pub(crate) struct Emitted {
+    pub(crate) effects: Vec<PendingEffect>,
+    pub(crate) commands: Vec<PendingCommand>,
+}
+
+/// Where a decide system puts its effects and the commands it asks for.
 pub struct EffectSink {
     system: u32,
     next_seq: u64,
     pending: Vec<PendingEffect>,
+    commands: Vec<PendingCommand>,
 }
 
 impl EffectSink {
@@ -104,6 +141,7 @@ impl EffectSink {
             system,
             next_seq: 0,
             pending: Vec::new(),
+            commands: Vec::new(),
         }
     }
 
@@ -119,18 +157,49 @@ impl EffectSink {
         self.next_seq += 1;
     }
 
-    /// Number of effects emitted so far.
+    /// Asks for `command` to be run on behalf of `issuer`: the way a system (the
+    /// AI, say) sends a command (ADR-011).
+    ///
+    /// The command runs at the **next** tick boundary, after the commands that
+    /// reached the engine from outside, in `(system, issuer, emission order)`
+    /// order. It is validated against the state of that boundary, applied if it
+    /// passes and logged either way, with the system as its source; a refusal is
+    /// an ordinary outcome that costs the tick nothing. Its `seq` in the log is its
+    /// position among the internal commands of that boundary, and it takes no part
+    /// in the issuer's idempotency (that is the external lane's).
+    ///
+    /// A system that emits more than
+    /// [`SimConfig::internal_commands_per_system`](crate::SimConfig::internal_commands_per_system)
+    /// commands in one tick has the excess refused with `engine.internal_queue_full`.
+    /// A command type the simulation has not registered halts the tick, like any
+    /// other wiring bug.
+    pub fn command<C: Command>(&mut self, issuer: Issuer, command: C) {
+        self.commands.push(PendingCommand {
+            system: self.system,
+            entity: u64::from(issuer.0),
+            seq: self.next_seq,
+            issuer,
+            kind: C::KIND,
+            payload: command.dyn_payload(),
+        });
+        self.next_seq += 1;
+    }
+
+    /// Number of effects and commands emitted so far.
     pub fn len(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.commands.len()
     }
 
     /// Whether nothing was emitted.
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.commands.is_empty()
     }
 
-    pub(crate) fn into_pending(self) -> Vec<PendingEffect> {
-        self.pending
+    pub(crate) fn into_emitted(self) -> Emitted {
+        Emitted {
+            effects: self.pending,
+            commands: self.commands,
+        }
     }
 }
 
@@ -199,6 +268,20 @@ impl<'a> ApplyCtx<'a> {
             .ok_or(TableAccessError::Missing { table: name })
     }
 
+    /// The resource of type `R`: shared, immutable game data (see
+    /// [`resource`](crate::resource)). Refused when the system or handler did not
+    /// declare it; a command's context may use any.
+    pub fn resource<R: Resource>(&self) -> Result<&R, ResourceError> {
+        if let Some(access) = self.access
+            && !access.can_use_resource(R::NAME)
+        {
+            return Err(ResourceError::Undeclared { resource: R::NAME });
+        }
+        self.world
+            .resource::<R>()
+            .ok_or(ResourceError::Missing { resource: R::NAME })
+    }
+
     /// The tick being processed.
     pub fn tick(&self) -> u64 {
         self.info.tick
@@ -254,8 +337,20 @@ impl<'a> ApplyCtx<'a> {
         Ok(self.world.schedule_event(tick, order_key, kind, payload))
     }
 
-    /// Cancels a queued event; `false` when it already fired or was cancelled.
-    pub fn cancel_event(&mut self, handle: EventHandle) -> bool {
-        self.world.cancel_event(handle)
+    /// Cancels a queued event; `Ok(false)` when it already fired or was cancelled.
+    ///
+    /// # Errors
+    ///
+    /// A system or handler may only cancel the kinds its [`Access::events`]
+    /// declares; another kind is an [`EventAccessError`]. A command's context may
+    /// cancel any.
+    pub fn cancel_event(&mut self, handle: EventHandle) -> Result<bool, EventAccessError> {
+        if let Some(access) = self.access
+            && let Some(kind) = self.world.events().kind_of(handle)
+            && !access.can_cancel_event(kind)
+        {
+            return Err(EventAccessError { kind });
+        }
+        Ok(self.world.cancel_event(handle))
     }
 }

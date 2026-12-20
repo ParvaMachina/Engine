@@ -20,6 +20,7 @@ use parva_sim::{ApplyCtx, DecideCtx, Effect, EffectSink, Invariant, RowId, Syste
 
 use super::commands::start_leg;
 use super::content::{TAX_EFFICIENCY, runtime_of};
+use super::map::MapRoutes;
 use super::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::WorldData;
 use super::{
@@ -56,10 +57,23 @@ struct Step {
 
 impl Effect for Step {
     fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
-        let armies = ctx.table_mut::<ArmyTable>()?;
-        let Some(army) = armies.get(self.army) else {
-            return Ok(());
+        let (army, hop) = {
+            let armies = ctx.table::<ArmyTable>()?;
+            let Some(army) = armies.get(self.army) else {
+                return Ok(());
+            };
+            let starts_a_leg = army.next_stop.is_none()
+                && !army.destination.is_none()
+                && army.destination != army.location;
+            let hop = if starts_a_leg {
+                ctx.resource::<MapRoutes>()?
+                    .next_hop(army.location.index(), army.destination.index())
+            } else {
+                None
+            };
+            (army, hop)
         };
+        let armies = ctx.table_mut::<ArmyTable>()?;
         if !army.next_stop.is_none() {
             if army.leg_days > 1 {
                 armies.set_leg_days(self.army, army.leg_days - 1);
@@ -81,7 +95,7 @@ impl Effect for Step {
             armies.set_destination(self.army, ProvinceId::NONE);
             return Ok(());
         }
-        start_leg(armies, self.army, army.location.index(), army.destination);
+        start_leg(armies, self.army, hop);
         Ok(())
     }
 }

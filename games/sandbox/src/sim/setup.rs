@@ -175,8 +175,8 @@ pub fn check_content(content: &ContentDb) -> Vec<SetupFinding> {
     findings
 }
 
-/// Builds the world of a new game of `scenario` from `content`, tied to the
-/// runtime registered under `content_key`.
+/// Builds the world of a new game of `scenario` from `content`; its `setup` row
+/// records `content_key`, the short form of the content's fingerprint.
 ///
 /// # Errors
 ///

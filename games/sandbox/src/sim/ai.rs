@@ -2,10 +2,13 @@
 //! options in front of it.
 //!
 //! The AI is a decide system. It reads the tick's snapshot and nothing else, and
-//! it changes the world only by sending the same commands a player sends
-//! ([`Dispatch`]): there is no second path into the state, and an AI order the
-//! rules refuse is refused like a player's. Its randomness is the engine's
-//! counter-based stream, so a replay makes the same decisions.
+//! it changes the world only by asking for the same commands a player sends
+//! (`EffectSink::command`): there is no second path into the state. Its orders
+//! run at the next tick boundary, in the engine's internal lane, are validated
+//! against the state of that boundary and logged with the AI as their source; an
+//! order the rules refuse is refused like a player's, and shows up in the log with
+//! its reason. Its randomness is the engine's counter-based stream, so a replay
+//! derives the same decisions.
 //!
 //! A country weighs, in turn:
 //!
@@ -22,8 +25,8 @@ use parva_det::Fx;
 use parva_map::MapGraph;
 use parva_sim::{DecideCtx, EffectSink, RowId, SystemError};
 
-use super::commands::{DeclareWar, Dispatch, MoveArmy, SetTaxRate, issuer_of};
-use super::map::{center_distance_squared, graph, next_hop};
+use super::commands::{DeclareWar, MoveArmy, SetTaxRate, issuer_of};
+use super::map::{MapRoutes, center_distance_squared, graph};
 use super::tables::{
     ArmyId, ArmyTable, Country, CountryId, CountryTable, ProvinceId, ProvinceTable,
 };
@@ -137,6 +140,7 @@ fn war_decision(
 /// The enemy province an army at `from` should march on: the nearest one it can
 /// walk to, unless it already stands in one.
 fn target_province(
+    routes: &MapRoutes,
     graph: &MapGraph,
     provinces: &ProvinceTable,
     enemy: CountryId,
@@ -156,7 +160,7 @@ fn target_province(
     candidates.sort();
     candidates
         .into_iter()
-        .find(|(_, province)| next_hop(from.index(), province.index()).is_some())
+        .find(|(_, province)| routes.next_hop(from.index(), province.index()).is_some())
         .map(|(_, province)| province)
 }
 
@@ -165,6 +169,7 @@ pub fn think(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemErro
     let countries = ctx.table::<CountryTable>()?;
     let provinces = ctx.table::<ProvinceTable>()?;
     let armies = ctx.table::<ArmyTable>()?;
+    let routes = ctx.resource::<MapRoutes>()?;
     let graph = graph().map_err(|error| SystemError::Failed(error.to_string()))?;
 
     for id in countries.ids() {
@@ -178,26 +183,19 @@ pub fn think(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemErro
             continue;
         }
         let issuer = issuer_of(id);
-        let entity = id.to_raw();
 
         if let Some(rate) = tax_decision(&country) {
-            out.emit(
-                entity,
-                Dispatch::new(issuer, SetTaxRate { country: id, rate }),
-            );
+            out.command(issuer, SetTaxRate { country: id, rate });
         }
 
         let declared = war_decision(ctx, id, &country, countries, provinces, armies, graph);
         if let Some(target) = declared {
-            out.emit(
-                entity,
-                Dispatch::new(
-                    issuer,
-                    DeclareWar {
-                        aggressor: id,
-                        target,
-                    },
-                ),
+            out.command(
+                issuer,
+                DeclareWar {
+                    aggressor: id,
+                    target,
+                },
             );
         }
         let enemy = declared.or_else(|| country.at_war.then_some(country.enemy));
@@ -216,22 +214,19 @@ pub fn think(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemErro
                     if standing_in_enemy_land {
                         None
                     } else {
-                        target_province(graph, provinces, enemy, army.location)
+                        target_province(routes, graph, provinces, enemy, army.location)
                     }
                 }
                 None => (army.location != country.capital && !country.capital.is_none())
                     .then_some(country.capital),
             };
             if let Some(destination) = destination {
-                out.emit(
-                    entity,
-                    Dispatch::new(
-                        issuer,
-                        MoveArmy {
-                            army: army_id,
-                            destination,
-                        },
-                    ),
+                out.command(
+                    issuer,
+                    MoveArmy {
+                        army: army_id,
+                        destination,
+                    },
                 );
             }
         }

@@ -2,16 +2,21 @@
 //!
 //! [`Sim`] owns a [`World`] and advances it one tick at a time. A tick is:
 //!
-//! 1. **Commands.** Every command due at this boundary runs, ordered by
-//!    `(tick, issuer, seq)`: authoritative `validate` against the current
-//!    state, then `apply`. Refusals are logged and leave the state untouched.
+//! 1. **Commands.** Every command due at this boundary runs: first the
+//!    **external** lane, ordered by `(tick, issuer, seq)`, then the **internal**
+//!    lane, the commands decide systems asked for in the previous tick (ordered
+//!    by `(system, issuer, emission)`). Each gets an authoritative `validate`
+//!    against the current state, then `apply`. Refusals are logged and leave the
+//!    state untouched; they are outcomes, not errors.
 //! 2. **Events.** Scheduled events due at this tick run in
 //!    `(tick, order_key, seq)` order, including ones the handlers schedule.
 //! 3. **Observe.** A snapshot of the state is taken (a pointer copy).
-//! 4. **Decide.** Due decide systems read the snapshot and emit effects.
+//! 4. **Decide.** Due decide systems read the snapshot and emit effects and
+//!    commands.
 //! 5. **Apply.** The snapshot is released, effects are sorted by
 //!    `(system, entity, seq)` and applied, then due exclusive systems run in
-//!    registration order.
+//!    registration order, then the commands the decide systems asked for are
+//!    queued for the next boundary.
 //! 6. The tick counter advances, invariants are checked, and the world hash is
 //!    appended to the tick hash log.
 //!
@@ -19,26 +24,38 @@
 //! accesses are what a parallel executor will later rely on.
 //!
 //! Any error halts the simulation: a failed system or handler may have left a
-//! half-applied tick, so further ticks are refused ([`TickError::Halted`]).
+//! half-applied tick, so further ticks are refused ([`TickError::Halted`]). A
+//! command's refusal is not an error: it is a [`CommandOutcome::Rejected`] in the
+//! log and the tick goes on.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::calendar::{Calendar, CalendarError, Clock, Date, Day, TickInfo};
 use crate::command::{
     Command, CommandKey, CommandQueue, CommandRegistry, CommandRegistryError, CommandTicket,
-    Denial, DynCommand, Issuer, SubmitError,
+    Denial, DynCommand, InternalEnvelope, Issuer, SubmitError,
 };
-use crate::effect::{ApplyCtx, EffectSink, Origin, PendingEffect};
+use crate::effect::{ApplyCtx, EffectSink, Origin, PendingCommand, PendingEffect};
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
-use crate::log::{CommandLog, CommandOutcome, CommandRecord, TickHash, TickHashLog};
+use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 use crate::observe::{Boundary, Observers, Stage, TickObserver};
+use crate::resource::{Resource, ResourceSet, ResourceSetError};
 use crate::schedule::Slice;
 use crate::system::{
     DecideCtx, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn, SystemRegistry,
     SystemSpec,
 };
 use crate::world::{Snapshot, World};
+
+/// Log key of an internal command refused because its system asked for too many.
+const INTERNAL_QUEUE_FULL: &str = "engine.internal_queue_full";
+/// Log key of an internal command whose kind is not registered (a loaded world
+/// queued it for another build).
+const UNKNOWN_COMMAND: &str = "engine.unknown_command";
+/// Log key of an internal command whose payload does not decode.
+const UNDECODABLE_COMMAND: &str = "engine.undecodable_command";
 
 /// Settings of a simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +70,11 @@ pub struct SimConfig {
     pub max_events_per_tick: u32,
     /// Most commands that may wait for their tick boundary.
     pub command_queue_capacity: u32,
+    /// Most commands one decide system may ask for in one tick
+    /// ([`EffectSink::command`]); the excess is refused. Apart from
+    /// `command_queue_capacity` on purpose: that one depends on how fast the host
+    /// hands commands over, this one only on the simulation.
+    pub internal_commands_per_system: u32,
     /// Whether to keep the tick hash log.
     pub record_hashes: bool,
 }
@@ -65,6 +87,7 @@ impl Default for SimConfig {
             invariant_interval: 1,
             max_events_per_tick: 100_000,
             command_queue_capacity: 4096,
+            internal_commands_per_system: 1024,
             record_hashes: true,
         }
     }
@@ -99,6 +122,17 @@ pub enum SimError {
     /// The start day or the world's tick has no date.
     #[error(transparent)]
     Calendar(#[from] CalendarError),
+    /// A resource could not be registered.
+    #[error(transparent)]
+    Resource(#[from] ResourceSetError),
+    /// A system or handler declares a resource nobody registered.
+    #[error("`{owner}` declares resource `{resource}`, which was not registered")]
+    UnknownResource {
+        /// The system or handler.
+        owner: &'static str,
+        /// The missing resource.
+        resource: &'static str,
+    },
 }
 
 /// Errors of running a tick. All of them halt the simulation.
@@ -139,6 +173,14 @@ pub enum TickError {
         /// The configured limit.
         limit: u32,
     },
+    /// A queued internal command cannot be read back (a damaged save).
+    #[error("tick {tick}: a queued internal command is unreadable: {reason}")]
+    InternalCommand {
+        /// The tick.
+        tick: u64,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// An invariant failed after the tick.
     #[error("after tick {tick}: {violation}")]
     Invariant {
@@ -178,6 +220,7 @@ pub struct SimBuilder {
     handlers: EventHandlers,
     commands: CommandRegistry,
     invariants: InvariantRegistry,
+    resources: ResourceSet,
 }
 
 impl SimBuilder {
@@ -190,6 +233,7 @@ impl SimBuilder {
             handlers: EventHandlers::new(),
             commands: CommandRegistry::new(),
             invariants: InvariantRegistry::new(),
+            resources: ResourceSet::new(),
         }
     }
 
@@ -235,6 +279,14 @@ impl SimBuilder {
         Ok(self)
     }
 
+    /// Registers a [resource](crate::resource): shared, immutable game data the
+    /// systems that declare it can read. [`build`](SimBuilder::build) binds the
+    /// registered resources to the world, replacing any it came with.
+    pub fn resource<R: Resource>(&mut self, value: Arc<R>) -> Result<&mut SimBuilder, SimError> {
+        self.resources.insert(value)?;
+        Ok(self)
+    }
+
     /// Registers an invariant.
     pub fn add_invariant(&mut self, invariant: Invariant) -> Result<&mut SimBuilder, SimError> {
         if !self.invariants.add(invariant) {
@@ -246,33 +298,40 @@ impl SimBuilder {
     /// Builds the simulation around `world`, resuming at the world's tick.
     /// Fails when a declared table is missing from the world or a queued event
     /// has no handler.
-    pub fn build(self, world: World) -> Result<Sim, SimError> {
+    pub fn build(self, mut world: World) -> Result<Sim, SimError> {
         let known: Vec<&'static str> = world.table_names().collect();
-        for system in self.systems.iter() {
-            if let Some(table) = system.access().tables().find(|t| !known.contains(t)) {
-                return Err(SimError::UnknownTable {
-                    owner: system.name(),
-                    table,
-                });
-            }
-        }
-        for handler in self.handlers.iter() {
-            if let Some(table) = handler.access().tables().find(|t| !known.contains(t)) {
-                return Err(SimError::UnknownTable {
-                    owner: handler.name(),
-                    table,
-                });
-            }
-        }
-        if let Some(event) = world
-            .events()
+        let declared = self
+            .systems
             .iter()
-            .find(|event| !self.handlers.contains(event.kind))
-        {
+            .map(|system| (system.name(), system.access()))
+            .chain(
+                self.handlers
+                    .iter()
+                    .map(|handler| (handler.name(), handler.access())),
+            );
+        for (owner, access) in declared {
+            if let Some(table) = access.tables().find(|t| !known.contains(t)) {
+                return Err(SimError::UnknownTable { owner, table });
+            }
+            if let Some(resource) = access
+                .resources()
+                .iter()
+                .copied()
+                .find(|name| !self.resources.contains(name))
+            {
+                return Err(SimError::UnknownResource { owner, resource });
+            }
+        }
+        // Internal-lane commands waiting in a loaded world are not events a
+        // handler runs.
+        if let Some(event) = world.events().iter().find(|event| {
+            event.kind != EventKind::INTERNAL_COMMAND && !self.handlers.contains(event.kind)
+        }) {
             return Err(SimError::UnhandledQueuedEvent(event.kind));
         }
         let clock = Clock::new(self.calendar, self.config.start_day);
         clock.info_at(world.tick())?;
+        world.bind_resources(self.resources);
         Ok(Sim {
             world,
             config: self.config,
@@ -535,7 +594,7 @@ impl Sim {
         };
 
         self.observers.tick(tick, Boundary::Begin);
-        self.run_commands(&info, &mut report);
+        self.run_commands(&info, &mut report)?;
         self.run_events(&info, &mut report)?;
         self.run_systems(&info, &mut report)?;
 
@@ -557,51 +616,126 @@ impl Sim {
         Ok(report)
     }
 
-    fn run_commands(&mut self, info: &TickInfo, report: &mut TickReport) {
+    fn run_commands(&mut self, info: &TickInfo, report: &mut TickReport) -> Result<(), TickError> {
+        // External lane: what reached the engine from outside.
         while let Some((key, command)) = self.queue.pop_due(info.tick) {
-            let snapshot = self.world.snapshot();
-            let checked = command.dyn_validate(&snapshot, key.issuer);
-            // Release the snapshot first: while it lives, every write copies a chunk.
-            drop(snapshot);
-            let outcome = match checked {
-                Err(denial) => CommandOutcome::Rejected { key: denial.key },
-                Ok(()) => {
-                    // A failed `apply` may have written before it refused; keep the
-                    // pre-command state (a pointer copy) to restore.
-                    let backup = self.world.clone();
-                    let result = {
-                        let mut ctx = ApplyCtx::new(
-                            &mut self.world,
-                            None,
-                            info,
-                            &self.handlers,
-                            self.config.seed,
-                            Origin::command(key.issuer, key.seq),
-                        );
-                        command.dyn_apply(&mut ctx)
-                    };
-                    match result {
-                        Ok(()) => CommandOutcome::Applied,
-                        Err(denial) => {
-                            self.world = backup;
-                            CommandOutcome::Rejected { key: denial.key }
-                        }
+            let origin = Origin::command(key.issuer, key.seq);
+            self.run_command(
+                info,
+                key,
+                command.as_ref(),
+                origin,
+                CommandSource::External,
+                report,
+            );
+        }
+        // Internal lane: what decide systems asked for in the previous tick.
+        while let Some((handle, payload)) = self.world.pop_due_internal(info.tick) {
+            let envelope = InternalEnvelope::decode(&payload).map_err(|source| {
+                TickError::InternalCommand {
+                    tick: info.tick,
+                    reason: source.to_string(),
+                }
+            })?;
+            let source = CommandSource::Internal {
+                system: envelope.system,
+            };
+            let key = CommandKey {
+                tick: handle.tick,
+                issuer: envelope.issuer,
+                seq: handle.order_key,
+            };
+            let decoded: Result<Box<dyn DynCommand>, &'static str> = if envelope.overflow {
+                Err(INTERNAL_QUEUE_FULL)
+            } else {
+                self.commands
+                    .decode(&envelope.kind, &envelope.payload)
+                    .map_err(|error| match error {
+                        CommandRegistryError::UnknownKind(_) => UNKNOWN_COMMAND,
+                        _ => UNDECODABLE_COMMAND,
+                    })
+            };
+            match decoded {
+                Ok(command) => {
+                    let origin = Origin::internal_command(key.issuer, key.seq);
+                    self.run_command(info, key, command.as_ref(), origin, source, report);
+                }
+                Err(reason) => {
+                    report.commands_rejected += 1;
+                    self.command_log.push(
+                        CommandRecord {
+                            tick: key.tick,
+                            issuer: key.issuer,
+                            seq: key.seq,
+                            kind: envelope.kind,
+                            payload: envelope.payload,
+                            outcome: CommandOutcome::Rejected {
+                                key: reason.to_owned(),
+                            },
+                        },
+                        source,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates and applies one command, and logs what came of it.
+    fn run_command(
+        &mut self,
+        info: &TickInfo,
+        key: CommandKey,
+        command: &dyn DynCommand,
+        origin: Origin,
+        source: CommandSource,
+        report: &mut TickReport,
+    ) {
+        let snapshot = self.world.snapshot();
+        let checked = command.dyn_validate(&snapshot, key.issuer);
+        // Release the snapshot first: while it lives, every write copies a chunk.
+        drop(snapshot);
+        let outcome = match checked {
+            Err(denial) => CommandOutcome::Rejected { key: denial.key },
+            Ok(()) => {
+                // A failed `apply` may have written before it refused; keep the
+                // pre-command state (a pointer copy) to restore.
+                let backup = self.world.clone();
+                let result = {
+                    let mut ctx = ApplyCtx::new(
+                        &mut self.world,
+                        None,
+                        info,
+                        &self.handlers,
+                        self.config.seed,
+                        origin,
+                    );
+                    command.dyn_apply(&mut ctx)
+                };
+                match result {
+                    Ok(()) => CommandOutcome::Applied,
+                    Err(denial) => {
+                        self.world = backup;
+                        CommandOutcome::Rejected { key: denial.key }
                     }
                 }
-            };
-            match outcome {
-                CommandOutcome::Applied => report.commands_applied += 1,
-                CommandOutcome::Rejected { .. } => report.commands_rejected += 1,
             }
-            self.command_log.push(CommandRecord {
+        };
+        match outcome {
+            CommandOutcome::Applied => report.commands_applied += 1,
+            CommandOutcome::Rejected { .. } => report.commands_rejected += 1,
+        }
+        self.command_log.push(
+            CommandRecord {
                 tick: key.tick,
                 issuer: key.issuer,
                 seq: key.seq,
                 kind: command.dyn_kind().to_owned(),
                 payload: command.dyn_payload(),
                 outcome,
-            });
-        }
+            },
+            source,
+        );
     }
 
     fn run_events(&mut self, info: &TickInfo, report: &mut TickReport) -> Result<(), TickError> {
@@ -644,6 +778,7 @@ impl Sim {
 
         // Observe + Decide.
         let mut pending: Vec<PendingEffect> = Vec::new();
+        let mut asked: Vec<PendingCommand> = Vec::new();
         if due
             .iter()
             .any(|(system, _)| system.phase() == Phase::Decide)
@@ -671,7 +806,9 @@ impl Sim {
                     name: system.name(),
                     source,
                 })?;
-                pending.extend(sink.into_pending());
+                let emitted = sink.into_emitted();
+                pending.extend(emitted.effects);
+                asked.extend(emitted.commands);
                 report.decide_systems_run += 1;
             }
             // Dropped here: applying effects must not copy chunks the snapshot shares.
@@ -743,6 +880,59 @@ impl Sim {
                 source,
             })?;
             report.exclusive_systems_run += 1;
+        }
+        self.queue_internal_commands(info, asked)
+    }
+
+    /// Queues the commands decide systems asked for at the next tick boundary,
+    /// in the world's event queue: the state a save and the hash see.
+    fn queue_internal_commands(
+        &mut self,
+        info: &TickInfo,
+        mut asked: Vec<PendingCommand>,
+    ) -> Result<(), TickError> {
+        if asked.is_empty() {
+            return Ok(());
+        }
+        asked.sort_by_key(|command| (command.system, command.entity, command.seq));
+        let due = info.tick.saturating_add(1);
+        let share = usize::try_from(self.config.internal_commands_per_system).unwrap_or(usize::MAX);
+        let mut used: BTreeMap<u32, usize> = BTreeMap::new();
+        for (position, command) in asked.into_iter().enumerate() {
+            if !self.commands.contains(command.kind) {
+                let name = self
+                    .systems
+                    .get(command.system)
+                    .map_or("<unknown>", RegisteredSystem::name);
+                return Err(TickError::System {
+                    name,
+                    source: SystemError::Failed(format!(
+                        "asked for command kind `{}`, which is not registered",
+                        command.kind
+                    )),
+                });
+            }
+            let count = used.entry(command.system).or_default();
+            *count += 1;
+            let overflow = *count > share;
+            let envelope = InternalEnvelope {
+                issuer: command.issuer,
+                system: command.system,
+                overflow,
+                kind: command.kind.to_owned(),
+                // The refused excess is only logged: do not keep what it carried.
+                payload: if overflow {
+                    Vec::new()
+                } else {
+                    command.payload
+                },
+            };
+            self.world.schedule_event(
+                due,
+                u64::try_from(position).unwrap_or(u64::MAX),
+                EventKind::INTERNAL_COMMAND,
+                envelope.encode(),
+            );
         }
         Ok(())
     }

@@ -12,8 +12,8 @@ use parva_sim::{
 
 use super::TRUCE_DAYS;
 use super::commands::id_from_raw;
-use super::content::{apply_writes, runtime_of};
-use super::tables::{CountryId, CountryTable, ProvinceTable, SetupTable};
+use super::content::{Runtime, apply_writes, runtime_of};
+use super::tables::{CountryId, CountryTable, ProvinceTable};
 use super::view::WorldData;
 
 /// A war ends in a white peace.
@@ -86,18 +86,18 @@ fn make_peace(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError>
 /// Applies the effects of a content event, if its trigger still holds.
 fn fire_content_event(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
     let (rule_index, country) = decode_content_event(payload)?;
-    let runtime = runtime_of(&*ctx)?;
-    let Some(rule) = usize::try_from(rule_index)
-        .ok()
-        .and_then(|index| runtime.events.get(index))
-    else {
-        return Err(SystemError::Failed(format!(
-            "content event {rule_index} does not exist"
-        )));
-    };
-    let mut scopes = vec![None; runtime.actor_scope + 1];
-    scopes[runtime.actor_scope] = Some(country.index());
     let planned = {
+        let runtime = runtime_of(&*ctx)?;
+        let Some(rule) = usize::try_from(rule_index)
+            .ok()
+            .and_then(|index| runtime.events.get(index))
+        else {
+            return Err(SystemError::Failed(format!(
+                "content event {rule_index} does not exist"
+            )));
+        };
+        let mut scopes = vec![None; runtime.actor_scope + 1];
+        scopes[runtime.actor_scope] = Some(country.index());
         let data = WorldData(&*ctx);
         let rules_ctx = Ctx::new(&data, &scopes);
         // The world moved on while the event was queued: it only happens if it still can.
@@ -122,7 +122,7 @@ pub fn handlers() -> [EventHandler; 2] {
             EVENT_CONTENT,
             "content_event",
             Access::new()
-                .read::<SetupTable>()
+                .resource::<Runtime>()
                 .write::<CountryTable>()
                 .write::<ProvinceTable>(),
             fire_content_event,

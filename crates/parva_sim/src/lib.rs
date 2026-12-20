@@ -19,8 +19,12 @@
 //! - [`SystemSpec`], [`Access`], [`Schedule`]: systems with declared read/write
 //!   sets and daily/monthly/yearly frequencies, optionally staggered by entity;
 //! - [`Command`], [`Denial`], [`CommandLog`]: the only way to change state from
-//!   outside, validated twice and replayable;
+//!   outside, validated twice and replayable; a decide system asks for commands
+//!   too ([`EffectSink::command`]) and they take the same road, one boundary later;
 //! - [`EventQueue`]: the scheduled-event queue, part of the world state;
+//! - [`Resource`]: shared, immutable game data (compiled content, a map) that
+//!   systems declare and read, carried by the world and its snapshots but not
+//!   part of the state;
 //! - [`Calendar`], [`DayCalendar`], [`Clock`]: the game-provided time mapping;
 //! - [`TickObserver`], [`ChunkHashes`]: read-only observation of the tick (system
 //!   boundaries for a host's timings, chunk changes between two moments).
@@ -46,6 +50,7 @@ pub mod invariant;
 pub mod log;
 pub mod observe;
 pub mod reflect;
+pub mod resource;
 pub mod restore;
 pub mod schedule;
 pub mod system;
@@ -68,17 +73,18 @@ pub use command::{
 };
 pub use effect::{ApplyCtx, Effect, EffectSink};
 pub use events::{
-    EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind, EventQueue,
-    ScheduledEvent,
+    EventAccessError, EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind,
+    EventQueue, ScheduledEvent,
 };
 pub use hash::HashVisitor;
 pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
-pub use log::{CommandLog, CommandOutcome, CommandRecord, TickHash, TickHashLog};
+pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 pub use observe::{Boundary, ChunkHashes, Stage, TickObserver};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
 pub use reflect::{ColumnMeta, Reflect, TableKind, TableMeta};
+pub use resource::{Resource, ResourceError, ResourceSet, ResourceSetError};
 pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
 pub use system::{

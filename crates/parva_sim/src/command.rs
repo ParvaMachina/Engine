@@ -18,6 +18,14 @@
 //! *submission* never matters, which is what lets a replay or a network layer
 //! deliver them in any order.
 //!
+//! Commands come in two lanes (see [`CommandSource`](crate::CommandSource)). The
+//! **external** lane is what the paragraphs above describe. The **internal** lane
+//! holds the commands a decide system asked for in the previous tick
+//! ([`EffectSink::command`](crate::EffectSink::command)): they run after the
+//! external ones at the same boundary, through the same validate, apply and log
+//! path, but they are not submitted, so they have no idempotency key and a replay
+//! never feeds them: the simulation derives them again.
+//!
 //! `(issuer, seq)` is the idempotency key; AI issuers use exactly this path.
 //! The engine remembers, per issuer, the highest `seq` it has applied and
 //! refuses anything not above it ([`SubmitError::Stale`]); a `seq` still queued
@@ -373,6 +381,46 @@ pub enum SubmitError {
     /// The simulation halted after an error.
     #[error("the simulation is halted")]
     Halted,
+}
+
+/// A command of the internal lane while it waits for its boundary. It is kept in
+/// the world's event queue under [`EventKind::INTERNAL_COMMAND`](crate::EventKind::INTERNAL_COMMAND), so a save
+/// carries it and the world hash covers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InternalEnvelope {
+    pub(crate) issuer: Issuer,
+    pub(crate) system: u32,
+    /// The system emitted more than its share: the command is refused, not run.
+    pub(crate) overflow: bool,
+    pub(crate) kind: String,
+    pub(crate) payload: Vec<u8>,
+}
+
+impl InternalEnvelope {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = CanonWriter::new_vec();
+        out.write_u32(self.issuer.0)
+            .write_u32(self.system)
+            .write_bool(self.overflow)
+            .write_str(&self.kind)
+            .write_bytes_prefixed(&self.payload);
+        out.into_inner()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<InternalEnvelope, DecodeError> {
+        let mut input = ByteReader::new(bytes);
+        let envelope = InternalEnvelope {
+            issuer: Issuer(input.read_u32()?),
+            system: input.read_u32()?,
+            overflow: input.read_bool()?,
+            kind: input.read_str()?.to_owned(),
+            payload: input.read_bytes_prefixed()?.to_vec(),
+        };
+        if !input.is_empty() {
+            return Err(DecodeError::TrailingBytes);
+        }
+        Ok(envelope)
+    }
 }
 
 /// Receipt of an accepted command: when and in which slot it will run.

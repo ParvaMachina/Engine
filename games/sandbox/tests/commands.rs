@@ -10,12 +10,14 @@ use common::*;
 use parva_cli::{Game, SimStart};
 use parva_save::{Replay, ReplayStart, SaveIdentity, verify_replay};
 use parva_sim::{
-    Access, DecideCtx, EffectSink, Fx, Issuer, RowId, Schedule, Sim, SubmitError, SystemError,
-    SystemSpec,
+    Access, CommandOutcome, CommandRecord, CommandSource, DecideCtx, EffectSink, Fx, Issuer,
+    Schedule, Sim, SimBuilder, SubmitError, SystemError, SystemSpec, World,
 };
 use sandbox::SandboxGame;
 use sandbox::sim::assemble;
-use sandbox::sim::commands::{DeclareWar, Dispatch, MoveArmy, SetTaxRate, issuer_of};
+use sandbox::sim::calendar::calendar;
+use sandbox::sim::commands::{DeclareWar, MoveArmy, SetTaxRate, issuer_of};
+use sandbox::sim::map::MapRoutes;
 use sandbox::sim::map::graph;
 use sandbox::sim::systems::tax_efficiency;
 use sandbox::sim::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
@@ -427,8 +429,14 @@ fn the_ai_goes_to_war_and_takes_provinces_through_the_ordinary_commands() {
         before.iter().zip(&after).any(|(a, b)| a != b),
         "a province changed hands"
     );
-    // The AI sends commands inside the tick; none came from outside.
-    assert!(sim.command_log().records().is_empty());
+    // The AI asks for its orders inside the tick; none came from outside, and
+    // every one of them is in the log, with the AI as its source.
+    assert!(
+        sim.command_log()
+            .sourced()
+            .all(|(_, source)| matches!(source, CommandSource::Internal { .. }))
+    );
+    assert!(!sim.command_log().is_empty());
     assert!(!sim.is_halted());
 }
 
@@ -471,25 +479,101 @@ fn a_country_the_ai_does_not_play_stays_put() {
     );
 }
 
-/// A decide system that dispatches a command but declares no access to the
-/// country table the command's check reads: a wiring bug.
-fn misdeclared(_: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
-    let country = CountryId::new(0, 0);
-    out.emit(
-        country.to_raw(),
-        Dispatch::new(
+/// The AI's orders are commands: they are in the log with the AI's system as their
+/// source, and a replay derives them again instead of being fed them.
+#[test]
+fn the_ai_orders_are_in_the_replay_command_log_and_derived_again() {
+    let db = base_db();
+    let mut sim = new_sim(&db, SEED);
+    sim.run_until(ticks_for_years(3)).expect("three years run");
+
+    let kinds: Vec<&str> = sim
+        .command_log()
+        .records()
+        .iter()
+        .map(|record| record.kind.as_str())
+        .collect();
+    for kind in ["sandbox.set_tax_rate", "sandbox.move_army"] {
+        assert!(kinds.contains(&kind), "the AI sent no `{kind}`: {kinds:?}");
+    }
+    let ai_system = sim
+        .systems()
+        .iter()
+        .find(|system| system.name() == "ai")
+        .expect("the ai system")
+        .id();
+    assert!(
+        sim.command_log()
+            .sourced()
+            .all(|(_, source)| source == CommandSource::Internal { system: ai_system })
+    );
+    // Every order ran one tick boundary after the decision, which is a boundary of
+    // a day: nothing that the AI decided on the last tick is logged yet.
+    assert!(
+        sim.command_log()
+            .records()
+            .iter()
+            .all(|record| record.tick > 0 && record.tick <= sim.tick())
+    );
+
+    let identity = SaveIdentity {
+        game_id: SandboxGame.id().to_owned(),
+        game_version: SandboxGame.version().to_owned(),
+        content_fingerprint: *db.fingerprint().as_bytes(),
+        map_fingerprint: SandboxGame.map_fingerprint(),
+    };
+    let replay = Replay::record(
+        &sim,
+        identity,
+        ReplayStart::Scenario {
+            id: parva_cli::DEFAULT_SCENARIO.to_owned(),
+        },
+        0,
+        1,
+    );
+    assert!(replay.commands.is_empty(), "nobody played: nothing to feed");
+    assert_eq!(replay.derived.len(), sim.command_log().len());
+    assert!(
+        replay
+            .derived
+            .iter()
+            .all(|derived| derived.system == ai_system)
+    );
+
+    let mut again = new_sim(&db, SEED);
+    let report = verify_replay(&mut again, &replay).expect("the replay reproduces");
+    assert_eq!(report.commands_replayed, 0);
+    assert_eq!(report.derived_commands, replay.derived.len() as u64);
+    assert_eq!(again.world().hash(), sim.world().hash());
+}
+
+/// Orders the rules refuse: a rate out of range, and an army that is not the issuer's.
+fn bad_orders(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() == 0 {
+        let country = CountryId::new(0, 0);
+        out.command(
             issuer_of(country),
             SetTaxRate {
                 country,
-                rate: Fx::ZERO,
+                rate: Fx::from_int(9),
             },
-        ),
-    );
+        );
+        out.command(
+            issuer_of(country),
+            SetTaxRate {
+                country,
+                rate: Fx::from_ratio(1, 10),
+            },
+        );
+    }
     Ok(())
 }
 
+/// A system that declares no access to any table still sends commands: they run in
+/// the engine's own lane, with the rules' tables, not the system's. A refusal is
+/// an outcome in the log, not a failure of the tick.
 #[test]
-fn a_dispatched_command_that_lost_its_tables_fails_the_tick_instead_of_vanishing() {
+fn an_order_the_rules_refuse_is_logged_with_its_reason_and_the_sim_goes_on() {
     let (mut builder, world) = assemble(
         &base_db(),
         SEED,
@@ -500,16 +584,89 @@ fn a_dispatched_command_that_lost_its_tables_fails_the_tick_instead_of_vanishing
     .expect("the sandbox assembles");
     builder
         .add_system(SystemSpec::decide(
-            "misdeclared",
+            "bad_orders",
             Schedule::daily(),
-            Access::new().read::<ProvinceTable>(),
-            misdeclared,
+            Access::new(),
+            bad_orders,
         ))
         .expect("the system is added");
     let mut sim = builder.build(world).expect("the simulation builds");
-    let error = sim.step().expect_err("the tick fails");
-    assert!(
-        error.to_string().contains("lost its tables"),
-        "unexpected error: {error}"
+    let asker = sim
+        .systems()
+        .iter()
+        .find(|system| system.name() == "bad_orders")
+        .expect("the system is registered")
+        .id();
+    sim.step().expect("the asking tick runs");
+    sim.step().expect("the boundary runs");
+    assert!(!sim.is_halted());
+
+    let ours: Vec<&CommandRecord> = sim
+        .command_log()
+        .sourced()
+        .filter(|(_, source)| *source == CommandSource::Internal { system: asker })
+        .map(|(record, _)| record)
+        .collect();
+    assert_eq!(ours.len(), 2);
+    assert_eq!(
+        ours[0].outcome,
+        CommandOutcome::Rejected {
+            key: "tax.out_of_range".to_owned()
+        }
     );
+    assert_eq!(ours[1].outcome, CommandOutcome::Applied);
+    let countries = sim.snapshot();
+    let countries = countries
+        .table::<CountryTable>()
+        .expect("the country table");
+    assert_eq!(
+        countries.get_tax_rate(CountryId::new(0, 0)),
+        Some(Fx::from_ratio(1, 10))
+    );
+    sim.run(30).expect("the simulation goes on");
+}
+
+/// A world that lacks a table the command reads: the command is refused with a
+/// reason, the tick does not fail.
+#[test]
+fn a_table_the_world_lacks_refuses_the_command_and_does_not_halt_the_sim() {
+    let mut builder = SimBuilder::new(calendar());
+    builder
+        .register_command::<MoveArmy>()
+        .expect("the command registers")
+        .resource(std::sync::Arc::new(MapRoutes::new()))
+        .expect("the resource registers");
+    let mut sim = builder
+        .build(World::new())
+        .expect("a bare simulation builds");
+    // Queued as the log would replay it: no pre-validation, the boundary decides.
+    let record = CommandRecord {
+        tick: 0,
+        issuer: Issuer(1),
+        seq: 1,
+        kind: "sandbox.move_army".to_owned(),
+        payload: encode(&MoveArmy {
+            army: ArmyId::new(0, 0),
+            destination: ProvinceId::new(1, 0),
+        }),
+        outcome: CommandOutcome::Applied,
+    };
+    sim.submit_record(&record).expect("the record is queued");
+    let report = sim.step().expect("the tick does not fail");
+    assert_eq!(report.commands_rejected, 1);
+    assert!(!sim.is_halted());
+    assert_eq!(
+        sim.command_log().records()[0].outcome,
+        CommandOutcome::Rejected {
+            key: "sandbox.table_unavailable".to_owned()
+        }
+    );
+    sim.step().expect("the next tick runs too");
+}
+
+fn encode(command: &MoveArmy) -> Vec<u8> {
+    use parva_sim::Command;
+    let mut out = parva_sim::CanonWriter::new_vec();
+    command.encode(&mut out);
+    out.into_inner()
 }
