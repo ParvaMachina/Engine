@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask"]
-# Prototypes are standalone throwaway workspaces with their own Cargo.lock.
-exclude = ["prototypes"]
+members = ["crates/*", "games/*", "xtask"]
+# Prototypes are standalone throwaway workspaces with their own Cargo.lock; the
+# sandbox game's asset tooling is likewise a separate workspace.
+exclude = ["prototypes", "games/sandbox/tools"]
 
 [workspace.package]
 version = "0.0.0"
@@ -13,13 +14,81 @@ repository = "https://github.com/ParvaMachina/Engine"
 publish = false
 
 [workspace.dependencies]
+# Workspace crates.
 parva_det = { path = "crates/parva_det" }
-proptest = { version = "1", default-features = false, features = ["std"] }
+parva_table_derive = { path = "crates/parva_table_derive" }
+parva_sim = { path = "crates/parva_sim" }
+parva_rules = { path = "crates/parva_rules" }
+parva_map = { path = "crates/parva_map" }
+parva_content = { path = "crates/parva_content" }
+parva_save = { path = "crates/parva_save" }
+parva_host = { path = "crates/parva_host" }
+parva_platform = { path = "crates/parva_platform" }
+parva_gfx = { path = "crates/parva_gfx" }
+parva_text = { path = "crates/parva_text" }
+parva_map_render = { path = "crates/parva_map_render" }
+parva_ui = { path = "crates/parva_ui" }
+parva_app = { path = "crates/parva_app" }
+parva_devtools = { path = "crates/parva_devtools" }
+parva_cli = { path = "crates/parva_cli" }
+parva_mapbake = { path = "crates/parva_mapbake" }
+
+# Serialization, compression and checksums.
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = "1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+zstd = { version = "0.13", default-features = false }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+crc32fast = "1"
+schemars = "1"
+jsonc-parser = "0.34"
+# Schema validation only; the HTTP and TLS resolvers stay off.
+jsonschema = { version = "0.66", default-features = false }
+png = "0.18"
+
+# Errors, logging and profiling.
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+profiling = "1"
+
+# Concurrency.
+arc-swap = "1"
+crossbeam-channel = "0.5"
+
+# Command line.
+clap = { version = "4", features = ["derive"] }
+
+# Procedural macros.
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+
+# Presentation layer (ADR-012: wgpu and winit stay behind parva_gfx and parva_platform).
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+winit = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+parley = "0.14"
+swash = "0.2"
+taffy = "0.17"
+egui = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["x11"] }
+
+# Test-only tooling.
+proptest = { version = "1", default-features = false, features = ["std"] }
+insta = { version = "1", features = ["json"] }
+trybuild = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+[workspace.lints.cargo]
+# M1 declares every crate's dependencies up front (Faz 01) and later phases consume them
+# without touching manifests, so unused declarations are expected until the plan closes.
+# Remove this allow once M1 is done.
+unused_dependencies = "allow"
 
 [workspace.lints.clippy]
 # The banned type list lives in clippy.toml (ADR-010).

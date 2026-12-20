@@ -1,0 +1,8 @@
+# parva_map_render is a presentation or tooling crate: floating point and wall-clock time are legitimate
+# here, so the root clippy.toml bans on `f32`, `f64`, `Instant` and `SystemTime` do not apply
+# (clippy uses the nearest clippy.toml and does not merge). Hash-ordered collections stay
+# banned: iteration order must not leak into anything that reaches the simulation.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is not deterministic; use BTreeMap or a sorted Vec" },
+    { path = "std::collections::HashSet", reason = "iteration order is not deterministic; use BTreeSet or a sorted Vec" },
+]

@@ -1,0 +1,37 @@
+[package]
+name = "parva_cli"
+description = "Command line library behind the `parva` binary and game binaries (skeleton)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "parva"
+path = "src/main.rs"
+
+[dependencies]
+parva_det.workspace = true
+parva_sim.workspace = true
+parva_rules.workspace = true
+parva_map.workspace = true
+parva_content.workspace = true
+parva_save.workspace = true
+parva_host.workspace = true
+parva_mapbake.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+insta.workspace = true
+
+[lints]
+workspace = true

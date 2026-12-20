@@ -1,0 +1,26 @@
+[package]
+name = "parva_host"
+description = "Simulation thread, command queue, snapshot publishing and headless runner (skeleton)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+parva_det.workspace = true
+parva_sim.workspace = true
+parva_rules.workspace = true
+parva_map.workspace = true
+parva_content.workspace = true
+parva_save.workspace = true
+serde.workspace = true
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+profiling.workspace = true
+
+[lints]
+workspace = true

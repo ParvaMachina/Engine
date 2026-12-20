@@ -1,0 +1,17 @@
+[package]
+name = "parva_platform"
+description = "winit wrapper with the engine's own input event types (skeleton)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+winit.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

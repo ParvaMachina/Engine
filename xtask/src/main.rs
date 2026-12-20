@@ -6,6 +6,9 @@
 //!   must never reach `wgpu`, `winit`, `egui` or `parley`, directly or through
 //!   any chain of dependencies, and must only depend on workspace crates of the
 //!   same or a lower layer.
+//! - `check-headless -p <package>`: verifies that the package, built with
+//!   `--no-default-features`, does not reach any forbidden presentation crate
+//!   through its normal or build dependencies (ADR-022, criterion 5).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::{Command, ExitCode};
@@ -44,6 +47,7 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("check-layers") => check_layers(),
+        Some("check-headless") => check_headless(args),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`");
             usage()
@@ -54,11 +58,12 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!("usage: cargo xtask check-layers");
+    eprintln!("       cargo xtask check-headless -p <package>");
     ExitCode::from(2)
 }
 
 fn check_layers() -> ExitCode {
-    let graph = match load_graph() {
+    let graph = match load_graph(&["--all-features"]) {
         Ok(graph) => graph,
         Err(message) => {
             eprintln!("check-layers: {message}");
@@ -87,18 +92,16 @@ struct Graph {
     members: BTreeSet<String>,
     /// Package id to the ids of its resolved dependencies (all kinds).
     edges: BTreeMap<String, Vec<String>>,
+    /// Like `edges`, without dependencies that are only used as dev-dependencies.
+    /// These are the crates that end up in a build of the package.
+    shipped_edges: BTreeMap<String, Vec<String>>,
 }
 
-fn load_graph() -> Result<Graph, String> {
+fn load_graph(feature_flags: &[&str]) -> Result<Graph, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--all-features",
-            "--locked",
-        ])
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .args(feature_flags)
         .output()
         .map_err(|error| format!("cannot run `cargo metadata`: {error}"))?;
     if !output.status.success() {
@@ -137,9 +140,37 @@ fn parse_graph(json: &str) -> Result<Graph, String> {
             let id = dependency.as_str().ok_or("dependency id is not a string")?;
             dependencies.push(id.to_owned());
         }
-        graph.edges.insert(string(node, "id")?, dependencies);
+        let id = string(node, "id")?;
+        // `deps` carries the dependency kinds; metadata without it (older cargo, hand
+        // written fixtures) is treated as having no dev-only edges.
+        let shipped = match node.get("deps").and_then(Value::as_array) {
+            Some(deps) => shipped_dependencies(deps)?,
+            None => dependencies.clone(),
+        };
+        graph.shipped_edges.insert(id.clone(), shipped);
+        graph.edges.insert(id, dependencies);
     }
     Ok(graph)
+}
+
+/// Ids of the dependencies in a node's `deps` array that are used by a normal or build
+/// edge. An edge with no `dep_kinds` is kept: dropping it would hide a dependency.
+fn shipped_dependencies(deps: &[Value]) -> Result<Vec<String>, String> {
+    let mut shipped = Vec::new();
+    for dependency in deps {
+        let id = string(dependency, "pkg")?;
+        let kinds = dependency.get("dep_kinds").and_then(Value::as_array);
+        let dev_only = kinds.is_some_and(|kinds| {
+            !kinds.is_empty()
+                && kinds
+                    .iter()
+                    .all(|kind| kind.get("kind").and_then(Value::as_str) == Some("dev"))
+        });
+        if !dev_only {
+            shipped.push(id);
+        }
+    }
+    Ok(shipped)
 }
 
 fn array<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>, String> {
@@ -155,6 +186,105 @@ fn string(value: &Value, key: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| format!("metadata field `{key}` is missing or not a string"))
+}
+
+/// Collects every `-p <package>` / `--package <package>` / `--package=<package>` argument.
+/// Repeating the flag checks each package; nothing is silently dropped.
+fn parse_headless_args(mut args: impl Iterator<Item = String>) -> Result<Vec<String>, String> {
+    let mut packages = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-p" | "--package" => match args.next() {
+                Some(value) => packages.push(value),
+                None => return Err(format!("`{arg}` needs a package name")),
+            },
+            other => match other.strip_prefix("--package=") {
+                Some(value) => packages.push(value.to_owned()),
+                None => return Err(format!("unexpected argument `{other}`")),
+            },
+        }
+    }
+    if packages.is_empty() {
+        return Err("missing `-p <package>`".to_owned());
+    }
+    Ok(packages)
+}
+
+fn check_headless(args: impl Iterator<Item = String>) -> ExitCode {
+    let packages = match parse_headless_args(args) {
+        Ok(packages) => packages,
+        Err(message) => {
+            eprintln!("check-headless: {message}");
+            return usage();
+        }
+    };
+    let graph = match load_graph(&["--no-default-features"]) {
+        Ok(graph) => graph,
+        Err(message) => {
+            eprintln!("check-headless: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut failed = false;
+    for package in &packages {
+        match find_headless_violations(&graph, package) {
+            Ok((count, violations)) if violations.is_empty() => println!(
+                "check-headless: ok (`{package}` without default features reaches {count} crate(s), none forbidden)"
+            ),
+            Ok((_, violations)) => {
+                for violation in &violations {
+                    eprintln!("check-headless: {violation}");
+                }
+                eprintln!("check-headless: {} violation(s)", violations.len());
+                failed = true;
+            }
+            Err(message) => {
+                eprintln!("check-headless: {message}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Searches everything a build of workspace member `package` reaches and reports every
+/// forbidden crate with its dependency chain. Returns the number of crates reached too.
+fn find_headless_violations(graph: &Graph, package: &str) -> Result<(usize, Vec<String>), String> {
+    let root = graph
+        .members
+        .iter()
+        .find(|id| graph.names.get(*id).is_some_and(|name| name == package))
+        .ok_or_else(|| format!("`{package}` is not a workspace member"))?;
+
+    let mut violations = Vec::new();
+    let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    seen.insert(root);
+    queue.push_back(root);
+    while let Some(current) = queue.pop_front() {
+        for next in graph.shipped_edges.get(current).into_iter().flatten() {
+            if !seen.insert(next) {
+                continue;
+            }
+            parent.insert(next, current);
+            queue.push_back(next);
+            let Some(next_name) = graph.names.get(next) else {
+                continue;
+            };
+            if is_forbidden(next_name) {
+                violations.push(format!(
+                    "`{package}` reaches forbidden crate `{next_name}` via {}",
+                    chain(graph, &parent, next)
+                ));
+            }
+        }
+    }
+    Ok((seen.len() - 1, violations))
 }
 
 fn layer_of(name: &str) -> Option<u8> {
@@ -257,11 +387,27 @@ mod tests {
             .filter(|(_, member, _)| *member)
             .map(|(name, _, _)| format!(r#""{name}""#))
             .collect();
+        // A dependency written `dev:name` is a dev-dependency; anything else is normal.
         let nodes: Vec<String> = packages
             .iter()
             .map(|(name, _, deps)| {
-                let deps: Vec<String> = deps.iter().map(|dep| format!(r#""{dep}""#)).collect();
-                format!(r#"{{"id":"{name}","dependencies":[{}]}}"#, deps.join(","))
+                let plain: Vec<String> = deps
+                    .iter()
+                    .map(|dep| dep.strip_prefix("dev:").unwrap_or(dep))
+                    .map(|dep| format!(r#""{dep}""#))
+                    .collect();
+                let kinded: Vec<String> = deps
+                    .iter()
+                    .map(|dep| match dep.strip_prefix("dev:") {
+                        Some(dep) => format!(r#"{{"pkg":"{dep}","dep_kinds":[{{"kind":"dev"}}]}}"#),
+                        None => format!(r#"{{"pkg":"{dep}","dep_kinds":[{{"kind":null}}]}}"#),
+                    })
+                    .collect();
+                format!(
+                    r#"{{"id":"{name}","dependencies":[{}],"deps":[{}]}}"#,
+                    plain.join(","),
+                    kinded.join(",")
+                )
             })
             .collect();
         format!(
@@ -362,5 +508,106 @@ mod tests {
     fn malformed_metadata_is_an_error() {
         assert!(parse_graph("not json").is_err());
         assert!(parse_graph(r#"{"packages":[]}"#).is_err());
+    }
+
+    fn headless(packages: &[(&str, bool, &[&str])], package: &str) -> Vec<String> {
+        let graph = parse_graph(&metadata(packages)).expect("valid metadata");
+        find_headless_violations(&graph, package)
+            .expect("package is a member")
+            .1
+    }
+
+    #[test]
+    fn headless_rejects_a_tree_that_contains_wgpu() {
+        let found = headless(
+            &[
+                ("sandbox", true, &["parva_host", "gfx_helper"]),
+                ("parva_host", true, &[]),
+                ("gfx_helper", false, &["wgpu"]),
+                ("wgpu", false, &[]),
+            ],
+            "sandbox",
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("sandbox -> gfx_helper -> wgpu"),
+            "{}",
+            found[0]
+        );
+    }
+
+    #[test]
+    fn headless_rejects_every_forbidden_crate_it_reaches() {
+        let found = headless(
+            &[
+                ("sandbox", true, &["winit", "egui-wgpu"]),
+                ("winit", false, &[]),
+                ("egui-wgpu", false, &["wgpu-hal"]),
+                ("wgpu-hal", false, &[]),
+            ],
+            "sandbox",
+        );
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn headless_accepts_a_tree_without_forbidden_crates() {
+        let graph = parse_graph(&metadata(&[
+            ("sandbox", true, &["parva_host", "serde"]),
+            ("parva_host", true, &["serde"]),
+            ("serde", false, &[]),
+        ]))
+        .expect("valid metadata");
+        let (reached, found) = find_headless_violations(&graph, "sandbox").expect("member");
+        assert_eq!(reached, 2);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn headless_ignores_dev_dependencies() {
+        let found = headless(
+            &[("sandbox", true, &["dev:wgpu"]), ("wgpu", false, &[])],
+            "sandbox",
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn headless_reports_an_unknown_package() {
+        let graph = parse_graph(&metadata(&[("sandbox", true, &[])])).expect("valid metadata");
+        assert!(find_headless_violations(&graph, "missing").is_err());
+    }
+
+    #[test]
+    fn headless_does_not_search_from_non_members() {
+        let graph = parse_graph(&metadata(&[("serde", false, &[])])).expect("valid metadata");
+        assert!(find_headless_violations(&graph, "serde").is_err());
+    }
+
+    fn strings(args: &[&str]) -> impl Iterator<Item = String> {
+        args.iter()
+            .map(|arg| (*arg).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn headless_args_keep_every_repeated_package() {
+        let packages = parse_headless_args(strings(&[
+            "-p",
+            "sandbox",
+            "--package=parva_host",
+            "--package",
+            "x",
+        ]))
+        .expect("valid arguments");
+        assert_eq!(packages, ["sandbox", "parva_host", "x"]);
+    }
+
+    #[test]
+    fn headless_args_reject_missing_value_and_unknown_flags() {
+        assert!(parse_headless_args(strings(&[])).is_err());
+        assert!(parse_headless_args(strings(&["-p"])).is_err());
+        assert!(parse_headless_args(strings(&["--bogus"])).is_err());
     }
 }
