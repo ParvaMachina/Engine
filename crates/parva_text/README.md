@@ -1,0 +1,24 @@
+# parva_text
+
+Font loading, text shaping and layout, and the glyph atlas.
+
+- **Layer:** presentation
+- **Workspace dependencies:** `parva_gfx`
+
+## What is in it
+
+- `FontSystem` discovers system fonts and registers the game's own.
+- `TextSystem` shapes text (`TextStyle` in, `ShapedText` out) through a cache of shaped layouts; sizes are physical pixels.
+- `GlyphAtlas` rasterises glyphs into an R8 texture of a `parva_gfx::Resources` registry and queues them as glyph quads in a `DrawList`.
+
+Built on `parley` and `swash`; `parley` is re-exported for features this crate does not wrap. Font fallback is the default of `fontique`. On Linux the build needs `pkg-config` and the fontconfig development files (see [CONTRIBUTING.md](../../CONTRIBUTING.md)). Not here yet: an MSDF atlas for map labels and an explicit fallback chain.
+
+Presentation code may use floats and the clock; none of it reaches the simulation.
+
+## Working on it
+
+```bash
+cargo test -p parva_text
+```
+
+Run the checks of [CONTRIBUTING.md](../../CONTRIBUTING.md) before opening a pull request. The architecture and the layer rules are in [docs/architecture.md](../../docs/architecture.md); the API is in `cargo doc -p parva_text --open`.

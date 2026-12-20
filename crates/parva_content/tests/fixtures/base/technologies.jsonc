@@ -1,0 +1,31 @@
+{
+  "definitions": [
+    {
+      "kind": "technology",
+      "id": "agriculture",
+      "data": { "label": "tech.agriculture", "cost": 10 }
+    },
+    {
+      "kind": "technology",
+      "id": "irrigation",
+      "data": {
+        "label": "tech.irrigation",
+        "cost": 25,
+        "requires": ["agriculture"],
+        "effects": [
+          { "op": "add", "target": "actor.treasury", "value": "5" }
+        ]
+      }
+    },
+    {
+      "kind": "technology",
+      "id": "engineering",
+      "data": { "label": "tech.engineering", "cost": 60, "requires": ["irrigation"] }
+    },
+    {
+      "kind": "technology",
+      "id": "obsolete",
+      "data": { "label": "tech.obsolete", "cost": 1 }
+    }
+  ]
+}

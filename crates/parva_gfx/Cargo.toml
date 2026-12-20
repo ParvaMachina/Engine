@@ -1,0 +1,23 @@
+[package]
+name = "parva_gfx"
+description = "wgpu wrapper: resources, pass list, shaders and batchers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+profiling.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+
+[lints]
+workspace = true

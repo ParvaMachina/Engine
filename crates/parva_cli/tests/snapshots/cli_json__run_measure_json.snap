@@ -1,0 +1,84 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "run",
+  "error": null,
+  "ok": true,
+  "result": {
+    "commands": {
+      "applied": 0,
+      "rejected": 0
+    },
+    "content": {
+      "conflicts": 0,
+      "fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "kinds": [
+        {
+          "definitions": 3,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "base"
+      ]
+    },
+    "end_date": "0001-02-20",
+    "end_tick": 50,
+    "files": [],
+    "final_hash": "0x18517fd9d37a05d2",
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "metrics": {
+      "chunks": {
+        "changed_total": 50,
+        "max": 1,
+        "mean": 1,
+        "p50": 1,
+        "p99": 1,
+        "total": 8
+      },
+      "commands_applied": 0,
+      "commands_rejected": 0,
+      "effects_applied": 100,
+      "events_run": 0,
+      "systems": [
+        {
+          "max_ns": 0,
+          "mean_ns": 0,
+          "name": "earn",
+          "p50_ns": 0,
+          "p99_ns": 0,
+          "runs": 50,
+          "stage": "decide",
+          "system": 0
+        },
+        {
+          "max_ns": 0,
+          "mean_ns": 0,
+          "name": "earn",
+          "p50_ns": 0,
+          "p99_ns": 0,
+          "runs": 50,
+          "stage": "effects",
+          "system": 0
+        }
+      ],
+      "tick_time": {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0
+      },
+      "ticks": 50
+    },
+    "scenario": "default",
+    "seed": 1,
+    "start_tick": 0,
+    "ticks_run": 50
+  },
+  "schema_version": 1
+}

@@ -1,0 +1,5 @@
+error: `usize` has a platform-dependent width and is not allowed in simulation state; use `u32` or `u64`
+ --> tests/ui/nested_usize_field.rs:6:18
+  |
+6 |     neighbours: [usize; 4],
+  |                  ^^^^^

@@ -1,0 +1,448 @@
+//! Systems: registration, access declarations and the decide-phase context.
+//!
+//! A tick runs two kinds of system (ADR-009):
+//!
+//! - a decide system ([`SystemSpec::decide`], a [`DecideFn`]) reads only the tick's snapshot and emits
+//!   [effects](crate::effect); it cannot mutate the world, which is what makes
+//!   it safe to parallelise later;
+//! - an exclusive system ([`SystemSpec::exclusive`], an [`ExclusiveFn`]) runs after the effects were applied and mutates the
+//!   world through an [`ApplyCtx`].
+//!
+//! Every system declares an [`Access`] (the tables it reads and writes) when it
+//! is registered. The declaration is enforced: a context refuses a table it
+//! was not declared for. A decide system's `writes` are the tables its
+//! *effects* may write. Systems are plain `fn` pointers, so they cannot carry
+//! hidden state outside the world.
+
+use parva_det::RngStream;
+
+use crate::calendar::{Date, TickInfo};
+use crate::effect::{ApplyCtx, EffectSink};
+use crate::schedule::{Schedule, ScheduleError, Slice};
+use crate::table::Table;
+use crate::world::Snapshot;
+
+/// Whether a table was accessed to read or to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    /// Shared read.
+    Read,
+    /// Exclusive write.
+    Write,
+}
+
+/// Errors of a context refusing or failing a table access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TableAccessError {
+    /// The table was not declared for this mode of access.
+    #[error("table `{table}` was not declared for {mode:?} access")]
+    Undeclared {
+        /// The table.
+        table: &'static str,
+        /// The refused mode.
+        mode: AccessMode,
+    },
+    /// The world has no such table.
+    #[error("table `{table}` is not registered in the world")]
+    Missing {
+        /// The table.
+        table: &'static str,
+    },
+}
+
+/// Errors a system, effect or event handler can fail with. Any of them halts
+/// the simulation: the tick may be half applied and cannot be trusted.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SystemError {
+    /// A table access outside the declaration (a bug in the system).
+    #[error(transparent)]
+    Table(#[from] TableAccessError),
+    /// Any other failure.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// A contradictory [`Access`] declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AccessError {
+    /// A table is listed twice for reading.
+    #[error("table `{0}` is declared for reading twice")]
+    DuplicateRead(&'static str),
+    /// A table is listed twice for writing.
+    #[error("table `{0}` is declared for writing twice")]
+    DuplicateWrite(&'static str),
+    /// A table is declared both for reading and writing; writing includes reading.
+    #[error("table `{0}` is declared for reading and writing; a write includes the read")]
+    ReadAndWrite(&'static str),
+}
+
+/// The tables a system reads and writes. A write includes the read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    reads: Vec<&'static str>,
+    writes: Vec<&'static str>,
+}
+
+impl Access {
+    /// Declares nothing.
+    pub fn new() -> Access {
+        Access::default()
+    }
+
+    /// Adds the table of type `T` to the read set.
+    pub fn read<T: Table>(self) -> Access {
+        self.read_named(T::table_meta().name)
+    }
+
+    /// Adds the table of type `T` to the write set.
+    pub fn write<T: Table>(self) -> Access {
+        self.write_named(T::table_meta().name)
+    }
+
+    /// Adds a table to the read set by name.
+    pub fn read_named(mut self, table: &'static str) -> Access {
+        self.reads.push(table);
+        self
+    }
+
+    /// Adds a table to the write set by name.
+    pub fn write_named(mut self, table: &'static str) -> Access {
+        self.writes.push(table);
+        self
+    }
+
+    /// Tables declared for reading only.
+    pub fn reads(&self) -> &[&'static str] {
+        &self.reads
+    }
+
+    /// Tables declared for writing.
+    pub fn writes(&self) -> &[&'static str] {
+        &self.writes
+    }
+
+    /// Whether `table` may be read (declared read or write).
+    pub fn can_read(&self, table: &str) -> bool {
+        self.reads.contains(&table) || self.writes.contains(&table)
+    }
+
+    /// Whether `table` may be written.
+    pub fn can_write(&self, table: &str) -> bool {
+        self.writes.contains(&table)
+    }
+
+    /// Every declared table, reads first, in declaration order.
+    pub fn tables(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.reads.iter().chain(self.writes.iter()).copied()
+    }
+
+    /// Rejects a declaration that names a table twice or in both sets.
+    pub fn validate(&self) -> Result<(), AccessError> {
+        for (index, table) in self.reads.iter().enumerate() {
+            if self.reads[..index].contains(table) {
+                return Err(AccessError::DuplicateRead(table));
+            }
+            if self.writes.contains(table) {
+                return Err(AccessError::ReadAndWrite(table));
+            }
+        }
+        for (index, table) in self.writes.iter().enumerate() {
+            if self.writes[..index].contains(table) {
+                return Err(AccessError::DuplicateWrite(table));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tables on which `self` and `other` conflict: one writes what the other
+    /// reads or writes.
+    pub fn conflicts_with(&self, other: &Access) -> Vec<&'static str> {
+        let mut tables: Vec<&'static str> = self
+            .writes
+            .iter()
+            .filter(|table| other.can_read(table))
+            .chain(other.writes.iter().filter(|table| self.can_read(table)))
+            .copied()
+            .collect();
+        tables.sort_unstable();
+        tables.dedup();
+        tables
+    }
+}
+
+/// Read-only context of a decide system: the tick's snapshot, restricted to
+/// the declared tables.
+pub struct DecideCtx<'a> {
+    pub(crate) snapshot: &'a Snapshot,
+    pub(crate) access: &'a Access,
+    pub(crate) info: &'a TickInfo,
+    pub(crate) slice: Slice,
+    pub(crate) system: u32,
+    pub(crate) seed: u64,
+}
+
+impl DecideCtx<'_> {
+    /// The table of type `T` as of the start of the tick.
+    pub fn table<T: Table>(&self) -> Result<&T, TableAccessError> {
+        let name = T::table_meta().name;
+        if !self.access.can_read(name) {
+            return Err(TableAccessError::Undeclared {
+                table: name,
+                mode: AccessMode::Read,
+            });
+        }
+        self.snapshot
+            .table::<T>()
+            .ok_or(TableAccessError::Missing { table: name })
+    }
+
+    /// The tick being processed.
+    pub fn tick(&self) -> u64 {
+        self.info.tick
+    }
+
+    /// Date information of the tick.
+    pub fn info(&self) -> &TickInfo {
+        self.info
+    }
+
+    /// The date of the tick.
+    pub fn date(&self) -> Date {
+        self.info.date
+    }
+
+    /// The share of entities this run owns (see [`Schedule`]).
+    pub fn slice(&self) -> Slice {
+        self.slice
+    }
+
+    /// Whether this run owns `key` (an entity's raw id or row index).
+    pub fn owns(&self, key: u64) -> bool {
+        self.slice.contains(key)
+    }
+
+    /// Random stream for `(this tick, this system, entity, purpose)`.
+    pub fn rng(&self, entity: u64, purpose: u32) -> RngStream {
+        RngStream::new(self.seed, self.info.tick, self.system, entity, purpose)
+    }
+}
+
+/// Function of a decide system.
+pub type DecideFn = fn(&DecideCtx<'_>, &mut EffectSink) -> Result<(), SystemError>;
+
+/// Function of an exclusive system.
+pub type ExclusiveFn = fn(&mut ApplyCtx<'_>) -> Result<(), SystemError>;
+
+/// Which phase a system runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Reads the snapshot, emits effects.
+    Decide,
+    /// Mutates the world after the effects.
+    Exclusive,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SystemFn {
+    Decide(DecideFn),
+    Exclusive(ExclusiveFn),
+}
+
+/// A system to register: its name, schedule, declared access and function.
+#[derive(Clone, Debug)]
+pub struct SystemSpec {
+    name: &'static str,
+    schedule: Schedule,
+    access: Access,
+    run: SystemFn,
+}
+
+impl SystemSpec {
+    /// A decide system. `access.writes()` are the tables its effects may write.
+    pub fn decide(
+        name: &'static str,
+        schedule: Schedule,
+        access: Access,
+        run: DecideFn,
+    ) -> SystemSpec {
+        SystemSpec {
+            name,
+            schedule,
+            access,
+            run: SystemFn::Decide(run),
+        }
+    }
+
+    /// An exclusive system.
+    pub fn exclusive(
+        name: &'static str,
+        schedule: Schedule,
+        access: Access,
+        run: ExclusiveFn,
+    ) -> SystemSpec {
+        SystemSpec {
+            name,
+            schedule,
+            access,
+            run: SystemFn::Exclusive(run),
+        }
+    }
+}
+
+/// Why a system could not be registered.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    /// Another system has this name.
+    #[error("a system named `{0}` is already registered")]
+    DuplicateName(&'static str),
+    /// The access declaration is contradictory.
+    #[error("system `{name}`: {source}")]
+    Access {
+        /// The system.
+        name: &'static str,
+        /// What is wrong with its declaration.
+        source: AccessError,
+    },
+    /// The schedule is not well formed.
+    #[error("system `{name}`: {source}")]
+    Schedule {
+        /// The system.
+        name: &'static str,
+        /// What is wrong with its schedule.
+        source: ScheduleError,
+    },
+}
+
+/// A registered system.
+#[derive(Clone, Debug)]
+pub struct RegisteredSystem {
+    pub(crate) id: u32,
+    pub(crate) name: &'static str,
+    pub(crate) schedule: Schedule,
+    pub(crate) access: Access,
+    pub(crate) run: SystemFn,
+}
+
+impl RegisteredSystem {
+    /// Registration index; also the system's coordinate in random streams.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Name.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Schedule.
+    pub fn schedule(&self) -> Schedule {
+        self.schedule
+    }
+
+    /// Declared access.
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    /// The phase it runs in.
+    pub fn phase(&self) -> Phase {
+        match self.run {
+            SystemFn::Decide(_) => Phase::Decide,
+            SystemFn::Exclusive(_) => Phase::Exclusive,
+        }
+    }
+}
+
+/// Two systems whose declarations conflict, and the tables they fight over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessConflict {
+    /// Name of the earlier-registered system.
+    pub first: &'static str,
+    /// Name of the later-registered system.
+    pub second: &'static str,
+    /// Tables on which at least one of them writes what the other touches.
+    pub tables: Vec<&'static str>,
+}
+
+/// All registered systems, in registration order. Decide systems run in that
+/// order against the tick's snapshot; exclusive systems run in that order
+/// after the effects.
+#[derive(Clone, Debug, Default)]
+pub struct SystemRegistry {
+    systems: Vec<RegisteredSystem>,
+}
+
+impl SystemRegistry {
+    /// No systems.
+    pub fn new() -> SystemRegistry {
+        SystemRegistry::default()
+    }
+
+    /// Registers a system. Fails on a duplicate name, a contradictory access
+    /// declaration or a malformed schedule; nothing is registered then.
+    pub fn add(&mut self, spec: SystemSpec) -> Result<u32, RegistryError> {
+        let SystemSpec {
+            name,
+            schedule,
+            access,
+            run,
+        } = spec;
+        if self.systems.iter().any(|system| system.name == name) {
+            return Err(RegistryError::DuplicateName(name));
+        }
+        access
+            .validate()
+            .map_err(|source| RegistryError::Access { name, source })?;
+        schedule
+            .validate()
+            .map_err(|source| RegistryError::Schedule { name, source })?;
+        let id = u32::try_from(self.systems.len()).unwrap_or(u32::MAX);
+        self.systems.push(RegisteredSystem {
+            id,
+            name,
+            schedule,
+            access,
+            run,
+        });
+        Ok(id)
+    }
+
+    /// Registered systems in registration order.
+    pub fn iter(&self) -> impl Iterator<Item = &RegisteredSystem> + '_ {
+        self.systems.iter()
+    }
+
+    /// Number of systems.
+    pub fn len(&self) -> usize {
+        self.systems.len()
+    }
+
+    /// Whether nothing is registered.
+    pub fn is_empty(&self) -> bool {
+        self.systems.is_empty()
+    }
+
+    /// The system with registration index `id`.
+    pub fn get(&self, id: u32) -> Option<&RegisteredSystem> {
+        self.systems.get(usize::try_from(id).ok()?)
+    }
+
+    /// Pairs of systems whose declared accesses conflict: the access graph
+    /// that decides which systems could ever run in parallel.
+    pub fn conflicts(&self) -> Vec<AccessConflict> {
+        let mut conflicts = Vec::new();
+        for (index, first) in self.systems.iter().enumerate() {
+            for second in &self.systems[index + 1..] {
+                let tables = first.access.conflicts_with(&second.access);
+                if !tables.is_empty() {
+                    conflicts.push(AccessConflict {
+                        first: first.name,
+                        second: second.name,
+                        tables,
+                    });
+                }
+            }
+        }
+        conflicts
+    }
+}

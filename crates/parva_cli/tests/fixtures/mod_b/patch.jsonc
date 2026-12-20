@@ -1,0 +1,6 @@
+// Another mod that retunes the same value: a layer conflict, which is a warning.
+{
+  "definitions": [
+    { "op": "patch", "kind": "region", "id": "north", "patch": { "income": 7 } },
+  ],
+}

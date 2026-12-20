@@ -1,0 +1,33 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "validate",
+  "error": null,
+  "ok": true,
+  "result": {
+    "content": {
+      "conflicts": 0,
+      "fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "kinds": [
+        {
+          "definitions": 3,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "base"
+      ]
+    },
+    "diagnostics": [],
+    "errors": 0,
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "valid": true,
+    "warnings": 0
+  },
+  "schema_version": 1
+}

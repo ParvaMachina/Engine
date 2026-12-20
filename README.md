@@ -8,7 +8,75 @@ ParvaMachina Engine is a Rust game engine for developers who build grand strateg
 
 ## Project Status
 
-**Experimental.** The repository does not contain engine code yet; the architecture is being designed and every part of the project can change.
+**Experimental.** The first vertical slice works end to end: a deterministic simulation core, layered data-driven content, saves and replays, a map pipeline, a windowed client, and a reference game (`games/sandbox`) that exercises all of it. APIs, file formats and the command line can still change, and there is no release yet.
+
+What exists today:
+
+- **Simulation:** column tables with copy-on-write snapshots, an incremental world hash, a deterministic tick with commands, events and declared system access. No floating point, no unordered collections, identical results on Windows, macOS and Linux (checked in CI by golden hashes).
+- **Rules and content:** a small typed expression language with explainable results, JSONC content in layers (base plus mods) with schemas generated from Rust types and precise diagnostics.
+- **Saves and replays:** a versioned, checksummed container, replay verification and `bisect`, which finds the first tick and table where two builds disagree.
+- **Maps:** an offline baker and a runtime reader with a province graph and pathfinding.
+- **Presentation:** a wgpu map renderer, a retained UI, text shaping, developer tools, behind a thin platform layer.
+- **Tooling for agents and scripts:** every command takes `--format json`, has a published output schema and documented exit codes.
+
+Not there yet: a 3D globe, multiplayer, localisation tables, hot reload, audio, and a `parva run` wrapper around a game.
+
+## Quick Start
+
+You need a Rust toolchain (pinned in `rust-toolchain.toml`, installed by rustup on first use). On Linux you also need `pkg-config` and the fontconfig development files (`sudo apt-get install pkg-config libfontconfig1-dev`).
+
+```bash
+git clone https://github.com/ParvaMachina/Engine.git
+cd Engine
+```
+
+Run the reference game without a window (this builds no presentation code):
+
+```bash
+cargo run -q -p sandbox --no-default-features -- run --headless --years 1
+cargo run -q -p sandbox --no-default-features -- validate
+cargo run -q -p sandbox --no-default-features -- schema errors --format json
+```
+
+The first command simulates one year and prints a world hash. The same seed, content and engine give the same hash on every machine. The `--format json` form prints one JSON document, which is what scripts and agents should read.
+
+Record a run, replay it, and check that it reproduces:
+
+```bash
+cargo run -q -p sandbox --no-default-features -- run --headless --years 2 --replay-out run.replay
+cargo run -q -p sandbox --no-default-features -- replay run.replay
+```
+
+Play it in a window:
+
+```bash
+cargo run --release -p sandbox -- --play
+```
+
+Run the tests:
+
+```bash
+cargo test --all-targets
+```
+
+No GPU or display? `cargo run --release -p sandbox -- --smoke-offscreen --frames 120` draws the whole client offscreen on a software Vulkan driver (see [CONTRIBUTING.md](CONTRIBUTING.md) for the packages).
+
+Prefer not to install Rust? The container in `tools/dev/` builds and tests with the network off: run `tools/dev/run.sh fetch` once, then prefix a command with `tools/dev/run.sh`. The container mounts the repository read-only and every `run.sh` call starts a fresh container, so a command that writes a file must write under `/tmp`, and the commands that share the file must run in one `sh -c`. The record-and-replay example becomes:
+
+```bash
+tools/dev/run.sh sh -c 'cargo run -q -p sandbox --no-default-features -- run --headless --years 2 --replay-out /tmp/run.replay && cargo run -q -p sandbox --no-default-features -- replay /tmp/run.replay'
+```
+
+Commands that only print (`run`, `validate`, `schema`) need no such care.
+
+## Documentation
+
+- [Architecture](docs/architecture.md): layers, determinism, tables, the tick, commands, content, saves.
+- [Command line](docs/cli.md): every command, the JSON envelope, exit codes.
+- [Error codes](docs/error-codes.md): the full catalogue.
+- [Extending the engine](docs/extending.md): add a table, a system, a command, a content kind, a CLI command or a crate.
+- [AGENTS.md](AGENTS.md): a short guide for AI coding agents.
+- Each crate in `crates/` has a `README.md`; `games/sandbox/README.md` describes the reference game.
 
 ## Contributing
 

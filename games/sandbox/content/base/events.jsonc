@@ -1,0 +1,99 @@
+// Things that can happen to a country. Each month, for every country the
+// trigger holds for, the event happens with probability `chance_permille` /
+// 1000; its effects land `delay_days` later, if the trigger still holds then.
+{
+  "definitions": [
+    { "kind": "event", "id": "harvest_failure",
+      "data": {
+        "title": "event.harvest_failure.title",
+        "trigger": "actor.treasury > 0",
+        "chance_permille": 30,
+        "delay_days": 0,
+        "effects": [
+          { "op": "add", "target": "actor.treasury", "value": "-20" },
+          { "op": "add", "target": "actor.stability", "value": "-3" },
+        ],
+      } },
+    { "kind": "event", "id": "bumper_harvest",
+      "data": {
+        "title": "event.bumper_harvest.title",
+        "trigger": "actor.stability > 40",
+        "chance_permille": 40,
+        "delay_days": 0,
+        "effects": [
+          { "op": "add", "target": "actor.treasury", "value": "25" },
+        ],
+      } },
+    { "kind": "event", "id": "trade_boom",
+      "data": {
+        "title": "event.trade_boom.title",
+        "trigger": "actor.capital.development > 4 and not actor.at_war",
+        "chance_permille": 25,
+        "delay_days": 10,
+        "effects": [
+          { "op": "add", "target": "actor.treasury", "value": "40" },
+          { "op": "add", "target": "actor.capital.development", "value": "0.2" },
+        ],
+      } },
+    { "kind": "event", "id": "bankruptcy_riots",
+      "data": {
+        "title": "event.bankruptcy_riots.title",
+        "trigger": "actor.treasury < 0",
+        "chance_permille": 300,
+        "delay_days": 0,
+        "effects": [
+          { "op": "add", "target": "actor.stability", "value": "-10" },
+          { "op": "add", "target": "actor.capital.population", "value": "-20" },
+        ],
+      } },
+    { "kind": "event", "id": "war_fever",
+      "data": {
+        "title": "event.war_fever.title",
+        "trigger": "actor.at_war and actor.stability < 70",
+        "chance_permille": 80,
+        "delay_days": 3,
+        "effects": [
+          { "op": "add", "target": "actor.stability", "value": "4" },
+        ],
+      } },
+    { "kind": "event", "id": "plague",
+      "data": {
+        "title": "event.plague.title",
+        "trigger": "true",
+        "chance_permille": 5,
+        "delay_days": 20,
+        "effects": [
+          { "op": "add", "target": "actor.capital.population", "value": "-150" },
+          { "op": "add", "target": "actor.capital.development", "value": "-0.5" },
+          { "op": "add", "target": "actor.stability", "value": "-5" },
+        ],
+      } },
+    { "kind": "event", "id": "reform_movement",
+      "data": {
+        "title": "event.reform_movement.title",
+        "trigger": "actor.stability < 50 and actor.treasury > 100",
+        "chance_permille": 60,
+        "delay_days": 5,
+        "effects": [
+          { "op": "set", "target": "actor.tax_rate", "value": "0.10" },
+          { "op": "add", "target": "actor.stability", "value": "6" },
+          {
+            "op": "if",
+            "condition": "actor.treasury > 300",
+            "then": [{ "op": "add", "target": "actor.treasury", "value": "-50" }],
+          },
+        ],
+      } },
+    { "kind": "event", "id": "coronation_festival",
+      "data": {
+        "title": "event.coronation_festival.title",
+        "trigger": "actor.treasury > 300 and not actor.at_war",
+        "chance_permille": 50,
+        "delay_days": 14,
+        "effects": [
+          { "op": "add", "target": "actor.treasury", "value": "-100" },
+          { "op": "add", "target": "actor.stability", "value": "10" },
+        ],
+      } },
+  ],
+}

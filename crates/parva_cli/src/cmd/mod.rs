@@ -1,0 +1,517 @@
+//! The commands, their command lines, and what they share.
+//!
+//! Two binaries use them:
+//!
+//! - a game's binary calls [`run_game`]: `run`, `validate`, `replay`, `bisect`,
+//!   `schema`, `bench`, all of which need the game;
+//! - the `parva` binary calls [`run_tools`]: `bake-map`, `save-dump` and the
+//!   game-independent parts of `schema`.
+//!
+//! Every command takes `--format text|json` (default `text`), never prompts,
+//! and ends with a documented [exit code](crate::exit).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use parva_content::{ContentDb, Diagnostic, Diagnostics, DiskSource, Vfs};
+use parva_save::{SaveError, SaveIdentity};
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use crate::codes;
+use crate::exit;
+use crate::game::{ContentLayer, Game};
+use crate::guard::{Guarded, contain};
+use crate::output::{CliError, Format, Io, emit, emit_error, hash_text, hex};
+
+pub mod bake_map;
+pub mod bench;
+pub mod bisect;
+pub mod replay;
+pub mod run;
+pub mod save_dump;
+pub mod schema;
+pub mod validate;
+
+/// Options every command takes.
+#[derive(Args, Clone, Debug)]
+pub struct Global {
+    /// How to print: for people, or one JSON document.
+    #[arg(long, global = true, value_enum, default_value_t = Format::Text)]
+    pub format: Format,
+    /// Log level for diagnostics on stderr (`tracing`).
+    #[arg(long, global = true, value_enum, default_value_t = LogLevel::Off)]
+    pub log_level: LogLevel,
+}
+
+/// Log levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum LogLevel {
+    /// No logging.
+    #[default]
+    Off,
+    /// Errors only.
+    Error,
+    /// Errors and warnings.
+    Warn,
+    /// Plus progress messages.
+    Info,
+    /// Plus detail.
+    Debug,
+    /// Everything.
+    Trace,
+}
+
+impl LogLevel {
+    fn level(self) -> Option<tracing::Level> {
+        match self {
+            LogLevel::Off => None,
+            LogLevel::Error => Some(tracing::Level::ERROR),
+            LogLevel::Warn => Some(tracing::Level::WARN),
+            LogLevel::Info => Some(tracing::Level::INFO),
+            LogLevel::Debug => Some(tracing::Level::DEBUG),
+            LogLevel::Trace => Some(tracing::Level::TRACE),
+        }
+    }
+}
+
+/// Content layers named on the command line.
+#[derive(Args, Clone, Debug, Default)]
+pub struct ContentArgs {
+    /// A content layer directory; repeat for more, base first. Without any, the
+    /// game's default layers are used.
+    #[arg(long = "content", value_name = "DIR")]
+    pub content: Vec<PathBuf>,
+}
+
+/// The commands of a game's binary.
+#[derive(Parser, Debug)]
+#[command(about = "Run, check and debug a game headlessly", version)]
+struct GameCli {
+    #[command(flatten)]
+    global: Global,
+    #[command(subcommand)]
+    command: GameCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum GameCommand {
+    /// Run the simulation without a window.
+    Run(run::RunArgs),
+    /// Compile the content and report every problem.
+    Validate(validate::ValidateArgs),
+    /// Re-run a replay and verify every recorded hash.
+    Replay(replay::ReplayArgs),
+    /// Find the first tick (and table) where a replay diverges.
+    Bisect(bisect::BisectArgs),
+    /// Print a published schema: content files, command output, error codes.
+    Schema(schema::SchemaArgs),
+    /// Time the simulation tick by tick.
+    Bench(bench::BenchArgs),
+}
+
+/// The commands of the `parva` binary.
+#[derive(Parser, Debug)]
+#[command(about = "ParvaMachina engine tools", version)]
+struct ToolCli {
+    #[command(flatten)]
+    global: Global,
+    #[command(subcommand)]
+    command: ToolCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ToolCommand {
+    /// Bake a map source directory into a map artifact.
+    BakeMap(bake_map::BakeMapArgs),
+    /// Print a save or replay file as JSON.
+    SaveDump(save_dump::SaveDumpArgs),
+    /// Print a published schema: command output and error codes.
+    Schema(schema::SchemaArgs),
+}
+
+/// Runs a game binary's command line; returns the process exit code.
+pub fn run_game<I, T>(game: &dyn Game, args: I, io: &mut Io<'_>) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match parse::<GameCli>(&args, &GAME_COMMANDS, io) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
+    init_logging(cli.global.log_level);
+    let format = cli.global.format;
+    let name = match &cli.command {
+        GameCommand::Run(_) => "run",
+        GameCommand::Validate(_) => "validate",
+        GameCommand::Replay(_) => "replay",
+        GameCommand::Bisect(_) => "bisect",
+        GameCommand::Schema(_) => "schema",
+        GameCommand::Bench(_) => "bench",
+    };
+    contain(name, format, io, |io| {
+        let game = &Guarded(game);
+        match cli.command {
+            GameCommand::Run(args) => emit("run", format, run::run(game, &args), io),
+            GameCommand::Validate(args) => emit("validate", format, validate::run(game, &args), io),
+            GameCommand::Replay(args) => emit("replay", format, replay::run(game, &args), io),
+            GameCommand::Bisect(args) => emit("bisect", format, bisect::run(game, &args), io),
+            GameCommand::Schema(args) => emit("schema", format, schema::run(Some(game), &args), io),
+            GameCommand::Bench(args) => emit("bench", format, bench::run(game, &args), io),
+        }
+    })
+}
+
+/// The commands of a game's binary, for naming the command of a usage error.
+const GAME_COMMANDS: [&str; 6] = ["run", "validate", "replay", "bisect", "schema", "bench"];
+
+/// The commands of the `parva` binary.
+const TOOL_COMMANDS: [&str; 3] = ["bake-map", "save-dump", "schema"];
+
+/// Runs the `parva` binary's command line; returns the process exit code.
+pub fn run_tools<I, T>(args: I, io: &mut Io<'_>) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match parse::<ToolCli>(&args, &TOOL_COMMANDS, io) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
+    init_logging(cli.global.log_level);
+    let format = cli.global.format;
+    let name = match &cli.command {
+        ToolCommand::BakeMap(_) => "bake-map",
+        ToolCommand::SaveDump(_) => "save-dump",
+        ToolCommand::Schema(_) => "schema",
+    };
+    contain(name, format, io, |io| match cli.command {
+        ToolCommand::BakeMap(args) => emit("bake-map", format, bake_map::run(&args), io),
+        ToolCommand::SaveDump(args) => emit("save-dump", format, save_dump::run(&args), io),
+        ToolCommand::Schema(args) => emit("schema", format, schema::run(None, &args), io),
+    })
+}
+
+/// Parses the command line. Help and version are printed and end the process
+/// with `0`; a bad command line is reported as a usage error, in JSON when the
+/// caller asked for JSON.
+fn parse<P: Parser>(args: &[OsString], known: &[&str], io: &mut Io<'_>) -> Result<P, u8> {
+    use clap::error::ErrorKind;
+    match P::try_parse_from(args) {
+        Ok(cli) => Ok(cli),
+        Err(error) => match error.kind() {
+            ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                let _ = write!(io.out, "{}", error.render());
+                Err(exit::OK)
+            }
+            _ => {
+                let format = format_from(args);
+                let message = error.render().to_string();
+                let message = message.trim_end().to_owned();
+                Err(emit_error(
+                    command_from(args, known),
+                    format,
+                    CliError::new(codes::USAGE_INVALID, message),
+                    io,
+                ))
+            }
+        },
+    }
+}
+
+/// The command a command line that did not parse was aimed at: the first
+/// argument that names one, else `parse`.
+fn command_from<'a>(args: &[OsString], known: &[&'a str]) -> &'a str {
+    args.iter()
+        .skip(1)
+        .find_map(|arg| known.iter().find(|name| arg.to_string_lossy() == **name))
+        .copied()
+        .unwrap_or("parse")
+}
+
+/// The `--format` asked for on a command line that did not parse.
+fn format_from(args: &[OsString]) -> Format {
+    let mut previous_is_flag = false;
+    for arg in args.iter().skip(1) {
+        let text = arg.to_string_lossy();
+        if text == "--format=json" || (previous_is_flag && text == "json") {
+            return Format::Json;
+        }
+        previous_is_flag = text == "--format";
+    }
+    Format::Text
+}
+
+fn init_logging(level: LogLevel) {
+    if let Some(level) = level.level() {
+        // A second call in the same process (tests) finds the first subscriber
+        // installed; that is fine.
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
+}
+
+// --- shared pieces of the results -------------------------------------------------
+
+/// Which game produced a result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct GameInfo {
+    /// The game's id.
+    pub id: String,
+    /// The game's version.
+    pub version: String,
+}
+
+impl GameInfo {
+    pub(crate) fn of(game: &dyn Game) -> GameInfo {
+        GameInfo {
+            id: game.id().to_owned(),
+            version: game.version().to_owned(),
+        }
+    }
+}
+
+/// Definitions of one kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct KindCount {
+    /// The kind.
+    pub kind: String,
+    /// How many definitions it has.
+    pub definitions: u32,
+}
+
+/// What was loaded as content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ContentInfo {
+    /// Semantic fingerprint (hex, 32 bytes): comments, whitespace and key order do not change it.
+    pub fingerprint: String,
+    /// Layer names, base first.
+    pub layers: Vec<String>,
+    /// Definitions per kind, in registration order.
+    pub kinds: Vec<KindCount>,
+    /// Layer conflicts found (reported by `validate`).
+    pub conflicts: u32,
+}
+
+impl ContentInfo {
+    pub(crate) fn of(db: &ContentDb) -> ContentInfo {
+        ContentInfo {
+            fingerprint: db.fingerprint().to_hex(),
+            layers: db.layers().to_vec(),
+            kinds: (0..db.kind_count())
+                .filter_map(|index| db.kind_at(index))
+                .map(|table| KindCount {
+                    kind: table.name().to_owned(),
+                    definitions: u32::try_from(table.len()).unwrap_or(u32::MAX),
+                })
+                .collect(),
+            conflicts: u32::try_from(db.conflicts().len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// One content diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DiagnosticOut {
+    /// Stable code (`schema errors` lists them).
+    pub code: String,
+    /// `error` or `warning`.
+    pub severity: String,
+    /// What is wrong.
+    pub message: String,
+    /// `<layer>/<path>` of the file, when the problem has a position.
+    pub file: Option<String>,
+    /// 1-based line.
+    pub line: Option<u32>,
+    /// 1-based column, in characters.
+    pub column: Option<u32>,
+    /// A suggested fix.
+    pub help: Option<String>,
+}
+
+impl DiagnosticOut {
+    pub(crate) fn of(diagnostic: &Diagnostic) -> DiagnosticOut {
+        DiagnosticOut {
+            code: diagnostic.code.as_str().to_owned(),
+            severity: diagnostic.severity.as_str().to_owned(),
+            message: diagnostic.message.clone(),
+            file: diagnostic.location.as_ref().map(|at| at.file.clone()),
+            line: diagnostic.location.as_ref().map(|at| at.line),
+            column: diagnostic.location.as_ref().map(|at| at.column),
+            help: diagnostic.help.clone(),
+        }
+    }
+
+    pub(crate) fn all(diagnostics: &Diagnostics) -> Vec<DiagnosticOut> {
+        diagnostics.items().iter().map(DiagnosticOut::of).collect()
+    }
+
+    pub(crate) fn line_text(&self) -> String {
+        let place = match (&self.file, self.line, self.column) {
+            (Some(file), Some(line), Some(column)) => format!("{file}:{line}:{column}: "),
+            _ => String::new(),
+        };
+        let mut text = format!("{place}{}[{}]: {}", self.severity, self.code, self.message);
+        if let Some(help) = &self.help {
+            text.push_str("\n  = help: ");
+            text.push_str(help);
+        }
+        text
+    }
+}
+
+// --- shared steps -----------------------------------------------------------------
+
+/// Content compiled for a command, with what to say about it.
+pub(crate) struct LoadedContent {
+    pub(crate) db: ContentDb,
+}
+
+/// The layers a command line selects: the named directories, or the game's defaults.
+pub(crate) fn content_layers(game: &dyn Game, args: &ContentArgs) -> Vec<ContentLayer> {
+    if args.content.is_empty() {
+        return game.default_content_layers();
+    }
+    let mut used: Vec<String> = Vec::new();
+    args.content
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let mut name = layer_name(path, index);
+            if used.contains(&name) {
+                name = format!("{name}-{index}");
+            }
+            used.push(name.clone());
+            ContentLayer {
+                name,
+                path: path.clone(),
+            }
+        })
+        .collect()
+}
+
+/// A valid layer name derived from a directory name.
+fn layer_name(path: &Path, index: usize) -> String {
+    let base: String = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    if base.is_empty() || base.starts_with('.') {
+        format!("layer-{index}")
+    } else {
+        base
+    }
+}
+
+/// Compiles the content a command line selects.
+pub(crate) fn load_content(game: &dyn Game, args: &ContentArgs) -> Result<LoadedContent, CliError> {
+    let compiler = game
+        .content_compiler()
+        .map_err(|error| CliError::new(codes::GAME_SETUP, format!("content compiler: {error}")))?;
+    let mut vfs = Vfs::new();
+    for layer in content_layers(game, args) {
+        let source = DiskSource::new(&layer.path).map_err(|error| {
+            CliError::new(
+                codes::CONTENT_LAYER,
+                format!("layer `{}` ({}): {error}", layer.name, layer.path.display()),
+            )
+        })?;
+        vfs.add_layer(layer.name.clone(), source).map_err(|error| {
+            CliError::new(
+                codes::CONTENT_LAYER,
+                format!("layer `{}`: {error}", layer.name),
+            )
+        })?;
+    }
+    match compiler.build(&vfs) {
+        Ok(build) => Ok(LoadedContent { db: build.db }),
+        Err(error) => Err(content_error(error.diagnostics())),
+    }
+}
+
+/// The error for content that did not compile.
+pub(crate) fn content_error(diagnostics: &Diagnostics) -> CliError {
+    CliError::new(
+        codes::CONTENT_INVALID,
+        format!("content has {} error(s)", diagnostics.error_count()),
+    )
+    .with_details(serde_json::json!({ "diagnostics": diagnostics.to_json() }))
+}
+
+/// Who a save or replay made by this run is from.
+pub(crate) fn identity(game: &dyn Game, db: &ContentDb) -> SaveIdentity {
+    SaveIdentity {
+        game_id: game.id().to_owned(),
+        game_version: game.version().to_owned(),
+        content_fingerprint: *db.fingerprint().as_bytes(),
+        map_fingerprint: game.map_fingerprint(),
+    }
+}
+
+/// Maps a container error to a command error.
+pub(crate) fn save_error(path: &Path, error: SaveError) -> CliError {
+    let code = match &error {
+        SaveError::Io(_) => codes::IO_READ,
+        _ => codes::SAVE_INVALID,
+    };
+    CliError::new(code, format!("{}: {error}", path.display()))
+}
+
+/// Writes `bytes` to `path` atomically.
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    parva_save::write_atomic(path, bytes)
+        .map_err(|error| CliError::new(codes::IO_WRITE, format!("{}: {error}", path.display())))
+}
+
+/// Reads at most `limit` bytes of `path`; a bigger file is an error.
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, CliError> {
+    use std::io::Read as _;
+    let read_error = |error: std::io::Error| {
+        CliError::new(codes::IO_READ, format!("{}: {error}", path.display()))
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 > limit {
+        return Err(CliError::new(
+            codes::SAVE_INVALID,
+            format!("{}: the file is larger than {limit} bytes", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// A path as the JSON output shows it.
+pub(crate) fn path_text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// `0x` hash text, re-exported for the command modules.
+pub(crate) fn hash(hash: u64) -> String {
+    hash_text(hash)
+}
+
+/// Hex text of a 32-byte value.
+pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
+    hex(bytes)
+}

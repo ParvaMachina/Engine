@@ -1,0 +1,5 @@
+error: missing `#[table(name = "...")]` attribute
+ --> tests/ui/missing_table_attribute.rs:4:8
+  |
+4 | struct Province {
+  |        ^^^^^^^^

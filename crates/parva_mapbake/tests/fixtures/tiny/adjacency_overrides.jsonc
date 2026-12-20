@@ -1,0 +1,7 @@
+// beta and gamma face each other across the channel; alpha and beta may not cross their border.
+{
+  "links": [
+    { "a": "beta", "b": "gamma", "kind": "strait", "distance": 7 },
+    { "a": "alpha", "b": "beta", "kind": "blocked" },
+  ],
+}

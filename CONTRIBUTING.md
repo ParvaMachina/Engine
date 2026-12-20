@@ -15,6 +15,8 @@ Requirements:
 
 - Rust, pinned in `rust-toolchain.toml` (rustup installs it on first use) with the `rustfmt` and `clippy` components
 - [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) 0.22.3 (`cargo install cargo-deny --locked --version 0.22.3`)
+- On Linux, `pkg-config` and the fontconfig development files (Debian and Ubuntu: `sudo apt-get install pkg-config libfontconfig1-dev`); the text layer finds system fonts through fontconfig. The development container in `tools/dev/` already has them.
+- To run the windowed client offscreen on Linux, a software Vulkan driver and a font (`mesa-vulkan-drivers`, `fonts-dejavu-core`)
 
 Clone the repository and build:
 
@@ -46,7 +48,27 @@ cargo xtask check-layers
 cargo test --all-targets
 ```
 
+```bash
+cargo xtask check-headless -p sandbox
+```
+
+```bash
+cargo test --release -p sandbox --no-default-features --test golden
+```
+
+```bash
+cargo run --release -p sandbox -- --smoke-offscreen --frames 120
+```
+
+The last command is the offscreen smoke run of the windowed client. CI runs it on Linux only, with `PARVA_REQUIRE_GPU=1` (a missing GPU adapter is then an error instead of a skip). It exits `3` and prints `SKIPPED` when there is no adapter and the variable is not set.
+
 `cargo deny check` also queries the advisory database and needs network access. Offline, run `cargo deny check licenses bans sources` instead.
+
+## Where to Read Next
+
+- [docs/architecture.md](docs/architecture.md) explains the layers and the determinism rules that every change in the simulation must follow.
+- [docs/extending.md](docs/extending.md) shows how to add a table, a system, a command, a content kind or a CLI command.
+- [AGENTS.md](AGENTS.md) is a short guide for AI coding agents working in the repository.
 
 ## Commit Messages
 

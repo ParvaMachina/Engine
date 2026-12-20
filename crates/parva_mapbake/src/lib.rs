@@ -1,0 +1,22 @@
+//! Offline map baker: turns the map source contract (ID raster, definitions, overrides) into the baked map artifact (tool crate, ADR-020).
+//!
+//! The baker is a tool, so it is free to use floats and wall-clock time; it does not need either. The
+//! values that reach the simulation (graph distances, border lengths) are integers and ship inside the
+//! artifact, which is distributed rather than regenerated on every machine. Baking is deterministic:
+//! equal sources give bit-equal artifacts.
+//!
+//! - [`source`]: the source contract and its readers.
+//! - [`bake`]: the pipeline ([`bake()`], [`bake_dir`]).
+//! - [`borders`]: border polyline extraction.
+//! - [`validate`]: source and topology checks.
+//! - [`report`]: diagnostics and statistics.
+
+pub mod bake;
+pub mod borders;
+pub mod report;
+pub mod source;
+pub mod validate;
+
+pub use bake::{BakeError, BakeOutput, bake, bake_dir, source_hash};
+pub use report::{BakeReport, BakeStats, DiagCode, Diagnostic, Severity};
+pub use source::{MapSource, SourceError};

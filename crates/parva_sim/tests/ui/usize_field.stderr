@@ -1,0 +1,5 @@
+error: `usize` has a platform-dependent width and is not allowed in simulation state; use `u32` or `u64`
+ --> tests/ui/usize_field.rs:6:17
+  |
+6 |     population: usize,
+  |                 ^^^^^

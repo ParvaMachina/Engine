@@ -1,0 +1,294 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "schema",
+  "error": null,
+  "ok": true,
+  "result": {
+    "document": {
+      "content_diagnostics": [
+        {
+          "code": "content.alias_conflict",
+          "summary": "An alias clashes with an id or another alias."
+        },
+        {
+          "code": "content.bad_id",
+          "summary": "A definition id or alias is not a valid identifier."
+        },
+        {
+          "code": "content.cache",
+          "summary": "A build cache entry was unusable (warning; the build ran uncached)."
+        },
+        {
+          "code": "content.conflict",
+          "summary": "Two layers changed the same definition (warning, last layer wins)."
+        },
+        {
+          "code": "content.duplicate_id",
+          "summary": "`add` of an id that already exists."
+        },
+        {
+          "code": "content.duplicate_key",
+          "summary": "An object repeats a key."
+        },
+        {
+          "code": "content.effects",
+          "summary": "An effect list is structurally invalid."
+        },
+        {
+          "code": "content.encoding",
+          "summary": "A file is not valid UTF-8."
+        },
+        {
+          "code": "content.envelope",
+          "summary": "A definition operation is malformed (missing `kind`, unknown key, ...)."
+        },
+        {
+          "code": "content.internal",
+          "summary": "An invariant of the loader itself failed."
+        },
+        {
+          "code": "content.invalid_value",
+          "summary": "A value violates the schema in another way (enum, range, length, ...)."
+        },
+        {
+          "code": "content.io",
+          "summary": "A file or directory could not be read."
+        },
+        {
+          "code": "content.limit",
+          "summary": "An input ceiling of [`Limits`](crate::Limits) was exceeded."
+        },
+        {
+          "code": "content.missing_field",
+          "summary": "A required field is missing."
+        },
+        {
+          "code": "content.patch",
+          "summary": "A `patch` cannot be applied."
+        },
+        {
+          "code": "content.path",
+          "summary": "A path is absolute, escapes the layer root or is otherwise malformed."
+        },
+        {
+          "code": "content.ref_cycle",
+          "summary": "References that must be acyclic form a cycle."
+        },
+        {
+          "code": "content.symlink",
+          "summary": "A symbolic link was found inside a layer."
+        },
+        {
+          "code": "content.syntax",
+          "summary": "A file is not valid JSONC."
+        },
+        {
+          "code": "content.text_key",
+          "summary": "A text (localisation) key is malformed."
+        },
+        {
+          "code": "content.unknown_field",
+          "summary": "A field the kind does not declare."
+        },
+        {
+          "code": "content.unknown_kind",
+          "summary": "A definition names a kind the game did not register."
+        },
+        {
+          "code": "content.unknown_target",
+          "summary": "`replace`, `patch` or `remove` of an id that does not exist."
+        },
+        {
+          "code": "content.unresolved_ref",
+          "summary": "A reference names an id (or alias) that does not exist."
+        },
+        {
+          "code": "content.wrong_type",
+          "summary": "A value has the wrong JSON type."
+        },
+        {
+          "code": "rules.lex",
+          "summary": "an expression has an unreadable character or number"
+        },
+        {
+          "code": "rules.limit",
+          "summary": "an expression exceeds a rule-language ceiling"
+        },
+        {
+          "code": "rules.not_condition",
+          "summary": "a condition is not a boolean expression"
+        },
+        {
+          "code": "rules.not_writable",
+          "summary": "an effect writes a column that cannot be written"
+        },
+        {
+          "code": "rules.syntax",
+          "summary": "an expression is not well formed"
+        },
+        {
+          "code": "rules.type",
+          "summary": "an expression operand has the wrong type"
+        },
+        {
+          "code": "rules.unknown_field",
+          "summary": "an expression names a column the table lacks"
+        },
+        {
+          "code": "rules.unknown_scope",
+          "summary": "an expression starts with an undeclared scope"
+        }
+      ],
+      "errors": [
+        {
+          "code": "bake.rejected",
+          "exit_code": 7,
+          "summary": "the map source violates the source contract; no artifact was produced"
+        },
+        {
+          "code": "bake.source_unreadable",
+          "exit_code": 3,
+          "summary": "the map source files could not be read"
+        },
+        {
+          "code": "bench.budget_exceeded",
+          "exit_code": 8,
+          "summary": "the 99th percentile tick time is above the budget"
+        },
+        {
+          "code": "content.invalid",
+          "exit_code": 4,
+          "summary": "the content has errors; the diagnostics say where"
+        },
+        {
+          "code": "content.layer_unreadable",
+          "exit_code": 3,
+          "summary": "a content layer directory could not be opened"
+        },
+        {
+          "code": "game.panicked",
+          "exit_code": 1,
+          "summary": "code the game provides (its simulation builder, content compiler, save registry) panicked; this is a bug in the game, not in the tool"
+        },
+        {
+          "code": "game.setup_failed",
+          "exit_code": 1,
+          "summary": "the game could not build its simulation, content compiler or save registry"
+        },
+        {
+          "code": "internal.error",
+          "exit_code": 1,
+          "summary": "an internal error; this is a bug in the tool itself (a panic in game code is `game.panicked`)"
+        },
+        {
+          "code": "io.read_failed",
+          "exit_code": 3,
+          "summary": "a file could not be read"
+        },
+        {
+          "code": "io.write_failed",
+          "exit_code": 3,
+          "summary": "a file could not be written"
+        },
+        {
+          "code": "replay.commands_differ",
+          "exit_code": 6,
+          "summary": "the commands that ran differ from the recorded log"
+        },
+        {
+          "code": "replay.diverged",
+          "exit_code": 6,
+          "summary": "a tick hash differs from the recording"
+        },
+        {
+          "code": "replay.start_failed",
+          "exit_code": 5,
+          "summary": "the replay could not be started from its recorded start state"
+        },
+        {
+          "code": "save.identity_mismatch",
+          "exit_code": 5,
+          "summary": "the replay or save was made by another game, content or map than the one running"
+        },
+        {
+          "code": "save.invalid",
+          "exit_code": 5,
+          "summary": "a save or replay file is corrupt, truncated, above a limit or of an unsupported version"
+        },
+        {
+          "code": "sim.failed",
+          "exit_code": 1,
+          "summary": "a tick returned an error or panicked; the simulation halted"
+        },
+        {
+          "code": "trace.invalid",
+          "exit_code": 5,
+          "summary": "a trace file is malformed or from another run"
+        },
+        {
+          "code": "usage.invalid_arguments",
+          "exit_code": 2,
+          "summary": "the command line is not valid"
+        },
+        {
+          "code": "usage.requires_game",
+          "exit_code": 2,
+          "summary": "the command needs a game; run it through the game's binary"
+        }
+      ],
+      "exit_codes": [
+        {
+          "exit_code": 0,
+          "meaning": "the command did what it was asked to",
+          "name": "ok"
+        },
+        {
+          "exit_code": 1,
+          "meaning": "the game could not set up, a tick failed, or an internal error occurred",
+          "name": "failure"
+        },
+        {
+          "exit_code": 2,
+          "meaning": "the command line is wrong",
+          "name": "usage"
+        },
+        {
+          "exit_code": 3,
+          "meaning": "a file or directory could not be read or written",
+          "name": "input"
+        },
+        {
+          "exit_code": 4,
+          "meaning": "the content has errors",
+          "name": "content"
+        },
+        {
+          "exit_code": 5,
+          "meaning": "a save, replay or trace is corrupt, unsupported, or does not belong to this game or content",
+          "name": "container"
+        },
+        {
+          "exit_code": 6,
+          "meaning": "a replay did not reproduce: the simulation diverged from the recording",
+          "name": "diverged"
+        },
+        {
+          "exit_code": 7,
+          "meaning": "the map source was rejected",
+          "name": "map"
+        },
+        {
+          "exit_code": 8,
+          "meaning": "a performance budget was exceeded",
+          "name": "budget"
+        }
+      ],
+      "unparsed_command": "a command line that does not parse is reported with the `command` it was aimed at, or `parse` when no command could be told"
+    },
+    "target": "errors"
+  },
+  "schema_version": 1
+}

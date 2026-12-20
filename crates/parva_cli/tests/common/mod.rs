@@ -1,0 +1,266 @@
+//! A small game for the command line tests: two tables, an income system, a
+//! command, optional glitch, content kinds and saves.
+
+#![allow(dead_code, missing_docs)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use parva_cli::{BoxError, ContentLayer, Game, SimStart};
+use parva_content::{ContentCompiler, ContentDb, KindRegistry};
+use parva_rules::Schema;
+use parva_save::TableRegistry;
+use parva_sim::{
+    Access, ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecideCtx, DecodeError,
+    Denial, DenialValue, Effect, EffectSink, Fx, Issuer, Reflect, RowId, Schedule, Sim, Snapshot,
+    SystemError, SystemSpec, Table, World,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+pub const GLITCH_TICK: u64 = 40;
+pub const PANIC_TICK: u64 = 40;
+
+#[derive(Table)]
+#[table(name = "region", id = RegionId, kind = Static)]
+pub struct Region {
+    pub income: Fx,
+    pub wealth: Fx,
+    pub open: bool,
+}
+
+#[derive(Table)]
+#[table(name = "ledger", id = LedgerId, kind = Static)]
+pub struct Ledger {
+    pub grants: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegionDef {
+    pub income: i64,
+    pub open: bool,
+}
+
+pub fn ledger_id() -> LedgerId {
+    LedgerId::new(0, 0)
+}
+
+pub fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+/// The test game. With `glitch`, one extra system changes the ledger at
+/// [`GLITCH_TICK`]: a build that behaves differently from the reference one.
+///
+/// With `panic`, another system panics at [`PANIC_TICK`]. The scenario `explode`
+/// panics while the game builds its world.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TestGame {
+    pub glitch: bool,
+    pub panic: bool,
+}
+
+pub struct Gift {
+    pub region: u32,
+    pub amount: i64,
+}
+
+impl Command for Gift {
+    const KIND: &'static str = "test.gift";
+
+    fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
+        out.write_u32(self.region).write_i64(self.amount);
+    }
+
+    fn decode(input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Gift {
+            region: input.read_u32()?,
+            amount: input.read_i64()?,
+        })
+    }
+
+    fn validate(&self, view: &Snapshot, _issuer: Issuer) -> Result<(), Denial> {
+        let regions = view
+            .table::<RegionTable>()
+            .ok_or_else(|| Denial::new("test.no_region_table"))?;
+        if !regions.contains(RegionId::new(self.region, 0)) {
+            return Err(Denial::new("gift.no_such_region"));
+        }
+        if self.amount <= 0 {
+            return Err(Denial::new("gift.not_positive"));
+        }
+        Ok(())
+    }
+
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        let access = |error: parva_sim::TableAccessError| {
+            Denial::new("test.access").with_param("error", DenialValue::Text(error.to_string()))
+        };
+        let id = RegionId::new(self.region, 0);
+        let regions = ctx.table_mut::<RegionTable>().map_err(access)?;
+        let wealth = regions
+            .get_wealth(id)
+            .ok_or_else(|| Denial::new("gift.no_such_region"))?;
+        regions.set_wealth(id, wealth + Fx::from_int(self.amount));
+        let ledgers = ctx.table_mut::<LedgerTable>().map_err(access)?;
+        let grants = ledgers.get_grants(ledger_id()).unwrap_or(0);
+        ledgers.set_grants(ledger_id(), grants + 1);
+        Ok(())
+    }
+}
+
+struct AddWealth {
+    region: RegionId,
+    amount: Fx,
+}
+
+impl Effect for AddWealth {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let regions = ctx.table_mut::<RegionTable>()?;
+        if let Some(wealth) = regions.get_wealth(self.region) {
+            regions.set_wealth(self.region, wealth + self.amount);
+        }
+        Ok(())
+    }
+}
+
+fn earn(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    let regions = ctx.table::<RegionTable>()?;
+    for id in regions.ids() {
+        if regions.get_open(id) != Some(true) {
+            continue;
+        }
+        let income = regions.get_income(id).unwrap_or(Fx::ZERO);
+        let luck = Fx::from_int(i64::try_from(ctx.rng(id.to_raw(), 1).next_below(3)).unwrap());
+        out.emit(
+            id.to_raw(),
+            AddWealth {
+                region: id,
+                amount: income + luck,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn glitch(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    if ctx.tick() == GLITCH_TICK {
+        let ledgers = ctx.table_mut::<LedgerTable>()?;
+        let grants = ledgers.get_grants(ledger_id()).unwrap_or(0);
+        ledgers.set_grants(ledger_id(), grants + 1_000);
+    }
+    Ok(())
+}
+
+fn explode(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    assert!(ctx.tick() != PANIC_TICK, "the test game blew up");
+    Ok(())
+}
+
+fn rules_schema() -> Schema {
+    Schema::new(&[RegionTable::table_meta(), LedgerTable::table_meta()]).unwrap()
+}
+
+impl TestGame {
+    fn world(content: &ContentDb, scenario: &str) -> Result<World, BoxError> {
+        let start_wealth = match scenario {
+            "default" => Fx::ZERO,
+            "rich" => Fx::from_int(100),
+            "explode" => panic!("the test game cannot build this scenario"),
+            other => return Err(format!("unknown scenario `{other}`").into()),
+        };
+        let mut regions = RegionTable::new();
+        if let Some(kind) = content.kind("region") {
+            for definition in kind.iter() {
+                let def: RegionDef = definition.parse()?;
+                regions
+                    .insert(Region {
+                        income: Fx::from_int(def.income),
+                        wealth: start_wealth,
+                        open: def.open,
+                    })
+                    .ok_or("the region table is full")?;
+            }
+        }
+        let mut ledgers = LedgerTable::new();
+        ledgers
+            .insert(Ledger { grants: 0 })
+            .ok_or("the ledger table is full")?;
+        let mut world = World::new();
+        world.insert(regions)?;
+        world.insert(ledgers)?;
+        Ok(world)
+    }
+}
+
+impl Game for TestGame {
+    fn id(&self) -> &str {
+        "test-game"
+    }
+
+    fn version(&self) -> &str {
+        "0.1.0"
+    }
+
+    fn content_compiler(&self) -> Result<ContentCompiler, BoxError> {
+        let kinds = KindRegistry::new().register::<RegionDef>("region")?;
+        Ok(ContentCompiler::new(kinds, rules_schema())?)
+    }
+
+    fn default_content_layers(&self) -> Vec<ContentLayer> {
+        vec![ContentLayer {
+            name: "base".to_owned(),
+            path: fixtures().join("content"),
+        }]
+    }
+
+    fn table_registry(&self) -> Result<TableRegistry, BoxError> {
+        let mut registry = TableRegistry::new();
+        registry
+            .register::<RegionTable>()?
+            .register::<LedgerTable>()?;
+        Ok(registry)
+    }
+
+    fn map_fingerprint(&self) -> [u8; 32] {
+        [9; 32]
+    }
+
+    fn build_sim(
+        &self,
+        content: &ContentDb,
+        seed: u64,
+        start: SimStart<'_>,
+    ) -> Result<Sim, BoxError> {
+        let world = match start {
+            SimStart::New { scenario } => TestGame::world(content, scenario)?,
+            SimStart::Loaded { world } => world,
+        };
+        let mut builder = parva_sim::SimBuilder::new(Arc::new(DayCalendar)).seed(seed);
+        builder.add_system(SystemSpec::decide(
+            "earn",
+            Schedule::daily(),
+            Access::new().write::<RegionTable>(),
+            earn,
+        ))?;
+        if self.glitch {
+            builder.add_system(SystemSpec::exclusive(
+                "glitch",
+                Schedule::daily(),
+                Access::new().write::<LedgerTable>(),
+                glitch,
+            ))?;
+        }
+        if self.panic {
+            builder.add_system(SystemSpec::exclusive(
+                "explode",
+                Schedule::daily(),
+                Access::new(),
+                explode,
+            ))?;
+        }
+        builder.register_command::<Gift>()?;
+        Ok(builder.build(world)?)
+    }
+}

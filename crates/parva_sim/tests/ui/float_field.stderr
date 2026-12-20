@@ -1,0 +1,5 @@
+error: floating point is not allowed in simulation state; use `parva_det::Fx`
+ --> tests/ui/float_field.rs:6:13
+  |
+6 |     growth: f64,
+  |             ^^^

@@ -1,0 +1,24 @@
+// The countries of the test world.
+{
+  "definitions": [
+    {
+      "kind": "country",
+      "id": "freedonia",
+      "data": {
+        "name": "Freedonia",
+        "start_treasury": 100,
+        "tags": ["coastal", "industrial"],
+        "armies": [
+          { "name": "first", "strength": 10 },
+          { "name": "second", "strength": 5 },
+        ],
+      },
+    },
+    {
+      "kind": "country",
+      "id": "sylvania",
+      "aliases": ["sylvania_old"],
+      "data": { "name": "Sylvania", "start_treasury": 50 },
+    },
+  ],
+}

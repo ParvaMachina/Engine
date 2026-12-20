@@ -19,6 +19,7 @@
 *.eot    binary
 *.mp4    binary
 *.mp3    binary
+*.pmap   binary
 
 # Generated files (collapsed in diffs, excluded from language stats)
 Cargo.lock         linguist-generated

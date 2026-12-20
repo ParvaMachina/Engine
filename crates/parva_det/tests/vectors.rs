@@ -258,3 +258,174 @@ fn cross_platform_checksum() {
     println!("parva_det cross-platform checksum: {checksum:#018x}");
     assert_eq!(checksum, 0x1934_31EC_C607_17CE);
 }
+
+#[test]
+fn isqrt_vectors() {
+    use parva_det::{isqrt_u64, isqrt_u128};
+    let cases: &[(u64, u64)] = &[
+        (0, 0),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (4, 2),
+        (15, 3),
+        (16, 4),
+        (99, 9),
+        (100, 10),
+        (1_000_000, 1_000),
+        (999_999_999_999, 999_999),
+        (u64::MAX, 4_294_967_295),
+        (4_294_967_295 * 4_294_967_295, 4_294_967_295),
+        (4_294_967_295 * 4_294_967_295 - 1, 4_294_967_294),
+    ];
+    for &(value, root) in cases {
+        assert_eq!(isqrt_u64(value), root, "isqrt_u64({value})");
+        assert_eq!(isqrt_u128(u128::from(value)), u128::from(root));
+    }
+    assert_eq!(isqrt_u128(u128::MAX), u128::from(u64::MAX));
+    // `r * r <= n < (r + 1)^2` over a spread of wide inputs.
+    for counter in 0..2_000u64 {
+        let wide = (u128::from(rng_u64(5, 5, counter)) << 64) | u128::from(rng_u64(5, 6, counter));
+        for n in [
+            wide,
+            wide >> (counter % 128),
+            u128::from(rng_u64(5, 7, counter)),
+        ] {
+            let root = isqrt_u128(n);
+            assert!(root * root <= n, "isqrt_u128({n}) too large");
+            assert!(
+                root == u128::from(u64::MAX) || (root + 1) * (root + 1) > n,
+                "isqrt_u128({n}) too small"
+            );
+        }
+    }
+}
+
+#[test]
+fn fx_sqrt_vectors() {
+    // (raw input, raw output): sqrt truncates toward zero.
+    let cases: &[(i64, i64)] = &[
+        (0, 0),
+        (10_000, 10_000), // sqrt(1) = 1
+        (40_000, 20_000), // sqrt(4) = 2
+        (20_000, 14_142), // sqrt(2) = 1.41421356...
+        (1, 100),         // sqrt(0.0001) = 0.01
+        (25_000, 15_811), // sqrt(2.5) = 1.58113883...
+        (-10_000, 0),     // negative -> 0
+        (i64::MIN, 0),
+        (i64::MAX, 303_700_049_997), // sqrt(9.22e14) = 3.037e7
+    ];
+    for &(raw, expected) in cases {
+        assert_eq!(Fx::from_raw(raw).sqrt().raw(), expected, "sqrt(raw {raw})");
+    }
+}
+
+#[test]
+fn rng_stream_key_vectors() {
+    use parva_det::{RngStream, stream_for};
+    // Pinned from the first run.
+    // (seed, tick, system, entity, purpose, first three draws)
+    type StreamCase = (u64, u64, u32, u64, u32, [u64; 3]);
+    let cases: &[StreamCase] = &[
+        (
+            0,
+            0,
+            0,
+            0,
+            0,
+            [
+                15_219_585_022_479_089_558,
+                6_250_327_917_798_536_351,
+                4_180_816_278_910_139_248,
+            ],
+        ),
+        (
+            2026,
+            365,
+            4,
+            77,
+            1,
+            [
+                14_551_353_654_142_251_842,
+                18_017_775_738_423_996_554,
+                6_958_363_833_490_843_244,
+            ],
+        ),
+        (
+            u64::MAX,
+            u64::MAX,
+            u32::MAX,
+            u64::MAX,
+            u32::MAX,
+            [
+                6_052_504_223_862_808_826,
+                498_760_847_640_629_666,
+                15_005_855_942_915_828_587,
+            ],
+        ),
+    ];
+    for &(seed, tick, system, entity, purpose, expected) in cases {
+        let mut stream = RngStream::new(seed, tick, system, entity, purpose);
+        let got = [stream.next_u64(), stream.next_u64(), stream.next_u64()];
+        assert_eq!(
+            got, expected,
+            "stream ({seed}, {tick}, {system}, {entity}, {purpose})"
+        );
+    }
+    // Every coordinate matters, and the order of coordinates matters.
+    let base = stream_for(10, 2, 3, 4);
+    assert_ne!(base, stream_for(11, 2, 3, 4));
+    assert_ne!(base, stream_for(10, 3, 3, 4));
+    assert_ne!(base, stream_for(10, 2, 4, 4));
+    assert_ne!(base, stream_for(10, 2, 3, 5));
+    assert_ne!(stream_for(1, 2, 3, 4), stream_for(2, 1, 3, 4));
+    assert_eq!(base, stream_for(10, 2, 3, 4));
+}
+
+#[test]
+fn rng_stream_helpers() {
+    use parva_det::RngStream;
+    let mut stream = RngStream::new(7, 1, 2, 3, 4);
+    assert_eq!(stream.counter(), 0);
+    assert_eq!(stream.next_below(0), 0);
+    assert_eq!(stream.counter(), 0);
+    for _ in 0..1_000 {
+        assert!(stream.next_below(6) < 6);
+        assert!(stream.next_unit() < Fx::ONE);
+    }
+    assert!(!stream.chance(1, 0));
+    assert!(stream.chance(5, 5));
+    assert!(!stream.chance(0, 5));
+    // Rebuilding the stream from its key replays the same draws.
+    let mut a = RngStream::new(7, 1, 2, 3, 4);
+    let mut b = RngStream::new(7, 1, 2, 3, 4);
+    for _ in 0..16 {
+        assert_eq!(a.next_below(1_000), b.next_below(1_000));
+    }
+}
+
+#[test]
+fn sorted_collections() {
+    use parva_det::{SortedMap, SortedVec};
+    let mut set = SortedVec::from_unsorted(vec![5, 1, 3, 1, 5]);
+    assert_eq!(set.as_slice(), &[1, 3, 5]);
+    assert!(set.insert(2));
+    assert!(!set.insert(2));
+    assert_eq!(set.as_slice(), &[1, 2, 3, 5]);
+    assert!(set.remove(&3));
+    assert!(!set.remove(&3));
+    assert!(set.contains(&5) && !set.contains(&3));
+    assert_eq!(set.len(), 3);
+
+    let mut map = SortedMap::new();
+    assert_eq!(map.insert(30, "c"), None);
+    assert_eq!(map.insert(10, "a"), None);
+    assert_eq!(map.insert(20, "b"), None);
+    assert_eq!(map.insert(20, "B"), Some("b"));
+    assert_eq!(map.keys().copied().collect::<Vec<_>>(), [10, 20, 30]);
+    assert_eq!(map.get(&20), Some(&"B"));
+    *map.get_mut(&10).unwrap() = "A";
+    assert_eq!(map.values().copied().collect::<Vec<_>>(), ["A", "B", "c"]);
+    assert_eq!(map.remove(&30), Some("c"));
+    assert_eq!(map.len(), 2);
+}

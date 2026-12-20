@@ -1,0 +1,23 @@
+[package]
+name = "parva_map"
+description = "Baked map reader, province graph, pathfinding and picking raster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+parva_det.workspace = true
+serde.workspace = true
+postcard.workspace = true
+crc32fast.workspace = true
+lz4_flex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+
+[lints]
+workspace = true

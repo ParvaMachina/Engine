@@ -5,6 +5,9 @@
 # Single source of truth lives in the separate <repo>.ssot repository (§14)
 /.ssot/
 
+# Raw map data downloaded for the sandbox map tool (games/sandbox/tools/mapsrc/README.md)
+/games/sandbox/map/raw/
+
 # Environment files: never commit; document variables in .env.example
 .env
 .env.*

@@ -1,0 +1,8 @@
+// The same regions with one income retuned: other content, same shape.
+{
+  "definitions": [
+    { "kind": "region", "id": "north", "data": { "income": 4, "open": true } },
+    { "kind": "region", "id": "south", "data": { "income": 5, "open": true } },
+    { "kind": "region", "id": "east", "data": { "income": 2, "open": false } },
+  ],
+}

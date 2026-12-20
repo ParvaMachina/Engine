@@ -1,0 +1,20 @@
+[package]
+name = "parva_rules"
+description = "Expression language, effect IR, modifier aggregation and explain tree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+parva_det.workspace = true
+parva_sim.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+
+[lints]
+workspace = true

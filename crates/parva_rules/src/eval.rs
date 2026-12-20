@@ -1,0 +1,291 @@
+//! Evaluator and the runtime data it reads.
+//!
+//! Evaluation is a recursive walk over the arena IR with `and` / `or`
+//! short-circuiting. The language is total: `Fx` arithmetic saturates, division
+//! by zero is defined, there are no loops, and a read that cannot be satisfied
+//! (unbound scope, `none` relation, row or cell the data source does not have)
+//! yields the default of the column type (`0`, `false`, no row). Evaluation
+//! therefore terminates and never panics.
+//!
+//! "No row" never equals anything, not even another "no row": `a == b` on rows
+//! is false when either side is none, and `a != b` is its negation. A rule such
+//! as `province.owner == actor` therefore cannot pass for an ownerless province
+//! or an unbound scope.
+//!
+//! Data comes through the [`DataSource`] trait so this crate does not depend on
+//! how the host stores rows; [`MemorySource`] is the in-memory implementation
+//! used by tests and tools.
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+use parva_det::Fx;
+
+use crate::ir::{Node, NodeId, Program};
+use crate::schema::{ColumnRef, Ty};
+use crate::typeck::{ArithOp, CmpOp};
+
+/// A runtime value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// Fixed-point number.
+    Fx(Fx),
+    /// Boolean.
+    Bool(bool),
+    /// A row of some table, by slot index; `None` is "no row".
+    Row(Option<u32>),
+}
+
+impl Value {
+    /// The number, or zero for any other kind (unreachable for well-typed programs).
+    pub fn fx(self) -> Fx {
+        match self {
+            Value::Fx(value) => value,
+            _ => Fx::ZERO,
+        }
+    }
+
+    /// The boolean, or `false` for any other kind (unreachable for well-typed programs).
+    pub fn bool(self) -> bool {
+        match self {
+            Value::Bool(value) => value,
+            _ => false,
+        }
+    }
+
+    /// The row slot, or `None` for any other kind (unreachable for well-typed programs).
+    pub fn row(self) -> Option<u32> {
+        match self {
+            Value::Row(row) => row,
+            _ => None,
+        }
+    }
+
+    /// The value a read yields when nothing can be read: `0`, `false`, no row.
+    pub fn default_of(ty: Ty) -> Value {
+        match ty {
+            Ty::Fx => Value::Fx(Fx::ZERO),
+            Ty::Bool => Value::Bool(false),
+            Ty::Row(_) => Value::Row(None),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Fx(value) => write!(f, "{value}"),
+            Value::Bool(value) => write!(f, "{value}"),
+            Value::Row(Some(index)) => write!(f, "#{index}"),
+            Value::Row(None) => f.write_str("none"),
+        }
+    }
+}
+
+/// Where cell values come from at run time. The host implements it over its
+/// tables (and a test over a [`MemorySource`]).
+pub trait DataSource {
+    /// Value of `column` in the live row with slot index `row`: a [`Value::Fx`]
+    /// for number columns (integers converted), [`Value::Bool`] for booleans and
+    /// [`Value::Row`] for relation columns, where a dangling id (the target row
+    /// was removed) is `Row(None)`. `None` means the row does not exist.
+    fn read(&self, column: ColumnRef, row: u32) -> Option<Value>;
+}
+
+/// What a program reads while it runs: a data source and the rows bound to the
+/// scopes of the schema (by [`Schema::scope_index`](crate::Schema::scope_index)).
+#[derive(Clone, Copy)]
+pub struct Ctx<'a> {
+    source: &'a dyn DataSource,
+    scopes: &'a [Option<u32>],
+}
+
+impl<'a> Ctx<'a> {
+    /// Builds a context. `scopes[i]` is the row bound to scope `i`; a scope
+    /// beyond the slice or bound to `None` reads as "no row".
+    pub fn new(source: &'a dyn DataSource, scopes: &'a [Option<u32>]) -> Ctx<'a> {
+        Ctx { source, scopes }
+    }
+
+    /// A copy of the scope bindings with scope `index` bound to `row`.
+    pub(crate) fn bindings_with(&self, index: usize, row: u32) -> Vec<Option<u32>> {
+        let mut scopes = self.scopes.to_vec();
+        if scopes.len() <= index {
+            scopes.resize(index + 1, None);
+        }
+        scopes[index] = Some(row);
+        scopes
+    }
+
+    pub(crate) fn source(&self) -> &'a dyn DataSource {
+        self.source
+    }
+
+    pub(crate) fn scope(&self, index: usize) -> Option<u32> {
+        self.scopes.get(index).copied().flatten()
+    }
+
+    pub(crate) fn read(&self, column: ColumnRef, row: u32) -> Option<Value> {
+        self.source.read(column, row)
+    }
+}
+
+/// In-memory [`DataSource`]: a sparse map of cells.
+#[derive(Clone, Debug, Default)]
+pub struct MemorySource {
+    cells: BTreeMap<(ColumnRef, u32), Value>,
+}
+
+impl MemorySource {
+    /// An empty source.
+    pub fn new() -> MemorySource {
+        MemorySource::default()
+    }
+
+    /// Sets one cell.
+    pub fn set(&mut self, table: &'static str, column: &'static str, row: u32, value: Value) {
+        self.cells.insert((ColumnRef { table, column }, row), value);
+    }
+
+    /// Sets a number cell.
+    pub fn set_fx(&mut self, table: &'static str, column: &'static str, row: u32, value: Fx) {
+        self.set(table, column, row, Value::Fx(value));
+    }
+
+    /// Sets a boolean cell.
+    pub fn set_bool(&mut self, table: &'static str, column: &'static str, row: u32, value: bool) {
+        self.set(table, column, row, Value::Bool(value));
+    }
+
+    /// Sets a relation cell.
+    pub fn set_row(
+        &mut self,
+        table: &'static str,
+        column: &'static str,
+        row: u32,
+        target: Option<u32>,
+    ) {
+        self.set(table, column, row, Value::Row(target));
+    }
+}
+
+impl DataSource for MemorySource {
+    fn read(&self, column: ColumnRef, row: u32) -> Option<Value> {
+        self.cells.get(&(column, row)).copied()
+    }
+}
+
+/// `Fx` arithmetic shared by folding, evaluation and explanation.
+pub(crate) fn apply_arith(op: ArithOp, a: Fx, b: Fx) -> Fx {
+    match op {
+        ArithOp::Add => a + b,
+        ArithOp::Sub => a - b,
+        ArithOp::Mul => a * b,
+        ArithOp::Div => a / b,
+    }
+}
+
+/// Comparison shared by folding, evaluation and explanation.
+pub(crate) fn compare<T: Ord>(op: CmpOp, a: T, b: T) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+    }
+}
+
+/// Row comparison. "No row" is unknown, like SQL `NULL`: it is never equal to
+/// anything, itself included, so `province.owner == actor` is false for an
+/// ownerless province and for an unbound `actor`. `!=` is the exact negation of
+/// `==`. Only `Eq` and `Ne` exist for rows (the type checker rejects the rest).
+pub(crate) fn compare_rows(op: CmpOp, a: Option<u32>, b: Option<u32>) -> bool {
+    let equal = a.is_some() && a == b;
+    match op {
+        CmpOp::Ne => !equal,
+        _ => equal,
+    }
+}
+
+impl Program {
+    /// Evaluates the program.
+    pub fn eval(&self, ctx: &Ctx<'_>) -> Value {
+        self.eval_node(self.root, ctx)
+    }
+
+    /// Evaluates a `Bool` program; returns `false` for any other type.
+    pub fn eval_bool(&self, ctx: &Ctx<'_>) -> bool {
+        self.ty == Ty::Bool && self.eval(ctx).bool()
+    }
+
+    /// Evaluates a number program; returns zero for any other type.
+    pub fn eval_fx(&self, ctx: &Ctx<'_>) -> Fx {
+        if self.ty == Ty::Fx {
+            self.eval(ctx).fx()
+        } else {
+            Fx::ZERO
+        }
+    }
+
+    /// Evaluates a row program; returns `None` for any other type.
+    pub fn eval_row(&self, ctx: &Ctx<'_>) -> Option<u32> {
+        match self.ty {
+            Ty::Row(_) => self.eval(ctx).row(),
+            _ => None,
+        }
+    }
+
+    /// Value of a cell read through the row `base` evaluates to.
+    fn read_cell(&self, base: NodeId, column: ColumnRef, ctx: &Ctx<'_>) -> Option<Value> {
+        let row = self.eval_node(base, ctx).row()?;
+        ctx.read(column, row)
+    }
+
+    pub(crate) fn eval_node(&self, id: NodeId, ctx: &Ctx<'_>) -> Value {
+        match self.nodes[id as usize] {
+            Node::ConstFx(value) => Value::Fx(value),
+            Node::ConstBool(value) => Value::Bool(value),
+            Node::Scope(index) => Value::Row(ctx.scope(index)),
+            Node::ReadFx(base, column) => Value::Fx(
+                self.read_cell(base, column, ctx)
+                    .map_or(Fx::ZERO, Value::fx),
+            ),
+            Node::ReadBool(base, column) => {
+                Value::Bool(self.read_cell(base, column, ctx).is_some_and(Value::bool))
+            }
+            Node::ReadRow(base, column) => {
+                Value::Row(self.read_cell(base, column, ctx).and_then(Value::row))
+            }
+            Node::Neg(inner) => Value::Fx(-self.eval_node(inner, ctx).fx()),
+            Node::Not(inner) => Value::Bool(!self.eval_node(inner, ctx).bool()),
+            Node::Arith(op, lhs, rhs) => Value::Fx(apply_arith(
+                op,
+                self.eval_node(lhs, ctx).fx(),
+                self.eval_node(rhs, ctx).fx(),
+            )),
+            Node::CmpFx(op, lhs, rhs) => Value::Bool(compare(
+                op,
+                self.eval_node(lhs, ctx).fx(),
+                self.eval_node(rhs, ctx).fx(),
+            )),
+            Node::CmpBool(op, lhs, rhs) => Value::Bool(compare(
+                op,
+                self.eval_node(lhs, ctx).bool(),
+                self.eval_node(rhs, ctx).bool(),
+            )),
+            Node::CmpRow(op, lhs, rhs) => Value::Bool(compare_rows(
+                op,
+                self.eval_node(lhs, ctx).row(),
+                self.eval_node(rhs, ctx).row(),
+            )),
+            Node::And(lhs, rhs) => {
+                Value::Bool(self.eval_node(lhs, ctx).bool() && self.eval_node(rhs, ctx).bool())
+            }
+            Node::Or(lhs, rhs) => {
+                Value::Bool(self.eval_node(lhs, ctx).bool() || self.eval_node(rhs, ctx).bool())
+            }
+        }
+    }
+}

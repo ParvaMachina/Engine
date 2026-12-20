@@ -1,0 +1,25 @@
+[package]
+name = "parva_ui"
+description = "Retained UI: node tree, layout, widgets and tooltips"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+parva_gfx.workspace = true
+parva_text.workspace = true
+parva_platform.workspace = true
+taffy.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+profiling.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+
+[lints]
+workspace = true

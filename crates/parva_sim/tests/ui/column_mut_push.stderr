@@ -1,0 +1,5 @@
+error[E0599]: no method named `push` found for struct `ColumnWriter<'a, T>` in the current scope
+  --> tests/ui/column_mut_push.rs:12:33
+   |
+12 |     units.strength_column_mut().push(7);
+   |                                 ^^^^ method not found in `ColumnWriter<'_, u32>`

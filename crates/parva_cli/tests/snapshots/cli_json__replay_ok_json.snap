@@ -1,0 +1,46 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "replay",
+  "error": null,
+  "ok": true,
+  "result": {
+    "commands_replayed": 0,
+    "content": {
+      "conflicts": 0,
+      "fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "kinds": [
+        {
+          "definitions": 3,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "base"
+      ]
+    },
+    "divergence": null,
+    "end_tick": 100,
+    "file": "<tmp>/run.prvr",
+    "final_hash": "0x4b2ac340d45f626f",
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "hashes_checked": 100,
+    "recorded_by": {
+      "content_fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "game_id": "test-game",
+      "game_version": "0.1.0",
+      "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909"
+    },
+    "seed": 7,
+    "start": "scenario",
+    "start_tick": 0,
+    "ticks_run": 100,
+    "verified": true
+  },
+  "schema_version": 1
+}
