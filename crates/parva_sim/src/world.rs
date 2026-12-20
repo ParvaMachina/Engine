@@ -110,6 +110,11 @@ impl World {
         &self.events
     }
 
+    /// Replaces the event queue, for loading a save.
+    pub fn set_events(&mut self, events: EventQueue) {
+        self.events = Arc::new(events);
+    }
+
     /// Queues an event due at `tick`. Events due at or before the current tick
     /// run the next time the tick drains the queue.
     pub fn schedule_event(

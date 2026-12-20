@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 
 use parva_det::{ByteSink, CanonWriter, Fx};
 
+use crate::command::{ByteReader, DecodeError};
 use crate::hash::{leaf_hash, root_of_leaves};
 use crate::visit::DynSink;
 
@@ -47,10 +48,14 @@ pub trait Cell: Clone + Default + PartialEq + std::fmt::Debug + Send + Sync + 's
 
     /// Writes the cell in its canonical byte form.
     fn write_canon<S: ByteSink>(&self, writer: &mut CanonWriter<S>);
+
+    /// Reads a cell back from the canonical form [`Cell::write_canon`] writes.
+    /// Fails, never panics, on short or invalid input (saves are untrusted).
+    fn read_canon(reader: &mut ByteReader<'_>) -> Result<Self, DecodeError>;
 }
 
 macro_rules! impl_cell {
-    ($($ty:ty => $write:ident),* $(,)?) => {
+    ($($ty:ty => $write:ident, $read:ident),* $(,)?) => {
         $(
             impl Cell for $ty {
                 const TYPE_NAME: &'static str = stringify!($ty);
@@ -58,20 +63,24 @@ macro_rules! impl_cell {
                 fn write_canon<S: ByteSink>(&self, writer: &mut CanonWriter<S>) {
                     writer.$write(*self);
                 }
+
+                fn read_canon(reader: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+                    reader.$read()
+                }
             }
         )*
     };
 }
 
 impl_cell! {
-    u8 => write_u8,
-    u16 => write_u16,
-    u32 => write_u32,
-    u64 => write_u64,
-    i32 => write_i32,
-    i64 => write_i64,
-    bool => write_bool,
-    Fx => write_fx,
+    u8 => write_u8, read_u8,
+    u16 => write_u16, read_u16,
+    u32 => write_u32, read_u32,
+    u64 => write_u64, read_u64,
+    i32 => write_i32, read_i32,
+    i64 => write_i64, read_i64,
+    bool => write_bool, read_bool,
+    Fx => write_fx, read_fx,
 }
 
 /// Type-erased, read-only view of a column, used by visitors.

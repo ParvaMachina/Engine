@@ -86,6 +86,13 @@ fn expand_id(input: &TableInput) -> TokenStream {
             ) {
                 writer.write_u64(::parva_sim::RowId::to_raw(*self));
             }
+
+            fn read_canon(
+                reader: &mut ::parva_sim::ByteReader<'_>,
+            ) -> ::core::result::Result<Self, ::parva_sim::DecodeError> {
+                let raw = reader.read_u64()?;
+                ::core::result::Result::Ok(#id::new((raw & 0xFFFF_FFFF) as u32, (raw >> 32) as u32))
+            }
         }
     }
 }
@@ -440,6 +447,21 @@ fn expand_trait_impls(input: &TableInput) -> TokenStream {
             quote! { visitor.column(&columns[#position], &self.#ident); }
         });
 
+    let restore_columns = fields.iter().map(|f| {
+        let ident = &f.ident;
+        let ty = &f.ty;
+        let column_name = ident.to_string();
+        if f.canonical {
+            quote! { #ident: parts.column::<#ty>(#column_name, __slots)? }
+        } else {
+            quote! { #ident: parts.unsaved_column::<#ty>(__slots) }
+        }
+    });
+    let restore_indexes = fields.iter().filter(|f| f.relation).map(|f| {
+        let index = index_ident(&f.ident);
+        quote! { #index: ::std::sync::Arc::new(::parva_sim::RelationIndex::new()) }
+    });
+
     quote! {
         impl ::parva_sim::Reflect for #table {
             fn table_meta() -> &'static ::parva_sim::TableMeta {
@@ -464,6 +486,20 @@ fn expand_trait_impls(input: &TableInput) -> TokenStream {
                 let columns = <Self as ::parva_sim::Reflect>::table_meta().columns;
                 self.__arena.visit(visitor);
                 #(#visits)*
+            }
+
+            fn restore(
+                parts: &::parva_sim::TableParts,
+            ) -> ::core::result::Result<Self, ::parva_sim::RestoreError> {
+                let __arena = parts.arena()?;
+                let __slots = __arena.slot_count();
+                let mut table = #table {
+                    __arena,
+                    #(#restore_columns,)*
+                    #(#restore_indexes,)*
+                };
+                table.__rebuild_indexes();
+                ::core::result::Result::Ok(table)
             }
 
             fn rebuild_indexes(&mut self) {

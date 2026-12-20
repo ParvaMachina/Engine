@@ -1,0 +1,439 @@
+//! A replay re-run from its log reproduces the recorded tick hashes, and says
+//! where a run diverged when it does not.
+
+mod common;
+
+use parva_save::{
+    ContainerKind, Expect, Header, Limits, Replay, ReplayError, ReplayOutcome, ReplayStart,
+    SaveError, SaveOptions, decode_replay, encode_replay, encode_sim, load_save, read_replay_file,
+    verify_replay, write_replay_file,
+};
+use parva_sim::{Fx, Issuer};
+
+use common::*;
+
+/// Runs the script, plus commands scheduled far ahead that the plague at tick
+/// 500 will make impossible, so the log holds rejected commands too.
+fn run_with_doomed_commands(sim: &mut parva_sim::Sim, from: u64, to: u64) {
+    for tick in from..to {
+        if tick == from + 3 {
+            for slot in 0..30u32 {
+                let _ = sim.submit_at(
+                    from + 700,
+                    Issuer(7),
+                    1_000 + u64::from(slot),
+                    Gift {
+                        agent: AgentId::new(slot, 0),
+                        amount: Fx::from_int(5),
+                    },
+                );
+            }
+        }
+        if tick % 37 == 5 {
+            let _ = sim.submit(
+                Issuer(1),
+                tick + 1,
+                Gift {
+                    agent: AgentId::new((tick % 20) as u32, 0),
+                    amount: Fx::from_int(3),
+                },
+            );
+        }
+        sim.step().unwrap();
+    }
+}
+
+fn recorded_from_scenario(hash_interval: u64) -> Replay {
+    let mut sim = full_sim(SEED);
+    run_with_doomed_commands(&mut sim, 0, 900);
+    Replay::record(
+        &sim,
+        identity(),
+        ReplayStart::Scenario {
+            id: "test-world".into(),
+        },
+        0,
+        hash_interval,
+    )
+}
+
+#[test]
+fn replaying_the_log_reproduces_every_tick_hash() {
+    let replay = recorded_from_scenario(1);
+    assert!(
+        replay
+            .commands
+            .iter()
+            .any(|command| matches!(command.outcome, ReplayOutcome::Rejected(_))),
+        "the plague must have made some recorded commands impossible"
+    );
+    assert!(
+        replay
+            .commands
+            .iter()
+            .any(|c| c.outcome == ReplayOutcome::Applied)
+    );
+    assert_eq!(replay.tick_hashes.len(), 900);
+
+    // Through the file format and back.
+    let bytes = encode_replay(&replay, &SaveOptions::default()).unwrap();
+    let decoded = decode_replay(bytes, &Limits::default()).unwrap();
+    assert_eq!(decoded, replay);
+
+    let mut fresh = full_sim(SEED);
+    let report = verify_replay(&mut fresh, &decoded).unwrap();
+    assert_eq!(report.ticks_run, 900);
+    assert_eq!(report.hashes_checked, 900);
+    assert_eq!(report.commands_replayed, replay.commands.len() as u64);
+}
+
+#[test]
+fn periodic_hashes_are_enough() {
+    let replay = recorded_from_scenario(60);
+    assert!(replay.tick_hashes.len() < 20);
+    assert_eq!(
+        replay.tick_hashes.last().unwrap().0,
+        899,
+        "the last tick is always kept"
+    );
+    let mut fresh = full_sim(SEED);
+    let report = verify_replay(&mut fresh, &replay).unwrap();
+    assert_eq!(report.hashes_checked, replay.tick_hashes.len() as u64);
+}
+
+#[test]
+fn a_replay_can_start_from_a_save() {
+    let mut first = full_sim(SEED);
+    run_script(&mut first, 0, 400);
+    let save = encode_sim(&first, &identity(), &registry(), &SaveOptions::default()).unwrap();
+
+    // Record the second leg on a simulation built from the save.
+    let loaded = load_save(
+        save.clone(),
+        &registry(),
+        &Expect::default(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let mut leg = sim_around(loaded.world, loaded.resume.seed);
+    loaded.resume.apply_to(&mut leg);
+    run_script(&mut leg, 400, 1100);
+    let replay = Replay::record(&leg, identity(), ReplayStart::Save(save.clone()), 400, 1);
+    assert_eq!(replay.start_tick, 400);
+    assert_eq!(replay.end_tick, 1100);
+
+    let decoded = decode_replay(
+        encode_replay(&replay, &SaveOptions::default()).unwrap(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let ReplayStart::Save(embedded) = &decoded.start else {
+        panic!("the start must stay a save");
+    };
+    assert_eq!(*embedded, save);
+
+    // Rebuild the start from the embedded save and replay.
+    let again = load_save(
+        embedded.clone(),
+        &registry(),
+        &Expect::default(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let mut sim = sim_around(again.world, again.resume.seed);
+    again.resume.apply_to(&mut sim);
+    let report = verify_replay(&mut sim, &decoded).unwrap();
+    assert_eq!(report.ticks_run, 700);
+    assert_eq!(sim.world().hash(), leg.world().hash());
+}
+
+#[test]
+fn a_tampered_hash_is_reported_at_its_tick() {
+    let mut replay = recorded_from_scenario(1);
+    replay.tick_hashes[321].1 ^= 1;
+    let error = verify_replay(&mut full_sim(SEED), &replay).unwrap_err();
+    assert!(
+        matches!(error, ReplayError::Diverged { tick: 321, .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_tampered_command_diverges_at_the_tick_it_runs() {
+    let mut replay = recorded_from_scenario(1);
+    let index = replay
+        .commands
+        .iter()
+        .position(|command| {
+            command.kind == "test.gift" && command.outcome == ReplayOutcome::Applied
+        })
+        .unwrap();
+    let tick = replay.commands[index].tick;
+    // A bigger gift: the same command, a different amount in its payload.
+    let last = replay.commands[index].payload.len() - 8;
+    replay.commands[index].payload[last] ^= 0x04;
+    let error = verify_replay(&mut full_sim(SEED), &replay).unwrap_err();
+    assert!(
+        matches!(error, ReplayError::Diverged { tick: found, .. } if found == tick),
+        "tick {tick}: {error}"
+    );
+}
+
+#[test]
+fn a_changed_outcome_is_reported_even_when_the_hashes_agree() {
+    let mut replay = recorded_from_scenario(1);
+    let index = replay
+        .commands
+        .iter()
+        .position(|command| matches!(command.outcome, ReplayOutcome::Rejected(_)))
+        .unwrap();
+    replay.commands[index].outcome = ReplayOutcome::Rejected("some.other.key".into());
+    let error = verify_replay(&mut full_sim(SEED), &replay).unwrap_err();
+    assert!(
+        matches!(error, ReplayError::CommandMismatch { index: found } if found == index),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_wrong_start_or_seed_is_refused_up_front() {
+    let replay = recorded_from_scenario(1);
+    let mut ahead = full_sim(SEED);
+    ahead.step().unwrap();
+    assert!(matches!(
+        verify_replay(&mut ahead, &replay).unwrap_err(),
+        ReplayError::StartMismatch {
+            expected: 0,
+            found: 1
+        }
+    ));
+    assert!(matches!(
+        verify_replay(&mut full_sim(SEED + 1), &replay).unwrap_err(),
+        ReplayError::SeedMismatch { .. }
+    ));
+}
+
+#[test]
+fn replay_files_round_trip_and_their_header_reads_alone() {
+    let dir = TempDir::new("replay");
+    let path = dir.path("run.replay");
+    let replay = recorded_from_scenario(10);
+    write_replay_file(&path, &replay, &SaveOptions::default()).unwrap();
+    assert_eq!(read_replay_file(&path, &Limits::default()).unwrap(), replay);
+
+    let mut file = std::fs::File::open(&path).unwrap();
+    let (header, _) = Header::read(&mut file, ContainerKind::Replay, &Limits::default()).unwrap();
+    assert_eq!(header.game_id, "test-game");
+    assert_eq!(header.tick, 0);
+    assert_eq!(header.seed, SEED);
+    assert_eq!(header.world_hash, replay.tick_hashes.last().unwrap().1);
+}
+
+#[test]
+fn damaged_replays_are_refused_without_panicking() {
+    let bytes = encode_replay(&recorded_from_scenario(10), &SaveOptions::default()).unwrap();
+    let limits = Limits::default();
+    for cut in (0..bytes.len()).step_by(37) {
+        assert!(
+            decode_replay(bytes[..cut].to_vec(), &limits).is_err(),
+            "cut {cut}"
+        );
+    }
+    for position in (0..bytes.len()).step_by(11) {
+        let mut copy = bytes.clone();
+        copy[position] ^= 0x20;
+        assert!(decode_replay(copy, &limits).is_err(), "flip {position}");
+    }
+    // A save is not a replay, nor the other way round.
+    let save = aged_save();
+    assert!(matches!(
+        decode_replay(save, &limits),
+        Err(SaveError::BadMagic { .. })
+    ));
+    assert!(load_save(bytes, &registry(), &Expect::default(), &limits).is_err());
+}
+
+#[test]
+fn inconsistent_replays_are_refused_when_written() {
+    let options = SaveOptions::default();
+    let good = recorded_from_scenario(10);
+
+    let mut backwards = good.clone();
+    backwards.end_tick = 0;
+    backwards.start_tick = 5;
+    assert!(matches!(
+        encode_replay(&backwards, &options),
+        Err(SaveError::Replay(_))
+    ));
+
+    let mut unordered = good.clone();
+    unordered.commands.swap(0, 1);
+    unordered.commands[0].tick = unordered.commands[1].tick + 1;
+    assert!(matches!(
+        encode_replay(&unordered, &options),
+        Err(SaveError::Replay(_))
+    ));
+
+    let mut outside = good.clone();
+    outside.commands[0].tick = outside.end_tick + 10;
+    assert!(matches!(
+        encode_replay(&outside, &options),
+        Err(SaveError::Replay(_))
+    ));
+
+    let mut hash_out_of_range = good.clone();
+    hash_out_of_range.tick_hashes.push((good.end_tick + 5, 0));
+    assert!(matches!(
+        encode_replay(&hash_out_of_range, &options),
+        Err(SaveError::Replay(_))
+    ));
+
+    // An embedded save at another tick than the replay claims.
+    let mut mislabelled = good.clone();
+    mislabelled.start = ReplayStart::Save(aged_save());
+    assert!(matches!(
+        encode_replay(&mislabelled, &options),
+        Err(SaveError::Replay(_))
+    ));
+
+    // Ceilings apply to the log too.
+    let tiny = SaveOptions {
+        limits: Limits {
+            max_records: 2,
+            ..Limits::default()
+        },
+        ..SaveOptions::default()
+    };
+    assert!(matches!(
+        encode_replay(&good, &tiny),
+        Err(SaveError::LimitExceeded { .. })
+    ));
+}
+
+fn varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return out;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Re-encodes a replay container with one section replaced.
+fn with_section(bytes: &[u8], name: &str, raw: Vec<u8>) -> Vec<u8> {
+    use parva_save::{Codec, Container, Section, encode_container};
+    let limits = Limits::default();
+    let container = Container::parse(bytes.to_vec(), ContainerKind::Replay, &limits).unwrap();
+    let header = container.header().clone();
+    let sections = header
+        .sections
+        .iter()
+        .map(|entry| {
+            let payload = if entry.name == name {
+                raw.clone()
+            } else {
+                container.reader().bytes(&entry.name, u64::MAX).unwrap()
+            };
+            Section::new(entry.name.clone(), Codec::Zstd, payload)
+        })
+        .collect();
+    encode_container(header, sections, &limits).unwrap()
+}
+
+#[derive(serde::Serialize)]
+struct ForgedReplayMeta {
+    scenario: Option<String>,
+    start_tick: u64,
+    end_tick: u64,
+}
+
+#[test]
+fn the_json_dump_budget_covers_replay_hashes() {
+    // Three hundred thousand tick hashes: a few hundred KB of zstd, a JSON
+    // object each if the dump believed the file.
+    const TICKS: u64 = 300_000;
+    let good = encode_replay(&recorded_from_scenario(10), &SaveOptions::default()).unwrap();
+    let meta = ForgedReplayMeta {
+        scenario: Some("test-world".into()),
+        start_tick: 0,
+        end_tick: TICKS,
+    };
+    let mut hashes = Vec::new();
+    hashes.extend_from_slice(&TICKS.to_le_bytes());
+    for tick in 0..TICKS {
+        hashes.extend_from_slice(&tick.to_le_bytes());
+        hashes.extend_from_slice(&0xABCDu64.to_le_bytes());
+    }
+    let bomb = with_section(&good, "replay/meta", postcard::to_allocvec(&meta).unwrap());
+    let bomb = with_section(&bomb, "replay/hashes", hashes);
+    assert!(bomb.len() < 2_000_000, "{}", bomb.len());
+
+    let budget = Limits {
+        max_dump_cells: 100_000,
+        ..Limits::default()
+    };
+    let error = parva_save::dump_json(bomb.clone(), &budget).unwrap_err();
+    assert!(matches!(error, SaveError::LimitExceeded { .. }), "{error}");
+    // Within the budget the same file dumps, and decoding is unaffected.
+    assert!(parva_save::dump_json(bomb.clone(), &Limits::default()).is_ok());
+    assert!(decode_replay(bomb, &Limits::default()).is_ok());
+}
+
+#[test]
+fn the_json_dump_budget_covers_replay_commands() {
+    let good = encode_replay(&recorded_from_scenario(10), &SaveOptions::default()).unwrap();
+    let budget = Limits {
+        max_dump_cells: 20,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        parva_save::dump_json(good.clone(), &budget).unwrap_err(),
+        SaveError::LimitExceeded { .. }
+    ));
+
+    // A command log that declares 2^40 records is refused before it is decoded.
+    let absurd = with_section(&good, "replay/commands", varint(1 << 40));
+    assert!(matches!(
+        decode_replay(absurd, &Limits::default()).unwrap_err(),
+        SaveError::LimitExceeded { .. }
+    ));
+    assert!(parva_save::dump_json(good, &Limits::default()).is_ok());
+}
+
+#[test]
+fn the_dump_does_not_charge_its_budget_for_the_embedded_start_save() {
+    let mut first = full_sim(SEED);
+    run_script(&mut first, 0, 400);
+    let save = encode_sim(&first, &identity(), &registry(), &SaveOptions::default()).unwrap();
+    let loaded = load_save(
+        save.clone(),
+        &registry(),
+        &Expect::default(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let mut leg = sim_around(loaded.world, loaded.resume.seed);
+    loaded.resume.apply_to(&mut leg);
+    run_script(&mut leg, 400, 410);
+    let replay = Replay::record(&leg, identity(), ReplayStart::Save(save.clone()), 400, 100);
+    let bytes = encode_replay(&replay, &SaveOptions::default()).unwrap();
+
+    // The embedded save alone would cost more than the whole budget if it were
+    // rendered; the dump prints only its length, so it must not be charged.
+    let budget = 100;
+    assert!(
+        save.len() as u64 / 16 > budget,
+        "the embedded save must cost more than the budget: {} bytes",
+        save.len()
+    );
+    let limits = Limits {
+        max_dump_cells: budget,
+        ..Limits::default()
+    };
+    let dump = parva_save::dump_json(bytes, &limits).unwrap();
+    assert_eq!(dump["start"]["save_bytes"], save.len());
+}

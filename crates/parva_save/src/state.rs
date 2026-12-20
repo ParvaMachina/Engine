@@ -1,0 +1,841 @@
+//! Saving a world to a container and loading it back.
+//!
+//! **What is written.** A save holds, as separate sections:
+//!
+//! - per table, a `meta` section (column declarations, row counts, allocator
+//!   scalars; postcard) and one section per canonical column holding the
+//!   column's canonical cell bytes exactly as the state hash sees them;
+//! - the scheduled event queue, in its canonical form;
+//! - the simulation state that is not a table: the per-issuer idempotency marks.
+//!
+//! The tick, the seed, the content and map fingerprints and the world hash are
+//! in the header. Derived data (reverse relation indexes) is never written; it
+//! is rebuilt on load.
+//!
+//! **What is checked on load.** Everything the file claims is verified before
+//! it is trusted: header and section checksums, layout, length ceilings, that
+//! every column matches its table's declaration and has one cell per slot, that
+//! relation ids point inside their target table, that the slot allocator state
+//! is consistent, and finally that the restored world hashes to the header's
+//! hash. Any failure rejects the whole save: there is no partial load.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use parva_sim::{
+    AnyColumn, ByteReader, CanonWriter, ColumnMeta, ColumnParts, EventHandle, EventKind,
+    EventQueue, Issuer, Sim, Snapshot, TableParts, TableVisitor, World,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::atomic::write_atomic;
+use crate::codec::Codec;
+use crate::container::{
+    Container, Count, SectionReader, VALUES_PER_COLUMN, VALUES_PER_MARK, encode_container,
+};
+use crate::error::SaveError;
+use crate::header::{ContainerKind, Header};
+use crate::limits::Limits;
+use crate::registry::{
+    FREE_HEAD_SCALAR, GENERATIONS_COLUMN, LINKS_COLUMN, LIVE_SCALAR, TableEntry, TableRegistry,
+    TableState, cell_width,
+};
+use crate::section::{Section, names};
+
+/// Smallest and largest accepted chunk size (rows per chunk), as in `parva_sim`.
+const MIN_CHUNK_ROWS: u32 = 2;
+const MAX_CHUNK_ROWS: u32 = 1 << 20;
+
+/// Who wrote a save: what a loader checks it against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveIdentity {
+    /// Identifier of the game.
+    pub game_id: String,
+    /// Version of the game (semver text).
+    pub game_version: String,
+    /// Fingerprint of the content the world was built from.
+    pub content_fingerprint: [u8; 32],
+    /// Fingerprint of the baked map.
+    pub map_fingerprint: [u8; 32],
+}
+
+/// How a save is written.
+#[derive(Clone, Debug)]
+pub struct SaveOptions {
+    /// Codec of the sections: zstd for hand-made saves, lz4 for autosaves.
+    pub codec: Codec,
+    /// Ceilings the written container must respect.
+    pub limits: Limits,
+}
+
+impl Default for SaveOptions {
+    fn default() -> Self {
+        SaveOptions {
+            codec: Codec::Zstd,
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// Simulation state outside the world that a resumed run needs: the seed (not
+/// part of the hash) and the idempotency marks that keep a command from being
+/// applied twice across a load.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SimResume {
+    /// World seed of the random streams.
+    pub seed: u64,
+    /// Highest applied `seq` of every issuer, in issuer order.
+    pub applied_seqs: Vec<(Issuer, u64)>,
+}
+
+impl SimResume {
+    /// What `sim` needs to continue a run after its world was loaded.
+    pub fn of(sim: &Sim) -> SimResume {
+        SimResume {
+            seed: sim.config().seed,
+            applied_seqs: sim.applied_seqs(),
+        }
+    }
+
+    /// Restores the idempotency marks into a simulation built around the
+    /// loaded world. The seed belongs in its [`SimConfig`](parva_sim::SimConfig).
+    pub fn apply_to(&self, sim: &mut Sim) {
+        for (issuer, seq) in &self.applied_seqs {
+            sim.restore_applied_seq(*issuer, *seq);
+        }
+    }
+}
+
+/// What a loader insists on before it reads any section.
+#[derive(Clone, Debug, Default)]
+pub struct Expect {
+    /// Required game id.
+    pub game_id: Option<String>,
+    /// Required content fingerprint.
+    pub content_fingerprint: Option<[u8; 32]>,
+    /// Required map fingerprint.
+    pub map_fingerprint: Option<[u8; 32]>,
+}
+
+/// A loaded save: the verified header, the world, and what to resume with.
+#[derive(Debug)]
+pub struct LoadedSave {
+    /// The save's header.
+    pub header: Header,
+    /// The restored world, at the header's tick.
+    pub world: World,
+    /// Seed and idempotency marks.
+    pub resume: SimResume,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ColumnMetaPayload {
+    pub(crate) name: String,
+    pub(crate) ty: String,
+    pub(crate) relation: Option<String>,
+    pub(crate) rows: u64,
+    pub(crate) chunk_rows: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TableMetaPayload {
+    pub(crate) columns: Vec<ColumnMetaPayload>,
+    pub(crate) scalars: Vec<(String, u64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SimStatePayload {
+    pub(crate) applied_seqs: Vec<(u32, u64)>,
+}
+
+/// Refuses a bookkeeping section being written that is longer than `limit` bytes
+/// (the reader would refuse it too).
+pub(crate) fn check_payload_len(section: &str, bytes: &[u8], limit: u64) -> Result<(), SaveError> {
+    if bytes.len() as u64 > limit {
+        return Err(SaveError::limit(
+            format!("section `{section}`"),
+            limit,
+            bytes.len() as u64,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_payload<T: Serialize>(section: &str, value: &T) -> Result<Vec<u8>, SaveError> {
+    postcard::to_allocvec(value).map_err(|error| SaveError::malformed(section, error))
+}
+
+// --- writing -------------------------------------------------------------------
+
+struct CollectedColumn {
+    payload: ColumnMetaPayload,
+    bytes: Vec<u8>,
+}
+
+/// Visitor that collects a table's canonical state for writing.
+#[derive(Default)]
+struct CollectVisitor {
+    columns: Vec<CollectedColumn>,
+    scalars: Vec<(String, u64)>,
+}
+
+impl TableVisitor for CollectVisitor {
+    fn column(&mut self, meta: &ColumnMeta, column: &dyn AnyColumn) {
+        let mut bytes = Vec::new();
+        for chunk in 0..column.chunk_count() {
+            column.write_chunk(chunk, &mut bytes);
+        }
+        self.columns.push(CollectedColumn {
+            payload: ColumnMetaPayload {
+                name: meta.name.to_owned(),
+                ty: meta.ty.to_owned(),
+                relation: meta.relation.map(str::to_owned),
+                rows: column.len() as u64,
+                chunk_rows: u32::try_from(column.chunk_rows()).unwrap_or(u32::MAX),
+            },
+            bytes,
+        });
+    }
+
+    fn scalar(&mut self, name: &'static str, value: u64) {
+        self.scalars.push((name.to_owned(), value));
+    }
+}
+
+/// Encodes `snapshot` as a save container.
+///
+/// `resume` carries the seed and idempotency marks that are not in the world;
+/// take them from the simulation at the same tick as the snapshot
+/// ([`SimResume::of`]).
+pub fn encode_snapshot(
+    snapshot: &Snapshot,
+    resume: &SimResume,
+    identity: &SaveIdentity,
+    registry: &TableRegistry,
+    options: &SaveOptions,
+) -> Result<Vec<u8>, SaveError> {
+    let registered: BTreeSet<&str> = registry.names().collect();
+    for name in snapshot.table_names() {
+        if !registered.contains(name) {
+            return Err(SaveError::TableMismatch(name.to_owned()));
+        }
+    }
+    let present: BTreeSet<&str> = snapshot.table_names().collect();
+    let codec = options.codec;
+    let mut sections = Vec::new();
+    for entry in registry.entries() {
+        let name = entry.meta.name;
+        if !present.contains(name) {
+            return Err(SaveError::TableMismatch(name.to_owned()));
+        }
+        let mut collect = CollectVisitor::default();
+        if !(entry.visit)(snapshot, &mut collect) {
+            return Err(SaveError::TableMismatch(name.to_owned()));
+        }
+        // The reader's ceilings and shape rules apply to what is written too:
+        // a save that could not be loaded must never replace one that can.
+        let mut slot_count = None;
+        for column in &collect.columns {
+            check_shape(name, &column.payload, &mut slot_count, &options.limits)?;
+        }
+        let meta_section = names::table_meta(name);
+        let payload = TableMetaPayload {
+            columns: collect
+                .columns
+                .iter()
+                .map(|column| ColumnMetaPayload {
+                    name: column.payload.name.clone(),
+                    ty: column.payload.ty.clone(),
+                    relation: column.payload.relation.clone(),
+                    rows: column.payload.rows,
+                    chunk_rows: column.payload.chunk_rows,
+                })
+                .collect(),
+            scalars: collect.scalars,
+        };
+        let meta_bytes = encode_payload(&meta_section, &payload)?;
+        check_payload_len(&meta_section, &meta_bytes, options.limits.max_meta_len)?;
+        sections.push(Section::new(meta_section.clone(), codec, meta_bytes));
+        for column in collect.columns {
+            sections.push(Section::new(
+                names::table_column(name, &column.payload.name),
+                codec,
+                column.bytes,
+            ));
+        }
+    }
+
+    let mut events = CanonWriter::new_vec();
+    snapshot.events().write_canon(&mut events);
+    let events = events.into_inner();
+    // Reading what was just written back through the loader's own decoder
+    // enforces its ceilings (event count, sequence counter, payload length).
+    decode_events(&events, &options.limits)?;
+    sections.push(Section::new(names::EVENTS, codec, events));
+    let sim_state = SimStatePayload {
+        applied_seqs: resume
+            .applied_seqs
+            .iter()
+            .map(|(issuer, seq)| (issuer.0, *seq))
+            .collect(),
+    };
+    check_sim_state(&sim_state, &options.limits)?;
+    let sim_state = encode_payload(names::SIM_STATE, &sim_state)?;
+    sections.push(Section::new(names::SIM_STATE, codec, sim_state));
+
+    let mut header = Header::new(
+        ContainerKind::Save,
+        &identity.game_id,
+        &identity.game_version,
+    );
+    header.content_fingerprint = identity.content_fingerprint;
+    header.map_fingerprint = identity.map_fingerprint;
+    header.tick = snapshot.tick();
+    header.seed = resume.seed;
+    header.world_hash = snapshot.hash();
+    encode_container(header, sections, &options.limits)
+}
+
+/// Encodes the current state of `sim`.
+///
+/// Commands still waiting for their tick boundary are not part of the world and
+/// would be lost, so a simulation with a non-empty queue is refused: save at a
+/// tick boundary after the queue has drained.
+pub fn encode_sim(
+    sim: &Sim,
+    identity: &SaveIdentity,
+    registry: &TableRegistry,
+    options: &SaveOptions,
+) -> Result<Vec<u8>, SaveError> {
+    let pending = sim.pending_commands();
+    if pending > 0 {
+        return Err(SaveError::PendingCommands(pending));
+    }
+    encode_snapshot(
+        &sim.snapshot(),
+        &SimResume::of(sim),
+        identity,
+        registry,
+        options,
+    )
+}
+
+/// Writes `bytes` (a container) to `path` atomically.
+pub fn write_save_file(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
+    write_atomic(path, bytes)
+}
+
+/// Reads only the header of the save at `path`: no section is touched, no
+/// world is built.
+pub fn read_save_header(path: &Path, limits: &Limits) -> Result<Header, SaveError> {
+    let mut file = std::fs::File::open(path)?;
+    Header::read(&mut file, ContainerKind::Save, limits).map(|(header, _)| header)
+}
+
+// --- reading -------------------------------------------------------------------
+
+/// Loads the save at `path`.
+pub fn load_save_file(
+    path: &Path,
+    registry: &TableRegistry,
+    expect: &Expect,
+    limits: &Limits,
+) -> Result<LoadedSave, SaveError> {
+    let container = Container::read_file(path, ContainerKind::Save, limits)?;
+    load_container(&container, registry, expect)
+}
+
+/// Loads a save held in memory.
+pub fn load_save(
+    bytes: Vec<u8>,
+    registry: &TableRegistry,
+    expect: &Expect,
+    limits: &Limits,
+) -> Result<LoadedSave, SaveError> {
+    let container = Container::parse(bytes, ContainerKind::Save, limits)?;
+    load_container(&container, registry, expect)
+}
+
+/// Loads an opened save container.
+pub fn load_container(
+    container: &Container,
+    registry: &TableRegistry,
+    expect: &Expect,
+) -> Result<LoadedSave, SaveError> {
+    let header = container.header();
+    check_expectations(header, expect)?;
+    let limits = container.limits();
+    let reader = container.reader();
+
+    // The tables the file holds must be exactly the registered ones.
+    let in_file: BTreeSet<&str> = header
+        .sections
+        .iter()
+        .filter_map(|entry| names::table_of_meta(&entry.name))
+        .collect();
+    let registered: BTreeSet<&str> = registry.names().collect();
+    if let Some(table) = in_file.symmetric_difference(&registered).next() {
+        return Err(SaveError::TableMismatch((*table).to_owned()));
+    }
+
+    let mut known: BTreeSet<String> = BTreeSet::new();
+    known.insert(names::EVENTS.to_owned());
+    known.insert(names::SIM_STATE.to_owned());
+    let mut states = BTreeMap::new();
+    for entry in registry.entries() {
+        let state = decode_table(&reader, entry, limits, &mut known)?;
+        states.insert(entry.meta.name, state);
+    }
+    if let Some(unknown) = header
+        .sections
+        .iter()
+        .find(|section| !known.contains(&section.name))
+    {
+        return Err(SaveError::UnknownSection(unknown.name.clone()));
+    }
+    check_relations(&states)?;
+
+    let events = decode_events(
+        &reader.bytes(names::EVENTS, limits.max_section_len)?,
+        limits,
+    )?;
+    let applied_seqs = read_sim_state(&reader, limits)?;
+
+    let mut world = World::new();
+    for entry in registry.entries() {
+        let state = states
+            .remove(entry.meta.name)
+            .ok_or_else(|| SaveError::TableMismatch(entry.meta.name.to_owned()))?;
+        (entry.restore)(state, &mut world)?;
+    }
+    world.set_tick(header.tick);
+    restore_events(&mut world, &events)?;
+    let actual = world.hash();
+    if actual != header.world_hash {
+        return Err(SaveError::WorldHashMismatch {
+            expected: header.world_hash,
+            actual,
+        });
+    }
+    Ok(LoadedSave {
+        header: header.clone(),
+        world,
+        resume: SimResume {
+            seed: header.seed,
+            applied_seqs,
+        },
+    })
+}
+
+fn check_expectations(header: &Header, expect: &Expect) -> Result<(), SaveError> {
+    if let Some(game_id) = &expect.game_id
+        && *game_id != header.game_id
+    {
+        return Err(SaveError::GameMismatch {
+            expected: game_id.clone(),
+            found: header.game_id.clone(),
+        });
+    }
+    if expect
+        .content_fingerprint
+        .is_some_and(|fingerprint| fingerprint != header.content_fingerprint)
+    {
+        return Err(SaveError::ContentMismatch);
+    }
+    if expect
+        .map_fingerprint
+        .is_some_and(|fingerprint| fingerprint != header.map_fingerprint)
+    {
+        return Err(SaveError::MapMismatch);
+    }
+    Ok(())
+}
+
+fn decode_table(
+    reader: &SectionReader<'_>,
+    entry: &TableEntry,
+    limits: &Limits,
+    known: &mut BTreeSet<String>,
+) -> Result<TableState, SaveError> {
+    let table = entry.meta.name;
+    let meta_name = names::table_meta(table);
+    known.insert(meta_name.clone());
+    let payload: TableMetaPayload = reader.postcard(
+        &meta_name,
+        limits.max_meta_len,
+        Some(Count {
+            max: u64::from(limits.max_sections),
+            dump_values_each: VALUES_PER_COLUMN,
+        }),
+    )?;
+
+    // The declaration: the allocator's columns, then the canonical columns.
+    let mut expected: Vec<(&str, &str, Option<&str>)> = vec![
+        (GENERATIONS_COLUMN, "u32", None),
+        (LINKS_COLUMN, "u32", None),
+    ];
+    expected.extend(
+        entry
+            .meta
+            .canonical_columns()
+            .map(|column| (column.name, column.ty, column.relation)),
+    );
+    let mismatch = |column: &str, reason: String| SaveError::ColumnMismatch {
+        table: table.to_owned(),
+        column: column.to_owned(),
+        reason,
+    };
+    if payload.columns.len() != expected.len() {
+        return Err(mismatch(
+            "*",
+            format!(
+                "the save has {} columns, the table declares {}",
+                payload.columns.len(),
+                expected.len()
+            ),
+        ));
+    }
+    let scalar_names: Vec<&str> = payload
+        .scalars
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if scalar_names != [FREE_HEAD_SCALAR, LIVE_SCALAR] {
+        return Err(mismatch(
+            "*",
+            format!("unexpected scalars {scalar_names:?}"),
+        ));
+    }
+
+    let mut columns = Vec::with_capacity(expected.len());
+    let mut slot_count: Option<u64> = None;
+    for (column, (name, ty, relation)) in payload.columns.into_iter().zip(expected) {
+        if column.name != name {
+            return Err(mismatch(
+                name,
+                format!("found `{}` in its place", column.name),
+            ));
+        }
+        if column.ty != ty {
+            return Err(mismatch(
+                name,
+                format!("is `{}` in the save, `{ty}` in the table", column.ty),
+            ));
+        }
+        if column.relation.as_deref() != relation {
+            return Err(mismatch(
+                name,
+                "relation target differs from the table".into(),
+            ));
+        }
+        check_shape(table, &column, &mut slot_count, limits)?;
+        let width = cell_width(ty, relation.is_some())
+            .ok_or_else(|| mismatch(name, format!("cell type `{ty}` cannot be saved")))?;
+        let section = names::table_column(table, name);
+        known.insert(section.clone());
+        let expected_len = column.rows.checked_mul(width as u64).ok_or_else(|| {
+            mismatch(
+                name,
+                format!("{} rows of {width} bytes overflow", column.rows),
+            )
+        })?;
+        let cells = reader
+            .exact_bytes(&section, expected_len)
+            .map_err(|error| match error {
+                SaveError::InflatedSizeMismatch {
+                    expected, actual, ..
+                } => mismatch(
+                    name,
+                    format!(
+                        "holds {actual} bytes, {} rows of {width} bytes need {expected}",
+                        column.rows
+                    ),
+                ),
+                other => other,
+            })?;
+        columns.push(ColumnParts {
+            name: column.name,
+            chunk_rows: column.chunk_rows,
+            cells,
+        });
+    }
+
+    let scalar = |name: &str| -> Result<u32, SaveError> {
+        let value = payload
+            .scalars
+            .iter()
+            .find(|(scalar, _)| scalar == name)
+            .map(|(_, value)| *value)
+            .unwrap_or_default();
+        u32::try_from(value).map_err(|_| SaveError::InvalidArena {
+            table: table.to_owned(),
+            reason: format!("scalar `{name}` does not fit 32 bits"),
+        })
+    };
+    let (free_head, live) = (scalar(FREE_HEAD_SCALAR)?, scalar(LIVE_SCALAR)?);
+    let mut columns = columns.into_iter();
+    let (Some(generations), Some(links)) = (columns.next(), columns.next()) else {
+        return Err(mismatch("*", "the allocator columns are missing".into()));
+    };
+    let parts = TableParts {
+        generations,
+        links,
+        free_head,
+        live,
+        columns: columns.collect(),
+    };
+    // The allocator is validated by the code that rebuilds it.
+    parts.arena().map_err(|error| SaveError::InvalidArena {
+        table: table.to_owned(),
+        reason: error.to_string(),
+    })?;
+    Ok(TableState {
+        name: table.to_owned(),
+        slots: slot_count.unwrap_or(0),
+        relations: entry
+            .meta
+            .relation_columns()
+            .map(|column| (column.name, column.relation.unwrap_or_default()))
+            .collect(),
+        parts,
+    })
+}
+
+/// Shape checks shared by writing, loading and dumping: the row ceiling, a
+/// sane chunk size, and one row count for every column of a table.
+pub(crate) fn check_shape(
+    table: &str,
+    column: &ColumnMetaPayload,
+    slot_count: &mut Option<u64>,
+    limits: &Limits,
+) -> Result<(), SaveError> {
+    let mismatch = |reason: String| SaveError::ColumnMismatch {
+        table: table.to_owned(),
+        column: column.name.clone(),
+        reason,
+    };
+    if column.rows > limits.max_rows {
+        return Err(SaveError::limit(
+            format!("rows of `{table}.{}`", column.name),
+            limits.max_rows,
+            column.rows,
+        ));
+    }
+    if !(MIN_CHUNK_ROWS..=MAX_CHUNK_ROWS).contains(&column.chunk_rows)
+        || !column.chunk_rows.is_power_of_two()
+    {
+        return Err(mismatch(format!(
+            "chunk size {} is not a power of two in range",
+            column.chunk_rows
+        )));
+    }
+    match *slot_count {
+        None => *slot_count = Some(column.rows),
+        Some(rows) if rows != column.rows => {
+            return Err(mismatch(format!(
+                "has {} rows, the table has {rows} slots",
+                column.rows
+            )));
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// Relation ids must point inside their target table.
+fn check_relations(states: &BTreeMap<&'static str, TableState>) -> Result<(), SaveError> {
+    for state in states.values() {
+        for (name, target) in &state.relations {
+            let target_state = states
+                .get(target)
+                .ok_or_else(|| SaveError::TableMismatch((*target).to_owned()))?;
+            let slots = target_state.slots;
+            let column = state
+                .parts
+                .columns
+                .iter()
+                .find(|column| column.name == *name)
+                .ok_or_else(|| SaveError::MissingSection((*name).to_owned()))?;
+            for (row, chunk) in column.cells.as_chunks::<8>().0.iter().enumerate() {
+                // The low half of a raw id is the slot index; `u32::MAX` is "no row".
+                let index = (u64::from_le_bytes(*chunk) & 0xFFFF_FFFF) as u32;
+                if index != u32::MAX && u64::from(index) >= slots {
+                    return Err(SaveError::IdOutOfRange {
+                        table: state.name.clone(),
+                        column: (*name).to_owned(),
+                        row: row as u64,
+                        index,
+                        target: (*target).to_owned(),
+                        slots,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One queued event as saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedEvent {
+    /// Tick the event is due at.
+    pub tick: u64,
+    /// Tie-break key among events due the same tick.
+    pub order_key: u64,
+    /// Insertion counter.
+    pub seq: u64,
+    /// Event kind number.
+    pub kind: u32,
+    /// Event payload.
+    pub payload: Vec<u8>,
+}
+
+/// The saved event queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedEvents {
+    /// The queue's next sequence number.
+    pub next_seq: u64,
+    /// Queued events in firing order.
+    pub events: Vec<SavedEvent>,
+}
+
+/// Smallest encoded event: three `u64`, a `u32` and an empty payload's length.
+const MIN_EVENT_LEN: usize = 8 * 3 + 4 + 8;
+
+pub(crate) fn decode_events(bytes: &[u8], limits: &Limits) -> Result<SavedEvents, SaveError> {
+    let bad = |reason: &str| SaveError::malformed(names::EVENTS, reason);
+    let wrong = |_| SaveError::malformed(names::EVENTS, "the section ends before the queue does");
+    let mut reader = ByteReader::new(bytes);
+    let next_seq = reader.read_u64().map_err(wrong)?;
+    let count = reader.read_u64().map_err(wrong)?;
+    if count > limits.max_events {
+        return Err(SaveError::limit("queued events", limits.max_events, count));
+    }
+    if next_seq > limits.max_event_seq {
+        return Err(SaveError::limit(
+            "event sequence counter",
+            limits.max_event_seq,
+            next_seq,
+        ));
+    }
+    if usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(MIN_EVENT_LEN))
+        .is_none_or(|needed| needed > bytes.len())
+    {
+        return Err(bad("the event count does not fit the section"));
+    }
+    let mut events = Vec::with_capacity(count as usize);
+    let mut seqs = BTreeSet::new();
+    let mut previous: Option<(u64, u64, u64)> = None;
+    for _ in 0..count {
+        let tick = reader.read_u64().map_err(wrong)?;
+        let order_key = reader.read_u64().map_err(wrong)?;
+        let seq = reader.read_u64().map_err(wrong)?;
+        let kind = reader.read_u32().map_err(wrong)?;
+        let payload = reader.read_bytes_prefixed().map_err(wrong)?;
+        if payload.len() as u64 > limits.max_payload_len {
+            return Err(SaveError::limit(
+                "event payload length",
+                limits.max_payload_len,
+                payload.len() as u64,
+            ));
+        }
+        if seq >= next_seq {
+            return Err(bad("an event's sequence number is not below the counter"));
+        }
+        if !seqs.insert(seq) {
+            return Err(bad("two events share a sequence number"));
+        }
+        let key = (tick, order_key, seq);
+        if previous.is_some_and(|previous| previous >= key) {
+            return Err(bad("events are not in firing order"));
+        }
+        previous = Some(key);
+        events.push(SavedEvent {
+            tick,
+            order_key,
+            seq,
+            kind,
+            payload: payload.to_vec(),
+        });
+    }
+    if !reader.is_empty() {
+        return Err(bad("bytes remain after the queue"));
+    }
+    Ok(SavedEvents { next_seq, events })
+}
+
+/// The issuer marks of a save, read through the bounded reader.
+pub(crate) fn read_sim_state(
+    reader: &SectionReader<'_>,
+    limits: &Limits,
+) -> Result<Vec<(Issuer, u64)>, SaveError> {
+    // An issuer mark is at most a 5-byte and a 10-byte varint.
+    let max_len = limits.max_rows.saturating_mul(15).saturating_add(16);
+    let payload: SimStatePayload = reader.postcard(
+        names::SIM_STATE,
+        max_len,
+        Some(Count {
+            max: limits.max_rows,
+            dump_values_each: VALUES_PER_MARK,
+        }),
+    )?;
+    check_sim_state(&payload, limits)
+}
+
+/// Checks issuer marks (read or about to be written) and converts them.
+pub(crate) fn check_sim_state(
+    payload: &SimStatePayload,
+    limits: &Limits,
+) -> Result<Vec<(Issuer, u64)>, SaveError> {
+    if payload.applied_seqs.len() as u64 > limits.max_rows {
+        return Err(SaveError::limit(
+            "issuer marks",
+            limits.max_rows,
+            payload.applied_seqs.len() as u64,
+        ));
+    }
+    if payload
+        .applied_seqs
+        .windows(2)
+        .any(|pair| pair[0].0 >= pair[1].0)
+    {
+        return Err(SaveError::malformed(
+            names::SIM_STATE,
+            "issuer marks are not in ascending issuer order",
+        ));
+    }
+    Ok(payload
+        .applied_seqs
+        .iter()
+        .map(|(issuer, seq)| (Issuer(*issuer), *seq))
+        .collect())
+}
+
+/// Rebuilds the event queue so that its canonical form (counter and sequence
+/// numbers included) equals the saved one.
+fn restore_events(world: &mut World, saved: &SavedEvents) -> Result<(), SaveError> {
+    let parts = saved
+        .events
+        .iter()
+        .map(|event| {
+            (
+                EventHandle {
+                    tick: event.tick,
+                    order_key: event.order_key,
+                    seq: event.seq,
+                },
+                EventKind(event.kind),
+                event.payload.clone(),
+            )
+        })
+        .collect();
+    let queue =
+        EventQueue::from_parts(saved.next_seq, parts).map_err(|error| SaveError::Restore {
+            table: names::EVENTS.to_owned(),
+            reason: error.to_string(),
+        })?;
+    world.set_events(queue);
+    Ok(())
+}

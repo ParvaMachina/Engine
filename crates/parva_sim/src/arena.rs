@@ -50,6 +50,63 @@ const LINKS_META: ColumnMeta = ColumnMeta {
     derived: false,
 };
 
+/// Why saved allocator state was refused by [`Arena::from_parts`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ArenaError {
+    /// The generation and link columns have different lengths.
+    #[error("{generations} generations but {links} links")]
+    LengthMismatch {
+        /// Length of the generation column.
+        generations: usize,
+        /// Length of the link column.
+        links: usize,
+    },
+    /// More slots than an arena can hold.
+    #[error("{0} slots exceed the arena capacity")]
+    TooManySlots(usize),
+    /// A live slot carries the retired generation.
+    #[error("live slot {0} has the retired generation")]
+    LiveSlotRetired(usize),
+    /// A retired slot does not carry the retired generation.
+    #[error("retired slot {slot} has generation {generation}")]
+    RetiredSlotGeneration {
+        /// The slot.
+        slot: usize,
+        /// Its generation.
+        generation: u32,
+    },
+    /// A free slot links outside the arena.
+    #[error("free slot {slot} links to {link}, past the {slots} slots")]
+    LinkOutOfRange {
+        /// The slot.
+        slot: usize,
+        /// Its link.
+        link: u32,
+        /// Slot count.
+        slots: usize,
+    },
+    /// A free slot has generation `0` (never freed) or the retired one.
+    #[error("free slot {slot} has generation {generation}")]
+    FreeSlotGeneration {
+        /// The slot.
+        slot: usize,
+        /// Its generation.
+        generation: u32,
+    },
+    /// The live count disagrees with the links.
+    #[error("{counted} live slots, but the live count is {declared}")]
+    LiveCountMismatch {
+        /// Occupied slots found.
+        counted: u32,
+        /// The declared count.
+        declared: u32,
+    },
+    /// The free list leaves the arena, hits an occupied slot, loops, or
+    /// misses free slots.
+    #[error("the free list is not a chain through every free slot: {0}")]
+    BrokenFreeList(&'static str),
+}
+
 /// Result of [`Arena::alloc`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
@@ -86,6 +143,100 @@ impl Arena {
             free_head: NIL,
             live: 0,
         }
+    }
+
+    /// Rebuilds an arena from saved state, checking it as it goes.
+    ///
+    /// The parts are untrusted: every inconsistency (length mismatch, a link
+    /// past the end, a free list that loops or skips a free slot, a wrong live
+    /// count, an impossible generation) is an [`ArenaError`], never a panic.
+    /// Retired slots are kept retired. `chunk_shift` is the column chunk size
+    /// (`2^shift` rows) the columns were saved with.
+    pub fn from_parts(
+        chunk_shift: u32,
+        generations: Vec<u32>,
+        links: Vec<u32>,
+        free_head: u32,
+        live: u32,
+    ) -> Result<Arena, ArenaError> {
+        let slots = links.len();
+        if generations.len() != slots {
+            return Err(ArenaError::LengthMismatch {
+                generations: generations.len(),
+                links: slots,
+            });
+        }
+        if slots > MAX_SLOTS {
+            return Err(ArenaError::TooManySlots(slots));
+        }
+        let mut counted = 0u32;
+        let mut free_slots = 0usize;
+        for (slot, (link, generation)) in links.iter().zip(&generations).enumerate() {
+            match *link {
+                ALIVE => {
+                    counted += 1;
+                    if *generation == RETIRED_GENERATION {
+                        return Err(ArenaError::LiveSlotRetired(slot));
+                    }
+                }
+                RETIRED => {
+                    if *generation != RETIRED_GENERATION {
+                        return Err(ArenaError::RetiredSlotGeneration {
+                            slot,
+                            generation: *generation,
+                        });
+                    }
+                }
+                next => {
+                    free_slots += 1;
+                    if next != NIL && next as usize >= slots {
+                        return Err(ArenaError::LinkOutOfRange {
+                            slot,
+                            link: next,
+                            slots,
+                        });
+                    }
+                    if *generation == 0 || *generation == RETIRED_GENERATION {
+                        return Err(ArenaError::FreeSlotGeneration {
+                            slot,
+                            generation: *generation,
+                        });
+                    }
+                }
+            }
+        }
+        if counted != live {
+            return Err(ArenaError::LiveCountMismatch {
+                counted,
+                declared: live,
+            });
+        }
+        let mut visited = 0usize;
+        let mut cursor = free_head;
+        while cursor != NIL {
+            let slot = cursor as usize;
+            if slot >= slots {
+                return Err(ArenaError::BrokenFreeList("it reaches past the last slot"));
+            }
+            let link = links[slot];
+            if link == ALIVE || link == RETIRED {
+                return Err(ArenaError::BrokenFreeList("it reaches an occupied slot"));
+            }
+            visited += 1;
+            if visited > free_slots {
+                return Err(ArenaError::BrokenFreeList("it loops"));
+            }
+            cursor = link;
+        }
+        if visited != free_slots {
+            return Err(ArenaError::BrokenFreeList("it skips free slots"));
+        }
+        Ok(Arena {
+            generations: Column::from_cells(chunk_shift, generations),
+            links: Column::from_cells(chunk_shift, links),
+            free_head,
+            live,
+        })
     }
 
     /// Number of slots ever appended (occupied, free and retired).

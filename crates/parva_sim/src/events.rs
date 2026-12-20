@@ -66,6 +66,38 @@ impl EventQueue {
         EventQueue::default()
     }
 
+    /// Rebuilds a queue from saved state: the sequence counter and the queued
+    /// events as `(handle, kind, payload)`.
+    ///
+    /// The parts are untrusted: a handle whose sequence number is not below
+    /// `next_seq`, or that appears twice (as a handle or as a sequence
+    /// number), is an error, never a panic.
+    pub fn from_parts(
+        next_seq: u64,
+        events: Vec<(EventHandle, EventKind, Vec<u8>)>,
+    ) -> Result<EventQueue, EventError> {
+        let mut entries = BTreeMap::new();
+        let mut seqs = std::collections::BTreeSet::new();
+        for (handle, kind, payload) in events {
+            if handle.seq >= next_seq {
+                return Err(EventError::InvalidQueue(
+                    "an event's sequence number is not below the counter",
+                ));
+            }
+            if !seqs.insert(handle.seq) {
+                return Err(EventError::InvalidQueue(
+                    "two events share a sequence number",
+                ));
+            }
+            entries.insert(handle, EventBody { kind, payload });
+        }
+        Ok(EventQueue {
+            entries,
+            next_seq,
+            hash_cache: OnceLock::new(),
+        })
+    }
+
     /// Number of queued events.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -209,6 +241,9 @@ pub enum EventError {
     /// No handler is registered for the kind.
     #[error("event kind {0:?} has no handler")]
     UnknownKind(EventKind),
+    /// Saved queue parts are inconsistent.
+    #[error("invalid saved event queue: {0}")]
+    InvalidQueue(&'static str),
     /// The handler's access declaration is contradictory.
     #[error("handler `{name}`: {source}")]
     Access {

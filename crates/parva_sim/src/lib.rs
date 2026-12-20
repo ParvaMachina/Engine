@@ -8,6 +8,7 @@
 //! - [`Arena`]: generational slot allocator (LIFO free list, index-ordered iteration);
 //! - [`Table`] / [`Reflect`]: the contract the derive implements, plus metadata;
 //! - [`TableVisitor`]: the one canonical traversal saves and hashes are built on;
+//! - [`TableParts`] / [`Table::restore`]: the way back, rebuilding a table from saved state;
 //! - [`World`] / [`Snapshot`]: all tables, and their pointer-copy snapshots;
 //! - [`hash`]: the chunk -> column -> table -> world Merkle hash.
 //!
@@ -42,6 +43,7 @@ pub mod id;
 pub mod invariant;
 pub mod log;
 pub mod reflect;
+pub mod restore;
 pub mod schedule;
 pub mod system;
 pub mod table;
@@ -49,7 +51,7 @@ pub mod tick;
 pub mod visit;
 pub mod world;
 
-pub use arena::{Arena, MAX_SLOTS, Slot};
+pub use arena::{Arena, ArenaError, MAX_SLOTS, Slot};
 pub use calendar::{
     Calendar, CalendarError, Clock, Date, Day, DayCalendar, Era, MAX_YEAR, TickInfo,
     UniformCalendar,
@@ -73,6 +75,7 @@ pub use log::{CommandLog, CommandOutcome, CommandRecord, TickHash, TickHashLog};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
 pub use reflect::{ColumnMeta, Reflect, TableKind, TableMeta};
+pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
 pub use system::{
     Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, ExclusiveFn, Phase,
