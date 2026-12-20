@@ -8,12 +8,18 @@
 //!
 //! Tables are kept in name order, so the world hash and the canonical dump do
 //! not depend on registration order.
+//!
+//! Besides its tables the world holds the two pieces of simulation state that
+//! are not tables: the **tick counter** and the **scheduled event queue**. Both
+//! are part of the hash and of the canonical bytes, and snapshots carry them
+//! (the queue is shared copy-on-write, like a table).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parva_det::{CanonWriter, StableHasher};
 
+use crate::events::{EventHandle, EventKind, EventQueue};
 use crate::table::{AnyTable, Table};
 use crate::visit::CanonDump;
 
@@ -29,12 +35,16 @@ pub enum WorldError {
 #[derive(Clone, Default)]
 pub struct World {
     tables: BTreeMap<&'static str, Arc<dyn AnyTable>>,
+    tick: u64,
+    events: Arc<EventQueue>,
 }
 
 impl std::fmt::Debug for World {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("World")
             .field("tables", &self.tables.keys().collect::<Vec<_>>())
+            .field("tick", &self.tick)
+            .field("events", &self.events.len())
             .finish()
     }
 }
@@ -81,6 +91,50 @@ impl World {
         Arc::get_mut(slot)?.as_any_mut().downcast_mut::<T>()
     }
 
+    /// The tick the world is at: the number of ticks completed so far.
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Sets the tick counter. For loading a save or starting at a later tick.
+    pub fn set_tick(&mut self, tick: u64) {
+        self.tick = tick;
+    }
+
+    pub(crate) fn advance_tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+    }
+
+    /// The scheduled event queue.
+    pub fn events(&self) -> &EventQueue {
+        &self.events
+    }
+
+    /// Queues an event due at `tick`. Events due at or before the current tick
+    /// run the next time the tick drains the queue.
+    pub fn schedule_event(
+        &mut self,
+        tick: u64,
+        order_key: u64,
+        kind: EventKind,
+        payload: Vec<u8>,
+    ) -> EventHandle {
+        Arc::make_mut(&mut self.events).schedule(tick, order_key, kind, payload)
+    }
+
+    /// Cancels a queued event; `false` when it already fired or was cancelled.
+    pub fn cancel_event(&mut self, handle: EventHandle) -> bool {
+        if !self.events.contains(handle) {
+            return false;
+        }
+        Arc::make_mut(&mut self.events).cancel(handle)
+    }
+
+    pub(crate) fn pop_due_event(&mut self, now: u64) -> Option<(EventHandle, EventKind, Vec<u8>)> {
+        self.events.peek_due(now)?;
+        Arc::make_mut(&mut self.events).pop_due(now)
+    }
+
     /// Takes a snapshot: a pointer copy that later writes never affect.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -107,6 +161,9 @@ impl World {
                 .write_str(name)
                 .write_u64(table.state_hash(from_scratch));
         }
+        writer
+            .write_u64(self.tick)
+            .write_u64(self.events.state_hash());
         writer.into_inner().finish()
     }
 
@@ -128,6 +185,10 @@ impl World {
             table.visit_dyn(&mut dump);
             writer.write_bytes_prefixed(&dump.into_bytes());
         }
+        writer.write_u64(self.tick);
+        let mut events = CanonWriter::new_vec();
+        self.events.write_canon(&mut events);
+        writer.write_bytes_prefixed(&events.into_inner());
         writer.into_inner()
     }
 }
@@ -150,6 +211,16 @@ impl Snapshot {
     /// Names of the tables, in ascending order.
     pub fn table_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.world.table_names()
+    }
+
+    /// The tick the world was at.
+    pub fn tick(&self) -> u64 {
+        self.world.tick()
+    }
+
+    /// The event queue as it was.
+    pub fn events(&self) -> &EventQueue {
+        self.world.events()
     }
 
     /// World hash (see [`World::hash`]).
