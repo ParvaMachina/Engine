@@ -1,0 +1,120 @@
+# Error codes
+
+Every failure of a command carries an error code from this catalogue, and the process ends with the exit code the catalogue assigns to it. Codes are stable: a code is never reused for another meaning, and a removed code stays retired. The code says *what kind* of thing went wrong; the message says what exactly.
+
+This page mirrors the output of `sandbox schema errors`, which is the source of truth (a test in `parva_cli` pins the catalogue): run it (with `--format json` for the envelope) to get the catalogue of the build you have. Content problems and map baker problems keep their own catalogues and appear as diagnostics inside a result.
+
+In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode it is the `error` object of the [envelope](cli.md#the-json-envelope): `{ "code", "exit_code", "message", "details" }`.
+
+## Exit codes
+
+| Exit code | Name | Meaning |
+|---|---|---|
+| `0` | `ok` | the command did what it was asked to |
+| `1` | `failure` | the game could not set up, a tick failed, or an internal error occurred |
+| `2` | `usage` | the command line is wrong |
+| `3` | `input` | a file or directory could not be read or written |
+| `4` | `content` | the content has errors |
+| `5` | `container` | a save, replay or trace is corrupt, unsupported, or does not belong to this game or content |
+| `6` | `diverged` | a replay did not reproduce: the simulation diverged from the recording |
+| `7` | `map` | the map source was rejected |
+| `8` | `budget` | a performance budget was exceeded |
+
+`0` always and only means success. A script can branch on the number; an agent can read the code.
+
+## Command error codes
+
+| Code | Exit code | Meaning |
+|---|---|---|
+| `bake.rejected` | `7` (map) | the map source violates the source contract; no artifact was produced |
+| `bake.source_unreadable` | `3` (input) | the map source files could not be read |
+| `bench.budget_exceeded` | `8` (budget) | the 99th percentile tick time is above the budget |
+| `content.invalid` | `4` (content) | the content has errors; the diagnostics say where |
+| `content.layer_unreadable` | `3` (input) | a content layer directory could not be opened |
+| `game.panicked` | `1` (failure) | code the game provides (its simulation builder, content compiler, save registry) panicked; this is a bug in the game, not in the tool |
+| `game.setup_failed` | `1` (failure) | the game could not build its simulation, content compiler or save registry |
+| `internal.error` | `1` (failure) | an internal error; this is a bug in the tool itself (a panic in game code is `game.panicked`) |
+| `io.read_failed` | `3` (input) | a file could not be read |
+| `io.write_failed` | `3` (input) | a file could not be written |
+| `replay.commands_differ` | `6` (diverged) | the commands that ran differ from the recorded log |
+| `replay.diverged` | `6` (diverged) | a tick hash differs from the recording |
+| `replay.start_failed` | `5` (container) | the replay could not be started from its recorded start state |
+| `save.identity_mismatch` | `5` (container) | the replay or save was made by another game, content or map than the one running |
+| `save.invalid` | `5` (container) | a save or replay file is corrupt, truncated, above a limit or of an unsupported version |
+| `sim.failed` | `1` (failure) | a tick returned an error or panicked; the simulation halted |
+| `trace.invalid` | `5` (container) | a trace file is malformed or from another run |
+| `usage.invalid_arguments` | `2` (usage) | the command line is not valid |
+| `usage.requires_game` | `2` (usage) | the command needs a game; run it through the game's binary |
+
+Notes:
+
+- `usage.invalid_arguments` is also what a command line that does not parse becomes in JSON mode: the `command` field names the command it was aimed at, or `parse` when none could be told.
+- `bench.budget_exceeded` and `content.invalid` come with a `result` that holds what was measured or found.
+- `replay.diverged` and `replay.commands_differ` mean the replay did not reproduce. `sandbox bisect` is the tool that finds out where; bisect itself exits `0` when it finds a divergence, because that is its result.
+- `game.panicked` is a bug in the game's own code (its simulation builder, content compiler or save registry); `internal.error` is a bug in the tool.
+
+## Content diagnostics
+
+`validate` (and every command that builds content) reports problems as diagnostics inside the result, each with a code, a severity, `file`, `line`, `column` and a `help` text. They are listed by `schema errors` under `content_diagnostics`. `content.cache` and `content.conflict` are warnings; the rest are errors. Warnings fail the command only under `validate --warnings-as-errors`.
+
+| Code | Meaning |
+|---|---|
+| `content.alias_conflict` | An alias clashes with an id or another alias. |
+| `content.bad_id` | A definition id or alias is not a valid identifier. |
+| `content.cache` | A build cache entry was unusable (warning; the build ran uncached). |
+| `content.conflict` | Two layers changed the same definition (warning, last layer wins). |
+| `content.duplicate_id` | `add` of an id that already exists. |
+| `content.duplicate_key` | An object repeats a key. |
+| `content.effects` | An effect list is structurally invalid. |
+| `content.encoding` | A file is not valid UTF-8. |
+| `content.envelope` | A definition operation is malformed (missing `kind`, unknown key, ...). |
+| `content.internal` | An invariant of the loader itself failed. |
+| `content.invalid_value` | A value violates the schema in another way (enum, range, length, ...). |
+| `content.io` | A file or directory could not be read. |
+| `content.limit` | An input ceiling of `Limits` (`parva_content::Limits`) was exceeded. |
+| `content.missing_field` | A required field is missing. |
+| `content.patch` | A `patch` cannot be applied. |
+| `content.path` | A path is absolute, escapes the layer root or is otherwise malformed. |
+| `content.ref_cycle` | References that must be acyclic form a cycle. |
+| `content.symlink` | A symbolic link was found inside a layer. |
+| `content.syntax` | A file is not valid JSONC. |
+| `content.text_key` | A text (localisation) key is malformed. |
+| `content.unknown_field` | A field the kind does not declare. |
+| `content.unknown_kind` | A definition names a kind the game did not register. |
+| `content.unknown_target` | `replace`, `patch` or `remove` of an id that does not exist. |
+| `content.unresolved_ref` | A reference names an id (or alias) that does not exist. |
+| `content.wrong_type` | A value has the wrong JSON type. |
+| `rules.lex` | an expression has an unreadable character or number |
+| `rules.limit` | an expression exceeds a rule-language ceiling |
+| `rules.not_condition` | a condition is not a boolean expression |
+| `rules.not_writable` | an effect writes a column that cannot be written |
+| `rules.syntax` | an expression is not well formed |
+| `rules.type` | an expression operand has the wrong type |
+| `rules.unknown_field` | an expression names a column the table lacks |
+| `rules.unknown_scope` | an expression starts with an undeclared scope |
+
+The `rules.*` codes come from the expression and effect language of the rule engine; they point at the position of the offending expression inside a content file.
+
+## Map baker diagnostics
+
+`parva bake-map` reports diagnostics with the codes below, as `error[<code>]` or `warning[<code>]`. Errors reject the source (exit `7`, `bake.rejected`) and no artifact is written; warnings do not.
+
+| Code | Severity | Meaning |
+|---|---|---|
+| `MAPBAKE_RASTER_SIZE` | error | The raster is narrower than 3 pixels or outside the supported size. |
+| `MAPBAKE_INVALID_ID` | error | A definition id is `0` or above 65535. |
+| `MAPBAKE_DUPLICATE_ID` | error | Two definitions share an id. |
+| `MAPBAKE_DUPLICATE_KEY` | error | Two definitions share a key, or a key is empty. |
+| `MAPBAKE_DUPLICATE_COLOR` | error | Two definitions share a colour. |
+| `MAPBAKE_MISSING_COLOR` | error | An RGB raster needs a colour on every definition. |
+| `MAPBAKE_CENTER_OUT_OF_RANGE` | error | A definition centre lies outside the raster. |
+| `MAPBAKE_UNDEFINED_ID` | error | A raster pixel has no definition. |
+| `MAPBAKE_ORPHAN_PROVINCE` | error | A definition has no pixel in the raster. |
+| `MAPBAKE_UNKNOWN_LINK_PROVINCE` | error | An override names a key that is not defined. |
+| `MAPBAKE_SELF_LINK` | error | An override joins a province to itself. |
+| `MAPBAKE_DUPLICATE_LINK` | error | The same override appears twice. |
+| `MAPBAKE_INVALID_LINK_DISTANCE` | error | An override distance is zero. |
+| `MAPBAKE_BLOCKED_NOT_ADJACENT` | error | A `blocked` override names two provinces that do not share a border. |
+| `MAPBAKE_BORDER_TOPOLOGY` | error | The extracted borders are inconsistent with the raster. |
+| `MAPBAKE_MULTI_COMPONENT` | warning | A province consists of more than one connected region. |
+| `MAPBAKE_CENTER_OUTSIDE_PROVINCE` | warning | A definition centre lies on a pixel of another province. |

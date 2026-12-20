@@ -64,6 +64,12 @@ The last command is the offscreen smoke run of the windowed client. CI runs it o
 
 `cargo deny check` also queries the advisory database and needs network access. Offline, run `cargo deny check licenses bans sources` instead.
 
+## Where to Read Next
+
+- [docs/architecture.md](docs/architecture.md) explains the layers and the determinism rules that every change in the simulation must follow.
+- [docs/extending.md](docs/extending.md) shows how to add a table, a system, a command, a content kind or a CLI command.
+- [AGENTS.md](AGENTS.md) is a short guide for AI coding agents working in the repository.
+
 ## Commit Messages
 
 This project follows [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/):
