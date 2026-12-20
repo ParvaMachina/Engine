@@ -2,8 +2,8 @@
 //! canonical visitor.
 
 use parva_sim::{
-    AnyColumn, ColumnMeta, Fx, Reflect, RowId, Table, TableKind, TableVisitor, World, WorldError,
-    canonical_bytes,
+    AnyColumn, AnyTable, CellValue, ColumnMeta, DirtyChunk, Fx, Reflect, RowId, Table, TableKind,
+    TableVisitor, World, WorldError, canonical_bytes,
 };
 
 #[derive(Table)]
@@ -452,6 +452,94 @@ mod documented {
             .unwrap();
         assert_eq!(table.by_parent(root), [child]);
     }
+}
+
+#[test]
+fn a_type_erased_table_exposes_its_columns_slots_and_chunk_hashes() {
+    let mut countries = CountryTable::new();
+    let a = countries.insert(country(10)).unwrap();
+    let b = countries.insert(country(20)).unwrap();
+    countries.remove(a).unwrap();
+    let table: &dyn AnyTable = &countries;
+
+    // Every declared column is reachable by name, canonical or not.
+    for name in ["treasury", "cached_rank"] {
+        assert!(table.column_by_name(name).is_some(), "{name}");
+    }
+    assert!(table.column_by_name("missing").is_none());
+    // The allocator's columns are not declared columns.
+    assert!(table.column_by_name("$links").is_none());
+
+    let treasury = table.column_by_name("treasury").unwrap();
+    assert_eq!(
+        treasury.cell_value(1),
+        Some(CellValue::Fx(Fx::from_int(20)))
+    );
+    // A removed row's cells are back at their defaults.
+    assert_eq!(treasury.cell_value(0), Some(CellValue::Fx(Fx::ZERO)));
+    // The erased column reports the same chunk hash the typed one does.
+    assert_eq!(
+        treasury.chunk_hash(0),
+        countries.treasury_column().chunk_hash(0).unwrap()
+    );
+
+    assert_eq!(table.live_slot_list(), [(1, 0)]);
+    assert_eq!(
+        table.slot_info(0),
+        Some((1, false)),
+        "freed once: generation 1"
+    );
+    assert_eq!(table.slot_info(1), Some((0, true)));
+    assert_eq!(table.slot_info(2), None);
+    assert!(countries.contains(b));
+}
+
+#[test]
+fn dirty_flags_are_open_on_the_table_and_on_the_world() {
+    let mut world = World::new();
+    world.insert(CountryTable::new()).unwrap();
+    let countries = world.table_mut::<CountryTable>().unwrap();
+    let id = countries.insert(country(1)).unwrap();
+
+    let columns_of = |chunks: &[DirtyChunk]| -> Vec<&'static str> {
+        chunks.iter().map(|chunk| chunk.column).collect()
+    };
+    // Canonical columns and the allocator are dirty; a skipped column is not part of the visit.
+    assert_eq!(
+        columns_of(&world.dirty_chunks()),
+        ["$generations", "$links", "treasury"]
+    );
+
+    let hash = world.hash();
+    let snapshot = world.snapshot();
+    world.clear_dirty();
+    assert!(world.dirty_chunks().is_empty());
+    assert_eq!(world.hash(), hash, "dirty flags are not state");
+    assert_eq!(
+        snapshot.as_world().dirty_chunks().len(),
+        3,
+        "a snapshot keeps its own flags"
+    );
+
+    world
+        .table_mut::<CountryTable>()
+        .unwrap()
+        .set_treasury(id, Fx::from_int(2));
+    assert_eq!(
+        world.dirty_chunks(),
+        [DirtyChunk {
+            table: "country",
+            column: "treasury",
+            chunk: 0
+        }]
+    );
+    // Writing a non-canonical column dirties nothing the world reports.
+    world.clear_dirty();
+    world
+        .table_mut::<CountryTable>()
+        .unwrap()
+        .set_cached_rank(id, 5);
+    assert!(world.dirty_chunks().is_empty());
 }
 
 /// Compile-fail cases: `usize` (and other platform-dependent) fields are

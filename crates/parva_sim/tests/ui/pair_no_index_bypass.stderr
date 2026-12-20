@@ -1,0 +1,8 @@
+error[E0599]: no method named `__insert` found for struct `OpinionTable` in the current scope
+  --> tests/ui/pair_no_index_bypass.rs:21:22
+   |
+ 9 | #[derive(Table)]
+   |          ----- method `__insert` not found for this struct
+...
+21 |     let _ = opinions.__insert(Opinion {
+   |                      ^^^^^^^^ method not found in `OpinionTable`

@@ -1,0 +1,5 @@
+error: `len` must be between 1 and 65535
+ --> tests/ui/history_zero_len.rs:6:21
+  |
+6 |     #[history(len = 0, every = "daily")]
+  |                     ^

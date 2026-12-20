@@ -32,6 +32,15 @@
 //! reverse index), `#[save(skip)]` (not saved, not hashed), `#[derived]`
 //! (recomputed from other state; implies not saved, not hashed).
 //!
+//! Pair relations: `kind = Pair, key = (from, to)` (optionally `symmetric`) makes
+//! the table a relation between two rows, unique by its two key columns. The
+//! generated table has `find`, `get_pair`, `iter_from`, `upsert` and
+//! `remove_pair` instead of `insert`, and key columns have no setters.
+//!
+//! History: `#[history(len = 120, every = "monthly")]` on a canonical column adds
+//! a sibling `<name>_history` column of `parva_sim::Ring<T, 120>`, sampled by the
+//! systems `parva_sim::history_systems` returns.
+//!
 //! Fields of type `usize`, `isize`, `f32` or `f64` are rejected at compile time
 //! (ADR-010). The crate root enforces the determinism rules of ADR-010 on its
 //! own code too.
@@ -46,7 +55,7 @@ use syn::{DeriveInput, parse_macro_input};
 
 /// Derives a column table, its id type and its reflection metadata.
 /// See the [crate docs](crate).
-#[proc_macro_derive(Table, attributes(table, relation, save, derived))]
+#[proc_macro_derive(Table, attributes(table, relation, save, derived, history))]
 pub fn derive_table(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match parse::parse(&input) {

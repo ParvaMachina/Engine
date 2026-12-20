@@ -316,6 +316,21 @@ impl Arena {
             })
     }
 
+    /// The generation of the slot `index` and whether it is occupied; `None`
+    /// past the last slot.
+    pub fn slot_state(&self, index: u32) -> Option<(u32, bool)> {
+        let slot = usize::try_from(index).ok()?;
+        let generation = *self.generations.get(slot)?;
+        let live = self.links.get(slot) == Some(&ALIVE);
+        Some((generation, live))
+    }
+
+    /// Resets the dirty flags of both allocator columns (see [`Column::clear_dirty`]).
+    pub fn clear_dirty(&mut self) {
+        self.generations.clear_dirty();
+        self.links.clear_dirty();
+    }
+
     /// Reports the arena's canonical state to `visitor`.
     pub fn visit(&self, visitor: &mut dyn TableVisitor) {
         visitor.column(&GENERATIONS_META, &self.generations as &dyn AnyColumn);

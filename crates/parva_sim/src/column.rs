@@ -27,6 +27,7 @@ use parva_det::{ByteSink, CanonWriter, Fx};
 
 use crate::command::{ByteReader, DecodeError};
 use crate::hash::{leaf_hash, root_of_leaves};
+use crate::reflect::CellValue;
 use crate::visit::DynSink;
 
 /// Default chunk size exponent: `2^10 = 1,024` rows per chunk.
@@ -52,10 +53,13 @@ pub trait Cell: Clone + Default + PartialEq + std::fmt::Debug + Send + Sync + 's
     /// Reads a cell back from the canonical form [`Cell::write_canon`] writes.
     /// Fails, never panics, on short or invalid input (saves are untrusted).
     fn read_canon(reader: &mut ByteReader<'_>) -> Result<Self, DecodeError>;
+
+    /// The cell as a dynamic value, for reflection (queries, diffs).
+    fn to_value(&self) -> CellValue;
 }
 
 macro_rules! impl_cell {
-    ($($ty:ty => $write:ident, $read:ident),* $(,)?) => {
+    ($($ty:ty => $write:ident, $read:ident, $value:expr),* $(,)?) => {
         $(
             impl Cell for $ty {
                 const TYPE_NAME: &'static str = stringify!($ty);
@@ -67,20 +71,25 @@ macro_rules! impl_cell {
                 fn read_canon(reader: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
                     reader.$read()
                 }
+
+                fn to_value(&self) -> CellValue {
+                    let to_value: fn(&$ty) -> CellValue = $value;
+                    to_value(self)
+                }
             }
         )*
     };
 }
 
 impl_cell! {
-    u8 => write_u8, read_u8,
-    u16 => write_u16, read_u16,
-    u32 => write_u32, read_u32,
-    u64 => write_u64, read_u64,
-    i32 => write_i32, read_i32,
-    i64 => write_i64, read_i64,
-    bool => write_bool, read_bool,
-    Fx => write_fx, read_fx,
+    u8 => write_u8, read_u8, |cell| CellValue::Unsigned(u64::from(*cell)),
+    u16 => write_u16, read_u16, |cell| CellValue::Unsigned(u64::from(*cell)),
+    u32 => write_u32, read_u32, |cell| CellValue::Unsigned(u64::from(*cell)),
+    u64 => write_u64, read_u64, |cell| CellValue::Unsigned(*cell),
+    i32 => write_i32, read_i32, |cell| CellValue::Signed(i64::from(*cell)),
+    i64 => write_i64, read_i64, |cell| CellValue::Signed(*cell),
+    bool => write_bool, read_bool, |cell| CellValue::Bool(*cell),
+    Fx => write_fx, read_fx, |cell| CellValue::Fx(*cell),
 }
 
 /// Type-erased, read-only view of a column, used by visitors.
@@ -103,6 +112,10 @@ pub trait AnyColumn {
     fn root_hash(&self) -> u64;
     /// Merkle root recomputed from the cells, ignoring every cache.
     fn root_hash_from_scratch(&self) -> u64;
+    /// The cell at `row` as a dynamic value; `None` past the last row.
+    fn cell_value(&self, row: usize) -> Option<CellValue>;
+    /// Whether chunk `chunk` was written since the dirty flags were last cleared.
+    fn is_dirty(&self, chunk: usize) -> bool;
 }
 
 #[derive(Debug)]
@@ -492,6 +505,14 @@ impl<T: Cell> AnyColumn for Column<T> {
 
     fn root_hash_from_scratch(&self) -> u64 {
         Column::root_hash_from_scratch(self)
+    }
+
+    fn cell_value(&self, row: usize) -> Option<CellValue> {
+        self.get(row).map(Cell::to_value)
+    }
+
+    fn is_dirty(&self, chunk: usize) -> bool {
+        Column::is_dirty(self, chunk)
     }
 }
 

@@ -1,0 +1,5 @@
+error: `every` must be "daily", "monthly" or "yearly"
+ --> tests/ui/history_bad_every.rs:6:33
+  |
+6 |     #[history(len = 12, every = "weekly")]
+  |                                 ^^^^^^^^

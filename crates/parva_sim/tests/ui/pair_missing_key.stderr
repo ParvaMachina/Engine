@@ -1,0 +1,5 @@
+error: a pair table needs `key = (first, second)` naming its two key columns
+ --> tests/ui/pair_missing_key.rs:5:8
+  |
+5 | struct Opinion {
+  |        ^^^^^^^

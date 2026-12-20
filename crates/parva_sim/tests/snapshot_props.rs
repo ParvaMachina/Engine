@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use parva_det::{CanonWriter, Fx, StableHasher};
-use parva_sim::{Column, Table, World};
+use parva_sim::{CellValue, Change, Column, Table, World, diff};
 use proptest::prelude::*;
 
 /// Independent restatement of the column hash definition.
@@ -425,6 +425,30 @@ impl WorldCase {
                 "snapshot {index} hash moved, {context}"
             );
             assert_eq!(snapshot.hash(), snapshot.hash_from_scratch(), "{context}");
+
+            // The diff against the live world is empty exactly when the hashes
+            // agree, and what it reports about a cell is what the two tables hold.
+            let result = diff(snapshot.as_world(), &self.world, u32::MAX);
+            assert!(!result.truncated, "{context}");
+            assert_eq!(
+                result.is_empty(),
+                snapshot.hash() == self.world.hash(),
+                "diff vs hash, snapshot {index}, {context}"
+            );
+            for change in &result.changes {
+                let Change::Cell(cell) = change else { continue };
+                if cell.column != "strength" {
+                    continue;
+                }
+                let value = |table: &UnitTable| {
+                    table
+                        .strength_column()
+                        .get(cell.row as usize)
+                        .map(|value| CellValue::Unsigned(u64::from(*value)))
+                };
+                assert_eq!(value(frozen), Some(cell.before.clone()), "{context}");
+                assert_eq!(value(table), Some(cell.after.clone()), "{context}");
+            }
         }
     }
 }

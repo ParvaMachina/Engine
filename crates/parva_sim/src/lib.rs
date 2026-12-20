@@ -12,6 +12,15 @@
 //! - [`World`] / [`Snapshot`]: all tables, and their pointer-copy snapshots;
 //! - [`hash`]: the chunk -> column -> table -> world Merkle hash.
 //!
+//! Storage extensions (all ordinary tables and columns, so they hash, save and
+//! snapshot like the rest):
+//!
+//! - [`PairIndex`]: `kind = Pair` tables, relations keyed by two ids;
+//! - [`Ring`], [`history_systems`]: `#[history]` columns, a column's recent past kept in the state;
+//! - [`Query`], [`World::query`]: a reflection-based query over table names and [`CellValue`]s;
+//! - [`diff()`]: the cells that differ between two worlds, found by descending the Merkle tree;
+//! - [`World::dirty_chunks`], [`AnyColumn::chunk_hash`]: the chunk hashes and dirty flags behind them.
+//!
 //! On top of storage sit the tick and the ways to drive it (ADR-009, ADR-011):
 //!
 //! - [`Sim`] / [`SimBuilder`]: the deterministic tick loop (commands, scheduled
@@ -42,13 +51,17 @@ pub mod arena;
 pub mod calendar;
 pub mod column;
 pub mod command;
+pub mod diff;
 pub mod effect;
 pub mod events;
 pub mod hash;
+pub mod history;
 pub mod id;
 pub mod invariant;
 pub mod log;
 pub mod observe;
+pub mod pair;
+pub mod query;
 pub mod reflect;
 pub mod resource;
 pub mod restore;
@@ -71,19 +84,30 @@ pub use command::{
     ByteReader, Command, CommandRegistry, CommandRegistryError, CommandTicket, DecodeError, Denial,
     DenialValue, DynCommand, Issuer, SubmitError,
 };
+pub use diff::{CellChange, Change, WorldDiff, diff};
 pub use effect::{ApplyCtx, Effect, EffectSink};
 pub use events::{
     EventAccessError, EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind,
     EventQueue, ScheduledEvent,
 };
 pub use hash::HashVisitor;
+pub use history::{
+    HistoryEvery, HistorySampler, HistoryTable, MAX_HISTORY_LEN, Ring, history_systems,
+};
 pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
-pub use observe::{Boundary, ChunkHashes, Stage, TickObserver};
+pub use observe::{Boundary, ChunkHashes, DirtyChunk, Stage, TickObserver};
+pub use pair::{PairError, PairIndex};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
-pub use reflect::{ColumnMeta, Reflect, TableKind, TableMeta};
+pub use query::{
+    CmpOp, DEFAULT_QUERY_LIMIT, Dir, Filter, MAX_QUERY_LIMIT, Query, QueryError, QueryResult,
+    QueryRow,
+};
+pub use reflect::{
+    CellValue, ColumnMeta, HistoryMeta, PairMeta, Reflect, TableKind, TableMeta, ValueKind,
+};
 pub use resource::{Resource, ResourceError, ResourceSet, ResourceSetError};
 pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};

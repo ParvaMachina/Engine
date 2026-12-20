@@ -166,3 +166,41 @@ impl TableVisitor for ChunkCollector<'_> {
 
     fn scalar(&mut self, _name: &'static str, _value: u64) {}
 }
+
+/// One chunk written since the dirty flags were last cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirtyChunk {
+    /// The table.
+    pub table: &'static str,
+    /// The column (`$generations` and `$links` for the slot allocator).
+    pub column: &'static str,
+    /// The chunk index.
+    pub chunk: usize,
+}
+
+pub(crate) struct DirtyCollector<'a> {
+    table: &'static str,
+    into: &'a mut Vec<DirtyChunk>,
+}
+
+impl<'a> DirtyCollector<'a> {
+    pub(crate) fn new(table: &'static str, into: &'a mut Vec<DirtyChunk>) -> Self {
+        DirtyCollector { table, into }
+    }
+}
+
+impl TableVisitor for DirtyCollector<'_> {
+    fn column(&mut self, meta: &ColumnMeta, column: &dyn AnyColumn) {
+        for chunk in 0..column.chunk_count() {
+            if column.is_dirty(chunk) {
+                self.into.push(DirtyChunk {
+                    table: self.table,
+                    column: meta.name,
+                    chunk,
+                });
+            }
+        }
+    }
+
+    fn scalar(&mut self, _name: &'static str, _value: u64) {}
+}

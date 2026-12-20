@@ -1,0 +1,5 @@
+error: `key` is only valid with `kind = Pair`
+ --> tests/ui/key_without_pair.rs:4:34
+  |
+4 | #[table(name = "opinion", key = (from, to))]
+  |                                  ^^^^

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use parva_det::{CanonWriter, StableHasher};
 
 use crate::events::{EventHandle, EventKind, EventQueue};
-use crate::observe::ChunkHashes;
+use crate::observe::{ChunkHashes, DirtyChunk, DirtyCollector};
 use crate::resource::{Resource, ResourceSet};
 use crate::table::{AnyTable, Table};
 use crate::visit::CanonDump;
@@ -76,6 +76,12 @@ impl World {
     /// Names of the registered tables, in ascending order.
     pub fn table_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.tables.keys().copied()
+    }
+
+    /// The table called `name`, type-erased: reflection, queries and diffs read
+    /// tables through it.
+    pub fn any_table(&self, name: &str) -> Option<&dyn AnyTable> {
+        self.tables.get(name).map(|table| &**table)
     }
 
     /// The table of type `T`.
@@ -222,6 +228,36 @@ impl World {
         hashes
     }
 
+    /// Every chunk written since the dirty flags were last cleared
+    /// ([`World::clear_dirty`]), in table, column and chunk order. A new column
+    /// starts dirty. Dirty flags are bookkeeping, not state: they are in neither
+    /// the hash nor the canonical bytes.
+    pub fn dirty_chunks(&self) -> Vec<DirtyChunk> {
+        let mut dirty = Vec::new();
+        for (name, table) in &self.tables {
+            table.visit_dyn(&mut DirtyCollector::new(name, &mut dirty));
+        }
+        dirty
+    }
+
+    /// Resets every dirty flag. No chunk is copied, and a table that no flag is
+    /// set on is left shared with any snapshot.
+    pub fn clear_dirty(&mut self) {
+        for (name, slot) in &mut self.tables {
+            let mut dirty = Vec::new();
+            slot.visit_dyn(&mut DirtyCollector::new(name, &mut dirty));
+            if dirty.is_empty() {
+                continue;
+            }
+            if Arc::get_mut(slot).is_none() {
+                *slot = slot.clone_arc();
+            }
+            if let Some(table) = Arc::get_mut(slot) {
+                table.clear_dirty_flags();
+            }
+        }
+    }
+
     /// Canonical bytes of the whole state: what a save is made of.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut writer = CanonWriter::new_vec();
@@ -257,6 +293,11 @@ impl Snapshot {
     /// Names of the tables, in ascending order.
     pub fn table_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.world.table_names()
+    }
+
+    /// The snapshot as a read-only [`World`].
+    pub fn as_world(&self) -> &World {
+        &self.world
     }
 
     /// The tick the world was at.
