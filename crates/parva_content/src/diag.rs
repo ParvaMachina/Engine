@@ -75,6 +75,11 @@ codes! {
     TEXT_KEY = "content.text_key", "A text (localisation) key is malformed.";
     EFFECTS = "content.effects", "An effect list is structurally invalid.";
     CACHE = "content.cache", "A build cache entry was unusable (warning; the build ran uncached).";
+    MANIFEST = "content.manifest", "A layer manifest is malformed (unknown key, invalid namespace).";
+    NAMESPACE_CONFLICT = "content.namespace_conflict", "Two layers claim one namespace, or a layer adds an id outside its own namespace.";
+    TEMPLATE = "content.template", "A template cannot be used (unknown `extends` target, chain too deep, malformed template).";
+    TEMPLATE_CYCLE = "content.template_cycle", "Templates extend each other in a cycle.";
+    MISSING_TEXT_KEY = "content.missing_text_key", "A text key the content uses is not defined by the localisation tables (warning).";
     INTERNAL = "content.internal", "An invariant of the loader itself failed.";
 }
 

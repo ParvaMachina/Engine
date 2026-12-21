@@ -546,6 +546,16 @@ pub enum VfsError {
     NoSuchLayer(usize),
 }
 
+/// Whether `name` is a valid layer name.
+pub(crate) fn is_valid_layer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 struct Layer {
     name: String,
     source: Box<dyn FileSource>,
@@ -605,13 +615,7 @@ impl Vfs {
         source: impl FileSource + 'static,
     ) -> Result<usize, VfsError> {
         let name = name.into();
-        let valid = !name.is_empty()
-            && name.len() <= 64
-            && !name.starts_with('.')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-        if !valid {
+        if !is_valid_layer_name(&name) {
             return Err(VfsError::BadLayerName(name));
         }
         if self.layers.iter().any(|layer| layer.name == name) {

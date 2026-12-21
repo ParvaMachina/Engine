@@ -55,6 +55,17 @@ pub const MAX_ANNOTATION_BYTES: u64 = 64 * 1024 * 1024;
 /// Member comparisons and list elements all patches of a build may visit.
 pub const MAX_PATCH_WORK: u64 = 50_000_000;
 
+/// Most templates in one `extends` chain (the template a definition extends
+/// counts as the first).
+pub const MAX_TEMPLATE_DEPTH: usize = 8;
+
+/// Longest layer namespace, in bytes.
+pub const MAX_NAMESPACE_LEN: usize = 24;
+
+/// Bytes of data all definitions that extend templates may hold together,
+/// counted before they are copied (nodes, keys and strings of the whole chain).
+pub const MAX_DERIVED_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Largest cache entry read back, in bytes.
 pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -104,6 +115,10 @@ pub struct Limits {
     pub max_annotation_bytes: u64,
     /// Largest cache entry read back, in bytes.
     pub max_cache_bytes: u64,
+    /// Most templates in one `extends` chain.
+    pub max_template_depth: usize,
+    /// Bytes of data the definitions derived from templates may take together.
+    pub max_derived_bytes: u64,
 }
 
 impl Default for Limits {
@@ -126,6 +141,8 @@ impl Default for Limits {
             max_json_path_len: MAX_JSON_PATH_LEN,
             max_annotation_bytes: MAX_ANNOTATION_BYTES,
             max_cache_bytes: MAX_CACHE_BYTES,
+            max_template_depth: MAX_TEMPLATE_DEPTH,
+            max_derived_bytes: MAX_DERIVED_BYTES,
         }
     }
 }

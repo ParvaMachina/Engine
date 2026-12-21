@@ -29,39 +29,59 @@
 //! checking of content files. Diagnostics carry stable codes
 //! ([`diag::catalogue`]), `file:line:column` and a suggested fix.
 //!
-//! Hot reload and `ContentSwap` (M2) and localisation tables (M2) are built on
-//! this crate but are not part of it; localisation keys are only checked for
-//! shape and collected ([`ContentDb::text_keys`]).
+//! Layers may declare a **namespace** in `layer.jsonc` so mods cannot collide
+//! ([`namespace`]), definitions may extend abstract **templates**
+//! ([`template`]), and the places where layers override each other come as a
+//! [`ConflictReport`]. [`KindRegistry::describe`] documents the fields of a
+//! kind from its schema. A [`ContentBundle`] captures the sources of a build
+//! to embed in a replay, and [`LiveContent`] rebuilds content for a swap
+//! without ever replacing a good database with a broken one.
+//!
+//! Hot reload itself (file watching, the tick-boundary swap) and the
+//! localisation tables are built on this crate but are not part of it;
+//! localisation keys are collected ([`ContentDb::text_keys`]) and can be
+//! checked against any table through a hook
+//! ([`ContentCompiler::with_text_key_check`]).
 //!
 //! The crate root enforces the determinism rules of ADR-010.
 
 #![deny(clippy::float_arithmetic)]
 
+pub mod bundle;
 pub mod cache;
 pub mod compile;
 pub mod db;
+pub mod describe;
 pub mod diag;
 pub mod fingerprint;
 pub mod jsonc;
 pub mod layer;
 pub mod limits;
+pub mod live;
+pub mod namespace;
+pub mod report;
 pub mod resolve;
 pub mod schema;
+pub mod template;
 pub mod types;
 pub mod vfs;
 
 mod validate;
 mod walk;
 
+pub use bundle::{BundleError, BundleFile, BundleLayer, ContentBundle};
 pub use cache::{BuildStore, CacheError, DbCache, DiskStore, MemoryStore};
-pub use compile::{Build, ContentCompiler, ContentError};
+pub use compile::{Build, ContentCompiler, ContentError, TextKeyCheck};
 pub use db::{Compiled, ContentDb, Definition, KindTable, TextKeyRef};
+pub use describe::{FieldDoc, FieldRole, KindDoc};
 pub use diag::{
     Code, Diagnostic, Diagnostics, Location, Related, Severity, SourceMap, Span, catalogue,
 };
 pub use fingerprint::Fingerprint;
 pub use layer::{Conflict, ConflictReason, OpKind};
 pub use limits::Limits;
+pub use live::{ContentDiff, KindDiff, LiveContent, PreparedSwap, StaleSwap, SwapOutcome};
+pub use report::{ConflictReport, DefinitionConflicts, LayerPairConflicts};
 pub use resolve::DefRef;
 pub use schema::{KindRegistry, SchemaError};
 pub use types::{

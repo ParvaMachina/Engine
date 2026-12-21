@@ -4,8 +4,11 @@
 //! schema (ADR-017). Stages, in order:
 //!
 //! 1. **scan** the layers through the VFS (paths, links, size ceilings);
-//! 2. **parse** every file as JSONC;
-//! 3. **merge** the layers' operations (`add`, `replace`, `patch`, `remove`);
+//! 2. **parse** every file as JSONC (a layer's `layer.jsonc` manifest first: it
+//!    names the layer's namespace);
+//! 3. **merge** the layers' operations (`add`, `replace`, `patch`, `remove`;
+//!    templates are collected first and applied to the definitions that extend
+//!    them);
 //! 4. **validate** each merged definition against its kind's schema;
 //! 5. **link**: number the definitions, resolve references and aliases, compile
 //!    expressions and effect lists with `parva_rules`, check text keys, look for
@@ -19,10 +22,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use parva_rules::{Schema, Ty};
 use serde_json::{Value, json};
 
+use crate::bundle::ContentBundle;
 use crate::cache::{BuildStore, CacheError};
 use crate::db::{Compiled, ContentDb, Definition, KindTable, TextKeyRef};
 use crate::diag::{Code, Diagnostic, Diagnostics, Location, Severity, SourceMap};
@@ -30,6 +35,7 @@ use crate::fingerprint::{Fingerprint, FingerprintHasher, write_json};
 use crate::jsonc;
 use crate::layer::{self, Conflict};
 use crate::limits::Limits;
+use crate::namespace::{self, MANIFEST_FILE};
 use crate::resolve::{self, DefRef, Edge, KindIds, PostDef, clip};
 use crate::schema::{KindRegistry, SchemaError};
 use crate::types::{EffectDef, is_valid_text_key};
@@ -55,6 +61,12 @@ impl ContentError {
     }
 }
 
+impl ContentError {
+    pub(crate) fn from_diagnostics(diagnostics: Diagnostics) -> ContentError {
+        fail(diagnostics)
+    }
+}
+
 impl fmt::Display for ContentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "content has {} error(s)", self.diagnostics.error_count())?;
@@ -76,12 +88,17 @@ pub struct Build {
     pub from_cache: bool,
 }
 
+/// Says whether a localisation key is defined; see
+/// [`ContentCompiler::with_text_key_check`].
+pub type TextKeyCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Compiles content for one game: its kinds and its rule schema.
 pub struct ContentCompiler {
     kinds: KindRegistry,
     rules: Schema,
     kinds_fingerprint: Fingerprint,
     rules_fingerprint: Fingerprint,
+    text_key_check: Option<TextKeyCheck>,
 }
 
 impl fmt::Debug for ContentCompiler {
@@ -107,7 +124,22 @@ impl ContentCompiler {
             rules,
             kinds_fingerprint,
             rules_fingerprint,
+            text_key_check: None,
         })
+    }
+
+    /// Checks every text key the content uses with `is_defined` (a lookup in the
+    /// localisation tables). A key it rejects is a `content.missing_text_key`
+    /// *warning* at the field that uses it: translations may lag behind the
+    /// content, so the build still succeeds. The check never changes the
+    /// content, its fingerprint or the build cache.
+    #[must_use]
+    pub fn with_text_key_check(
+        mut self,
+        is_defined: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> ContentCompiler {
+        self.text_key_check = Some(Arc::new(is_defined));
+        self
     }
 
     /// The registered kinds.
@@ -129,6 +161,28 @@ impl ContentCompiler {
         self.build_with(vfs, None)
     }
 
+    /// Builds the content a [`ContentBundle`] holds (a replay's embedded source,
+    /// a crash package). The result is what a build of the original layers gave.
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](ContentCompiler::build); a bundle that cannot be turned
+    /// back into layers is reported as a `content.io` error.
+    pub fn build_bundle(
+        &self,
+        bundle: &ContentBundle,
+        limits: &Limits,
+    ) -> Result<Build, ContentError> {
+        let vfs = bundle.to_vfs(limits.clone()).map_err(|error| {
+            fail({
+                let mut diagnostics = Diagnostics::for_limits(limits);
+                diagnostics.push(Diagnostic::error(Code::IO, error.to_string()));
+                diagnostics
+            })
+        })?;
+        self.build(&vfs)
+    }
+
     /// As [`build`](ContentCompiler::build), reading and writing `store`: when
     /// the sources are unchanged, parsing, merging and validation are skipped.
     ///
@@ -148,7 +202,7 @@ impl ContentCompiler {
         }
         let source_fingerprint = source_fingerprint(vfs, &raw);
         let key = Fingerprint::combine(
-            "parva.content.cache.v1",
+            "parva.content.cache.v2",
             &[
                 source_fingerprint,
                 self.kinds_fingerprint,
@@ -225,8 +279,30 @@ impl ContentCompiler {
         diagnostics: &mut Diagnostics,
     ) -> (Vec<PostDef>, Vec<Conflict>, bool) {
         let limits = vfs.limits();
+        // Manifests first: a layer's namespace applies to all its files.
+        let mut namespaces: Vec<Option<String>> = vec![None; vfs.layer_names().len()];
+        let mut claimed = BTreeMap::new();
+        for file in &raw {
+            if file.path.as_str() == MANIFEST_FILE {
+                let name = vfs.display_name(file.layer, &file.path);
+                let declared = namespace::read_manifest(
+                    file,
+                    &name,
+                    sources,
+                    limits,
+                    &mut claimed,
+                    diagnostics,
+                );
+                if let Some(slot) = namespaces.get_mut(file.layer) {
+                    *slot = declared;
+                }
+            }
+        }
         let mut operations = Vec::new();
         for file in raw {
+            if file.path.as_str() == MANIFEST_FILE {
+                continue;
+            }
             let name = vfs.display_name(file.layer, &file.path);
             let text = match String::from_utf8(file.bytes) {
                 Ok(text) => text,
@@ -244,6 +320,7 @@ impl ContentCompiler {
                 Ok(root) => operations.extend(layer::parse_file(
                     &root,
                     file.layer,
+                    namespaces.get(file.layer).and_then(Option::as_deref),
                     &self.kinds,
                     limits,
                     sources,
@@ -276,7 +353,15 @@ impl ContentCompiler {
                 continue;
             };
             let data = def.data.to_json();
-            let label = format!("{}/{}", kind.name, def.id);
+            let mut label = format!("{}/{}", kind.name, def.id);
+            if let Some((template, span)) = &def.template {
+                label = format!(
+                    "{label} (extends template `{template}`, defined at {})",
+                    sources
+                        .location(*span)
+                        .map_or_else(|| "?".to_string(), |at| at.to_string())
+                );
+            }
             let valid =
                 !def.broken && validate(kind, &def.data, &data, &label, sources, diagnostics);
             defs.push(PostDef {
@@ -385,6 +470,22 @@ impl ContentCompiler {
             }
             for text in &annotations.text_keys {
                 if is_valid_text_key(&text.key) {
+                    if let Some(check) = &self.text_key_check
+                        && !check(&text.key)
+                    {
+                        diagnostics.push_lazy(Severity::Warning, || {
+                            Diagnostic::warning(
+                                Code::MISSING_TEXT_KEY,
+                                format!(
+                                    "{}: the text key `{}` is not defined",
+                                    def.label(&self.kinds),
+                                    clip(&text.key)
+                                ),
+                            )
+                            .at(def.locate(sources, &text.pointer))
+                            .with_help("add it to the localisation tables of the base locale")
+                        });
+                    }
                     linked.text_keys.push(TextKeyRef {
                         kind: kind.name.clone(),
                         id: def.id.clone(),
@@ -655,17 +756,27 @@ fn effect_location_to_pointer(location: &str) -> String {
 }
 
 fn source_fingerprint(vfs: &Vfs, files: &[RawFile]) -> Fingerprint {
+    let entries: Vec<(usize, &str, &[u8])> = files
+        .iter()
+        .map(|file| (file.layer, file.path.as_str(), file.bytes.as_slice()))
+        .collect();
+    source_fingerprint_of(&vfs.layer_names(), &entries)
+}
+
+/// The source fingerprint of layers `names` holding `files` (layer index, path,
+/// bytes) in scan order. A [`ContentBundle`] computes the same value as the
+/// build of the layers it was taken from.
+pub(crate) fn source_fingerprint_of(names: &[&str], files: &[(usize, &str, &[u8])]) -> Fingerprint {
     let mut hasher = FingerprintHasher::new("parva.content.source.v1");
-    let names = vfs.layer_names();
     hasher.writer().write_len(names.len());
-    for name in &names {
+    for name in names {
         hasher.writer().write_str(name);
     }
     hasher.writer().write_len(files.len());
-    for file in files {
-        hasher.writer().write_len(file.layer);
-        hasher.writer().write_str(file.path.as_str());
-        hasher.writer().write_bytes_prefixed(&file.bytes);
+    for (layer, path, bytes) in files {
+        hasher.writer().write_len(*layer);
+        hasher.writer().write_str(path);
+        hasher.writer().write_bytes_prefixed(bytes);
     }
     hasher.finish()
 }

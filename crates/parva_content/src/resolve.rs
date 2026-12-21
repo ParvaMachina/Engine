@@ -5,6 +5,10 @@
 //! added; simulation code and saves use the indices, content uses the ids.
 //! `aliases` keep old ids working after a rename.
 //!
+//! Ids may carry a namespace (`ns:id`, see [`namespace`]); a
+//! bare reference written in a definition of a namespace is looked up there
+//! first and then among the bare ids.
+//!
 //! This module also resolves reference fields (a reference to nothing is
 //! `content.unresolved_ref`, with a "did you mean" when an id is close) and looks
 //! for cycles along references marked acyclic (`content.ref_cycle`).
@@ -15,6 +19,7 @@ use serde_json::Value;
 
 use crate::diag::{Code, Diagnostic, Diagnostics, Location, Severity, SourceMap};
 use crate::jsonc::Node;
+use crate::namespace;
 use crate::schema::KindRegistry;
 use crate::walk::RefUse;
 
@@ -148,7 +153,14 @@ pub(crate) fn resolve_ref(
 ) -> Option<DefRef> {
     let target = kinds.index_of(&reference.kind)?;
     let table = &ids[target];
-    if let Some(&index) = table.lookup.get(&reference.id) {
+    let found = match namespace::namespace_of(&def.id) {
+        Some(own) if !reference.id.contains(':') => table
+            .lookup
+            .get(&namespace::qualify(own, &reference.id))
+            .or_else(|| table.lookup.get(&reference.id)),
+        _ => table.lookup.get(&reference.id),
+    };
+    if let Some(&index) = found {
         return Some(DefRef {
             kind: target,
             index,

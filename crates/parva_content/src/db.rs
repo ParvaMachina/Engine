@@ -17,6 +17,8 @@ use serde_json::Value;
 use crate::diag::Location;
 use crate::fingerprint::Fingerprint;
 use crate::layer::Conflict;
+use crate::namespace;
+use crate::report::ConflictReport;
 use crate::resolve::DefRef;
 
 /// A compiled field of a definition.
@@ -43,6 +45,17 @@ impl Definition {
     /// The permanent string id.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The namespace of the id: `Some("m")` for `m:thing`, `None` for a bare id
+    /// (the base).
+    pub fn namespace(&self) -> Option<&str> {
+        namespace::namespace_of(&self.id)
+    }
+
+    /// The id without its namespace.
+    pub fn local_id(&self) -> &str {
+        namespace::local_id(&self.id)
     }
 
     /// Former ids that still resolve to this definition.
@@ -228,9 +241,68 @@ impl ContentDb {
         &self.conflicts
     }
 
+    /// The layer conflicts grouped for a reader: by definition, by pair of
+    /// layers and by reason. See [`ConflictReport`].
+    pub fn conflict_report(&self) -> ConflictReport {
+        ConflictReport::new(&self.conflicts)
+    }
+
+    /// Resolves `id` of kind `kind` as a definition of `from_namespace` would
+    /// write it: a qualified id as written, a bare one first inside the
+    /// namespace, then bare (see [`namespace`]).
+    pub fn resolve_from(
+        &self,
+        kind: &str,
+        id: &str,
+        from_namespace: Option<&str>,
+    ) -> Option<DefRef> {
+        if let Some(own) = from_namespace
+            && !id.contains(':')
+            && let Some(found) = self.resolve(kind, &namespace::qualify(own, id))
+        {
+            return Some(found);
+        }
+        self.resolve(kind, id)
+    }
+
+    /// The namespaces definitions of this content belong to, sorted (bare ids,
+    /// the base, are not listed).
+    pub fn namespaces(&self) -> Vec<&str> {
+        let mut found: Vec<&str> = self
+            .kinds
+            .iter()
+            .flat_map(|table| table.defs.iter())
+            .filter_map(Definition::namespace)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// Every localisation key the content uses, sorted. The tables that define
     /// the keys arrive with localisation (M2).
     pub fn text_keys(&self) -> &[TextKeyRef] {
         &self.text_keys
+    }
+
+    /// The distinct text keys the content uses, sorted: what the localisation
+    /// check (`parva_l10n::check`) takes as the keys in use.
+    pub fn text_key_names(&self) -> Vec<&str> {
+        let names: std::collections::BTreeSet<&str> = self
+            .text_keys
+            .iter()
+            .map(|used| used.key.as_str())
+            .collect();
+        names.into_iter().collect()
+    }
+
+    /// The uses of text keys that `is_defined` rejects: the hook for checking
+    /// the content against whatever holds the translations. Sorted like
+    /// [`text_keys`](ContentDb::text_keys).
+    pub fn missing_text_keys(&self, is_defined: impl Fn(&str) -> bool) -> Vec<&TextKeyRef> {
+        self.text_keys
+            .iter()
+            .filter(|used| !is_defined(&used.key))
+            .collect()
     }
 }

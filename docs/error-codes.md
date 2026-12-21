@@ -64,7 +64,7 @@ Notes:
 
 ## Content diagnostics
 
-`validate` (and every command that builds content) reports problems as diagnostics inside the result, each with a code, a severity, `file`, `line`, `column` and a `help` text. They are listed by `schema errors` under `content_diagnostics`. `content.cache` and `content.conflict` are warnings; the rest are errors. Warnings fail the command only under `validate --warnings-as-errors`.
+`validate` (and every command that builds content) reports problems as diagnostics inside the result, each with a code, a severity, `file`, `line`, `column` and a `help` text. They are listed by `schema errors` under `content_diagnostics`. `content.cache`, `content.conflict` and `content.missing_text_key` are warnings; the rest are errors. Warnings fail the command only under `validate --warnings-as-errors`.
 
 | Code | Meaning |
 |---|---|
@@ -81,12 +81,17 @@ Notes:
 | `content.invalid_value` | A value violates the schema in another way (enum, range, length, ...). |
 | `content.io` | A file or directory could not be read. |
 | `content.limit` | An input ceiling of `Limits` (`parva_content::Limits`) was exceeded. |
+| `content.manifest` | A layer manifest is malformed (unknown key, invalid namespace). |
 | `content.missing_field` | A required field is missing. |
+| `content.missing_text_key` | A text key the content uses is not defined by the localisation tables (warning). |
+| `content.namespace_conflict` | Two layers claim one namespace, or a layer adds an id outside its own namespace. |
 | `content.patch` | A `patch` cannot be applied. |
 | `content.path` | A path is absolute, escapes the layer root or is otherwise malformed. |
 | `content.ref_cycle` | References that must be acyclic form a cycle. |
 | `content.symlink` | A symbolic link was found inside a layer. |
 | `content.syntax` | A file is not valid JSONC. |
+| `content.template` | A template cannot be used (unknown `extends` target, chain too deep, malformed template). |
+| `content.template_cycle` | Templates extend each other in a cycle. |
 | `content.text_key` | A text (localisation) key is malformed. |
 | `content.unknown_field` | A field the kind does not declare. |
 | `content.unknown_kind` | A definition names a kind the game did not register. |

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parva_cli` and the `sandbox` and `parva` binaries: `run`, `validate`, `replay`, `bisect`, `schema`, `bench`, `bake-map` and `save-dump`, all with `--format json`, a published output schema per command and a catalogue of error codes with documented exit codes.
 - `games/sandbox`, the reference game, with golden hashes of a simulated century checked on Linux, macOS and Windows.
 - Documentation: `AGENTS.md`, `docs/` (architecture, command line, error codes, extending the engine) and a `README.md` for every crate and for the sandbox.
+- Content namespaces, templates and swap support (`parva_content`): a layer's `layer.jsonc` declares a `namespace` and its definitions become `namespace:id` (bare ids and the content fingerprint of existing content do not change); `op: "template"` with `"extends"` derives definitions from abstract templates; `ConflictReport` groups layer conflicts by definition, layer pair and reason; `KindRegistry::describe` documents the fields of a kind; `ContentCompiler::with_text_key_check` warns about missing text keys; `ContentBundle` captures the sources of a build for a replay; `LiveContent` rebuilds content for a swap and keeps the old database when the new one does not build. New diagnostics: `content.manifest`, `content.namespace_conflict`, `content.template`, `content.template_cycle` and the warning `content.missing_text_key`.
 
 ### Changed
 

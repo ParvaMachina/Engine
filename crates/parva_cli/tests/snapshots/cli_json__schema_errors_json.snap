@@ -62,8 +62,20 @@ expression: value
           "summary": "An input ceiling of [`Limits`](crate::Limits) was exceeded."
         },
         {
+          "code": "content.manifest",
+          "summary": "A layer manifest is malformed (unknown key, invalid namespace)."
+        },
+        {
           "code": "content.missing_field",
           "summary": "A required field is missing."
+        },
+        {
+          "code": "content.missing_text_key",
+          "summary": "A text key the content uses is not defined by the localisation tables (warning)."
+        },
+        {
+          "code": "content.namespace_conflict",
+          "summary": "Two layers claim one namespace, or a layer adds an id outside its own namespace."
         },
         {
           "code": "content.patch",
@@ -84,6 +96,14 @@ expression: value
         {
           "code": "content.syntax",
           "summary": "A file is not valid JSONC."
+        },
+        {
+          "code": "content.template",
+          "summary": "A template cannot be used (unknown `extends` target, chain too deep, malformed template)."
+        },
+        {
+          "code": "content.template_cycle",
+          "summary": "Templates extend each other in a cycle."
         },
         {
           "code": "content.text_key",
