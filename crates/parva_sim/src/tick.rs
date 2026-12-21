@@ -62,8 +62,9 @@ use crate::causality::{
     CausalityLog, CommandDecision, Decision, DecisionOutcome, EventDecision, EventFiring,
 };
 use crate::command::{
-    Command, CommandKey, CommandQueue, CommandRegistry, CommandRegistryError, CommandTicket,
-    Denial, DynCommand, InternalEnvelope, Issuer, SubmitError,
+    CONTENT_SWAP_KIND, Command, CommandKey, CommandQueue, CommandRegistry, CommandRegistryError,
+    CommandTicket, Denial, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer, SubmitError,
+    content_swap_payload,
 };
 use crate::effect::{ApplyCtx, EffectSink, Origin, Outputs, PendingCommand, PendingEffect};
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
@@ -71,7 +72,7 @@ use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 use crate::notify::{Notes, NotificationBatch};
 use crate::observe::{Boundary, Observers, Stage, TickObserver};
-use crate::resource::{Resource, ResourceSet, ResourceSetError};
+use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, SwapError};
 use crate::schedule::Slice;
 use crate::shuffle::{Shuffle, shuffle_effects, shuffle_exclusive};
 use crate::system::{
@@ -721,7 +722,13 @@ impl Sim {
         self.command_log = CommandLog::from_sourced(
             commands
                 .iter()
-                .filter(|(record, _)| record.tick < tick)
+                // The records before the state, and the content swaps made at its
+                // own boundary: a swap comes before the commands of its tick, so
+                // the state taken after it carries the swapped resources (checked
+                // above) and its record belongs to the history behind the state.
+                .filter(|(record, source)| {
+                    record.tick < tick || (record.tick == tick && *source == CommandSource::Engine)
+                })
                 .cloned()
                 .collect(),
         );
@@ -736,6 +743,59 @@ impl Sim {
         if let Some(log) = self.causality.as_mut() {
             log.truncate_from(tick);
         }
+        Ok(())
+    }
+
+    /// Whether `swap` could be applied now (see [`Sim::apply_content_swap`]):
+    /// nothing changes. A host calls it before it commits to a swap elsewhere,
+    /// so that the application cannot fail afterwards.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sim::apply_content_swap`].
+    pub fn check_content_swap(&self, swap: &ContentSwap) -> Result<(), SwapError> {
+        if self.halted {
+            return Err(SwapError::Halted);
+        }
+        self.world.check_swap(swap)
+    }
+
+    /// Replaces resources at the current tick boundary: before the commands of
+    /// the tick that runs next, which is what makes it replayable. The swap is
+    /// written to the command log as a record of kind
+    /// [`CONTENT_SWAP_KIND`](crate::CONTENT_SWAP_KIND) from
+    /// [`CommandSource::Engine`], carrying its fingerprint; its `seq` is the
+    /// number of swaps before it. Commands waiting in the queue are untouched and
+    /// run, at their ticks, with the new resources.
+    ///
+    /// Resources are not state, so the swap itself moves no world hash; what the
+    /// new values make later ticks compute does. Snapshots taken before the swap
+    /// keep the resources they were taken with.
+    ///
+    /// # Errors
+    ///
+    /// [`SwapError`]: the simulation is halted, or the swap names a resource
+    /// twice, one the simulation does not have, or gives one a value of another
+    /// type. Nothing changes then.
+    pub fn apply_content_swap(&mut self, swap: ContentSwap) -> Result<(), SwapError> {
+        self.check_content_swap(&swap)?;
+        self.world.swap_resources(&swap);
+        let seq = self
+            .command_log
+            .sourced()
+            .filter(|(_, source)| *source == CommandSource::Engine)
+            .count() as u64;
+        self.command_log.push(
+            CommandRecord {
+                tick: self.world.tick(),
+                issuer: ENGINE_ISSUER,
+                seq,
+                kind: CONTENT_SWAP_KIND.to_owned(),
+                payload: content_swap_payload(&swap.fingerprint()),
+                outcome: CommandOutcome::Applied,
+            },
+            CommandSource::Engine,
+        );
         Ok(())
     }
 

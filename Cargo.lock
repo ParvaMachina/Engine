@@ -2327,7 +2327,9 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
+ "parva_content",
  "parva_det",
+ "parva_rules",
  "parva_save",
  "parva_sim",
  "profiling",

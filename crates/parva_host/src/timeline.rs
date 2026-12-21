@@ -380,7 +380,7 @@ impl Timeline {
         if tick >= self.head {
             return;
         }
-        let keep = self.log.partition_point(|(record, _)| record.tick < tick);
+        let keep = self.boundary_end(tick);
         self.log.truncate(keep);
         self.hashes
             .truncate(self.hashes.partition_point(|entry| entry.tick < tick));
@@ -440,7 +440,7 @@ impl Timeline {
                     requested: tick,
                     earliest,
                 })?;
-                let commands = self.log.partition_point(|(record, _)| record.tick < *at);
+                let commands = self.boundary_end(*at);
                 let hashes = self.hashes.partition_point(|entry| entry.tick < *at);
                 sim.rewind_to(
                     &frame.world,
@@ -471,6 +471,21 @@ impl Timeline {
         self.seen_hashes = sim.hash_log().len();
         report.elapsed = timer.elapsed();
         Ok(report)
+    }
+
+    /// The end of the log up to the boundary of `tick`: every record before it,
+    /// and the content swaps made at it. A swap comes before the commands of its
+    /// tick, and a state taken at `tick` after the swap carries its resources, so
+    /// the swap is part of the history behind that state.
+    fn boundary_end(&self, tick: u64) -> usize {
+        let before = self.log.partition_point(|(record, _)| record.tick < tick);
+        before
+            + self.log[before..]
+                .iter()
+                .take_while(|(record, source)| {
+                    record.tick == tick && *source == CommandSource::Engine
+                })
+                .count()
     }
 
     /// The external commands of the log from entry `from` that ran at `tick`.

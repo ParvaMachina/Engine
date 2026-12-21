@@ -70,6 +70,10 @@ use crate::autosave::{
     AutosaveConfig, AutosaveState, BackgroundSaver, Outcomes, SaveJob, SaveKind, SaveOutcome,
     autosave_file_name, exit_save_path, push_outcome,
 };
+use crate::build_id::BuildId;
+use crate::config::EngineConfig;
+use crate::dirs::UserDirs;
+use crate::mode::{Mode, ModeError};
 use crate::persist::{PersistError, SaveContext};
 use crate::recovery::{self, Boundary, CrashBundle, RecoveryConfig};
 
@@ -78,6 +82,7 @@ use crate::metrics::{Metrics, MetricsSnapshot, SAMPLE_WINDOW, Stopwatch, SystemT
 use crate::publish::{Published, Publisher, SnapshotReader};
 use crate::queue::{CommandSender, Gate, QueuedCommand, Receipt, Refusal, SubmitError, queue};
 use crate::speed::{MAX_TICKS_PER_SECOND, Pacer, PacerLimits, Speed};
+use crate::swap::{SwapError, SwapLog, SwapReport, SwapRequest};
 use crate::timeline::{SeekError, SeekReport, Timeline, TimelineConfig, TimelineError};
 
 /// How long an idle (paused or halted) session thread sleeps between frames.
@@ -164,6 +169,9 @@ pub enum HostError {
     /// Saving or recovery could not be set up.
     #[error(transparent)]
     Persist(#[from] PersistError),
+    /// A development tool was asked for in release mode.
+    #[error(transparent)]
+    DevOnly(#[from] ModeError),
 }
 
 /// Why a host halted.
@@ -220,6 +228,8 @@ struct Shared {
     crash: Mutex<Option<Result<CrashBundle, PersistError>>>,
     /// The background saves that finished and have not been taken.
     saves: Outcomes,
+    /// What became of the content swaps asked of the thread, until somebody takes them.
+    swaps: Mutex<VecDeque<Result<SwapReport, SwapError>>>,
 }
 
 /// Everything a thread other than the host's can do with a running host:
@@ -282,6 +292,18 @@ impl HostView {
             .take()
     }
 
+    /// Takes what became of the content swaps asked of the session
+    /// ([`Session::swap_content`]), oldest first: the report of each one that was
+    /// applied, or why it was not.
+    pub fn take_swap_results(&self) -> Vec<Result<SwapReport, SwapError>> {
+        self.shared
+            .swaps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
     /// Takes what became of the crash bundle of a failed tick: the bundle that
     /// was written, or why none could be (`None` when no tick failed since the
     /// last call, or the host has no recovery, see [`Host::enable_recovery`]).
@@ -318,7 +340,7 @@ impl HostView {
 
 /// Drives a simulation frame by frame. See the [module docs](self).
 pub struct Host {
-    sim: Sim,
+    pub(crate) sim: Sim,
     config: HostConfig,
     pacer: Pacer,
     steps_pending: u64,
@@ -331,13 +353,16 @@ pub struct Host {
     view: HostView,
     /// Whether the simulation's observer is this host's own.
     timed: bool,
-    timeline: Option<Timeline>,
+    pub(crate) timeline: Option<Timeline>,
     fault: FaultSlot,
-    context: Option<Arc<SaveContext>>,
+    pub(crate) context: Option<Arc<SaveContext>>,
     recovery: Option<RecoveryState>,
     autosave: Option<AutosaveState>,
     saver: BackgroundSaver,
     save_stall: Option<SaveStall>,
+    pub(crate) mode: Mode,
+    pub(crate) swaps: SwapLog,
+    pub(crate) build_id: Option<String>,
 }
 
 /// Crash bundles: their settings and the last complete boundary to recover from.
@@ -400,6 +425,7 @@ impl Host {
             seek: Mutex::new(None),
             crash: Mutex::new(None),
             saves: Arc::clone(&saves),
+            swaps: Mutex::new(VecDeque::new()),
         });
         let pacer = Pacer::new(
             config.speed,
@@ -433,7 +459,88 @@ impl Host {
             autosave: None,
             saver: BackgroundSaver::new(saves),
             save_stall: None,
+            mode: Mode::for_build(),
+            swaps: SwapLog::default(),
+            build_id: None,
         })
+    }
+
+    /// The run mode. A host starts in the mode of the build ([`Mode::for_build`]:
+    /// development with debug assertions, release without); [`Host::configure`]
+    /// and [`Host::set_mode`] change it.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Sets the run mode. In [`Mode::Release`] the host refuses the development
+    /// tools that can fail ([`Host::enable_timeline`], [`Host::configure`]);
+    /// tools that were running keep running. Call [`Host::require_dev`] before
+    /// [`Host::inject_fault`], which has no way to refuse.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+    }
+
+    /// `Ok` in development mode; in release mode a [`ModeError`] naming `feature`.
+    pub fn require_dev(&self, feature: &'static str) -> Result<(), ModeError> {
+        self.mode.require_dev(feature)
+    }
+
+    /// Applies the parts of `config` that belong to a running host: the run
+    /// mode, crash bundles, autosave, the timeline (switched on when asked for,
+    /// never off) and the development tools of the simulation (set to exactly
+    /// what `config` says). The pacing settings are those of [`Host::new`]
+    /// ([`EngineConfig::host_config`]); call [`Host::set_save_context`] first.
+    ///
+    /// Directories come from `dirs`; `build` is named in crash bundle manifests.
+    /// Nothing is switched on unless the whole of `config` can be applied: the
+    /// mode and the save context are checked first. A failure while a feature is
+    /// being set up (an autosave directory that cannot be made) leaves the ones
+    /// before it on.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::DevOnly`] for a development tool in release mode;
+    /// [`HostError::InvalidConfig`] when autosave or recovery is on and the host
+    /// has no save context, or recovery is on and the host is halted;
+    /// [`HostError::Persist`] and [`HostError::Timeline`] from setting them up.
+    pub fn configure(
+        &mut self,
+        config: &EngineConfig,
+        dirs: &UserDirs,
+        build: &BuildId,
+    ) -> Result<(), HostError> {
+        config.check_mode()?;
+        if (config.autosave.enabled || config.recovery.enabled) && self.context.is_none() {
+            return Err(HostError::InvalidConfig(
+                "autosave and recovery need a save context; call set_save_context first",
+            ));
+        }
+        if config.recovery.enabled && self.is_halted() {
+            return Err(HostError::InvalidConfig(
+                "recovery cannot start on a halted host",
+            ));
+        }
+        self.mode = config.mode;
+        self.build_id = Some(build.to_string());
+        self.swaps.policy = config.dev.replay_content;
+        self.sim.set_attribution(config.dev.attribution);
+        self.sim.set_causality(match config.dev.causality {
+            0 => None,
+            capacity => Some(usize::try_from(capacity).unwrap_or(usize::MAX)),
+        });
+        self.sim
+            .set_cache_verification(config.dev.cache_verification_every);
+        self.sim.set_shuffle(config.shuffle());
+        if config.recovery.enabled {
+            self.enable_recovery(config.recovery_config(dirs, build))?;
+        }
+        if config.autosave.enabled {
+            self.enable_autosave(config.autosave_config(dirs))?;
+        }
+        if config.timeline.enabled {
+            self.enable_timeline(config.timeline_config())?;
+        }
+        Ok(())
     }
 
     /// Starts a [`Timeline`] at the simulation's current state, replacing one
@@ -442,8 +549,10 @@ impl Host {
     ///
     /// # Errors
     ///
-    /// The configuration must be valid ([`TimelineError`]).
+    /// The configuration must be valid ([`TimelineError`]), and the host must be
+    /// in development mode ([`HostError::DevOnly`]).
     pub fn enable_timeline(&mut self, config: TimelineConfig) -> Result<(), HostError> {
+        self.mode.require_dev("the timeline")?;
         self.timeline = Some(Timeline::new(&self.sim, config)?);
         Ok(())
     }
@@ -800,6 +909,7 @@ impl Host {
             reason,
             backtrace,
             &self.metrics.snapshot(),
+            self.swaps.bundles(),
         );
         if let Err(error) = &result {
             tracing::error!(%error, "the crash bundle could not be written");
@@ -940,7 +1050,7 @@ impl Host {
         self.shared.status.store(Arc::new(status));
     }
 
-    fn publish(&mut self) {
+    pub(crate) fn publish(&mut self) {
         profiling::scope!("host::publish");
         let snapshot = self.sim.snapshot();
         self.metrics.record_publication(&snapshot);
@@ -1026,9 +1136,27 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// A content swap on its way to the thread of a session.
+struct SwapJob {
+    request: SwapRequest,
+    commit: Box<dyn FnOnce() -> Result<(), SwapError> + Send>,
+}
+
+impl std::fmt::Debug for SwapJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwapJob")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How many swap results are kept for [`HostView::take_swap_results`].
+const SWAP_RESULTS_KEPT: usize = 32;
+
 /// What a [`Session`] tells its thread.
 #[derive(Debug)]
 enum Control {
+    SwapContent(SwapJob),
     SetSpeed(Speed),
     Step(u64),
     Seek(u64),
@@ -1136,6 +1264,36 @@ impl Session {
     pub fn seek(&self, tick: u64) -> Result<(), HostError> {
         self.control
             .send(Control::Seek(tick))
+            .map_err(|_| HostError::Closed)
+    }
+
+    /// Swaps content in the session's host (see [`Host::swap_content`]). The
+    /// request returns at once; the swap happens at the next tick boundary the
+    /// thread reaches and [`HostView::take_swap_results`] says what came of it.
+    pub fn swap_content(
+        &self,
+        live: Arc<parva_content::LiveContent>,
+        pending: crate::swap::PendingSwap,
+    ) -> Result<(), HostError> {
+        let (request, prepared) = pending.into_parts();
+        self.swap_content_with(request, move || {
+            live.commit(prepared)?;
+            Ok(())
+        })
+    }
+
+    /// As [`Session::swap_content`], for a game that keeps its content somewhere
+    /// else: `commit` makes it current (see [`Host::swap_content_with`]).
+    pub fn swap_content_with(
+        &self,
+        request: SwapRequest,
+        commit: impl FnOnce() -> Result<(), SwapError> + Send + 'static,
+    ) -> Result<(), HostError> {
+        self.control
+            .send(Control::SwapContent(SwapJob {
+                request,
+                commit: Box::new(commit),
+            }))
             .map_err(|_| HostError::Closed)
     }
 
@@ -1251,6 +1409,21 @@ fn apply(host: &mut Host, message: Control) -> Flow {
                 .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
         }
         Control::InjectFault(plan) => host.inject_fault(plan),
+        Control::SwapContent(job) => {
+            let outcome = host.swap_content_with(job.request, job.commit);
+            if let Err(error) = &outcome {
+                tracing::warn!(code = error.code(), %error, "a content swap was refused");
+            }
+            let mut results = host
+                .shared
+                .swaps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while results.len() >= SWAP_RESULTS_KEPT {
+                results.pop_front();
+            }
+            results.push_back(outcome);
+        }
         Control::Save(path) => {
             if let Err(error) = host.save_in_background(path.clone()) {
                 push_outcome(

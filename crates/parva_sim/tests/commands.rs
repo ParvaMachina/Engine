@@ -6,13 +6,15 @@ mod common;
 use std::sync::Arc;
 
 use parva_sim::{
-    ByteReader, CanonWriter, Command, CommandOutcome, CommandRegistryError, DayCalendar,
-    DecodeError, Denial, DenialValue, Fx, Issuer, Sim, SimBuilder, SimConfig, SubmitError, World,
+    Access, ByteReader, CONTENT_SWAP_KIND, CanonWriter, Command, CommandOutcome,
+    CommandRegistryError, CommandSource, ContentSwap, DayCalendar, DecideCtx, DecodeError, Denial,
+    DenialValue, EffectSink, Fx, Issuer, Resource, RewindError, Schedule, Sim, SimBuilder,
+    SimConfig, SubmitError, SwapError, SystemError, SystemSpec, World, parse_content_swap_payload,
 };
 
 use common::{
-    AgentId, AgentTable, Fragile, Gift, LedgerTable, RegionId, RegionTable, Roll, SetGold, Settle,
-    ledger_id,
+    AddWealth, AgentId, AgentTable, Fragile, Gift, LedgerTable, RegionId, RegionTable, Roll,
+    SetGold, Settle, ledger_id,
 };
 
 fn sim(seed: u64) -> Sim {
@@ -556,4 +558,294 @@ fn idempotency_is_checked_against_what_was_applied() {
             seq: 2 - 1
         }
     );
+}
+
+// --- content swaps -------------------------------------------------------------
+
+/// A rate table: the sort of thing compiled content is.
+#[derive(Debug)]
+struct Rates {
+    bonus: i64,
+}
+
+impl Resource for Rates {
+    const NAME: &'static str = "test.rates";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..8].copy_from_slice(&self.bonus.to_le_bytes());
+        out
+    }
+}
+
+/// Another type under the same name.
+struct Imposter;
+
+impl Resource for Imposter {
+    const NAME: &'static str = "test.rates";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        [0; 32]
+    }
+}
+
+struct Stranger;
+
+impl Resource for Stranger {
+    const NAME: &'static str = "test.stranger";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        [0; 32]
+    }
+}
+
+fn pay_bonus(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    let rates = ctx.resource::<Rates>()?;
+    out.emit(
+        0,
+        AddWealth {
+            region: RegionId::new(0, 0),
+            amount: Fx::from_int(rates.bonus),
+        },
+    );
+    Ok(())
+}
+
+fn rates_sim(bonus: i64) -> Sim {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder
+        .resource(Arc::new(Rates { bonus }))
+        .unwrap()
+        .add_system(SystemSpec::decide(
+            "pay_bonus",
+            Schedule::daily(),
+            Access::new().resource::<Rates>().write::<RegionTable>(),
+            pay_bonus,
+        ))
+        .unwrap()
+        .register_command::<Gift>()
+        .unwrap();
+    builder.build(common::test_world()).unwrap()
+}
+
+fn swap_to(bonus: i64, fingerprint: u8) -> ContentSwap {
+    ContentSwap::new([fingerprint; 32]).with_resource(Arc::new(Rates { bonus }))
+}
+
+fn region0(sim: &Sim) -> Fx {
+    sim.world()
+        .table::<RegionTable>()
+        .unwrap()
+        .get_wealth(RegionId::new(0, 0))
+        .unwrap()
+}
+
+#[test]
+fn a_swap_applies_at_the_boundary_before_the_commands_and_is_logged() {
+    let mut sim = rates_sim(1);
+    sim.run(2).unwrap();
+    sim.submit(Issuer(1), 1, gift(0, 5)).unwrap();
+    sim.apply_content_swap(swap_to(5, 9)).unwrap();
+    assert_eq!(sim.world().resource::<Rates>().unwrap().bonus, 5);
+    sim.step().unwrap();
+    // Two ticks at 1, then the tick of the swap at 5.
+    assert_eq!(region0(&sim), Fx::from_int(7));
+
+    let records: Vec<_> = sim.command_log().sourced().collect();
+    assert_eq!(records.len(), 2);
+    let (swap, source) = records[0];
+    assert_eq!(source, CommandSource::Engine);
+    assert_eq!(swap.kind, CONTENT_SWAP_KIND);
+    assert_eq!(swap.tick, 2);
+    assert_eq!(swap.seq, 0);
+    assert_eq!(swap.outcome, CommandOutcome::Applied);
+    assert_eq!(parse_content_swap_payload(&swap.payload), Some([9; 32]));
+    // The swap comes before the command of the same boundary.
+    assert_eq!(records[1].1, CommandSource::External);
+    assert_eq!(records[1].0.tick, 2);
+}
+
+#[test]
+fn queued_commands_run_with_the_new_resources_and_a_second_swap_has_the_next_seq() {
+    let mut sim = rates_sim(1);
+    sim.submit_at(3, Issuer(1), 1, gift(0, 1)).unwrap();
+    sim.run(1).unwrap();
+    sim.apply_content_swap(swap_to(2, 1)).unwrap();
+    assert_eq!(sim.pending_commands(), 1, "the swap leaves the queue alone");
+    sim.run(1).unwrap();
+    sim.apply_content_swap(swap_to(3, 2)).unwrap();
+    sim.run(2).unwrap();
+    let swaps: Vec<_> = sim
+        .command_log()
+        .sourced()
+        .filter(|(_, source)| *source == CommandSource::Engine)
+        .map(|(record, _)| (record.tick, record.seq))
+        .collect();
+    assert_eq!(swaps, [(1, 0), (2, 1)]);
+    // Ticks 0 to 3 pay 1, 2, 3, 3.
+    assert_eq!(region0(&sim), Fx::from_int(9));
+    assert!(
+        sim.command_log()
+            .records()
+            .iter()
+            .any(|r| r.kind == Gift::KIND)
+    );
+}
+
+#[test]
+fn a_swap_moves_no_hash_by_itself_and_a_run_without_swaps_has_none_in_its_log() {
+    // A swap to resources that compute the same thing: the world is the same.
+    let mut plain = rates_sim(3);
+    plain.run(6).unwrap();
+    let mut swapped = rates_sim(3);
+    swapped.run(2).unwrap();
+    swapped.apply_content_swap(swap_to(3, 7)).unwrap();
+    swapped.run(4).unwrap();
+    assert_eq!(swapped.world().hash(), plain.world().hash());
+    assert_eq!(swapped.hash_log(), plain.hash_log());
+    // The log is what records the swap.
+    assert_ne!(swapped.command_log().hash(), plain.command_log().hash());
+    assert!(plain.command_log().is_empty());
+    assert!(
+        plain
+            .command_log()
+            .sourced()
+            .all(|(_, source)| source != CommandSource::Engine)
+    );
+}
+
+#[test]
+fn a_snapshot_taken_before_a_swap_keeps_its_resources() {
+    let mut sim = rates_sim(1);
+    let before = sim.snapshot();
+    sim.apply_content_swap(swap_to(4, 1)).unwrap();
+    assert_eq!(before.resource::<Rates>().unwrap().bonus, 1);
+    assert_eq!(sim.snapshot().resource::<Rates>().unwrap().bonus, 4);
+    assert_ne!(
+        before.resource_fingerprints(),
+        sim.snapshot().resource_fingerprints()
+    );
+}
+
+#[test]
+fn a_swap_that_cannot_apply_changes_nothing() {
+    let mut sim = rates_sim(1);
+    let refused = [
+        (ContentSwap::new([1; 32]), SwapError::Empty),
+        (
+            ContentSwap::new([1; 32])
+                .with_resource(Arc::new(Rates { bonus: 2 }))
+                .with_resource(Arc::new(Rates { bonus: 3 })),
+            SwapError::Duplicate("test.rates"),
+        ),
+        (
+            ContentSwap::new([1; 32]).with_resource(Arc::new(Stranger)),
+            SwapError::Unknown("test.stranger"),
+        ),
+        (
+            ContentSwap::new([1; 32]).with_resource(Arc::new(Imposter)),
+            SwapError::TypeMismatch("test.rates"),
+        ),
+        // One good value does not carry a bad one along.
+        (
+            ContentSwap::new([1; 32])
+                .with_resource(Arc::new(Rates { bonus: 8 }))
+                .with_resource(Arc::new(Stranger)),
+            SwapError::Unknown("test.stranger"),
+        ),
+    ];
+    for (swap, error) in refused {
+        assert_eq!(sim.check_content_swap(&swap), Err(error));
+        assert_eq!(sim.apply_content_swap(swap), Err(error));
+        assert_eq!(sim.world().resource::<Rates>().unwrap().bonus, 1);
+        assert!(sim.command_log().is_empty(), "{error}");
+    }
+}
+
+fn fail(_: &mut parva_sim::ApplyCtx<'_>) -> Result<(), SystemError> {
+    Err(SystemError::Failed("scripted failure".to_owned()))
+}
+
+#[test]
+fn a_halted_simulation_takes_no_swap() {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder
+        .resource(Arc::new(Rates { bonus: 1 }))
+        .unwrap()
+        .add_system(SystemSpec::exclusive(
+            "fail",
+            Schedule::daily(),
+            Access::new(),
+            fail,
+        ))
+        .unwrap();
+    let mut sim = builder.build(common::test_world()).unwrap();
+    assert!(sim.step().is_err());
+    assert!(sim.is_halted());
+    assert_eq!(
+        sim.apply_content_swap(swap_to(2, 1)),
+        Err(SwapError::Halted)
+    );
+    assert_eq!(sim.world().resource::<Rates>().unwrap().bonus, 1);
+}
+
+#[test]
+fn a_state_from_before_a_swap_cannot_be_rewound_to() {
+    // The glass box keeps keyframes taken with the old resources; after a swap
+    // they are not this simulation's any more.
+    let mut sim = rates_sim(1);
+    sim.run(2).unwrap();
+    let before = sim.world().clone();
+    sim.apply_content_swap(swap_to(2, 1)).unwrap();
+    sim.run(2).unwrap();
+    assert_eq!(
+        sim.rewind_to(&before, &[], &[], &[]).unwrap_err(),
+        RewindError::ContentMismatch
+    );
+    // A state taken after the swap is fine.
+    let after = sim.world().clone();
+    sim.run(1).unwrap();
+    sim.rewind_to(&after, &[], &[], &[]).unwrap();
+}
+
+#[test]
+fn the_swap_payload_reads_back_and_refuses_anything_else() {
+    let payload = parva_sim::content_swap_payload(&[3; 32]);
+    assert_eq!(parse_content_swap_payload(&payload), Some([3; 32]));
+    assert_eq!(parse_content_swap_payload(&[]), None);
+    assert_eq!(
+        parse_content_swap_payload(&payload[..payload.len() - 1]),
+        None
+    );
+    let mut longer = payload.clone();
+    longer.push(0);
+    assert_eq!(parse_content_swap_payload(&longer), None);
+}
+
+#[test]
+fn a_rewind_keeps_the_swaps_made_at_the_boundary_of_its_state_and_nothing_after() {
+    let mut sim = rates_sim(1);
+    sim.run(2).unwrap();
+    sim.apply_content_swap(swap_to(2, 1)).unwrap();
+    // The state a keyframe takes right after the swap.
+    let keyframe = sim.world().clone();
+    sim.submit(Issuer(1), 1, gift(0, 1)).unwrap();
+    sim.run(3).unwrap();
+    sim.apply_content_swap(swap_to(2, 1)).unwrap();
+    let log: Vec<_> = sim
+        .command_log()
+        .sourced()
+        .map(|(record, source)| (record.clone(), source))
+        .collect();
+    assert_eq!(log.len(), 3);
+
+    sim.rewind_to(&keyframe, &[], &log, &[]).unwrap();
+    // The swap at the keyframe's own tick stays; the command that ran at that tick
+    // after it, and the later swap, are history that has not happened yet.
+    let kept: Vec<_> = sim
+        .command_log()
+        .sourced()
+        .map(|(record, source)| (record.tick, source))
+        .collect();
+    assert_eq!(kept, [(2, CommandSource::Engine)]);
 }

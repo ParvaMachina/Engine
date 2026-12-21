@@ -28,7 +28,8 @@ pub enum CommandOutcome {
 }
 
 /// Where a command came from. The engine runs the lanes at a boundary in this
-/// order: external, then internal.
+/// order: engine records first (they are written when applied, before the
+/// boundary's commands), then external, then internal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum CommandSource {
@@ -41,6 +42,11 @@ pub enum CommandSource {
         /// Registration index of the system that asked.
         system: u32,
     },
+    /// Done by the engine itself at a tick boundary, before the commands of that
+    /// tick: a [content swap](crate::CONTENT_SWAP_KIND). A replay does not feed
+    /// these as commands; it carries them in a lane of their own and re-applies
+    /// them. A run without swaps has none, and its log is what it always was.
+    Engine,
 }
 
 /// One command that reached a tick boundary.
@@ -124,6 +130,7 @@ impl CommandLog {
             match source {
                 CommandSource::External => writer.write_u8(0),
                 CommandSource::Internal { system } => writer.write_u8(1).write_u32(system),
+                CommandSource::Engine => writer.write_u8(2),
             };
             writer
                 .write_u64(record.tick)

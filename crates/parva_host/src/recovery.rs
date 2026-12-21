@@ -44,8 +44,9 @@
 use std::backtrace::Backtrace;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
+use parva_save::replay::ReplaySwap;
 use parva_save::{Replay, ReplayStart, SimResume, encode_replay, encode_snapshot, write_atomic};
 use parva_sim::{CommandOutcome, Sim, Snapshot};
 
@@ -179,10 +180,13 @@ struct Start {
     hash: u64,
     /// Whether the start is also written out as `recovery.prvs`.
     write_recovery_file: bool,
+    /// The source bundles of the contents the run swapped to, for the replay.
+    contents: Vec<([u8; 32], Arc<[u8]>)>,
 }
 
 /// Writes the bundle of a failed tick of a running host: the recovery point is
 /// the last published `boundary`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_host_bundle(
     config: &RecoveryConfig,
     context: &SaveContext,
@@ -191,6 +195,7 @@ pub(crate) fn write_host_bundle(
     reason: &HaltReason,
     backtrace: Option<&str>,
     metrics: &MetricsSnapshot,
+    contents: Vec<([u8; 32], Arc<[u8]>)>,
 ) -> Result<CrashBundle, PersistError> {
     let bytes = encode_snapshot(
         &boundary.snapshot,
@@ -204,6 +209,7 @@ pub(crate) fn write_host_bundle(
         hash: boundary.snapshot.hash(),
         replay_start: ReplayStart::Save(bytes),
         write_recovery_file: true,
+        contents,
     };
     write_bundle(
         config,
@@ -258,6 +264,7 @@ pub fn write_headless_bundle(
         tick: start_tick,
         hash: start_hash,
         write_recovery_file,
+        contents: Vec::new(),
     };
     write_bundle(
         config,
@@ -268,6 +275,32 @@ pub fn write_headless_bundle(
         None,
         "headless",
     )
+}
+
+/// Makes the content swaps of the replay start where the replay does.
+///
+/// The recovery point is a state that already carries the content of the last
+/// swap before it, and a replay that ran from there would be rebuilt with the
+/// game's own content. So the swaps up to the start collapse into one at the
+/// start tick, to the content that was current then, and the swaps after it stay;
+/// every content a swap names is embedded when the host kept its bundle, which is
+/// what lets the replay of a crash run on another machine.
+fn carry_swaps(replay: &mut Replay, start: &Start) {
+    let before = replay.swaps.partition_point(|swap| swap.tick <= start.tick);
+    if before > 0 {
+        let current = replay.swaps[before - 1].fingerprint;
+        replay.swaps.drain(..before);
+        replay.swaps.insert(
+            0,
+            ReplaySwap {
+                tick: start.tick,
+                fingerprint: current,
+            },
+        );
+    }
+    for (fingerprint, bundle) in &start.contents {
+        replay.embed_content(*fingerprint, bundle.to_vec());
+    }
 }
 
 fn write_bundle(
@@ -352,6 +385,7 @@ fn write_files(
         .derived
         .retain(|derived| derived.command.tick >= start.tick);
     replay.tick_hashes.retain(|(tick, _)| *tick >= start.tick);
+    carry_swaps(&mut replay, start);
     replay.end_tick = failure.tick.saturating_add(1);
     let replay_bytes = encode_replay(&replay, &options)?;
 

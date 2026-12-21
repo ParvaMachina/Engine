@@ -47,6 +47,33 @@ use crate::world::Snapshot;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Issuer(pub u32);
 
+/// The issuer written on the records the engine makes itself
+/// ([`CommandSource::Engine`](crate::CommandSource::Engine)). It is never used for
+/// idempotency: those records are not submitted.
+pub const ENGINE_ISSUER: Issuer = Issuer(u32::MAX);
+
+/// The `kind` of the command-log record a content swap leaves. Its payload is
+/// the swap's fingerprint ([`content_swap_payload`]).
+pub const CONTENT_SWAP_KIND: &str = "engine.content_swap";
+
+/// The payload of a content-swap record: the swap's fingerprint, length-prefixed.
+pub fn content_swap_payload(fingerprint: &[u8; 32]) -> Vec<u8> {
+    let mut writer = CanonWriter::new_vec();
+    writer.write_bytes_prefixed(fingerprint);
+    writer.into_inner()
+}
+
+/// The fingerprint in the payload of a content-swap record; `None` for bytes
+/// [`content_swap_payload`] could not have written.
+pub fn parse_content_swap_payload(payload: &[u8]) -> Option<[u8; 32]> {
+    let mut reader = ByteReader::new(payload);
+    let bytes = reader.read_bytes_prefixed().ok()?;
+    if !reader.is_empty() {
+        return None;
+    }
+    bytes.try_into().ok()
+}
+
 /// A parameter of a [`Denial`], for the localised message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DenialValue {

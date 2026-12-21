@@ -136,8 +136,9 @@ pub use column::{
     AnyColumn, Cell, Column, ColumnWriter, DEFAULT_CHUNK_SHIFT, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT,
 };
 pub use command::{
-    ByteReader, Command, CommandRegistry, CommandRegistryError, CommandTicket, DecodeError, Denial,
-    DenialValue, DynCommand, Issuer, SubmitError,
+    ByteReader, CONTENT_SWAP_KIND, Command, CommandRegistry, CommandRegistryError, CommandTicket,
+    DecodeError, Denial, DenialValue, DynCommand, ENGINE_ISSUER, Issuer, SubmitError,
+    content_swap_payload, parse_content_swap_payload,
 };
 pub use diff::{CellChange, Change, WorldDiff, diff};
 pub use effect::{ApplyCtx, Effect, EffectSink, RngCoord};
@@ -179,7 +180,9 @@ pub use query::{
 pub use reflect::{
     CellValue, ColumnMeta, HistoryMeta, PairMeta, Reflect, TableKind, TableMeta, ValueKind,
 };
-pub use resource::{Resource, ResourceError, ResourceSet, ResourceSetError};
+pub use resource::{
+    ContentSwap, Resource, ResourceError, ResourceSet, ResourceSetError, SwapError,
+};
 pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
 pub use shuffle::Shuffle;

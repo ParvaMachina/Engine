@@ -156,6 +156,19 @@ impl World {
         self.resources = Arc::new(resources);
     }
 
+    /// Replaces the resources `swap` names. A snapshot taken before keeps the
+    /// resources it was taken with: the set is copied when it is shared.
+    pub(crate) fn swap_resources(&mut self, swap: &crate::resource::ContentSwap) {
+        Arc::make_mut(&mut self.resources).apply_swap(swap);
+    }
+
+    pub(crate) fn check_swap(
+        &self,
+        swap: &crate::resource::ContentSwap,
+    ) -> Result<(), crate::resource::SwapError> {
+        self.resources.check_swap(swap)
+    }
+
     /// The scheduled event queue.
     pub fn events(&self) -> &EventQueue {
         &self.events

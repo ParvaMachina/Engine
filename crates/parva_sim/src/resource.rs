@@ -21,6 +21,18 @@
 //!   of the resource itself (a route cache over a constant map): it may change how
 //!   long an answer takes, never the answer.
 //!
+//! # Swapping
+//!
+//! The one thing that changes a resource of a running simulation is a
+//! [`ContentSwap`] ([`Sim::apply_content_swap`](crate::Sim::apply_content_swap)):
+//! at a tick boundary, before the commands of that tick, some resources are
+//! replaced by others of the same name and type, and the swap is written to the
+//! command log (kind [`CONTENT_SWAP_KIND`](crate::CONTENT_SWAP_KIND), source
+//! [`CommandSource::Engine`](crate::CommandSource::Engine)) with an opaque
+//! identity the caller chose. The simulation knows nothing about what the
+//! resources hold; a game that hot-reloads its content binds the new compiled
+//! database into new resource values and hands them over.
+//!
 //! [`SimBuilder::resource`]: crate::SimBuilder::resource
 //! [`SimBuilder::build`]: crate::SimBuilder::build
 //! [`DecideCtx::resource`]: crate::DecideCtx::resource
@@ -75,6 +87,88 @@ struct Entry {
     fingerprint: [u8; 32],
 }
 
+/// Why a [`ContentSwap`] was not applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SwapError {
+    /// The simulation halted after an error; its state cannot be trusted.
+    #[error("the simulation is halted")]
+    Halted,
+    /// The swap replaces nothing.
+    #[error("the content swap holds no resource")]
+    Empty,
+    /// The swap carries two values for one resource.
+    #[error("the content swap carries resource `{0}` twice")]
+    Duplicate(&'static str),
+    /// The simulation has no resource of this name, so there is nothing to replace.
+    #[error("the simulation has no resource `{0}` to replace")]
+    Unknown(&'static str),
+    /// The new value is not of the type the simulation runs with.
+    #[error("the new value of resource `{0}` is not of the type the simulation runs with")]
+    TypeMismatch(&'static str),
+}
+
+struct Replacement {
+    name: &'static str,
+    value: Arc<dyn Any + Send + Sync>,
+    fingerprint: [u8; 32],
+}
+
+/// New values for some resources, and the identity of what they were built from.
+///
+/// Built with [`ContentSwap::new`] and [`ContentSwap::with_resource`], applied by
+/// [`Sim::apply_content_swap`](crate::Sim::apply_content_swap).
+pub struct ContentSwap {
+    fingerprint: [u8; 32],
+    replacements: Vec<Replacement>,
+}
+
+impl std::fmt::Debug for ContentSwap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentSwap")
+            .field("fingerprint", &self.fingerprint)
+            .field(
+                "resources",
+                &self.replacements.iter().map(|r| r.name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl ContentSwap {
+    /// A swap that replaces nothing yet. `fingerprint` is the identity of the
+    /// content the new values come from: opaque to the simulation, written to
+    /// the command log and into replays, where it says which content a tick
+    /// boundary switched to.
+    pub fn new(fingerprint: [u8; 32]) -> ContentSwap {
+        ContentSwap {
+            fingerprint,
+            replacements: Vec::new(),
+        }
+    }
+
+    /// Adds the new value of resource `R`.
+    #[must_use]
+    pub fn with_resource<R: Resource>(mut self, value: Arc<R>) -> ContentSwap {
+        let fingerprint = value.fingerprint();
+        self.replacements.push(Replacement {
+            name: R::NAME,
+            value,
+            fingerprint,
+        });
+        self
+    }
+
+    /// The identity of the content this swap switches to.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
+    /// The names of the resources it replaces, in the order they were added.
+    pub fn resource_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.replacements.iter().map(|replacement| replacement.name)
+    }
+}
+
 /// The resources of a world, by name.
 #[derive(Clone, Default)]
 pub struct ResourceSet {
@@ -124,6 +218,43 @@ impl ResourceSet {
             .iter()
             .map(|(name, entry)| (*name, entry.fingerprint))
             .collect()
+    }
+
+    /// Whether `swap` could be applied: it replaces something, each name once,
+    /// each one the set has, each with a value of the same type.
+    pub(crate) fn check_swap(&self, swap: &ContentSwap) -> Result<(), SwapError> {
+        if swap.replacements.is_empty() {
+            return Err(SwapError::Empty);
+        }
+        for (index, replacement) in swap.replacements.iter().enumerate() {
+            if swap.replacements[..index]
+                .iter()
+                .any(|earlier| earlier.name == replacement.name)
+            {
+                return Err(SwapError::Duplicate(replacement.name));
+            }
+            let current = self
+                .entries
+                .get(replacement.name)
+                .ok_or(SwapError::Unknown(replacement.name))?;
+            // `type_id` of the trait object is the type behind it, not the `Arc`.
+            if (*current.value).type_id() != (*replacement.value).type_id() {
+                return Err(SwapError::TypeMismatch(replacement.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the resources `swap` names. Call [`check_swap`](Self::check_swap) first.
+    pub(crate) fn apply_swap(&mut self, swap: &ContentSwap) {
+        for replacement in &swap.replacements {
+            if let Some(entry) = self.entries.get_mut(replacement.name) {
+                *entry = Entry {
+                    value: Arc::clone(&replacement.value),
+                    fingerprint: replacement.fingerprint,
+                };
+            }
+        }
     }
 
     /// Number of resources.
