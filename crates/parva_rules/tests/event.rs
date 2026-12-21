@@ -1037,3 +1037,50 @@ fn a_budget_of_zero_drops_chains_but_not_what_the_pulse_draws() {
     assert!(notes.iter().any(|key| key == "event.chain_dropped"));
     assert_eq!(realm(&sim, 0).1, Fx::from_int(90));
 }
+
+// --- order shuffling --------------------------------------------------------------------
+
+/// The runtime's systems and handlers declare the events they schedule, so a game
+/// that shuffles the order of its systems is not stopped at the first pulse, and the
+/// shuffled run reaches the hash the plain one does.
+#[test]
+fn the_runtime_declares_the_events_it_schedules_so_shuffling_runs_clean() {
+    // Pulses draw `famine`, which chains `relief`; `council` opens a choice that
+    // times out; a recurring action starts a chain of its own.
+    let mut events = famine_and_relief();
+    events.extend(council());
+    let recurring = [RecurringSpec {
+        id: "relief_every_week".into(),
+        scope: "actor".into(),
+        every_days: 7,
+        offset_days: 2,
+        trigger: None,
+        effects: vec![chain("relief", 1)],
+    }];
+
+    let plain_sim = |seed| {
+        let mut sim = builder(&events, &recurring, seed).0.build(world()).unwrap();
+        sim.run_until(40).unwrap();
+        sim
+    };
+    for seed in [1, 2, 3] {
+        let plain = plain_sim(seed);
+        assert!(!history(&plain).is_empty(), "events fired");
+        for shuffle_seed in 0..8 {
+            let mut shuffled = builder(&events, &recurring, seed).0.build(world()).unwrap();
+            shuffled.set_shuffle(Some(parva_sim::Shuffle::systems(shuffle_seed)));
+            // `TickError::UndeclaredEventAccess` would be the error here.
+            shuffled.run_until(40).unwrap();
+            assert_eq!(
+                shuffled.world().hash(),
+                plain.world().hash(),
+                "seed {seed}, shuffle {shuffle_seed}"
+            );
+            assert_eq!(
+                shuffled.hash_log().entries(),
+                plain.hash_log().entries(),
+                "seed {seed}, shuffle {shuffle_seed}"
+            );
+        }
+    }
+}

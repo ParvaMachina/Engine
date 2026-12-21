@@ -1263,7 +1263,8 @@ impl EventRuntime {
             EventHandler::new(
                 EventKind::FIRE,
                 "events.fire",
-                self.writer_access(&engine),
+                self.writer_access(&engine)
+                    .schedules(&[EventKind::FIRE, EventKind::CHOICE_TIMEOUT]),
                 fire,
             )
             .with_payload(fire_layout(kind, scope_tables.clone())),
@@ -1272,7 +1273,7 @@ impl EventRuntime {
             EventHandler::new(
                 EventKind::CHOICE_CHOSEN,
                 "events.choose",
-                self.writer_access(&engine),
+                self.writer_access(&engine).schedules(&[EventKind::FIRE]),
                 chosen,
             )
             .with_payload(parva_sim::chosen_layout(kind, scope_tables)),
@@ -1281,7 +1282,7 @@ impl EventRuntime {
             EventHandler::new(
                 EventKind::CHOICE_TIMEOUT,
                 "events.timeout",
-                self.writer_access(&engine),
+                self.writer_access(&engine).schedules(&[EventKind::FIRE]),
                 timed_out,
             )
             .with_payload(parva_sim::timeout_layout()),
@@ -1290,13 +1291,15 @@ impl EventRuntime {
         builder.add_system(SystemSpec::decide(
             "events.pulse",
             Schedule::every(pulse_days).staggered(),
-            self.reader_access(),
+            // Its effects queue the firings it drew.
+            self.reader_access().schedules(&[EventKind::FIRE]),
             pulse,
         ))?;
         builder.add_system(SystemSpec::decide(
             "events.recurring",
             Schedule::daily(),
-            self.writer_access(&[]),
+            // Its effects start the chains of the recurring actions.
+            self.writer_access(&[]).schedules(&[EventKind::FIRE]),
             recurring,
         ))?;
         builder.add_system(SystemSpec::decide(
