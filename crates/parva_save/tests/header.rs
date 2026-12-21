@@ -63,13 +63,14 @@ fn bad_magic_is_refused() {
 
 #[test]
 fn unsupported_versions_are_refused() {
-    for version in [0u16, 2, 9, u16::MAX] {
+    for version in [0u16, 3, 9, u16::MAX] {
         let mut bytes = aged_save();
         bytes[4..6].copy_from_slice(&version.to_le_bytes());
         let error =
             Header::read(&mut &bytes[..], ContainerKind::Save, &Limits::default()).unwrap_err();
         assert!(
-            matches!(error, SaveError::UnsupportedVersion { found, supported: 1 } if found == version),
+            matches!(&error, SaveError::UnsupportedVersion { what, found, supported: 2 }
+                if what == "container" && *found == u32::from(version)),
             "{error}"
         );
     }
@@ -137,4 +138,51 @@ fn header_ceilings_are_enforced_before_allocation() {
     };
     let error = Header::read(&mut &bytes[..], ContainerKind::Save, &short_names).unwrap_err();
     assert!(matches!(error, SaveError::LimitExceeded { .. }), "{error}");
+}
+
+#[test]
+fn the_save_schema_is_in_the_header_and_round_trips() {
+    let bytes = aged_save();
+    let limits = Limits::default();
+    let (mut header, _) = Header::read(&mut &bytes[..], ContainerKind::Save, &limits).unwrap();
+    assert_eq!(header.format_version, 2);
+    assert_eq!(header.save_schema, 1, "the first schema");
+
+    header.save_schema = 7;
+    let encoded = header.encode(&limits).unwrap();
+    let (again, _) = Header::read(&mut &encoded[..], ContainerKind::Save, &limits).unwrap();
+    assert_eq!(again.save_schema, 7);
+    assert_eq!(again, header);
+}
+
+#[test]
+fn a_container_version_1_header_has_no_save_schema_and_reads_as_schema_1() {
+    let bytes = aged_save();
+    let limits = Limits::default();
+    let (mut header, _) = Header::read(&mut &bytes[..], ContainerKind::Save, &limits).unwrap();
+    let current = header.encode(&limits).unwrap();
+
+    header.format_version = 1;
+    let old = header.encode(&limits).unwrap();
+    assert_eq!(old.len() + 4, current.len(), "one u32 shorter");
+    let (read, _) = Header::read(&mut &old[..], ContainerKind::Save, &limits).unwrap();
+    assert_eq!((read.format_version, read.save_schema), (1, 1));
+
+    // A version 1 header cannot say anything else.
+    header.save_schema = 2;
+    assert!(matches!(
+        header.encode(&limits),
+        Err(SaveError::InvalidHeader(_))
+    ));
+}
+
+#[test]
+fn save_schema_zero_does_not_exist() {
+    let bytes = aged_save();
+    let limits = Limits::default();
+    let (mut header, _) = Header::read(&mut &bytes[..], ContainerKind::Save, &limits).unwrap();
+    header.save_schema = 0;
+    let encoded = header.encode(&limits).unwrap();
+    let error = Header::read(&mut &encoded[..], ContainerKind::Save, &limits).unwrap_err();
+    assert!(matches!(error, SaveError::InvalidHeader(_)), "{error}");
 }

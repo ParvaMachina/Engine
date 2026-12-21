@@ -28,12 +28,12 @@ expression: value
     "end_tick": 70,
     "files": [
       {
-        "bytes": 1801,
+        "bytes": 1809,
         "kind": "replay",
         "path": "<tmp>/resumed.prvr"
       },
       {
-        "bytes": 1046,
+        "bytes": 1050,
         "kind": "save",
         "path": "<tmp>/resumed.prva"
       }

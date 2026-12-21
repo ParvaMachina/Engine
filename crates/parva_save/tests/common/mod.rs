@@ -6,7 +6,10 @@
 
 use std::sync::Arc;
 
-use parva_save::{Limits, SaveIdentity, SaveOptions, TableRegistry};
+use parva_save::{
+    Codec, Container, ContainerKind, Header, Limits, SaveIdentity, SaveOptions, Section,
+    TableRegistry, encode_container,
+};
 use parva_sim::{
     Access, ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecideCtx, DecodeError,
     Denial, DenialValue, Effect, EffectSink, EventHandler, EventKind, Fx, Invariant, Issuer, RowId,
@@ -536,4 +539,36 @@ pub fn aged_sim() -> Sim {
 /// The saved bytes of [`aged_sim`] (zstd).
 pub fn aged_save() -> Vec<u8> {
     parva_save::encode_sim(&aged_sim(), &identity(), &registry(), &options()).unwrap()
+}
+
+/// Reads every section of `bytes`, lets `edit` change them (and the header), and
+/// writes a new container whose checksums are valid again: input that is
+/// well-formed on the outside and wrong on the inside.
+pub fn rewrite_save(bytes: &[u8], edit: impl FnOnce(&mut Vec<Section>, &mut Header)) -> Vec<u8> {
+    let limits = Limits::default();
+    let container = Container::parse(bytes.to_vec(), ContainerKind::Save, &limits).unwrap();
+    let mut header = container.header().clone();
+    let mut sections: Vec<Section> = header
+        .sections
+        .iter()
+        .map(|entry| {
+            let mut section = Section::new(
+                entry.name.clone(),
+                Codec::Zstd,
+                container.reader().bytes(&entry.name, u64::MAX).unwrap(),
+            );
+            section.schema_version = entry.schema_version;
+            section
+        })
+        .collect();
+    edit(&mut sections, &mut header);
+    encode_container(header, sections, &limits).unwrap()
+}
+
+/// The section called `name`.
+pub fn section_named<'a>(sections: &'a mut [Section], name: &str) -> &'a mut Section {
+    sections
+        .iter_mut()
+        .find(|section| section.name == name)
+        .unwrap_or_else(|| panic!("no section {name}"))
 }

@@ -454,7 +454,9 @@ fn a_compressed_bomb_cannot_inflate_past_its_declared_length() {
 
     // An unknown codec byte.
     let mut bytes = forged("sim/state", Codec::Raw, &[1], 1);
-    let position = 4 + 2 + 4 + 2 + 1 + 2 + 1 + 32 + 32 + 8 + 8 + 8 + 4 + 2 + 9 + 2; // codec byte of the entry
+    // Magic, version, length, two strings, fingerprints, tick, seed, hash, save schema,
+    // section count, the name (length and bytes) and the schema version: the codec byte follows.
+    let position = 4 + 2 + 4 + 2 + 1 + 2 + 1 + 32 + 32 + 8 + 8 + 8 + 4 + 4 + 2 + 9 + 2;
     bytes[position] = 77;
     // The header checksum now fails first; recompute it to reach the codec check.
     let body_len = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;

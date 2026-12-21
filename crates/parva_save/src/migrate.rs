@@ -1,0 +1,891 @@
+//! Save migration: bringing an older save up to the game's current save schema.
+//!
+//! The game declares its current **save schema** (a number, `1` for the first)
+//! and, for every change of the saved shape since, a [`MigrationStep`]: a list of
+//! [`MigrationOp`]s that reshape the raw [`SaveDoc`](crate::SaveDoc). Loading an
+//! older save runs the chain of steps from the save's schema to the current one
+//! (`SaveError::NoMigrationPath` when there is none), then loads the result the
+//! ordinary strict way: a column the steps forgot, or one the table no longer
+//! declares, is an error, never silently skipped (ADR-018).
+//!
+//! **What "migrated" proves.** Before any step runs, the loader hashes the raw
+//! document and compares it with the header's world hash: the file arrived
+//! intact. After the steps, [`MigrationReport`] lists what they changed by name
+//! ([`ManifestEntry`]) and holds the Merkle root of every column before and
+//! after, so [`MigrationReport::unlisted_changes`] can show that no column the
+//! manifest does not name was touched. The migrated world's hash is a new
+//! value (the state changed); a test pins it.
+//!
+//! Steps change cells and shape, never the content fingerprints: an old save
+//! carries the fingerprints of the content it was made with, and a loader that
+//! insists on the current ones refuses it unless a step says
+//! [`MigrationOp::AcceptFingerprints`] for exactly those values.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use parva_sim::CellValue;
+
+use crate::codec::Codec;
+use crate::container::{Container, encode_container};
+use crate::doc::{DocColumn, DocTable, SaveDoc};
+use crate::error::SaveError;
+use crate::header::{ContainerKind, Header};
+use crate::registry::{GENERATIONS_COLUMN, LINKS_COLUMN, TableRegistry, saved_type_name};
+use crate::remap::ContentRemap;
+use crate::state::SavedEvent;
+
+/// A rewriting of one queued event (see [`MigrationOp::MapEvents`]).
+pub type EventMapFn = fn(SavedEvent, &EventMapContext<'_>) -> Result<SavedEvent, String>;
+
+/// Where rows and content ids went, for rewriting an event that points at them.
+pub struct EventMapContext<'a> {
+    rows: &'a BTreeMap<String, Vec<u32>>,
+    content: &'a ContentRemap,
+}
+
+impl EventMapContext<'_> {
+    /// The slot index row `index` of `table` has now. A table no `RemapRows`
+    /// reordered keeps its indices, and `u32::MAX` (no row) stays itself.
+    pub fn row(&self, table: &str, index: u32) -> Result<u32, String> {
+        let Some(moved) = self.rows.get(table) else {
+            return Ok(index);
+        };
+        if index == u32::MAX {
+            return Ok(index);
+        }
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| moved.get(index))
+            .copied()
+            .ok_or_else(|| format!("row {index} is past the rows of `{table}`"))
+    }
+
+    /// The index the content id at `index` of `kind` has now; an error when the
+    /// content no longer has it. `u32::MAX` (no reference) stays itself.
+    pub fn content(&self, kind: &str, index: u32) -> Result<u32, String> {
+        self.content.map_index(kind, index)
+    }
+}
+
+/// One change of the saved shape: the ops that turn a save of schema `from`
+/// into one of schema `to`.
+#[derive(Clone, Debug)]
+pub struct MigrationStep {
+    /// The save schema the step starts from.
+    pub from: u32,
+    /// The save schema it produces. Greater than `from`.
+    pub to: u32,
+    /// The ops, applied in order.
+    pub ops: Vec<MigrationOp>,
+}
+
+/// One operation of a [`MigrationStep`] on the raw document.
+#[derive(Clone, Debug)]
+pub enum MigrationOp {
+    /// Adds a table (build it with [`DocTable::from_table`]). The name must be new.
+    AddTable {
+        /// The table, with its initial rows.
+        table: DocTable,
+    },
+    /// Drops a table and all its rows. Other tables must not point at it any more.
+    DropTable {
+        /// Table name.
+        table: String,
+    },
+    /// Adds a column that the target table declares, giving every occupied
+    /// slot `default` (a free slot gets the type's default, as it would in a
+    /// table that always had the column). The column's type comes from that
+    /// declaration. A history ring takes
+    /// `CellValue::Series(vec![])`, a ring of default samples.
+    AddColumn {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+        /// The value of every cell.
+        default: CellValue,
+    },
+    /// Drops a column.
+    DropColumn {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+    },
+    /// Renames a column. The cells are untouched.
+    RenameColumn {
+        /// Table name.
+        table: String,
+        /// The column's name in the save.
+        from: String,
+        /// Its new name.
+        to: String,
+    },
+    /// Rewrites every cell of an occupied slot of a column with `f`, which
+    /// must return a value of the same kind and type. Free slots hold the
+    /// type's default and are left as they are. A history ring is passed
+    /// as `Series(slots in storage order ++ [Unsigned(head)])`.
+    MapColumn {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+        /// The mapping.
+        f: fn(CellValue) -> CellValue,
+    },
+    /// Reorders the rows of a table so that row `i` is the one whose
+    /// `key_column` holds `keys[i]`, and rewrites **every** relation column that
+    /// points at the table to follow its rows. For tables whose rows are
+    /// defined by content or map data, when that data changed order since the
+    /// save was made. The table must have no free slots; `keys` must name each
+    /// existing key once.
+    RemapRows {
+        /// Table name.
+        table: String,
+        /// A column of unsigned, signed or id cells that identifies a row.
+        key_column: String,
+        /// The keys in the order the rows must have now.
+        keys: Vec<u64>,
+    },
+    /// Rewrites every queued event of `kind`, once all other ops of the load
+    /// have run (and the content ids are remapped), with `f`. `f` gets the
+    /// event and an [`EventMapContext`] that says where the rows of a table
+    /// that `RemapRows` reordered, and the content ids that changed, went. It
+    /// may change the event's `tick`, `order_key` and `payload`, not its `seq`
+    /// or `kind`; the queue is put back in firing order afterwards.
+    ///
+    /// When a load reorders rows, remaps content ids or accepts content or map
+    /// fingerprints that differ, a queued event that no `MapEvents` handles and whose kind the registry did not declare plain
+    /// refuses the load.
+    MapEvents {
+        /// The event kind.
+        kind: u32,
+        /// The rewriting.
+        f: EventMapFn,
+    },
+    /// Gives the ids a content kind had when the save was made, for a save
+    /// that has no id table for it (it was made before the kind was declared).
+    /// Required when a step accepts a different content fingerprint and the
+    /// game declares the kind; the ids are then remapped like a saved table's.
+    /// Values a step writes into a content reference column (`AddColumn`,
+    /// `MapColumn`) are indices into these old ids.
+    ProvideContentIds {
+        /// The content kind.
+        kind: String,
+        /// The ids in index order.
+        ids: Vec<String>,
+    },
+    /// Accepts saves made with these content and map fingerprints as if they
+    /// were the current ones. The loader then writes the current fingerprints
+    /// (the ones the caller expects) into the migrated header.
+    AcceptFingerprints {
+        /// Content fingerprints of the old content.
+        content: Vec<[u8; 32]>,
+        /// Map fingerprints of the old map.
+        map: Vec<[u8; 32]>,
+    },
+}
+
+/// One change a migration made, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManifestEntry {
+    /// A table was added.
+    TableAdded(String),
+    /// A table was dropped.
+    TableDropped(String),
+    /// A column was added.
+    ColumnAdded {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+    },
+    /// A column was dropped.
+    ColumnDropped {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+    },
+    /// A column was renamed.
+    ColumnRenamed {
+        /// Table name.
+        table: String,
+        /// Old name.
+        from: String,
+        /// New name.
+        to: String,
+    },
+    /// A column's cells were rewritten.
+    ColumnMapped {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+    },
+    /// A table's rows were reordered; `relations` are the relation columns
+    /// (`table`, `column`) that were rewritten to follow.
+    RowsRemapped {
+        /// The reordered table.
+        table: String,
+        /// Relation columns that pointed at it.
+        relations: Vec<(String, String)>,
+    },
+    /// The queued events of a kind were rewritten.
+    EventsMapped {
+        /// The event kind.
+        kind: u32,
+        /// How many events.
+        count: u64,
+    },
+    /// A content reference column was remapped to the current content ids.
+    ContentRemapped {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+        /// The content kind.
+        kind: String,
+    },
+}
+
+impl fmt::Display for ManifestEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ManifestEntry::TableAdded(table) => write!(f, "added table `{table}`"),
+            ManifestEntry::TableDropped(table) => write!(f, "dropped table `{table}`"),
+            ManifestEntry::ColumnAdded { table, column } => {
+                write!(f, "added column `{table}.{column}`")
+            }
+            ManifestEntry::ColumnDropped { table, column } => {
+                write!(f, "dropped column `{table}.{column}`")
+            }
+            ManifestEntry::ColumnRenamed { table, from, to } => {
+                write!(f, "renamed column `{table}.{from}` to `{to}`")
+            }
+            ManifestEntry::ColumnMapped { table, column } => {
+                write!(f, "rewrote column `{table}.{column}`")
+            }
+            ManifestEntry::RowsRemapped { table, relations } => {
+                write!(
+                    f,
+                    "reordered rows of `{table}` (relations rewritten: {})",
+                    relations.len()
+                )
+            }
+            ManifestEntry::EventsMapped { kind, count } => {
+                write!(f, "rewrote {count} queued event(s) of kind {kind}")
+            }
+            ManifestEntry::ContentRemapped {
+                table,
+                column,
+                kind,
+            } => write!(
+                f,
+                "remapped content ids of `{table}.{column}` (kind `{kind}`)"
+            ),
+        }
+    }
+}
+
+/// What a load changed to bring a save up to date.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// The save schema the file had.
+    pub from_schema: u32,
+    /// The save schema it was brought to.
+    pub to_schema: u32,
+    /// World hash of the raw document before any step: equal to the file
+    /// header's `world_hash`, which the loader checked.
+    pub source_hash: u64,
+    /// World hash of the migrated document: the hash of the world that was
+    /// restored (the loader checked that too).
+    pub migrated_hash: u64,
+    /// Every change, by name, in the order made.
+    pub manifest: Vec<ManifestEntry>,
+    /// Merkle root of every `(table, column)` before the steps.
+    pub roots_before: BTreeMap<(String, String), u64>,
+    /// Merkle root of every `(table, column)` after the steps.
+    pub roots_after: BTreeMap<(String, String), u64>,
+    /// Whether the content fingerprint differed and a step accepted it.
+    pub content_fingerprint_accepted: bool,
+    /// Whether the map fingerprint differed and a step accepted it.
+    pub map_fingerprint_accepted: bool,
+}
+
+impl MigrationReport {
+    /// The `(table, column)` pairs present before and after whose Merkle root
+    /// changed although the manifest does not name them. Empty when the
+    /// migration touched only what it says it touched.
+    pub fn unlisted_changes(&self) -> Vec<(String, String)> {
+        let mut listed: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut whole_tables: BTreeSet<&str> = BTreeSet::new();
+        for entry in &self.manifest {
+            match entry {
+                ManifestEntry::TableAdded(table) | ManifestEntry::TableDropped(table) => {
+                    whole_tables.insert(table);
+                }
+                ManifestEntry::EventsMapped { .. } => {}
+                ManifestEntry::ColumnAdded { table, column }
+                | ManifestEntry::ColumnDropped { table, column }
+                | ManifestEntry::ColumnMapped { table, column }
+                | ManifestEntry::ContentRemapped { table, column, .. } => {
+                    listed.insert((table, column));
+                }
+                ManifestEntry::ColumnRenamed { table, from, to } => {
+                    listed.insert((table, from));
+                    listed.insert((table, to));
+                }
+                ManifestEntry::RowsRemapped { table, relations } => {
+                    whole_tables.insert(table);
+                    for (table, column) in relations {
+                        listed.insert((table, column));
+                    }
+                }
+            }
+        }
+        self.roots_before
+            .iter()
+            .filter_map(|(key, before)| {
+                let after = self.roots_after.get(key)?;
+                let named = whole_tables.contains(key.0.as_str())
+                    || listed.contains(&(key.0.as_str(), key.1.as_str()));
+                (before != after && !named).then(|| key.clone())
+            })
+            .collect()
+    }
+}
+
+/// The fingerprints the steps of `plan` accept: `(content, map)`.
+pub(crate) fn accepted_fingerprints(
+    plan: &[&MigrationStep],
+) -> (BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>) {
+    let mut content = BTreeSet::new();
+    let mut map = BTreeSet::new();
+    for step in plan {
+        for op in &step.ops {
+            if let MigrationOp::AcceptFingerprints {
+                content: more_content,
+                map: more_map,
+            } = op
+            {
+                content.extend(more_content.iter().copied());
+                map.extend(more_map.iter().copied());
+            }
+        }
+    }
+    (content, map)
+}
+
+/// The old content ids the steps of `plan` give (`ProvideContentIds`).
+pub(crate) fn provided_content_ids(
+    plan: &[&MigrationStep],
+) -> Result<BTreeMap<String, Vec<String>>, SaveError> {
+    let mut provided = BTreeMap::new();
+    for step in plan {
+        for op in &step.ops {
+            if let MigrationOp::ProvideContentIds { kind, ids } = op {
+                let mut seen = BTreeSet::new();
+                if ids.iter().any(|id| !seen.insert(id.as_str())) {
+                    return Err(SaveError::MigrationFailed {
+                        step: format!("{} -> {}", step.from, step.to),
+                        reason: format!("ProvideContentIds for `{kind}` lists an id twice"),
+                    });
+                }
+                if provided.insert(kind.clone(), ids.clone()).is_some() {
+                    return Err(SaveError::MigrationFailed {
+                        step: format!("{} -> {}", step.from, step.to),
+                        reason: format!("two ProvideContentIds for kind `{kind}`"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(provided)
+}
+
+/// What the ops of a load leave for the event stage.
+#[derive(Default)]
+struct EventPlan {
+    /// Per reordered table: new slot index of every old one.
+    rows: BTreeMap<String, Vec<u32>>,
+    /// The `MapEvents` ops by kind.
+    mappers: BTreeMap<u32, EventMapFn>,
+}
+
+/// A save brought up to date, as an in-memory container the strict loader reads.
+pub(crate) struct Migrated {
+    pub(crate) container: Container,
+    pub(crate) report: MigrationReport,
+}
+
+/// What the loader decided about the fingerprints of the file it migrates.
+pub(crate) struct Fingerprints {
+    pub(crate) content: [u8; 32],
+    pub(crate) map: [u8; 32],
+    pub(crate) content_accepted: bool,
+    pub(crate) map_accepted: bool,
+}
+
+/// Reads `container` raw, checks its integrity, runs `plan`, remaps content
+/// ids and writes the result as a container of the current save schema.
+pub(crate) fn migrate_container(
+    container: &Container,
+    registry: &TableRegistry,
+    plan: &[&MigrationStep],
+    remap: &ContentRemap,
+    fingerprints: &Fingerprints,
+) -> Result<Migrated, SaveError> {
+    let old = container.header();
+    let mut doc = SaveDoc::read(container)?;
+    let source_hash = doc.world_hash()?;
+    if source_hash != old.world_hash {
+        return Err(SaveError::WorldHashMismatch {
+            expected: old.world_hash,
+            actual: source_hash,
+        });
+    }
+    let roots_before = doc.column_roots()?;
+    let mut manifest = Vec::new();
+    let mut events = EventPlan::default();
+    for step in plan {
+        let stage = format!("{} -> {}", step.from, step.to);
+        for op in &step.ops {
+            apply_op(&mut doc, op, registry, &mut manifest, &mut events)
+                .map_err(|error| failed(&stage, error))?;
+        }
+    }
+    remap
+        .apply(&mut doc, registry, &mut manifest)
+        .map_err(|error| failed("content ids", error))?;
+    map_events(
+        &mut doc,
+        registry,
+        remap,
+        fingerprints,
+        &events,
+        &mut manifest,
+    )
+    .map_err(|error| failed("events", error))?;
+    arrange_columns(&mut doc, registry).map_err(|error| failed("result", error))?;
+    let roots_after = doc.column_roots()?;
+    let migrated_hash = doc.world_hash()?;
+
+    let mut header = Header::new(ContainerKind::Save, &old.game_id, &old.game_version);
+    header.content_fingerprint = fingerprints.content;
+    header.map_fingerprint = fingerprints.map;
+    header.tick = old.tick;
+    header.seed = old.seed;
+    header.world_hash = migrated_hash;
+    header.save_schema = registry.save_schema();
+    let limits = container.limits();
+    let sections = doc.sections(Codec::Raw, limits)?;
+    let bytes = encode_container(header, sections, limits)?;
+    Ok(Migrated {
+        container: Container::parse(bytes, ContainerKind::Save, limits)?,
+        report: MigrationReport {
+            from_schema: old.save_schema,
+            to_schema: registry.save_schema(),
+            source_hash,
+            migrated_hash,
+            manifest,
+            roots_before,
+            roots_after,
+            content_fingerprint_accepted: fingerprints.content_accepted,
+            map_fingerprint_accepted: fingerprints.map_accepted,
+        },
+    })
+}
+
+/// Names the stage in a failure raised without one; every other error already
+/// says what it is about.
+fn failed(stage: &str, error: SaveError) -> SaveError {
+    match error {
+        SaveError::MigrationFailed { step, reason } if step.is_empty() => {
+            SaveError::MigrationFailed {
+                step: stage.to_owned(),
+                reason,
+            }
+        }
+        other => other,
+    }
+}
+
+fn fail(reason: impl Into<String>) -> SaveError {
+    SaveError::MigrationFailed {
+        step: String::new(),
+        reason: reason.into(),
+    }
+}
+
+fn table_mut<'a>(doc: &'a mut SaveDoc, table: &str) -> Result<&'a mut DocTable, SaveError> {
+    doc.tables
+        .get_mut(table)
+        .ok_or_else(|| fail(format!("table `{table}` is not in the save")))
+}
+
+fn is_allocator(column: &str) -> bool {
+    column == GENERATIONS_COLUMN || column == LINKS_COLUMN
+}
+
+fn apply_op(
+    doc: &mut SaveDoc,
+    op: &MigrationOp,
+    registry: &TableRegistry,
+    manifest: &mut Vec<ManifestEntry>,
+    events: &mut EventPlan,
+) -> Result<(), SaveError> {
+    match op {
+        MigrationOp::AddTable { table } => {
+            if doc.tables.contains_key(table.name()) {
+                return Err(fail(format!("table `{}` already exists", table.name())));
+            }
+            manifest.push(ManifestEntry::TableAdded(table.name().to_owned()));
+            doc.tables.insert(table.name().to_owned(), table.clone());
+        }
+        MigrationOp::DropTable { table } => {
+            if doc.tables.remove(table).is_none() {
+                return Err(fail(format!("table `{table}` is not in the save")));
+            }
+            manifest.push(ManifestEntry::TableDropped(table.clone()));
+        }
+        MigrationOp::AddColumn {
+            table,
+            column,
+            default,
+        } => {
+            let entry = registry.entry(table).ok_or_else(|| {
+                fail(format!(
+                    "cannot add `{table}.{column}`: the game has no table `{table}`"
+                ))
+            })?;
+            let meta = entry
+                .meta
+                .column(column)
+                .filter(|meta| meta.canonical)
+                .ok_or_else(|| {
+                    fail(format!(
+                        "cannot add `{table}.{column}`: the table does not declare it"
+                    ))
+                })?;
+            let ty = saved_type_name(entry.meta, meta)?;
+            let target = table_mut(doc, table)?;
+            if target.column(column).is_some() {
+                return Err(fail(format!("column `{table}.{column}` already exists")));
+            }
+            let chunk_rows = target.columns().first().map_or(0, DocColumn::chunk_rows);
+            let live = target.live_flags()?;
+            let added = DocColumn::filled(
+                table,
+                column,
+                ty,
+                meta.relation.map(str::to_owned),
+                chunk_rows,
+                &live,
+                default,
+            )?;
+            target.columns_mut().push(added);
+            manifest.push(ManifestEntry::ColumnAdded {
+                table: table.clone(),
+                column: column.clone(),
+            });
+        }
+        MigrationOp::DropColumn { table, column } => {
+            if is_allocator(column) {
+                return Err(fail(format!("`{column}` belongs to the slot allocator")));
+            }
+            let target = table_mut(doc, table)?;
+            let before = target.columns().len();
+            target
+                .columns_mut()
+                .retain(|existing| existing.name() != column);
+            if target.columns().len() == before {
+                return Err(fail(format!(
+                    "column `{table}.{column}` is not in the save"
+                )));
+            }
+            manifest.push(ManifestEntry::ColumnDropped {
+                table: table.clone(),
+                column: column.clone(),
+            });
+        }
+        MigrationOp::RenameColumn { table, from, to } => {
+            if is_allocator(from) || is_allocator(to) {
+                return Err(fail("the slot allocator's columns cannot be renamed"));
+            }
+            let target = table_mut(doc, table)?;
+            if target.column(to).is_some() {
+                return Err(fail(format!("column `{table}.{to}` already exists")));
+            }
+            let column = target
+                .column_mut(from)
+                .ok_or_else(|| fail(format!("column `{table}.{from}` is not in the save")))?;
+            column.rename(to);
+            manifest.push(ManifestEntry::ColumnRenamed {
+                table: table.clone(),
+                from: from.clone(),
+                to: to.clone(),
+            });
+        }
+        MigrationOp::MapColumn { table, column, f } => {
+            if is_allocator(column) {
+                return Err(fail(format!("`{column}` belongs to the slot allocator")));
+            }
+            let target = table_mut(doc, table)?;
+            // Free slots hold defaults, whatever the column's values mean: they
+            // are left alone, as a table that had always had the mapped values
+            // would have them.
+            let live = target.live_flags()?;
+            let mapped: Vec<CellValue> = target
+                .values(column)?
+                .into_iter()
+                .zip(live)
+                .map(|(value, alive)| if alive { f(value) } else { value })
+                .collect();
+            target.set_values(column, &mapped)?;
+            manifest.push(ManifestEntry::ColumnMapped {
+                table: table.clone(),
+                column: column.clone(),
+            });
+        }
+        MigrationOp::RemapRows {
+            table,
+            key_column,
+            keys,
+        } => remap_rows(doc, table, key_column, keys, manifest, events)?,
+        MigrationOp::MapEvents { kind, f } => {
+            if events.mappers.insert(*kind, *f).is_some() {
+                return Err(fail(format!("two MapEvents for event kind {kind}")));
+            }
+        }
+        MigrationOp::ProvideContentIds { .. } | MigrationOp::AcceptFingerprints { .. } => {}
+    }
+    Ok(())
+}
+
+fn key_of(value: &CellValue) -> Option<u64> {
+    match value {
+        CellValue::Unsigned(n) | CellValue::Id(n) => Some(*n),
+        CellValue::Signed(n) => Some(*n as u64),
+        _ => None,
+    }
+}
+
+/// Index half of a raw id; `u32::MAX` is "no row".
+const INDEX_MASK: u64 = 0xFFFF_FFFF;
+const NO_ROW: u64 = INDEX_MASK;
+
+fn remap_rows(
+    doc: &mut SaveDoc,
+    table: &str,
+    key_column: &str,
+    keys: &[u64],
+    manifest: &mut Vec<ManifestEntry>,
+    events: &mut EventPlan,
+) -> Result<(), SaveError> {
+    let target = table_mut(doc, table)?;
+    let slots = target.slots();
+    if target.live() != slots {
+        return Err(fail(format!(
+            "`{table}` has free slots; its rows cannot be reordered"
+        )));
+    }
+    if keys.len() as u64 != slots {
+        return Err(fail(format!(
+            "{} keys for the {slots} rows of `{table}`",
+            keys.len()
+        )));
+    }
+    let mut old_row_of_key = BTreeMap::new();
+    for (row, value) in target.values(key_column)?.iter().enumerate() {
+        let key = key_of(value)
+            .ok_or_else(|| fail(format!("`{table}.{key_column}` does not hold integer keys")))?;
+        if old_row_of_key.insert(key, row).is_some() {
+            return Err(fail(format!(
+                "`{table}.{key_column}` holds key {key} twice"
+            )));
+        }
+    }
+    // `order[new] = old`, and the inverse to rewrite the ids that point here.
+    let mut order = Vec::with_capacity(keys.len());
+    let mut new_row_of_old = vec![u32::MAX; keys.len()];
+    for (new_row, key) in keys.iter().enumerate() {
+        let old_row = old_row_of_key.remove(key).ok_or_else(|| {
+            fail(format!(
+                "key {key} is not in `{table}.{key_column}` (or is listed twice)"
+            ))
+        })?;
+        order.push(old_row);
+        new_row_of_old[old_row] =
+            u32::try_from(new_row).map_err(|_| fail("too many rows to reorder"))?;
+    }
+    for column in target.columns_mut() {
+        let width = column.cell_type(table)?.width();
+        let old = column.cells().to_vec();
+        let cells = column.cells_mut();
+        for (new_row, old_row) in order.iter().enumerate() {
+            cells[new_row * width..(new_row + 1) * width]
+                .copy_from_slice(&old[old_row * width..(old_row + 1) * width]);
+        }
+    }
+    let mut relations = Vec::new();
+    for (name, other) in doc.tables.iter_mut() {
+        let pointing: Vec<String> = other
+            .columns()
+            .iter()
+            .filter(|column| column.relation() == Some(table))
+            .map(|column| column.name().to_owned())
+            .collect();
+        for column_name in pointing {
+            let Some(column) = other.column_mut(&column_name) else {
+                continue;
+            };
+            for (row, cell) in column
+                .cells_mut()
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let raw = u64::from_le_bytes(*cell);
+                let index = raw & INDEX_MASK;
+                if index == NO_ROW {
+                    continue;
+                }
+                let new_index = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| new_row_of_old.get(index))
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "`{name}.{column_name}` row {row} points past the rows of `{table}`"
+                        ))
+                    })?;
+                let rewritten = (raw & !INDEX_MASK) | u64::from(*new_index);
+                *cell = rewritten.to_le_bytes();
+            }
+            relations.push((name.clone(), column_name));
+        }
+    }
+    manifest.push(ManifestEntry::RowsRemapped {
+        table: table.to_owned(),
+        relations,
+    });
+    // Two reorderings of one table compose.
+    let composed = match events.rows.remove(table) {
+        Some(earlier) => earlier
+            .iter()
+            .map(|mid| {
+                usize::try_from(*mid)
+                    .ok()
+                    .and_then(|mid| new_row_of_old.get(mid))
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            })
+            .collect(),
+        None => new_row_of_old,
+    };
+    events.rows.insert(table.to_owned(), composed);
+    Ok(())
+}
+
+/// Rewrites the queued events the steps map, and refuses a queue that holds
+/// an event nobody answers for when rows or content ids moved.
+fn map_events(
+    doc: &mut SaveDoc,
+    registry: &TableRegistry,
+    remap: &ContentRemap,
+    fingerprints: &Fingerprints,
+    plan: &EventPlan,
+    manifest: &mut Vec<ManifestEntry>,
+) -> Result<(), SaveError> {
+    // Content or a map the save was not made with (a step accepted the
+    // difference) can have moved whatever an event points at, declared or not.
+    let moved = !plan.rows.is_empty()
+        || !remap.is_identity()
+        || fingerprints.content_accepted
+        || fingerprints.map_accepted;
+    if moved
+        && let Some(event) = doc.events.events.iter().find(|event| {
+            !plan.mappers.contains_key(&event.kind) && !registry.is_plain_event(event.kind)
+        })
+    {
+        return Err(fail(format!(
+            "the queued event of kind {} (due at tick {}) may point at rows or content ids that moved (or at content a step accepted as different); rewrite it with MapEvents or declare its kind plain",
+            event.kind, event.tick
+        )));
+    }
+    let context = EventMapContext {
+        rows: &plan.rows,
+        content: remap,
+    };
+    for (kind, f) in &plan.mappers {
+        let mut count = 0u64;
+        for event in doc
+            .events
+            .events
+            .iter_mut()
+            .filter(|event| event.kind == *kind)
+        {
+            let mapped = f(event.clone(), &context).map_err(|reason| {
+                fail(format!(
+                    "event of kind {kind} due at tick {}: {reason}",
+                    event.tick
+                ))
+            })?;
+            if mapped.seq != event.seq || mapped.kind != event.kind {
+                return Err(fail(format!(
+                    "the mapping of event kind {kind} changed the event's seq or kind"
+                )));
+            }
+            *event = mapped;
+            count += 1;
+        }
+        if count > 0 {
+            manifest.push(ManifestEntry::EventsMapped { kind: *kind, count });
+        }
+    }
+    doc.events
+        .events
+        .sort_by_key(|event| (event.tick, event.order_key, event.seq));
+    Ok(())
+}
+
+/// Puts the columns of every table the game declares in the order it declares
+/// them, and names the first column that is missing or does not belong, so a
+/// migration that forgot one fails with the column's name.
+fn arrange_columns(doc: &mut SaveDoc, registry: &TableRegistry) -> Result<(), SaveError> {
+    for entry in registry.entries() {
+        let name = entry.meta.name;
+        let Some(table) = doc.tables.get_mut(name) else {
+            continue;
+        };
+        let mut wanted: Vec<&str> = vec![GENERATIONS_COLUMN, LINKS_COLUMN];
+        wanted.extend(entry.meta.canonical_columns().map(|column| column.name));
+        let mismatch = |column: &str, reason: &str| SaveError::ColumnMismatch {
+            table: name.to_owned(),
+            column: column.to_owned(),
+            reason: reason.to_owned(),
+        };
+        if let Some(missing) = wanted.iter().find(|wanted| table.column(wanted).is_none()) {
+            return Err(mismatch(
+                missing,
+                "is missing after the migration (add it with AddColumn)",
+            ));
+        }
+        if let Some(extra) = table
+            .columns()
+            .iter()
+            .find(|column| !wanted.contains(&column.name()))
+        {
+            return Err(mismatch(
+                extra.name(),
+                "is not declared by the table (drop it or rename it in a migration step)",
+            ));
+        }
+        table
+            .columns_mut()
+            .sort_by_key(|column| wanted.iter().position(|wanted| *wanted == column.name()));
+    }
+    Ok(())
+}

@@ -4,10 +4,12 @@
 mod common;
 
 use parva_save::{
-    Codec, Expect, Limits, SaveError, SaveOptions, SimResume, dump_json, encode_sim,
-    encode_snapshot, load_save, load_save_file, read_save_header, write_save_file,
+    Codec, Expect, Limits, SaveError, SaveOptions, SimResume, TableRegistry, dump_json, encode_sim,
+    encode_snapshot, load_save, load_save_file, read_doc, read_save_header, write_save_file,
 };
-use parva_sim::{Fx, Issuer, SubmitError};
+use parva_sim::{
+    Fx, HistoryEvery, HistoryTable, Issuer, Reflect, Ring, SubmitError, Table, TableKind, World,
+};
 
 use common::*;
 
@@ -330,4 +332,282 @@ fn json_dump_describes_the_save_without_a_registry() {
     assert!(dump["applied_seqs"].as_array().unwrap().len() >= 2);
     // The dump is plain JSON text.
     assert!(serde_json::to_string(&dump).unwrap().len() > 1000);
+}
+
+// --- history rings and pair tables ----------------------------------------------------
+
+#[derive(Table)]
+#[table(name = "country", id = CountryId, kind = Dynamic)]
+struct Country {
+    #[history(len = 4, every = "monthly")]
+    treasury: Fx,
+    #[history(len = 3, every = "daily")]
+    stability: u32,
+    flags: u8,
+}
+
+#[derive(Table)]
+#[table(name = "opinion", id = OpinionId, kind = Pair, key = (from, to))]
+struct Opinion {
+    #[relation]
+    from: CountryId,
+    #[relation]
+    to: CountryId,
+    value: Fx,
+}
+
+fn history_registry() -> TableRegistry {
+    let mut registry = TableRegistry::new();
+    registry
+        .register::<CountryTable>()
+        .unwrap()
+        .register::<OpinionTable>()
+        .unwrap();
+    registry
+}
+
+/// Countries whose rings have wrapped (one more sample than they hold), a freed
+/// slot, and opinions between them.
+fn history_world() -> World {
+    let mut countries = CountryTable::new();
+    let ids: Vec<CountryId> = (0..6)
+        .map(|n| {
+            countries
+                .insert(Country {
+                    treasury: Fx::from_int(10 * i64::from(n)),
+                    stability: n,
+                    flags: n as u8,
+                })
+                .unwrap()
+        })
+        .collect();
+    for round in 0..6 {
+        for id in &ids {
+            let treasury = countries.get_treasury(*id).unwrap();
+            countries.set_treasury(*id, treasury + Fx::from_int(round));
+            let stability = countries.get_stability(*id).unwrap();
+            countries.set_stability(*id, stability + 1);
+        }
+        countries.sample_history(HistoryEvery::Monthly);
+        if round % 2 == 0 {
+            countries.sample_history(HistoryEvery::Daily);
+        }
+    }
+    countries.remove(ids[2]).unwrap();
+
+    let mut opinions = OpinionTable::new();
+    for (a, b, value) in [(0, 1, 5), (1, 0, -3), (0, 3, 8), (4, 5, 1)] {
+        opinions
+            .upsert(Opinion {
+                from: ids[a],
+                to: ids[b],
+                value: Fx::from_int(value),
+            })
+            .unwrap();
+    }
+    let mut world = World::new();
+    world.insert(countries).unwrap();
+    world.insert(opinions).unwrap();
+    world.set_tick(77);
+    world
+}
+
+fn save_world(world: &World, registry: &TableRegistry, options: &SaveOptions) -> Vec<u8> {
+    encode_snapshot(
+        &world.snapshot(),
+        &SimResume::default(),
+        &identity(),
+        registry,
+        options,
+    )
+    .unwrap()
+}
+
+#[test]
+fn rings_and_pair_tables_round_trip_with_every_codec() {
+    let world = history_world();
+    let registry = history_registry();
+    assert_eq!(CountryTable::table_meta().histories.len(), 2);
+    assert_eq!(OpinionTable::table_meta().kind, TableKind::Pair);
+    // The first ring has wrapped, so its head is not at slot 0.
+    let wrapped: Ring<Fx, 4> = world
+        .table::<CountryTable>()
+        .unwrap()
+        .get_treasury_history(CountryId::new(0, 0))
+        .unwrap();
+    assert_ne!(wrapped.head(), 0);
+
+    for codec in [Codec::Raw, Codec::Zstd, Codec::Lz4] {
+        let options = SaveOptions {
+            codec,
+            ..SaveOptions::default()
+        };
+        let bytes = save_world(&world, &registry, &options);
+        let loaded = load_save(bytes, &registry, &Expect::default(), &Limits::default()).unwrap();
+        assert_eq!(loaded.world.hash(), world.hash(), "{codec:?}");
+        assert_eq!(
+            loaded.world.canonical_bytes(),
+            world.canonical_bytes(),
+            "{codec:?}"
+        );
+        assert!(loaded.migration.is_none());
+
+        let (old, new) = (
+            world.table::<CountryTable>().unwrap(),
+            loaded.world.table::<CountryTable>().unwrap(),
+        );
+        for id in old.ids() {
+            assert_eq!(new.get_treasury_history(id), old.get_treasury_history(id));
+            assert_eq!(new.get_stability_history(id), old.get_stability_history(id));
+        }
+        // The pair index is derived data: rebuilt on load, it finds the same rows.
+        let (old, new) = (
+            world.table::<OpinionTable>().unwrap(),
+            loaded.world.table::<OpinionTable>().unwrap(),
+        );
+        for (a, b) in [(0, 1), (1, 0), (0, 3), (4, 5), (3, 0)] {
+            let (a, b) = (CountryId::new(a, 0), CountryId::new(b, 0));
+            assert_eq!(new.find(a, b), old.find(a, b), "{a:?} -> {b:?}");
+        }
+        assert_eq!(new.iter_from(CountryId::new(0, 0)).count(), 2);
+    }
+}
+
+#[test]
+fn a_ring_with_a_bad_head_is_refused_not_guessed() {
+    let world = history_world();
+    let registry = history_registry();
+    let bytes = save_world(&world, &registry, &SaveOptions::default());
+    // Point the first ring's head past its four slots (4 * 8 bytes of slots, then the head).
+    let broken = rewrite_save(&bytes, |sections, _| {
+        let column = section_named(sections, "table/country/col/treasury_history");
+        column.raw[32] = 9;
+    });
+    let error = load_save(broken, &registry, &Expect::default(), &Limits::default()).unwrap_err();
+    // The restore refuses it; if it got past, the hash would not match either.
+    assert!(
+        matches!(
+            error,
+            SaveError::Restore { .. } | SaveError::WorldHashMismatch { .. }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_ring_with_another_length_is_a_column_mismatch() {
+    let world = history_world();
+    let bytes = save_world(&world, &history_registry(), &SaveOptions::default());
+
+    // The same table with a longer ring on `treasury`.
+    #[allow(dead_code)]
+    mod longer {
+        use parva_sim::{Fx, Table};
+        #[derive(Table)]
+        #[table(name = "country", id = CountryId, kind = Dynamic)]
+        pub struct Country {
+            #[history(len = 5, every = "monthly")]
+            pub treasury: Fx,
+            #[history(len = 3, every = "daily")]
+            pub stability: u32,
+            pub flags: u8,
+        }
+        #[derive(Table)]
+        #[table(name = "opinion", id = OpinionId, kind = Pair, key = (from, to))]
+        pub struct Opinion {
+            #[relation]
+            pub from: CountryId,
+            #[relation]
+            pub to: CountryId,
+            pub value: Fx,
+        }
+    }
+    let mut registry = TableRegistry::new();
+    registry
+        .register::<longer::CountryTable>()
+        .unwrap()
+        .register::<longer::OpinionTable>()
+        .unwrap();
+    let error = load_save(bytes, &registry, &Expect::default(), &Limits::default()).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::ColumnMismatch { table, column, reason }
+            if table == "country" && column == "treasury_history" && reason.contains("Ring<Fx,4>")),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_json_dump_shows_rings_and_the_save_schema() {
+    let world = history_world();
+    let bytes = save_world(&world, &history_registry(), &SaveOptions::default());
+    let dump = dump_json(bytes, &Limits::default()).unwrap();
+    assert_eq!(dump["header"]["format_version"], 2);
+    assert_eq!(dump["header"]["save_schema"], 1);
+    let ring = dump["tables"]["country"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "treasury_history")
+        .unwrap();
+    assert_eq!(ring["ty"], "Ring<Fx,4>");
+    let first = &ring["values"][0];
+    assert_eq!(first["slots"].as_array().unwrap().len(), 4);
+    assert!(first["head"].as_u64().unwrap() < 4);
+    assert!(first["slots"][0].is_i64());
+}
+
+#[test]
+fn the_raw_document_hashes_exactly_like_the_world() {
+    // Tables with freed slots, a queue and issuer marks; then rings and pairs.
+    for bytes in [
+        aged_save(),
+        save_world(
+            &history_world(),
+            &history_registry(),
+            &SaveOptions::default(),
+        ),
+    ] {
+        let doc = read_doc(bytes.clone(), &Limits::default()).unwrap();
+        let header = parva_save::Container::parse(
+            bytes,
+            parva_save::ContainerKind::Save,
+            &Limits::default(),
+        )
+        .unwrap()
+        .header()
+        .clone();
+        assert_eq!(doc.world_hash().unwrap(), header.world_hash);
+        assert_eq!(doc.tick, header.tick);
+    }
+    // The document keeps the queue (the aged world has the next plague in it).
+    let doc = read_doc(aged_save(), &Limits::default()).unwrap();
+    assert!(!doc.events.events.is_empty());
+}
+
+#[test]
+fn autosaves_use_lz4_and_load_like_any_other_save() {
+    let sim = aged_sim();
+    let autosave = encode_sim(&sim, &identity(), &registry(), &SaveOptions::autosave()).unwrap();
+    let manual = encode_sim(&sim, &identity(), &registry(), &SaveOptions::default()).unwrap();
+
+    let header = parva_save::Container::parse(
+        autosave.clone(),
+        parva_save::ContainerKind::Save,
+        &Limits::default(),
+    )
+    .unwrap()
+    .header()
+    .clone();
+    let codecs: std::collections::BTreeSet<String> = header
+        .sections
+        .iter()
+        .map(|entry| format!("{:?}", entry.codec))
+        .collect();
+    assert!(codecs.contains("Lz4"), "{codecs:?}");
+    assert!(!codecs.contains("Zstd"), "{codecs:?}");
+
+    let (fast, slow) = (load(autosave), load(manual));
+    assert_eq!(fast.world.hash(), slow.world.hash());
+    assert_eq!(fast.world.canonical_bytes(), sim.world().canonical_bytes());
+    assert_eq!(fast.resume, slow.resume);
 }

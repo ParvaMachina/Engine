@@ -15,11 +15,12 @@ expression: value
       },
       "header": {
         "content_fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
-        "format_version": 1,
+        "format_version": 2,
         "game_id": "test-game",
         "game_version": "0.1.0",
         "kind": "save",
         "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909",
+        "save_schema": 1,
         "sections": [
           {
             "codec": "zstd",

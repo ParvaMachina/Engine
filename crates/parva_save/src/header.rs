@@ -3,7 +3,8 @@
 //! ```text
 //! magic "PRVA"|"PRVR" | container_ver u16 | header_len u32 | header bytes | crc32 u32
 //! header bytes: game_id | game_ver | content_fp [32] | map_fp [32] | tick u64
-//!               | seed u64 | world_hash u64 | section_count u32 | section entries
+//!               | seed u64 | world_hash u64 | save_schema u32 (container_ver >= 2)
+//!               | section_count u32 | section entries
 //! section entry: name | schema_ver u16 | codec u8 | offset u64 | stored_len u64
 //!                | raw_len u64 | crc32 u32
 //! ```
@@ -12,6 +13,10 @@
 //! The trailing CRC covers everything before it. [`Header::read`] consumes only
 //! that prefix, so a launcher can show "game, version, tick, content" for a
 //! save without touching its sections.
+//!
+//! `save_schema` is the game's own save version (ADR-018): a loader that finds an
+//! older one runs the game's migration steps over the file. Container version 1
+//! had no such field; a version 1 header reads as save schema 1.
 
 use std::io::Read;
 
@@ -20,8 +25,15 @@ use crate::error::SaveError;
 use crate::limits::Limits;
 use crate::section::{SectionEntry, validate_name};
 
-/// Container version written by this build.
-pub const FORMAT_VERSION: u16 = 1;
+/// Container version written by this build. Version 1 files (no `save_schema`
+/// in the header) are still read.
+pub const FORMAT_VERSION: u16 = 2;
+
+/// First container version whose header carries `save_schema`.
+const SAVE_SCHEMA_SINCE: u16 = 2;
+
+/// Save schema of a file that does not say (container version 1).
+pub const DEFAULT_SAVE_SCHEMA: u32 = 1;
 
 const MAGIC_SAVE: [u8; 4] = *b"PRVA";
 const MAGIC_REPLAY: [u8; 4] = *b"PRVR";
@@ -76,6 +88,9 @@ pub struct Header {
     pub seed: u64,
     /// World hash the file describes (for a replay: the hash after its last tick).
     pub world_hash: u64,
+    /// The game's save schema (`1` is the first; container version 1 files
+    /// have no field and read as `1`).
+    pub save_schema: u32,
     /// The section table.
     pub sections: Vec<SectionEntry>,
 }
@@ -93,6 +108,7 @@ impl Header {
             tick: 0,
             seed: 0,
             world_hash: 0,
+            save_schema: DEFAULT_SAVE_SCHEMA,
             sections: Vec::new(),
         }
     }
@@ -112,6 +128,13 @@ impl Header {
         body.extend_from_slice(&self.tick.to_le_bytes());
         body.extend_from_slice(&self.seed.to_le_bytes());
         body.extend_from_slice(&self.world_hash.to_le_bytes());
+        if self.format_version >= SAVE_SCHEMA_SINCE {
+            body.extend_from_slice(&self.save_schema.to_le_bytes());
+        } else if self.save_schema != DEFAULT_SAVE_SCHEMA {
+            return Err(SaveError::InvalidHeader(
+                "container version 1 cannot carry a save schema".into(),
+            ));
+        }
         let count = u32::try_from(self.sections.len())
             .map_err(|_| SaveError::limit("section count", u64::from(u32::MAX), u64::MAX))?;
         if count > limits.max_sections {
@@ -169,8 +192,9 @@ impl Header {
         let format_version = u16::from_le_bytes([prefix[4], prefix[5]]);
         if format_version == 0 || format_version > FORMAT_VERSION {
             return Err(SaveError::UnsupportedVersion {
-                found: format_version,
-                supported: FORMAT_VERSION,
+                what: "container".into(),
+                found: u32::from(format_version),
+                supported: u32::from(FORMAT_VERSION),
             });
         }
         let body_len = u32::from_le_bytes([prefix[6], prefix[7], prefix[8], prefix[9]]);
@@ -290,6 +314,17 @@ fn parse_body(
     let tick = cursor.u64()?;
     let seed = cursor.u64()?;
     let world_hash = cursor.u64()?;
+    let save_schema = if format_version >= SAVE_SCHEMA_SINCE {
+        let schema = cursor.u32()?;
+        if schema == 0 {
+            return Err(SaveError::InvalidHeader(
+                "save schema 0 does not exist".into(),
+            ));
+        }
+        schema
+    } else {
+        DEFAULT_SAVE_SCHEMA
+    };
     let count = cursor.u32()?;
     if count > limits.max_sections {
         return Err(SaveError::limit(
@@ -335,6 +370,7 @@ fn parse_body(
         tick,
         seed,
         world_hash,
+        save_schema,
         sections,
     })
 }
