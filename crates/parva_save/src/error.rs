@@ -72,6 +72,23 @@ pub enum SaveError {
         /// How many ids the kind has.
         len: u64,
     },
+    /// A content item is scoped to another table than it was when the save was
+    /// written: the row references saved under it point into the old table.
+    #[error(
+        "`{id}` of kind `{kind}` was scoped to table `{saved}` when the save was written and is scoped to `{current}` now (`{label}`); rewrite or drop the rows and events that refer to it in a migration step, then accept the change with MigrationOp::AcceptScopeChange"
+    )]
+    ScopeTableChanged {
+        /// The content kind.
+        kind: String,
+        /// The content id.
+        id: String,
+        /// Which declaration names the table (a row column or an event payload field).
+        label: String,
+        /// The table the save was written with.
+        saved: String,
+        /// The table the game declares now.
+        current: String,
+    },
     /// The registry is configured inconsistently (a migration step, a content
     /// reference declaration or the id tables).
     #[error("table registry: {0}")]

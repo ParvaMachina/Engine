@@ -39,6 +39,9 @@ impl Scalar {
             "i32" => Scalar::I32,
             "i64" => Scalar::I64,
             "Fx" => Scalar::Fx,
+            // `parva_sim::RawRef`: a packed row key with no table of its own,
+            // saved exactly like an id (its default is the id of no row).
+            "RawRef" => Scalar::Id,
             _ => return None,
         })
     }

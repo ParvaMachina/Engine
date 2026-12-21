@@ -55,6 +55,7 @@ use crate::registry::{
     TableState, saved_type_name,
 };
 use crate::remap::{ContentRemap, check_content_cells};
+use crate::scope::{accepted_scope_changes, check_scope_tables, scope_sections};
 use crate::section::{MIN_SECTION_SCHEMA_VERSION, SECTION_SCHEMA_VERSION, Section, names};
 
 /// Smallest and largest accepted chunk size (rows per chunk), as in `parva_sim`.
@@ -251,6 +252,7 @@ pub fn encode_snapshot(
         let ids = &registry.kind_ids(kind)?.ids;
         sections.push(content_ids_section(kind, ids, codec, &options.limits)?);
     }
+    sections.extend(scope_sections(registry, codec, &options.limits)?);
 
     let mut header = Header::new(
         ContainerKind::Save,
@@ -348,7 +350,12 @@ pub fn load_container(
         registry,
         &provided,
         fingerprints.content_accepted,
+        expect.content_fingerprint.is_some(),
     )?;
+    // Before anything is read or rewritten: a definition scoped to another table
+    // than the save was written with would have its rows read against the wrong one.
+    let accepted = accepted_scope_changes(&plan, registry, &remap)?;
+    check_scope_tables(container, registry, &remap, &accepted)?;
     if plan.is_empty() && remap.is_identity() {
         return restore_container(container, registry, None);
     }
@@ -411,6 +418,7 @@ fn restore_container(
     known.insert(names::SIM_STATE.to_owned());
     for kind in registry.content_kinds() {
         known.insert(names::content_ids(kind));
+        known.insert(names::scope_tables(kind));
     }
     let mut states = BTreeMap::new();
     for entry in registry.entries() {

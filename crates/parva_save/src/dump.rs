@@ -17,6 +17,7 @@ use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::limits::Limits;
 use crate::replay::{ReplayOutcome, ReplayStart, decode_replay_with};
+use crate::scope::read_scope_columns;
 use crate::section::names;
 use crate::state::{TableMetaPayload, check_shape, decode_events, read_sim_state};
 
@@ -163,6 +164,35 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
             content_ids.insert(kind.to_owned(), json!(ids));
         }
         out["content_ids"] = Value::Object(content_ids);
+    }
+    let scopes: Vec<(&str, &str)> = header
+        .sections
+        .iter()
+        .filter_map(|entry| {
+            names::scope_kind_of(&entry.name).map(|kind| (kind, entry.name.as_str()))
+        })
+        .collect();
+    if !scopes.is_empty() {
+        let mut scope_tables = Map::new();
+        for (kind, section) in scopes {
+            let columns = read_scope_columns(&reader, section, container.limits())?;
+            reader.charge(
+                columns
+                    .iter()
+                    .map(|column| 1 + column.tables.len() as u64)
+                    .sum(),
+            )?;
+            scope_tables.insert(
+                kind.to_owned(),
+                json!(
+                    columns
+                        .iter()
+                        .map(|column| json!({ "label": column.label, "tables": column.tables }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        out["scope_tables"] = Value::Object(scope_tables);
     }
     if reader.has(names::SIM_STATE) {
         let applied = read_sim_state(&reader, container.limits())?;

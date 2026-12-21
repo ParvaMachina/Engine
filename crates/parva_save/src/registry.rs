@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use parva_sim::{
     ColumnMeta, EventHandlers, EventKind, FieldKind, KeyHalf, PayloadLayout, PayloadSchema,
-    Reflect, RowColumn, Snapshot, Table, TableMeta, TableParts, TableVisitor, World,
+    Reflect, RowColumn, RowRefColumn, RowTable, Snapshot, Table, TableMeta, TableParts,
+    TableVisitor, TagSource, World, framework,
 };
 
 use crate::cell::ring_type_name;
@@ -100,6 +101,23 @@ pub(crate) struct KindIds {
     pub(crate) aliases: BTreeMap<String, String>,
 }
 
+/// The columns of the framework tables that hold a content index (the game's
+/// own number space for a definition): `group.def` and `template_origin.template`.
+/// `process.kind` and a cooldown's key are the game's fixed numbers instead.
+const ENGINE_CONTENT_COLUMNS: [(&str, &str); 2] =
+    [("group", "def"), ("template_origin", "template")];
+
+/// A declaration that names the table of a content item per content index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScopeDeclaration {
+    /// Which declaration this is (stable between builds).
+    pub(crate) label: String,
+    /// The content kind whose index picks the table.
+    pub(crate) kind: String,
+    /// The table of every content index.
+    pub(crate) tables: Vec<&'static str>,
+}
+
 /// The table types a game's saves hold. See the [module docs](self).
 #[derive(Clone)]
 pub struct TableRegistry {
@@ -112,6 +130,7 @@ pub struct TableRegistry {
     typed_events: BTreeMap<u32, PayloadLayout>,
     row_columns: Vec<RowColumn>,
     event_kinds: BTreeSet<String>,
+    row_refs: Vec<RowRefColumn>,
 }
 
 impl Default for TableRegistry {
@@ -126,6 +145,7 @@ impl Default for TableRegistry {
             typed_events: BTreeMap::new(),
             row_columns: Vec::new(),
             event_kinds: BTreeSet::new(),
+            row_refs: Vec::new(),
         }
     }
 }
@@ -251,8 +271,9 @@ impl TableRegistry {
     /// A load only gets that far if the caller lets it: changed content changes
     /// the content fingerprint, which a loader that passes `Expect::content_fingerprint`
     /// refuses unless a migration step accepts it (`MigrationOp::AcceptFingerprints`),
-    /// and a save without the id table of a kind is refused in that case unless a
-    /// step gives the old ids (`MigrationOp::ProvideContentIds`). Queued events
+    /// and a save without the id table of a kind is refused in that case, and
+    /// when no content fingerprint was expected at all, unless a step gives the
+    /// old ids (`MigrationOp::ProvideContentIds`). Queued events
     /// are remapped through their declared layout
     /// ([`declare_event_payloads`](Self::declare_event_payloads)); one that
     /// declared none is refused unless declared plain
@@ -391,6 +412,11 @@ impl TableRegistry {
     ///   is, for the same kind) and its row reference rewritten on load. Register
     ///   the tables first.
     ///
+    /// Saves written with these declarations also record the table every content
+    /// index is scoped to, and a load refuses a definition scoped to another table
+    /// than the save says ([`SaveError::ScopeTableChanged`], or
+    /// `MigrationOp::AcceptScopeChange`).
+    ///
     /// The declaration is all or nothing: on an error the registry is unchanged.
     ///
     /// # Errors
@@ -475,6 +501,185 @@ impl TableRegistry {
         }
         self.row_columns.push(column.clone());
         Ok(())
+    }
+
+    /// Declares columns of tables of the game that hold a row of a table named by
+    /// a tag, in the shape of the engine's own (`parva_sim::RowRefColumn`), so
+    /// that a load that renumbers rows rewrites them. The engine's framework
+    /// tables (`process`, `cooldown`, `group_member`, `template_origin`) need no
+    /// declaration: [`parva_sim::framework::row_ref_columns`] is read for every
+    /// one of them the game registers.
+    ///
+    /// A value a migration step writes into such a column is in the numbering of
+    /// the save: the load rewrites it along with the rest once the steps ran,
+    /// `RemapRows` included (see `MigrationOp::MapColumn`).
+    ///
+    /// The declaration is all or nothing: on an error the registry is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Registry`] for a table that is not registered, a column that
+    /// is missing or is not a packed row id (`u64`, `RawRef`), a tag source that
+    /// does not exist or has the wrong type, or a column that is already declared
+    /// (the framework's included).
+    pub fn declare_row_refs(
+        &mut self,
+        columns: &[RowRefColumn],
+    ) -> Result<&mut TableRegistry, SaveError> {
+        let mut staged = self.clone();
+        for column in columns {
+            staged.check_row_ref(column)?;
+            staged.row_refs.push(*column);
+        }
+        *self = staged;
+        Ok(self)
+    }
+
+    fn check_row_ref(&self, declared: &RowRefColumn) -> Result<(), SaveError> {
+        let (table, column) = (declared.table, declared.column);
+        if self
+            .row_ref_columns()
+            .any(|known| known.table == table && known.column == column)
+        {
+            return Err(SaveError::Registry(format!(
+                "row reference `{table}.{column}` is already declared (the framework's tables are declared by themselves)"
+            )));
+        }
+        let ty = |table: &str, column: &str| -> Result<&'static str, SaveError> {
+            let entry = self
+                .entries
+                .get(table)
+                .ok_or_else(|| SaveError::Registry(format!("table `{table}` is not registered")))?;
+            entry
+                .meta
+                .column(column)
+                .filter(|meta| meta.canonical)
+                .map(|meta| meta.ty)
+                .ok_or_else(|| {
+                    SaveError::Registry(format!("`{table}` has no saved column `{column}`"))
+                })
+        };
+        let found = ty(table, column)?;
+        if found != "u64" && found != "RawRef" {
+            return Err(SaveError::Registry(format!(
+                "`{table}.{column}` is `{found}`, a row reference is a packed row id (`u64` or `RawRef`)"
+            )));
+        }
+        match declared.source {
+            TagSource::Column(tag) => {
+                let found = ty(table, tag)?;
+                if found != "u32" {
+                    return Err(SaveError::Registry(format!(
+                        "`{table}.{tag}` is `{found}`, a table tag column is a `u32`"
+                    )));
+                }
+            }
+            TagSource::KeyGeneration(key) => {
+                let found = ty(table, key)?;
+                if found != "u64" && found != "RawRef" {
+                    return Err(SaveError::Registry(format!(
+                        "`{table}.{key}` is `{found}`, a tagged key column is a `u64` or `RawRef`"
+                    )));
+                }
+            }
+            TagSource::Related {
+                relation,
+                table: other,
+                column: tag,
+            } => {
+                let points_at = self
+                    .entries
+                    .get(table)
+                    .and_then(|entry| entry.meta.column(relation))
+                    .and_then(|meta| meta.relation);
+                if points_at != Some(other) {
+                    return Err(SaveError::Registry(format!(
+                        "`{table}.{relation}` is not a relation to `{other}`"
+                    )));
+                }
+                let found = ty(other, tag)?;
+                if found != "u32" {
+                    return Err(SaveError::Registry(format!(
+                        "`{other}.{tag}` is `{found}`, a table tag column is a `u32`"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The row references of the framework's tables the game registered.
+    fn framework_row_refs(&self) -> impl Iterator<Item = RowRefColumn> + '_ {
+        framework::row_ref_columns()
+            .into_iter()
+            .filter(|column| self.entries.contains_key(column.table))
+    }
+
+    /// Every declared row reference: the framework's (for the tables the game
+    /// registered) and the game's own.
+    fn row_ref_columns(&self) -> impl Iterator<Item = RowRefColumn> + '_ {
+        self.framework_row_refs()
+            .chain(self.row_refs.iter().copied())
+    }
+
+    /// The row references a load rewrites when rows move.
+    pub(crate) fn row_refs(&self) -> Vec<RowRefColumn> {
+        self.row_ref_columns().collect()
+    }
+
+    /// The columns of the framework tables that hold a content index, which a
+    /// game must declare with [`declare_content_ref`](Self::declare_content_ref)
+    /// for a load to follow a change of content: `(table, column)` of each one
+    /// the game registered and did not declare.
+    pub(crate) fn undeclared_engine_content_refs(&self) -> Vec<(&'static str, &'static str)> {
+        ENGINE_CONTENT_COLUMNS
+            .iter()
+            .copied()
+            .filter(|(table, column)| {
+                self.entries.contains_key(table)
+                    && !self
+                        .content_refs
+                        .iter()
+                        .any(|known| known.table == *table && known.column == *column)
+            })
+            .collect()
+    }
+
+    /// What the game declared about the table a content item is scoped to, one
+    /// entry per declaration: a row column (`event_history.scope`) or an indexed
+    /// row field of an event payload. See [`crate::scope`].
+    pub(crate) fn scope_declarations(&self) -> Vec<ScopeDeclaration> {
+        let mut found = Vec::new();
+        for column in &self.row_columns {
+            found.push(ScopeDeclaration {
+                label: format!("column {}.{}", column.table, column.column),
+                kind: column.content_kind.to_owned(),
+                tables: column.scope_tables.clone(),
+            });
+        }
+        for (event, layout) in &self.typed_events {
+            for (position, field) in layout.fields().iter().enumerate() {
+                let (FieldKind::RowSlot(table) | FieldKind::RowRaw(table)) = field else {
+                    continue;
+                };
+                let RowTable::Indexed {
+                    content_field,
+                    tables,
+                } = table
+                else {
+                    continue;
+                };
+                let Some(FieldKind::Content(kind)) = layout.fields().get(*content_field) else {
+                    continue;
+                };
+                found.push(ScopeDeclaration {
+                    label: format!("payload {event}.{position}"),
+                    kind: (*kind).to_owned(),
+                    tables: tables.clone(),
+                });
+            }
+        }
+        found
     }
 
     pub(crate) fn content_refs(&self) -> &[ContentRefColumn] {

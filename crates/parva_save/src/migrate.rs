@@ -33,6 +33,7 @@ use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::registry::{GENERATIONS_COLUMN, LINKS_COLUMN, TableRegistry, saved_type_name};
 use crate::remap::ContentRemap;
+use crate::rowref::remap_row_refs;
 use crate::state::SavedEvent;
 
 /// A rewriting of one queued event (see [`MigrationOp::MapEvents`]).
@@ -119,7 +120,8 @@ pub enum MigrationOp {
     /// slot `default` (a free slot gets the type's default, as it would in a
     /// table that always had the column). The column's type comes from that
     /// declaration. A history ring takes
-    /// `CellValue::Series(vec![])`, a ring of default samples.
+    /// `CellValue::Series(vec![])`, a ring of default samples. A value written into
+    /// a row reference column is in the save's numbering (see `MapColumn`).
     AddColumn {
         /// Table name.
         table: String,
@@ -148,6 +150,14 @@ pub enum MigrationOp {
     /// must return a value of the same kind and type. Free slots hold the
     /// type's default and are left as they are. A history ring is passed
     /// as `Series(slots in storage order ++ [Unsigned(head)])`.
+    ///
+    /// **Numbering.** A value written into a row reference column the load
+    /// rewrites by itself (`process.owner` and the other framework columns,
+    /// `TableRegistry::declare_row_refs`) is in the numbering of the save, even
+    /// after a `RemapRows`: the load moves it along with the rows once the steps
+    /// have run, so a step must not write the new slot. (A relation column is the
+    /// other way round: `RemapRows` rewrites it at once.) Likewise a value written
+    /// into a content reference column is an index into the save's ids.
     MapColumn {
         /// Table name.
         table: String,
@@ -198,6 +208,20 @@ pub enum MigrationOp {
         /// The content kind.
         kind: String,
         /// The ids in index order.
+        ids: Vec<String>,
+    },
+    /// Accepts that the content items `ids` of kind `kind` are scoped to another
+    /// table than they were when the save was written (the game declares another
+    /// `scope_tables` entry for them now). A load refuses such a save
+    /// (`SaveError::ScopeTableChanged`) because the row references saved under
+    /// those ids (the `scope` of history rows and pending choices, row fields of
+    /// queued payloads) point into the old table; the step that lists the ids is
+    /// the one that has rewritten or dropped them (`MapColumn`, `MapEvents`, a
+    /// `DropTable`...). The ids are the ones the save holds.
+    AcceptScopeChange {
+        /// The content kind.
+        kind: String,
+        /// The ids, as the save knows them.
         ids: Vec<String>,
     },
     /// Accepts saves made with these content and map fingerprints as if they
@@ -484,6 +508,34 @@ pub(crate) fn migrate_container(
     // go before the content columns are rewritten.
     remap_row_columns(&mut doc, registry, remap, &events, &mut manifest)
         .map_err(|error| failed("row columns", error))?;
+    // The engine's tag-named references (process owners, cooldowns, group
+    // members, template origins) follow the rows that moved.
+    if !events.rows.is_empty() {
+        let context = EventMapContext {
+            rows: &events.rows,
+            content: remap,
+            registry,
+        };
+        remap_row_refs(
+            &mut doc,
+            registry,
+            &mut ContextMapper(&context),
+            &mut manifest,
+        )
+        .map_err(|error| failed("row references", error))?;
+    }
+    // A content index the engine tables hold that the game did not declare would
+    // stay at its old value.
+    if !remap.is_identity()
+        && let Some((table, column)) = registry.undeclared_engine_content_refs().first()
+    {
+        return Err(SaveError::MigrationFailed {
+            step: "content ids".to_owned(),
+            reason: format!(
+                "`{table}.{column}` holds a content index and the content ids changed: declare it with declare_content_ref"
+            ),
+        });
+    }
     remap
         .apply(&mut doc, registry, &mut manifest)
         .map_err(|error| failed("content ids", error))?;
@@ -687,7 +739,9 @@ fn apply_op(
                 return Err(fail(format!("two MapEvents for event kind {kind}")));
             }
         }
-        MigrationOp::ProvideContentIds { .. } | MigrationOp::AcceptFingerprints { .. } => {}
+        MigrationOp::ProvideContentIds { .. }
+        | MigrationOp::AcceptFingerprints { .. }
+        | MigrationOp::AcceptScopeChange { .. } => {}
     }
     Ok(())
 }

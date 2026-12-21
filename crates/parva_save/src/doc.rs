@@ -536,6 +536,13 @@ impl SaveDoc {
         }
         let mut content_ids = BTreeMap::new();
         for entry in &header.sections {
+            // The scope tables a save carries are checked against the game's by
+            // the loader before it reads a document (which also refuses the
+            // section of a kind the game does not declare); the document has no
+            // place for them (a migrated save is written without them).
+            if names::scope_kind_of(&entry.name).is_some() {
+                known.insert(entry.name.clone());
+            }
             if let Some(kind) = names::content_kind_of(&entry.name) {
                 known.insert(entry.name.clone());
                 content_ids.insert(

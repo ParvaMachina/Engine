@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use parva_save::{
     EventMapContext, Expect, Limits, LoadedSave, ManifestEntry, MigrationOp, MigrationStep,
-    SaveError, SaveOptions, SimResume, TableRegistry, encode_snapshot, load_save,
+    SaveError, SaveOptions, SimResume, TableRegistry, dump_json, encode_snapshot, load_save,
 };
 use parva_sim::{
     Access, ApplyCtx, Chosen, EVENT_NONE_OPTION, EventHandler, EventHandlers, EventHistory,
@@ -601,15 +601,152 @@ fn the_internal_command_kind_cannot_be_declared_plain() {
 
 #[test]
 fn a_scope_table_the_game_does_not_have_is_an_error_not_a_pass() {
-    let bytes = save(&world(&OLD), &registry(&OLD, None));
-    // A typo in the declared scope table of the fire event.
-    let new = registry_with(&NEW_CONTENT, vec!["province", "nation"], None);
-    let error = load(bytes, &new).unwrap_err();
+    // A typo in the declared scope table of the fire event, in the save too: the
+    // scope did not change, the table is simply not one of the game's.
+    let typo = |setup: &Setup| {
+        let tables = setup
+            .events
+            .iter()
+            .map(|id| if *id == "fire" { "nation" } else { "province" })
+            .collect();
+        registry_with(setup, tables, None)
+    };
+    // The content is reordered, so the references are looked up in it.
+    let bytes = save(&world(&OLD), &typo(&OLD));
+    let error = load(bytes, &typo(&NEW_CONTENT)).unwrap_err();
     assert!(
         matches!(&error, SaveError::MigrationFailed { reason, .. }
             if reason.contains("`nation`") && reason.contains("not a table of the game")),
         "{error}"
     );
+}
+
+// --- the table an event is scoped to ---------------------------------------------------
+
+/// `OLD`'s events, but `fire` is a province event now (index 0 is `flood`: a
+/// province event as before).
+fn fire_scoped_to_provinces(setup: &Setup) -> Vec<&'static str> {
+    setup.events.iter().map(|_| "province").collect()
+}
+
+#[test]
+fn a_definition_moved_to_another_scope_table_refuses_the_load_with_its_id() {
+    let bytes = save(&world(&OLD), &registry(&OLD, None));
+    // Same rows, same ids, same order: only the table `fire` is scoped to differs.
+    let moved = registry_with(&OLD, fire_scoped_to_provinces(&OLD), None);
+    let error = load(bytes.clone(), &moved).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::ScopeTableChanged { kind, id, saved, current, label }
+            if kind == "event" && id == "fire" && saved == "country" && current == "province"
+                && label.starts_with("column ")),
+        "{error}"
+    );
+
+    // Reordered content does not move a scope: `fire` is still a country event
+    // at its new index, so nothing is refused (and the references follow).
+    assert!(load(bytes.clone(), &registry(&NEW_CONTENT, None)).is_ok());
+
+    // The same refusal when the content moved at the same time: the id is what
+    // is compared, not its index.
+    let both = registry_with(&NEW_CONTENT, fire_scoped_to_provinces(&NEW_CONTENT), None);
+    let error = load(bytes, &both).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::ScopeTableChanged { id, .. } if id == "fire"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_save_that_never_scoped_the_event_to_a_table_has_nothing_to_compare() {
+    // Written by a game that declared no scope tables (no section in the file).
+    let mut older = bare_registry();
+    older
+        .declare_content_ref("event_history", "def", "event")
+        .unwrap()
+        .declare_content_ref("pending_choice", "def", "event")
+        .unwrap()
+        .set_content_ids(
+            "event",
+            OLD.events.iter().map(|id| (*id).to_owned()).collect(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+    let bytes = save(&world_scoped(&OLD, false, |_| {}), &older);
+    assert!(
+        read_names(&bytes)
+            .iter()
+            .all(|name| !name.starts_with("scope_tables/")),
+        "the older game wrote no scope sections"
+    );
+    // The game declares scope tables now, and moved fire to provinces: nothing says
+    // what the save had, so it is read the way the game declares.
+    let moved = registry_with(&OLD, fire_scoped_to_provinces(&OLD), None);
+    assert!(load(bytes, &moved).is_ok());
+}
+
+/// The names of the sections of a save.
+fn read_names(bytes: &[u8]) -> Vec<String> {
+    dump_json(bytes.to_vec(), &Limits::default()).unwrap()["header"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|section| section["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_step_that_dealt_with_the_references_accepts_the_change_for_the_ids_it_names() {
+    let bytes = save(&world_scoped(&OLD, false, |_| {}), &registry(&OLD, None));
+    let accept = |kind: &str, ids: &[&str]| MigrationStep {
+        from: 1,
+        to: 2,
+        ops: vec![MigrationOp::AcceptScopeChange {
+            kind: kind.into(),
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }],
+    };
+    let moved = |step| registry_with(&OLD, fire_scoped_to_provinces(&OLD), Some(step));
+
+    // Naming `fire` lets the load through, as a migration.
+    let loaded = load(bytes.clone(), &moved(accept("event", &["fire"]))).unwrap();
+    assert_eq!(loaded.migration.as_ref().unwrap().to_schema, 2);
+
+    // Naming the wrong id does not: `flood` did not move, `fire` did.
+    let error = load(bytes.clone(), &moved(accept("event", &["flood"]))).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::ScopeTableChanged { id, .. } if id == "fire"),
+        "{error}"
+    );
+
+    // A kind the game does not declare, and an id the save does not have, are
+    // mistakes of the step, not something to wave through.
+    for step in [accept("ghost", &["fire"]), accept("event", &["storm"])] {
+        let error = load(bytes.clone(), &moved(step)).unwrap_err();
+        assert!(
+            matches!(&error, SaveError::MigrationFailed { reason, .. }
+                if reason.contains("AcceptScopeChange")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn the_dump_shows_the_scope_tables_a_save_was_written_with() {
+    let bytes = save(&world(&OLD), &registry(&OLD, None));
+    let dump = dump_json(bytes, &Limits::default()).unwrap();
+    let columns = dump["scope_tables"]["event"].as_array().unwrap();
+    let labels: Vec<&str> = columns
+        .iter()
+        .map(|column| column["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"column event_history.scope"), "{labels:?}");
+    assert!(
+        labels.contains(&"column pending_choice.scope"),
+        "{labels:?}"
+    );
+    for column in columns {
+        assert_eq!(column["tables"], serde_json::json!(["country", "province"]));
+    }
 }
 
 #[test]
@@ -652,4 +789,101 @@ fn declaring_event_payloads_checks_what_it_declares() {
         .unwrap();
     registry.declare_event_payloads(&handlers).unwrap();
     registry.declare_event_payloads(&handlers).unwrap();
+}
+
+// --- a damaged scope section -------------------------------------------------------------
+
+/// Re-encodes a save with one section replaced.
+fn with_section(bytes: &[u8], name: &str, raw: Vec<u8>) -> Vec<u8> {
+    use parva_save::{Codec, Container, ContainerKind, Section, encode_container};
+    let limits = Limits::default();
+    let container = Container::parse(bytes.to_vec(), ContainerKind::Save, &limits).unwrap();
+    let header = container.header().clone();
+    let sections = header
+        .sections
+        .iter()
+        .map(|entry| {
+            let payload = if entry.name == name {
+                raw.clone()
+            } else {
+                container.reader().bytes(&entry.name, u64::MAX).unwrap()
+            };
+            Section::new(entry.name.clone(), Codec::Zstd, payload)
+        })
+        .collect();
+    encode_container(header, sections, &limits).unwrap()
+}
+
+#[derive(serde::Serialize)]
+struct ForgedScope {
+    label: String,
+    tables: Vec<String>,
+}
+
+#[test]
+fn a_forged_scope_section_is_refused_never_trusted() {
+    let bytes = save(&world(&OLD), &registry(&OLD, None));
+    let tables = vec!["country".to_owned(), "province".to_owned()];
+    let twice = postcard::to_allocvec(&vec![
+        ForgedScope {
+            label: "column event_history.scope".into(),
+            tables: tables.clone(),
+        },
+        ForgedScope {
+            label: "column event_history.scope".into(),
+            tables,
+        },
+    ])
+    .unwrap();
+    for (raw, wanted) in [(vec![0xFF; 3], ""), (twice, "twice")] {
+        let forged = with_section(&bytes, "scope_tables/event", raw);
+        let error = load(forged, &registry(&OLD, None)).unwrap_err();
+        assert!(
+            matches!(&error, SaveError::MalformedSection { section, reason }
+                if section == "scope_tables/event" && reason.contains(wanted)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_scope_section_of_a_kind_the_game_does_not_declare_is_unknown_on_every_path() {
+    let bytes = save(&world(&OLD), &registry(&OLD, None));
+    let tables = vec!["country".to_owned()];
+    let extra = postcard::to_allocvec(&vec![ForgedScope {
+        label: "column event_history.scope".into(),
+        tables,
+    }])
+    .unwrap();
+    let forged = with_extra_section(&bytes, "scope_tables/foo", extra);
+    // Without a migration, and with one that reads the raw document.
+    for registry in [
+        registry(&OLD, None),
+        registry(&OLD, Some(NEW_ROWS.reorder())),
+    ] {
+        let error = load(forged.clone(), &registry).unwrap_err();
+        assert!(
+            matches!(&error, SaveError::UnknownSection(name) if name == "scope_tables/foo"),
+            "{error}"
+        );
+    }
+}
+
+/// Re-encodes a save with one more section.
+fn with_extra_section(bytes: &[u8], name: &str, raw: Vec<u8>) -> Vec<u8> {
+    use parva_save::{Codec, Container, ContainerKind, Section, encode_container};
+    let limits = Limits::default();
+    let container = Container::parse(bytes.to_vec(), ContainerKind::Save, &limits).unwrap();
+    let mut header = container.header().clone();
+    let mut sections: Vec<Section> = header
+        .sections
+        .iter()
+        .map(|entry| {
+            let payload = container.reader().bytes(&entry.name, u64::MAX).unwrap();
+            Section::new(entry.name.clone(), Codec::Zstd, payload)
+        })
+        .collect();
+    sections.push(Section::new(name, Codec::Zstd, raw));
+    header.sections.clear();
+    encode_container(header, sections, &limits).unwrap()
 }

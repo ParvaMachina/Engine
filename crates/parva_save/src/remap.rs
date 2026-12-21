@@ -19,9 +19,11 @@
 //!
 //! `u32::MAX` is "no reference" and is never rewritten. A save without the id
 //! table of a kind (written before the column existed) is taken as already
-//! using the current ids, unless a migration step accepted that the content
-//! fingerprint differs: then the content changed in a way nobody recorded, and
-//! the load is refused unless the step gives the old ids
+//! using the current ids only when the caller expected a content fingerprint and
+//! it matched: the same content has the same ids. With no fingerprint expected
+//! nothing says so, and the load is refused; it is refused too when a migration
+//! step accepted that the fingerprint differs, because the content then changed
+//! in a way nobody recorded, unless the step gives the old ids
 //! (`MigrationOp::ProvideContentIds`).
 //!
 //! **Queued events and row columns.** The table remapping does not look inside
@@ -77,12 +79,16 @@ fn failed(reason: String) -> SaveError {
 impl ContentRemap {
     /// Compares the id tables of `container` (or, for a kind it lacks, the ones
     /// a step `provided`) with the registry's current ones. `content_accepted`
-    /// says a step accepted a content fingerprint that differs.
+    /// says a step accepted a content fingerprint that differs;
+    /// `content_verified` says the caller gave the fingerprint it expects (it
+    /// matched, or a step accepted the difference), which is what makes a save
+    /// without an id table safe to read with the current ids.
     pub(crate) fn build(
         container: &Container,
         registry: &TableRegistry,
         provided: &BTreeMap<String, Vec<String>>,
         content_accepted: bool,
+        content_verified: bool,
     ) -> Result<ContentRemap, SaveError> {
         let reader = container.reader();
         let limits = container.limits();
@@ -112,7 +118,12 @@ impl ContentRemap {
                         "the save has no id table for content kind `{kind}` and its content fingerprint was accepted as different: give the old ids with ProvideContentIds"
                     )));
                 }
-                (false, None) => continue,
+                (false, None) if content_verified => continue,
+                (false, None) => {
+                    return Err(failed(format!(
+                        "the save has no id table for content kind `{kind}` and no content fingerprint was expected (Expect::content_fingerprint), so nothing says its indices still mean what they did: expect the fingerprint, or give the old ids with ProvideContentIds"
+                    )));
+                }
             };
             let mapping = saved
                 .iter()
@@ -136,6 +147,23 @@ impl ContentRemap {
                 .collect(),
             kinds,
         })
+    }
+
+    /// The ids of `kind` as the save held them (index -> id); `None` for a kind
+    /// the save gave no ids for.
+    pub(crate) fn saved_ids(&self, kind: &str) -> Option<&[String]> {
+        self.kinds.get(kind).map(|remap| remap.saved.as_slice())
+    }
+
+    /// The current index of the id the save held at `saved_index` of `kind`;
+    /// `None` when the content no longer has it (or the save has no ids for the kind).
+    pub(crate) fn current_index(&self, kind: &str, saved_index: usize) -> Option<u32> {
+        self.kinds
+            .get(kind)?
+            .mapping
+            .get(saved_index)
+            .copied()
+            .flatten()
     }
 
     /// Whether no cell has to change.

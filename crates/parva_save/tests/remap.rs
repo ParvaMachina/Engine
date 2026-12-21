@@ -213,16 +213,67 @@ fn a_free_slot_is_never_read_as_a_reference() {
     );
 }
 
+/// What a caller that checks the content it loads into passes: the fingerprint
+/// `identity()` saves are written with.
+fn expecting_the_fingerprint() -> Expect {
+    Expect {
+        content_fingerprint: Some(identity().content_fingerprint),
+        ..Expect::default()
+    }
+}
+
 #[test]
-fn a_save_without_the_id_table_is_taken_as_using_the_current_ids() {
+fn a_save_without_the_id_table_is_taken_as_using_the_current_ids_when_the_content_matches() {
     // Made before the column was declared as a content reference.
     let mut plain = TableRegistry::new();
     plain.register::<SettlementTable>().unwrap();
     let bytes = save(&world(&ROWS), &plain);
     let registry = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
-    let loaded = load(bytes, &registry).unwrap();
+    // The content fingerprint is the same: so are its ids.
+    let loaded = load_save(
+        bytes,
+        &registry,
+        &expecting_the_fingerprint(),
+        &Limits::default(),
+    )
+    .unwrap();
     assert!(loaded.migration.is_none());
     assert_eq!(loaded.world.hash(), world(&ROWS).hash());
+}
+
+#[test]
+fn a_save_without_the_id_table_is_refused_when_nobody_checked_the_content() {
+    let mut plain = TableRegistry::new();
+    plain.register::<SettlementTable>().unwrap();
+    let bytes = save(&world(&ROWS), &plain);
+    // The ids of the content now may be anything: with no fingerprint to compare,
+    // reading the indices against them would be a guess.
+    let registry = registry_with(&["c", "b", "a"], &["y", "x"], &[]);
+    let error = load(bytes.clone(), &registry).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::MigrationFailed { step, reason }
+            if step == "content ids" && reason.contains("`culture`") && reason.contains("no content fingerprint")),
+        "{error}"
+    );
+
+    // Giving the old ids is the way through, with or without the fingerprint.
+    let provided = later(
+        registry,
+        vec![
+            MigrationOp::ProvideContentIds {
+                kind: "culture".into(),
+                ids: ids(&["a", "b", "c"]),
+            },
+            MigrationOp::ProvideContentIds {
+                kind: "faith".into(),
+                ids: ids(&["x", "y"]),
+            },
+        ],
+    );
+    let loaded = load(bytes, &provided).unwrap();
+    // culture a,b,c -> 2,1,0 ; faith x,y -> 1,0
+    assert_eq!(cells(&loaded)[0], (2, 1));
+    assert_eq!(cells(&loaded)[1], (1, 0));
 }
 
 #[test]
@@ -387,7 +438,15 @@ fn a_migration_and_a_remap_in_one_load() {
             }],
         })
         .unwrap();
-    let loaded = load(bytes, &late).unwrap();
+    // The save has no ids for `faith` (the kind is new): the content it was made
+    // with is the one the caller expects, so the fingerprint says it is the same.
+    let loaded = load_save(
+        bytes,
+        &late,
+        &expecting_the_fingerprint(),
+        &Limits::default(),
+    )
+    .unwrap();
     assert_eq!(
         cells(&loaded),
         [(1, 1), (2, 1), (0, 1), (NONE, 1)],
