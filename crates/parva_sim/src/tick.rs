@@ -29,15 +29,38 @@
 //! The executor is sequential (ADR-009); the phase split and the declared
 //! accesses are what a parallel executor will later rely on.
 //!
+//! # Development tools
+//!
+//! Four tools look into the tick and none of them is state: the world, its hash
+//! and its saves are the same with each on and off.
+//!
+//! - [write attribution](crate::attribution) ([`Sim::set_attribution`]): who wrote
+//!   each cell last;
+//! - the [causality log](crate::causality) ([`Sim::set_causality`]): what every
+//!   command and event subscriber decided, and why;
+//! - [order shuffling](crate::shuffle) ([`Sim::set_shuffle`]): effects and
+//!   exclusive systems in a random order that keeps the declared conflicts, to
+//!   find a dependence the declarations do not say;
+//! - [cache verification](crate::verify) ([`Sim::set_cache_verification`]): every
+//!   cache recomputed from scratch and compared.
+//!
+//! [`Sim::rewind_to`] puts the simulation back at an earlier state; a host's
+//! timeline uses it to seek.
+//!
 //! Any error halts the simulation: a failed system or handler may have left a
 //! half-applied tick, so further ticks are refused ([`TickError::Halted`]). A
 //! command's refusal is not an error: it is a [`CommandOutcome::Rejected`] in the
 //! log and the tick goes on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::attribution::{Attribution, Writer};
+use crate::bus::EventHistoryTable;
 use crate::calendar::{Calendar, CalendarError, Clock, Date, Day, TickInfo};
+use crate::causality::{
+    CausalityLog, CommandDecision, Decision, DecisionOutcome, EventDecision, EventFiring,
+};
 use crate::command::{
     Command, CommandKey, CommandQueue, CommandRegistry, CommandRegistryError, CommandTicket,
     Denial, DynCommand, InternalEnvelope, Issuer, SubmitError,
@@ -50,10 +73,12 @@ use crate::notify::{Notes, NotificationBatch};
 use crate::observe::{Boundary, Observers, Stage, TickObserver};
 use crate::resource::{Resource, ResourceSet, ResourceSetError};
 use crate::schedule::Slice;
+use crate::shuffle::{Shuffle, shuffle_effects, shuffle_exclusive};
 use crate::system::{
     DecideCtx, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn, SystemRegistry,
     SystemSpec,
 };
+use crate::verify::{CacheMismatch, Verifiable, Verification};
 use crate::world::{Snapshot, World};
 
 /// Log key of an internal command refused because its system asked for too many.
@@ -147,6 +172,21 @@ pub enum SimError {
         /// The missing resource.
         resource: &'static str,
     },
+    /// Two verifiable caches share a name.
+    #[error("a verifiable cache named `{0}` is already registered")]
+    DuplicateVerifiable(&'static str),
+}
+
+/// Why [`Sim::rewind_to`] refused a state.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RewindError {
+    /// The state was taken with other resources (another content): replaying
+    /// from it would not reproduce what the simulation ran with.
+    #[error("the state carries other resources than the simulation runs with")]
+    ContentMismatch,
+    /// The state has other tables than the simulation's.
+    #[error("the state does not have the tables of this simulation")]
+    TableMismatch,
 }
 
 /// Errors of running a tick. All of them halt the simulation.
@@ -203,6 +243,31 @@ pub enum TickError {
         /// The failed invariant.
         violation: InvariantViolation,
     },
+    /// A system changed the event queue (scheduled, published or cancelled an
+    /// event) without declaring event access, while order shuffling was on. The
+    /// queue is shared state the shuffle has to keep in order, and it only knows
+    /// what systems declare ([`Access::events`](crate::Access::events),
+    /// [`Access::schedules`](crate::Access::schedules)).
+    #[error(
+        "after tick {tick}'s stage of system `{system}`: it changes the event queue but declares no event access"
+    )]
+    UndeclaredEventAccess {
+        /// The tick.
+        tick: u64,
+        /// The system.
+        system: &'static str,
+    },
+    /// A cache disagrees with its recomputation (development mode, see
+    /// [`Sim::set_cache_verification`]).
+    #[error("after tick {tick}: cache `{cache}` is wrong: {detail}")]
+    CacheMismatch {
+        /// The tick that had just completed.
+        tick: u64,
+        /// The cache.
+        cache: String,
+        /// What differs.
+        detail: String,
+    },
 }
 
 /// What one tick did.
@@ -235,6 +300,7 @@ pub struct SimBuilder {
     commands: CommandRegistry,
     invariants: InvariantRegistry,
     resources: ResourceSet,
+    verification: Verification,
 }
 
 impl SimBuilder {
@@ -248,6 +314,7 @@ impl SimBuilder {
             commands: CommandRegistry::new(),
             invariants: InvariantRegistry::new(),
             resources: ResourceSet::new(),
+            verification: Verification::default(),
         }
     }
 
@@ -326,6 +393,16 @@ impl SimBuilder {
         Ok(self)
     }
 
+    /// Registers a cache that can recompute itself, checked when cache
+    /// verification is on ([`Sim::set_cache_verification`]).
+    pub fn add_verifiable(&mut self, cache: Verifiable) -> Result<&mut SimBuilder, SimError> {
+        let name = cache.name();
+        if !self.verification.add(cache) {
+            return Err(SimError::DuplicateVerifiable(name));
+        }
+        Ok(self)
+    }
+
     /// Registers an invariant.
     pub fn add_invariant(&mut self, invariant: Invariant) -> Result<&mut SimBuilder, SimError> {
         if !self.invariants.add(invariant) {
@@ -386,6 +463,10 @@ impl SimBuilder {
             hash_log: TickHashLog::new(),
             observers: Observers::default(),
             halted: false,
+            attribution: Attribution::default(),
+            causality: None,
+            shuffle: None,
+            verification: self.verification,
         })
     }
 }
@@ -405,6 +486,10 @@ pub struct Sim {
     observers: Observers,
     notes: Notes,
     halted: bool,
+    attribution: Attribution,
+    causality: Option<CausalityLog>,
+    shuffle: Option<Shuffle>,
+    verification: Verification,
 }
 
 impl std::fmt::Debug for Sim {
@@ -503,6 +588,157 @@ impl Sim {
         self.observers.is_installed()
     }
 
+    /// Switches [write attribution](crate::attribution) on or off. Turning it on
+    /// takes the world as it is as the starting point: nothing written before
+    /// is attributed. Turning it off forgets everything it recorded.
+    pub fn set_attribution(&mut self, on: bool) {
+        if on {
+            self.attribution.enable(&self.world);
+        } else {
+            self.attribution.disable();
+        }
+    }
+
+    /// Whether write attribution is on.
+    pub fn attribution_enabled(&self) -> bool {
+        self.attribution.is_on()
+    }
+
+    /// Who wrote the cell at (`table`, slot `row`, `column`) last, and in which
+    /// tick. `None` when nothing wrote it since attribution started
+    /// ([`Sim::attribution_since`]), or when attribution is off. `$generations`
+    /// and `$links` name the slot allocator's columns.
+    pub fn last_writer(&self, table: &str, row: u32, column: &str) -> Option<(u64, Writer)> {
+        self.attribution.last_writer(table, row, column)
+    }
+
+    /// The tick attribution started at (or restarted at, after a rewind): the
+    /// cells it has no writer for were not written since.
+    pub fn attribution_since(&self) -> u64 {
+        self.attribution.since()
+    }
+
+    /// How many cells have a recorded writer.
+    pub fn attributed_cells(&self) -> usize {
+        self.attribution.recorded()
+    }
+
+    /// Whether the bound on recorded cells
+    /// ([`MAX_ATTRIBUTED_CELLS`](crate::MAX_ATTRIBUTED_CELLS)) was reached, so
+    /// that some cells written since have no writer.
+    pub fn attribution_truncated(&self) -> bool {
+        self.attribution.truncated()
+    }
+
+    /// Switches the [causality log](crate::causality) on with a ring of
+    /// `capacity` records (clamped to `1..=`[`MAX_CAUSALITY_CAPACITY`](crate::MAX_CAUSALITY_CAPACITY)),
+    /// or off with `None`, which forgets the records. Switching it on again
+    /// while it is on keeps the log it has.
+    pub fn set_causality(&mut self, capacity: Option<usize>) {
+        match capacity {
+            Some(capacity) if self.causality.is_none() => {
+                self.causality = Some(CausalityLog::new(capacity));
+            }
+            Some(_) => {}
+            None => self.causality = None,
+        }
+    }
+
+    /// The causality log, when it is on.
+    pub fn causality(&self) -> Option<&CausalityLog> {
+        self.causality.as_ref()
+    }
+
+    /// Switches [order shuffling](crate::shuffle) on or off (`None`).
+    pub fn set_shuffle(&mut self, shuffle: Option<Shuffle>) {
+        self.shuffle = shuffle;
+    }
+
+    /// The order shuffling in force.
+    pub fn shuffle(&self) -> Option<Shuffle> {
+        self.shuffle
+    }
+
+    /// Verifies the caches (see [`crate::verify`]) after every `every`-th tick;
+    /// `0` switches it off.
+    pub fn set_cache_verification(&mut self, every: u64) {
+        self.verification.set_every(every);
+    }
+
+    /// The interval of cache verification; `0` when it is off.
+    pub fn cache_verification(&self) -> u64 {
+        self.verification.every()
+    }
+
+    /// Verifies every cache now, whatever the interval.
+    pub fn verify_caches(&self) -> Result<(), CacheMismatch> {
+        self.verification.check(&self.world)
+    }
+
+    /// Puts the simulation back at `world`, a state taken from this simulation
+    /// earlier (a clone of [`Sim::world`] at an earlier tick), with the
+    /// idempotency state of that moment (`applied_seqs`, from
+    /// [`Sim::applied_seqs`]).
+    ///
+    /// `commands` and `hashes` are the command log and the tick hash log as they
+    /// stood at that state (the entries of the ticks before it, as the caller kept
+    /// them: the state may be ahead of the simulation as well as behind it); the
+    /// simulation takes them as its logs.
+    ///
+    /// Everything that belongs to the ticks after it is dropped: the commands
+    /// still waiting for a boundary, the notifications waiting for a drain, the
+    /// causality records of those ticks, and the attribution (which restarts at
+    /// `world`'s tick, [`Sim::attribution_since`]). A simulation that halted is running again.
+    /// The observer, the settings and the development tools stay as they are.
+    ///
+    /// A replay from here, the external commands of the log fed back before the
+    /// boundary each ran at, reaches the same states and hashes the first run did.
+    ///
+    /// # Errors
+    ///
+    /// The state must come from this simulation's own build: the same tables and
+    /// the same resources (by fingerprint). The simulation is left as it was
+    /// when it refuses.
+    pub fn rewind_to(
+        &mut self,
+        world: &World,
+        applied_seqs: &[(Issuer, u64)],
+        commands: &[(CommandRecord, CommandSource)],
+        hashes: &[TickHash],
+    ) -> Result<(), RewindError> {
+        if !world.table_names().eq(self.world.table_names()) {
+            return Err(RewindError::TableMismatch);
+        }
+        if world.resource_fingerprints() != self.world.resource_fingerprints() {
+            return Err(RewindError::ContentMismatch);
+        }
+        let tick = world.tick();
+        self.world = world.clone();
+        self.queue = CommandQueue::default();
+        for (issuer, seq) in applied_seqs {
+            self.queue.restore_applied_seq(*issuer, *seq);
+        }
+        self.command_log = CommandLog::from_sourced(
+            commands
+                .iter()
+                .filter(|(record, _)| record.tick < tick)
+                .cloned()
+                .collect(),
+        );
+        let mut log = TickHashLog::new();
+        for entry in hashes.iter().filter(|entry| entry.tick < tick) {
+            log.push(*entry);
+        }
+        self.hash_log = log;
+        self.notes = Notes::new(self.config.max_notifications);
+        self.halted = false;
+        self.attribution.rebase(&self.world);
+        if let Some(log) = self.causality.as_mut() {
+            log.truncate_from(tick);
+        }
+        Ok(())
+    }
+
     /// Whether an error stopped the simulation.
     pub fn is_halted(&self) -> bool {
         self.halted
@@ -586,6 +822,59 @@ impl Sim {
         self.enqueue(record.tick, record.issuer, record.seq, command)
     }
 
+    /// Queues commands rebuilt from log records for a **replay**, at their
+    /// records' ticks, without pre-validation **and without the idempotency
+    /// check** of [`Sim::submit_record`].
+    ///
+    /// A command is accepted once, when it is submitted, and the check that makes
+    /// it idempotent is against what was applied *by then*. A replay feeds the
+    /// commands at their boundaries instead, by which time a command with a higher
+    /// `seq` of the same issuer may have run first (the issuer queued `seq 1` for
+    /// a late tick and `seq 2` for an early one): the records were all accepted,
+    /// so the check must not turn them away now. What is applied still counts:
+    /// after a record runs, its issuer's mark is where it was.
+    ///
+    /// Needs nothing else waiting for a boundary (a replay has just rewound, or
+    /// feeds one tick at a time); with other commands queued it falls back to
+    /// [`Sim::submit_record`], idempotency check included.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sim::submit_record`], minus `Stale`.
+    pub fn submit_replay(&mut self, records: &[&CommandRecord]) -> Result<(), SubmitError> {
+        if self.queue.len() != 0 {
+            for record in records {
+                self.submit_record(record)?;
+            }
+            return Ok(());
+        }
+        let marks = self.queue.applied_seqs();
+        let mut fresh = CommandQueue::default();
+        let issuers: BTreeSet<Issuer> = records.iter().map(|record| record.issuer).collect();
+        for (issuer, seq) in &marks {
+            if !issuers.contains(issuer) {
+                fresh.restore_applied_seq(*issuer, *seq);
+            }
+        }
+        std::mem::swap(&mut self.queue, &mut fresh);
+        let mut result = Ok(());
+        for record in records {
+            if let Err(error) = self.submit_record(record) {
+                result = Err(error);
+                break;
+            }
+        }
+        // The marks of the issuers that were left out come back: the commands
+        // are queued, so the check no longer matters, and the mark must not
+        // be lower once they have run.
+        for (issuer, seq) in marks {
+            if issuers.contains(&issuer) {
+                self.queue.restore_applied_seq(issuer, seq);
+            }
+        }
+        result
+    }
+
     fn check_submittable(&self, tick: u64) -> Result<(), SubmitError> {
         if self.halted {
             return Err(SubmitError::Halted);
@@ -655,6 +944,7 @@ impl Sim {
         };
 
         self.observers.tick(tick, Boundary::Begin);
+        self.attribution.mark(&self.world, tick, Writer::Engine);
         self.run_commands(&info, &mut report)?;
         self.run_events(&info, &mut report)?;
         self.run_systems(&info, &mut report)?;
@@ -667,6 +957,15 @@ impl Sim {
                 .map_err(|violation| TickError::Invariant { tick, violation })?;
         }
         report.hash = self.world.hash();
+        if self.verification.due(self.world.tick()) {
+            self.verification
+                .check(&self.world)
+                .map_err(|mismatch| TickError::CacheMismatch {
+                    tick,
+                    cache: mismatch.cache,
+                    detail: mismatch.detail,
+                })?;
+        }
         if self.config.record_hashes {
             self.hash_log.push(TickHash {
                 tick,
@@ -723,6 +1022,21 @@ impl Sim {
                 }
                 Err(reason) => {
                     report.commands_rejected += 1;
+                    if let Some(log) = self.causality.as_mut() {
+                        log.push(
+                            info.tick,
+                            Decision::Command(CommandDecision {
+                                issuer: key.issuer,
+                                seq: key.seq,
+                                kind: envelope.kind.clone(),
+                                source,
+                                payload: envelope.payload.clone(),
+                                outcome: DecisionOutcome::Rejected(Denial::new(reason)),
+                                rng: Origin::internal_command(key.issuer, key.seq).coord(),
+                                rng_calls: 0,
+                            }),
+                        );
+                    }
                     self.command_log.push(
                         CommandRecord {
                             tick: key.tick,
@@ -756,7 +1070,18 @@ impl Sim {
         let checked = command.dyn_validate(&snapshot, key.issuer);
         // Release the snapshot first: while it lives, every write copies a chunk.
         drop(snapshot);
+        let keep = self.causality.is_some();
+        // What the causality log keeps: the whole refusal, and the draws taken.
+        let mut refusal: Option<Denial> = None;
+        let mut draws = 0u32;
         let outcome = match checked {
+            Err(denial) if keep => {
+                let outcome = CommandOutcome::Rejected {
+                    key: denial.key.clone(),
+                };
+                refusal = Some(denial);
+                outcome
+            }
             Err(denial) => CommandOutcome::Rejected { key: denial.key },
             Ok(()) => {
                 // A failed `apply` may have written before it refused; keep the
@@ -777,7 +1102,9 @@ impl Sim {
                         self.config.seed,
                         origin,
                     );
-                    command.dyn_apply(&mut ctx)
+                    let result = command.dyn_apply(&mut ctx);
+                    draws = ctx.rng_calls();
+                    result
                 };
                 match result {
                     Ok(()) => {
@@ -786,14 +1113,53 @@ impl Sim {
                     }
                     Err(denial) => {
                         self.world = backup;
-                        CommandOutcome::Rejected { key: denial.key }
+                        if keep {
+                            let outcome = CommandOutcome::Rejected {
+                                key: denial.key.clone(),
+                            };
+                            refusal = Some(denial);
+                            outcome
+                        } else {
+                            CommandOutcome::Rejected { key: denial.key }
+                        }
                     }
                 }
             }
         };
         match outcome {
-            CommandOutcome::Applied => report.commands_applied += 1,
+            CommandOutcome::Applied => {
+                report.commands_applied += 1;
+                self.attribution.mark(
+                    &self.world,
+                    info.tick,
+                    Writer::Command {
+                        issuer: key.issuer,
+                        seq: key.seq,
+                        kind: command.dyn_kind(),
+                        source,
+                    },
+                );
+            }
             CommandOutcome::Rejected { .. } => report.commands_rejected += 1,
+        }
+        let payload = command.dyn_payload();
+        if let Some(log) = self.causality.as_mut() {
+            log.push(
+                info.tick,
+                Decision::Command(CommandDecision {
+                    issuer: key.issuer,
+                    seq: key.seq,
+                    kind: command.dyn_kind().to_owned(),
+                    source,
+                    payload: payload.clone(),
+                    outcome: match refusal {
+                        Some(denial) => DecisionOutcome::Rejected(denial),
+                        None => DecisionOutcome::Applied,
+                    },
+                    rng: origin.coord(),
+                    rng_calls: draws,
+                }),
+            );
         }
         self.command_log.push(
             CommandRecord {
@@ -801,7 +1167,7 @@ impl Sim {
                 issuer: key.issuer,
                 seq: key.seq,
                 kind: command.dyn_kind().to_owned(),
-                payload: command.dyn_payload(),
+                payload,
                 outcome,
             },
             source,
@@ -816,6 +1182,15 @@ impl Sim {
                 return Err(TickError::UnhandledEvent(kind));
             }
             for (index, handler) in subscribers.iter().enumerate() {
+                // The rows of the history this subscriber adds are the ones past
+                // what was there when it started: whatever wrote before it (a
+                // command, a system, another subscriber) is not its.
+                let history_before =
+                    if self.causality.is_some() && handler.access().can_write("event_history") {
+                        Some(history_next_seq(&self.world))
+                    } else {
+                        None
+                    };
                 let mut ctx = ApplyCtx::new(
                     &mut self.world,
                     Some(handler.access()),
@@ -845,6 +1220,35 @@ impl Sim {
                     kind,
                     source,
                 })?;
+                let draws = ctx.rng_calls();
+                self.attribution.mark(
+                    &self.world,
+                    info.tick,
+                    Writer::Event {
+                        kind,
+                        seq: handle.seq,
+                        subscriber: u32::try_from(index).unwrap_or(u32::MAX),
+                    },
+                );
+                if let Some(log) = self.causality.as_mut() {
+                    let fired = history_before
+                        .map(|before| new_history_rows(&self.world, before))
+                        .unwrap_or_default();
+                    log.push(
+                        info.tick,
+                        Decision::Event(EventDecision {
+                            kind,
+                            event_seq: handle.seq,
+                            due: handle.tick,
+                            subscriber: u32::try_from(index).unwrap_or(u32::MAX),
+                            handler: handler.name(),
+                            payload: payload.clone(),
+                            rng: Origin::event(handle.seq, index).coord(),
+                            rng_calls: draws,
+                            fired,
+                        }),
+                    );
+                }
             }
         }
         Ok(())
@@ -897,8 +1301,13 @@ impl Sim {
 
         // Apply: effects in a total order, then the exclusive systems.
         pending.sort_by_key(|effect| (effect.system, effect.entity, effect.seq));
+        if let Some(shuffle) = self.shuffle {
+            pending = shuffle_effects(&shuffle, info.tick, &self.systems, pending);
+        }
         // Effects of one system are contiguous: report each run as one stage.
         let mut open: Option<(u32, &'static str)> = None;
+        // While shuffling: the queue as of the end of the last stage.
+        let mut queue_mark = self.shuffle.map(|_| self.world.events().state_hash());
         for effect in &pending {
             let Some(system) = self.systems.get(effect.system) else {
                 continue;
@@ -907,6 +1316,9 @@ impl Sim {
                 if let Some((id, name)) = open {
                     self.observers
                         .system(id, name, Stage::Effects, Boundary::End);
+                    self.attribution
+                        .mark(&self.world, info.tick, Writer::Effects { system: id });
+                    check_event_access(&mut queue_mark, &self.world, &self.systems, id, info.tick)?;
                 }
                 open = Some((system.id(), system.name()));
                 self.observers
@@ -938,8 +1350,26 @@ impl Sim {
         if let Some((id, name)) = open {
             self.observers
                 .system(id, name, Stage::Effects, Boundary::End);
+            self.attribution
+                .mark(&self.world, info.tick, Writer::Effects { system: id });
+            check_event_access(&mut queue_mark, &self.world, &self.systems, id, info.tick)?;
         }
-        for (system, _) in &due {
+        // Registration order, unless shuffling reorders it (the only case that
+        // builds a list).
+        let shuffled: Option<Vec<&RegisteredSystem>> = self.shuffle.map(|shuffle| {
+            let exclusive: Vec<&RegisteredSystem> = due
+                .iter()
+                .map(|(system, _)| *system)
+                .filter(|system| system.phase() == Phase::Exclusive)
+                .collect();
+            shuffle_exclusive(&shuffle, info.tick, exclusive)
+        });
+        let count = shuffled.as_ref().map_or(due.len(), Vec::len);
+        for position in 0..count {
+            let system = match &shuffled {
+                Some(order) => order[position],
+                None => due[position].0,
+            };
             let SystemFn::Exclusive(run) = system.run else {
                 continue;
             };
@@ -968,6 +1398,20 @@ impl Sim {
                 name: system.name(),
                 source,
             })?;
+            self.attribution.mark(
+                &self.world,
+                info.tick,
+                Writer::Exclusive {
+                    system: system.id(),
+                },
+            );
+            check_event_access(
+                &mut queue_mark,
+                &self.world,
+                &self.systems,
+                system.id(),
+                info.tick,
+            )?;
             report.exclusive_systems_run += 1;
         }
         self.queue_internal_commands(info, asked)
@@ -1025,4 +1469,66 @@ impl Sim {
         }
         Ok(())
     }
+}
+
+/// While shuffling (`mark` is `Some`): stops the tick when the stage of system
+/// `id` changed the event queue and the system declares no event access.
+fn check_event_access(
+    mark: &mut Option<u64>,
+    world: &World,
+    systems: &SystemRegistry,
+    id: u32,
+    tick: u64,
+) -> Result<(), TickError> {
+    let Some(mark) = mark.as_mut() else {
+        return Ok(());
+    };
+    let now = world.events().state_hash();
+    if now == *mark {
+        return Ok(());
+    }
+    *mark = now;
+    match systems.get(id) {
+        Some(system) if !system.access().uses_event_queue() => {
+            Err(TickError::UndeclaredEventAccess {
+                tick,
+                system: system.name(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// One more than the highest `seq` the `event_history` ring holds; `0` when it is
+/// empty or the world has no such table.
+fn history_next_seq(world: &World) -> u64 {
+    world.table::<EventHistoryTable>().map_or(0, |history| {
+        history
+            .ids()
+            .filter_map(|id| history.get_seq(id))
+            .max()
+            .map_or(0, |highest| highest.saturating_add(1))
+    })
+}
+
+/// The `event_history` rows with `seq` from `from` on, oldest first. Nothing when
+/// the world has no such table.
+fn new_history_rows(world: &World, from: u64) -> Vec<EventFiring> {
+    let Some(history) = world.table::<EventHistoryTable>() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<EventFiring> = history
+        .ids()
+        .filter_map(|id| {
+            let history_seq = history.get_seq(id)?;
+            (history_seq >= from).then_some(EventFiring {
+                history_seq,
+                def: history.get_def(id)?,
+                scope: history.get_scope(id)?,
+                option: history.get_option(id)?,
+            })
+        })
+        .collect();
+    rows.sort_by_key(|row| row.history_seq);
+    rows
 }

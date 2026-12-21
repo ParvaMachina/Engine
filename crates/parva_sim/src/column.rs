@@ -116,6 +116,16 @@ pub trait AnyColumn {
     fn cell_value(&self, row: usize) -> Option<CellValue>;
     /// Whether chunk `chunk` was written since the dirty flags were last cleared.
     fn is_dirty(&self, chunk: usize) -> bool;
+    /// Address of the column's storage: equal for two columns exactly when one is
+    /// a pointer copy of the other that no write has separated. An identity to
+    /// compare, never a pointer to follow.
+    fn storage_addr(&self) -> usize;
+    /// Address of chunk `chunk`'s allocation (`0` past the last chunk): equal
+    /// for two chunks exactly when they are the same allocation, that is, when
+    /// no write has separated them. Same contract as [`AnyColumn::storage_addr`].
+    fn chunk_addr(&self, chunk: usize) -> usize;
+    /// Bytes chunk `chunk` holds (`0` past the last chunk).
+    fn chunk_bytes(&self, chunk: usize) -> usize;
 }
 
 #[derive(Debug)]
@@ -513,6 +523,24 @@ impl<T: Cell> AnyColumn for Column<T> {
 
     fn is_dirty(&self, chunk: usize) -> bool {
         Column::is_dirty(self, chunk)
+    }
+
+    fn storage_addr(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    fn chunk_addr(&self, chunk: usize) -> usize {
+        self.inner
+            .chunks
+            .get(chunk)
+            .map_or(0, |chunk| Arc::as_ptr(chunk) as usize)
+    }
+
+    fn chunk_bytes(&self, chunk: usize) -> usize {
+        self.inner
+            .chunks
+            .get(chunk)
+            .map_or(0, |chunk| chunk.cells.capacity() * std::mem::size_of::<T>())
     }
 }
 

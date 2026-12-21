@@ -58,6 +58,17 @@
 //! - [`tag`]: [`TableTag`] and [`TaggedRow`], how these tables name a row of any
 //!   table, and [`RowRefColumn`], which declares those references for a save.
 //!
+//! Development tools, in the observer layer around [`Sim`] and never in the world
+//! (the world, its hash and its saves are the same with each on and off):
+//!
+//! - [`attribution`]: who wrote each cell last ([`Sim::last_writer`]);
+//! - [`causality`]: a ring of what every command and event subscriber decided,
+//!   with the whole denial of a refusal ([`CausalityLog`]);
+//! - [`shuffle`]: effects and exclusive systems in a random order that keeps the
+//!   declared conflicts ([`Shuffle`]), to find a dependence the declarations miss;
+//! - [`verify`]: every cache recomputed from scratch and compared ([`Verifiable`]);
+//! - [`Sim::rewind_to`]: back to an earlier state, which a host's timeline seeks with.
+//!
 //! The crate root enforces the determinism rules of ADR-010: no floating-point
 //! arithmetic here, and `clippy.toml` bans `f32`, `f64`, `HashMap`, `HashSet`,
 //! `Instant` and `SystemTime`.
@@ -68,8 +79,10 @@
 extern crate self as parva_sim;
 
 pub mod arena;
+pub mod attribution;
 pub mod bus;
 pub mod calendar;
+pub mod causality;
 pub mod column;
 pub mod command;
 pub mod diff;
@@ -93,15 +106,18 @@ pub mod reflect;
 pub mod resource;
 pub mod restore;
 pub mod schedule;
+pub mod shuffle;
 pub mod system;
 pub mod table;
 pub mod tag;
 pub mod template;
 pub mod tick;
+pub mod verify;
 pub mod visit;
 pub mod world;
 
 pub use arena::{Arena, ArenaError, MAX_SLOTS, Slot};
+pub use attribution::{MAX_ATTRIBUTED_CELLS, Writer};
 pub use bus::{
     ChooseOption, Chosen, EVENT_NONE_OPTION, EventHistory, EventHistoryId, EventHistoryTable,
     MAX_CHOICE_OPTIONS, OpenChoice, PendingChoice, PendingChoiceId, PendingChoiceTable,
@@ -112,6 +128,10 @@ pub use calendar::{
     Calendar, CalendarError, Clock, Date, Day, DayCalendar, Era, MAX_YEAR, TickInfo,
     UniformCalendar,
 };
+pub use causality::{
+    CausalityLog, CommandDecision, DEFAULT_CAUSALITY_CAPACITY, Decision, DecisionOutcome,
+    DecisionRecord, EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY,
+};
 pub use column::{
     AnyColumn, Cell, Column, ColumnWriter, DEFAULT_CHUNK_SHIFT, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT,
 };
@@ -120,7 +140,7 @@ pub use command::{
     DenialValue, DynCommand, Issuer, SubmitError,
 };
 pub use diff::{CellChange, Change, WorldDiff, diff};
-pub use effect::{ApplyCtx, Effect, EffectSink};
+pub use effect::{ApplyCtx, Effect, EffectSink, RngCoord};
 pub use events::{
     EventAccessError, EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind,
     EventQueue, FilterFn, ScheduledEvent, Subscriber,
@@ -137,7 +157,7 @@ pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 pub use notify::{AnyRowId, Notification, NotificationBatch};
-pub use observe::{Boundary, ChunkHashes, DirtyChunk, Stage, TickObserver};
+pub use observe::{Boundary, ChunkHashes, ChunkIdentities, DirtyChunk, Stage, TickObserver};
 pub use pair::{PairError, PairIndex};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
@@ -162,6 +182,7 @@ pub use reflect::{
 pub use resource::{Resource, ResourceError, ResourceSet, ResourceSetError};
 pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
+pub use shuffle::Shuffle;
 pub use system::{
     Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, ExclusiveFn, Phase,
     RegisteredSystem, RegistryError, SystemError, SystemRegistry, SystemSpec, TableAccessError,
@@ -169,6 +190,7 @@ pub use system::{
 pub use table::{AnyTable, RelationIndex, Table};
 pub use tag::{RawRef, RowRefColumn, TableTag, TagReader, TagSource, TaggedRow};
 pub use template::{TemplateOrigin, TemplateOriginId, TemplateOriginTable};
-pub use tick::{Sim, SimBuilder, SimConfig, SimError, TickError, TickReport};
+pub use tick::{RewindError, Sim, SimBuilder, SimConfig, SimError, TickError, TickReport};
+pub use verify::{CacheMismatch, Verifiable, VerifyFn};
 pub use visit::{CanonDump, TableVisitor, canonical_bytes};
 pub use world::{Snapshot, World, WorldError};

@@ -104,6 +104,7 @@ pub struct Access {
     writes: Vec<&'static str>,
     resources: Vec<&'static str>,
     events: Vec<EventKind>,
+    scheduled: Vec<EventKind>,
 }
 
 impl Access {
@@ -152,6 +153,32 @@ impl Access {
     pub fn events(mut self, kinds: &[EventKind]) -> Access {
         self.events.extend_from_slice(kinds);
         self
+    }
+
+    /// Declares that the system or handler schedules or publishes events of
+    /// `kinds` ([`ApplyCtx::schedule_event`], [`ApplyCtx::publish`]).
+    ///
+    /// Nothing enforces it: scheduling needs no declaration, and a system that
+    /// declares nothing schedules as before. What reads it is order shuffling
+    /// ([`Sim::set_shuffle`](crate::Sim::set_shuffle)): the event queue is shared
+    /// state (every event's sequence number comes from one counter), so systems
+    /// that declare event access, by this or by [`Access::events`], keep their
+    /// order relative to each other, and with shuffling on a system that touches
+    /// the queue without declaring it is reported by name.
+    pub fn schedules(mut self, kinds: &[EventKind]) -> Access {
+        self.scheduled.extend_from_slice(kinds);
+        self
+    }
+
+    /// Event kinds declared as scheduled.
+    pub fn scheduled_kinds(&self) -> &[EventKind] {
+        &self.scheduled
+    }
+
+    /// Whether the declaration says the system uses the event queue: it may
+    /// cancel ([`Access::events`]) or schedule ([`Access::schedules`]) events.
+    pub fn uses_event_queue(&self) -> bool {
+        !self.events.is_empty() || !self.scheduled.is_empty()
     }
 
     /// Resources declared.
@@ -221,6 +248,11 @@ impl Access {
         }
         for (index, kind) in self.events.iter().enumerate() {
             if self.events[..index].contains(kind) {
+                return Err(AccessError::DuplicateEvent(*kind));
+            }
+        }
+        for (index, kind) in self.scheduled.iter().enumerate() {
+            if self.scheduled[..index].contains(kind) {
                 return Err(AccessError::DuplicateEvent(*kind));
             }
         }

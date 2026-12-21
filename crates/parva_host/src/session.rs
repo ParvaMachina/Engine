@@ -28,6 +28,16 @@
 //! at most one frame (`max_ticks_per_frame`) behind the failure. The process
 //! survives (D1 of the architecture); the command and hash logs of the
 //! simulation reproduce the failure and are reachable through [`Session::stop`].
+//!
+//! # The timeline
+//!
+//! A host can keep a [`Timeline`] ([`Host::enable_timeline`]), a development
+//! tool: keyframes and the commands that ran, so that [`Host::seek`] (or
+//! [`Session::seek`]) puts the simulation at any earlier tick, pauses it, and
+//! publishes the state it reached. Seeking also recovers from a halt: the
+//! simulation is put back at a consistent state and the host runs again. Running
+//! on from a rewound state re-lives the recorded history; a new command ends it
+//! (the timeline forks). Without a timeline none of this costs anything.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -44,6 +54,7 @@ use crate::metrics::{Metrics, MetricsSnapshot, SAMPLE_WINDOW, Stopwatch, SystemT
 use crate::publish::{Published, Publisher, SnapshotReader};
 use crate::queue::{CommandSender, QueuedCommand, Receipt, Refusal, SubmitError, queue};
 use crate::speed::{MAX_TICKS_PER_SECOND, Pacer, PacerLimits, Speed};
+use crate::timeline::{SeekError, SeekReport, Timeline, TimelineConfig, TimelineError};
 
 /// How long an idle (paused or halted) session thread sleeps between frames.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
@@ -123,6 +134,9 @@ pub enum HostError {
     /// The session's thread died outside a tick, so the simulation is lost.
     #[error("the simulation thread panicked outside a tick")]
     ThreadPanicked,
+    /// The timeline could not be set up.
+    #[error(transparent)]
+    Timeline(#[from] TimelineError),
 }
 
 /// Why a host halted.
@@ -173,6 +187,8 @@ struct Shared {
     metrics: ArcSwap<MetricsSnapshot>,
     status: ArcSwap<Status>,
     refusals: Mutex<VecDeque<Refusal>>,
+    /// What the last [`Session::seek`] came to, until somebody takes it.
+    seek: Mutex<Option<Result<SeekReport, SeekError>>>,
 }
 
 /// Everything a thread other than the host's can do with a running host:
@@ -225,6 +241,16 @@ impl HostView {
         (**self.shared.status.load()).clone()
     }
 
+    /// Takes what the last [`Session::seek`] came to (`None` while it has not
+    /// finished, or when there was none).
+    pub fn take_seek_result(&self) -> Option<Result<SeekReport, SeekError>> {
+        self.shared
+            .seek
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     /// Takes the commands the simulation refused after the host accepted them
     /// (duplicate or stale `(issuer, seq)`, its own queue full), oldest first.
     pub fn take_refusals(&self) -> Vec<Refusal> {
@@ -251,6 +277,7 @@ pub struct Host {
     view: HostView,
     /// Whether the simulation's observer is this host's own.
     timed: bool,
+    timeline: Option<Timeline>,
 }
 
 impl std::fmt::Debug for Host {
@@ -302,6 +329,7 @@ impl Host {
             metrics: ArcSwap::from_pointee(metrics.snapshot()),
             status: ArcSwap::from_pointee(status),
             refusals: Mutex::new(VecDeque::new()),
+            seek: Mutex::new(None),
         });
         let pacer = Pacer::new(
             config.speed,
@@ -327,7 +355,68 @@ impl Host {
             shared,
             halted,
             timed: config_time_systems,
+            timeline: None,
         })
+    }
+
+    /// Starts a [`Timeline`] at the simulation's current state, replacing one
+    /// that was running. From now on every tick is observed and
+    /// [`Host::seek`] works back to the state this call found, and on from it.
+    ///
+    /// # Errors
+    ///
+    /// The configuration must be valid ([`TimelineError`]).
+    pub fn enable_timeline(&mut self, config: TimelineConfig) -> Result<(), HostError> {
+        self.timeline = Some(Timeline::new(&self.sim, config)?);
+        Ok(())
+    }
+
+    /// The timeline, when one is running.
+    pub fn timeline(&self) -> Option<&Timeline> {
+        self.timeline.as_ref()
+    }
+
+    /// Puts the simulation at `tick` (see [`Timeline::seek`]), pauses the host
+    /// and publishes the state it reached. A halted host that seeks
+    /// successfully runs again, paused. A failure that leaves the simulation
+    /// part way along a replay halts the host.
+    ///
+    /// # Errors
+    ///
+    /// [`SeekError`]; `NoTimeline` when [`Host::enable_timeline`] was not called.
+    pub fn seek(&mut self, tick: u64) -> Result<SeekReport, SeekError> {
+        profiling::scope!("host::seek");
+        let Some(timeline) = self.timeline.as_mut() else {
+            return Err(SeekError::NoTimeline);
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| timeline.seek(&mut self.sim, tick)))
+            .unwrap_or_else(|payload| Err(SeekError::Panicked(panic_message(payload.as_ref()))));
+        match &outcome {
+            Ok(report) => {
+                tracing::info!(
+                    from = report.from_tick,
+                    to = report.to_tick,
+                    replayed_ticks = report.replayed_ticks,
+                    "seek complete"
+                );
+                self.halted.store(false, Ordering::Release);
+                self.steps_pending = 0;
+                self.pacer.set_speed(Speed::Paused);
+                self.set_status(Status::Paused);
+                self.metrics.prime_publication(&self.sim.snapshot());
+                self.publish();
+            }
+            Err(error) if error.leaves_state_intact() => {}
+            Err(error) => {
+                let tick = self.sim.tick();
+                tracing::error!(tick, %error, "seek failed part way; the host halts");
+                self.halt(HaltReason::TickFailed {
+                    tick,
+                    message: error.to_string(),
+                });
+            }
+        }
+        outcome
     }
 
     /// The handle other threads use to submit commands and read results.
@@ -440,6 +529,17 @@ impl Host {
     /// Runs one tick, catching a panic. `false` when the host halted.
     fn run_one_tick(&mut self) -> bool {
         profiling::scope!("sim::step");
+        if let Some(timeline) = self.timeline.as_mut()
+            && let Err(error) = timeline.before_tick(&mut self.sim)
+        {
+            let tick = self.sim.tick();
+            tracing::error!(tick, %error, "the timeline could not feed a recorded command; the host halts");
+            self.halt(HaltReason::TickFailed {
+                tick,
+                message: format!("the timeline could not feed a recorded command: {error}"),
+            });
+            return false;
+        }
         let timer = Stopwatch::start();
         let outcome = catch_unwind(AssertUnwindSafe(|| self.sim.step()));
         let took = timer.elapsed();
@@ -447,6 +547,9 @@ impl Host {
         match outcome {
             Ok(Ok(report)) => {
                 self.record_tick(&report, took);
+                if let Some(timeline) = self.timeline.as_mut() {
+                    timeline.observe(&self.sim);
+                }
                 true
             }
             Ok(Err(error)) => {
@@ -507,21 +610,29 @@ impl Host {
                 // Ignored by `submit_record`; the real outcome is logged at the boundary.
                 outcome: CommandOutcome::Applied,
             };
-            if let Err(error) = self.sim.submit_record(&record) {
-                refused += 1;
-                tracing::warn!(
-                    issuer = record.issuer.0,
-                    seq = record.seq,
-                    kind = %record.kind,
-                    %error,
-                    "the simulation refused a queued command"
-                );
-                self.log_refusal(Refusal {
-                    issuer: record.issuer,
-                    seq: record.seq,
-                    kind: record.kind,
-                    error,
-                });
+            match self.sim.submit_record(&record) {
+                // A new command ends a rewound timeline's recorded history.
+                Ok(_) => {
+                    if let Some(timeline) = self.timeline.as_mut() {
+                        timeline.fork(self.sim.tick());
+                    }
+                }
+                Err(error) => {
+                    refused += 1;
+                    tracing::warn!(
+                        issuer = record.issuer.0,
+                        seq = record.seq,
+                        kind = %record.kind,
+                        %error,
+                        "the simulation refused a queued command"
+                    );
+                    self.log_refusal(Refusal {
+                        issuer: record.issuer,
+                        seq: record.seq,
+                        kind: record.kind,
+                        error,
+                    });
+                }
             }
         }
         if refused > 0 {
@@ -557,6 +668,7 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 enum Control {
     SetSpeed(Speed),
     Step(u64),
+    Seek(u64),
     Stop,
 }
 
@@ -574,7 +686,12 @@ pub struct Session {
 impl Session {
     /// Starts a thread that runs `sim` under `config`.
     pub fn spawn(sim: Sim, config: HostConfig) -> Result<Session, HostError> {
-        let host = Host::new(sim, config)?;
+        Session::spawn_host(Host::new(sim, config)?)
+    }
+
+    /// Starts a thread that runs `host`, set up beforehand (a timeline, say,
+    /// with [`Host::enable_timeline`]).
+    pub fn spawn_host(host: Host) -> Result<Session, HostError> {
         let view = host.view();
         let (control, inbox) = unbounded();
         let thread = std::thread::Builder::new()
@@ -638,6 +755,15 @@ impl Session {
             .map_err(|_| HostError::Closed)
     }
 
+    /// Seeks the simulation to `tick` (see [`Host::seek`]), pausing it. The
+    /// request returns at once; [`HostView::take_seek_result`] says what came
+    /// of it.
+    pub fn seek(&self, tick: u64) -> Result<(), HostError> {
+        self.control
+            .send(Control::Seek(tick))
+            .map_err(|_| HostError::Closed)
+    }
+
     /// Whether the session's thread has ended.
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
@@ -695,6 +821,14 @@ fn apply(host: &mut Host, message: Control) -> bool {
     match message {
         Control::SetSpeed(speed) => host.set_speed(speed),
         Control::Step(ticks) => host.step(ticks),
+        Control::Seek(tick) => {
+            let outcome = host.seek(tick);
+            *host
+                .shared
+                .seek
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+        }
         Control::Stop => return false,
     }
     true

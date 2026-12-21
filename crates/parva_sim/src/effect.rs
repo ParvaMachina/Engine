@@ -59,6 +59,29 @@ pub(crate) struct Outputs<'a> {
     pub(crate) history_capacity: u32,
 }
 
+/// Where the random draws of a command, an event subscriber or a system come
+/// from: the part of a stream's coordinate that the thing running fixes. The rest
+/// is the world seed, the tick, and the `entity` and `purpose` the caller asks
+/// [`ApplyCtx::rng`] with; [`RngCoord::rng`] puts them together and gives the
+/// very stream `ApplyCtx::rng` handed out, which is how a recorded decision
+/// shows which draw it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RngCoord {
+    /// The stream coordinate: a system's registration index, or the one shared
+    /// by commands, or the one shared by event subscribers.
+    pub stream: u32,
+    /// What keeps two commands or two subscribers of one tick apart (`0` for a
+    /// system); folded into the entity coordinate.
+    pub salt: u64,
+}
+
+impl RngCoord {
+    /// The stream for `(seed, tick, entity, purpose)` at this coordinate.
+    pub fn rng(&self, seed: u64, tick: u64, entity: u64, purpose: u32) -> RngStream {
+        RngStream::new(seed, tick, self.stream, entity ^ self.salt, purpose)
+    }
+}
+
 /// What is running in a context: its random-stream coordinates and issuer.
 #[derive(Clone, Copy)]
 pub(crate) struct Origin {
@@ -68,6 +91,14 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    /// The coordinate its random draws come from.
+    pub(crate) fn coord(&self) -> RngCoord {
+        RngCoord {
+            stream: self.stream,
+            salt: self.salt,
+        }
+    }
+
     /// A system (or one of its effects); `id` is the system's registration index.
     pub(crate) fn system(id: u32) -> Origin {
         Origin {
@@ -339,13 +370,16 @@ impl<'a> ApplyCtx<'a> {
     /// the same `entity` and `purpose`.
     pub fn rng(&self, entity: u64, purpose: u32) -> RngStream {
         self.rng_calls.set(self.rng_calls.get().saturating_add(1));
-        RngStream::new(
-            self.seed,
-            self.info.tick,
-            self.stream,
-            entity ^ self.salt,
-            purpose,
-        )
+        self.rng_coord()
+            .rng(self.seed, self.info.tick, entity, purpose)
+    }
+
+    /// Where this context's random draws come from (see [`RngCoord`]).
+    pub(crate) fn rng_coord(&self) -> RngCoord {
+        RngCoord {
+            stream: self.stream,
+            salt: self.salt,
+        }
     }
 
     /// How many random streams this context handed out so far ([`ApplyCtx::rng`]).

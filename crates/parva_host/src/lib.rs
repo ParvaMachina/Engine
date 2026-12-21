@@ -15,6 +15,10 @@
 //! - [`run_headless`] steps a simulation to a target tick without waiting for a
 //!   clock: the batch runner for tools, tests and the command line.
 //!
+//! - [`Timeline`] (a development tool) keeps keyframes and the commands that ran,
+//!   so [`Host::seek`] can put the simulation at an earlier tick and replay forward
+//!   to the same hash a direct run reaches.
+//!
 //! None of these lets wall time reach the simulation. Pacing, metrics and
 //! budgets are host concerns; the state hash depends only on the seed, the
 //! content and the commands (ADR-010).
@@ -41,6 +45,7 @@ pub mod publish;
 pub mod queue;
 pub mod session;
 pub mod speed;
+pub mod timeline;
 
 pub use headless::{
     HeadlessError, HeadlessOptions, HeadlessReport, Until, run_headless, run_headless_with,
@@ -55,3 +60,7 @@ pub use session::{
     FrameReport, HaltReason, Host, HostConfig, HostError, HostView, Session, Status,
 };
 pub use speed::{MAX_TICKS_PER_SECOND, Pacer, PacerLimits, Speed};
+pub use timeline::{
+    DEFAULT_KEYFRAME_BUDGET, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_RECENT_WINDOW, SeekError,
+    SeekReport, Timeline, TimelineConfig, TimelineError, TimelineStats,
+};
