@@ -74,9 +74,78 @@ pub struct Program {
     pub(crate) reads: BTreeSet<ColumnRef>,
     pub(crate) events: Vec<String>,
     pub(crate) uses_clock: bool,
+    /// Per node: the scopes its sub-tree reads, one bit per scope index (see
+    /// [`scope_bit`]).
+    pub(crate) scope_masks: Vec<u64>,
+}
+
+/// The bit standing for scope `index` in a scope mask. Scopes from 63 on share the
+/// last bit, which marks a mask as "too wide to use as a key".
+pub(crate) fn scope_bit(index: usize) -> u64 {
+    1u64 << index.min(63)
+}
+
+/// Bit set in a scope mask that mentions a scope index of 63 or more.
+pub(crate) const WIDE_SCOPES: u64 = 1u64 << 63;
+
+fn node_scope_mask(node: &Node, masks: &[u64]) -> u64 {
+    let of = |id: &NodeId| masks[*id as usize];
+    match node {
+        Node::ConstFx(_) | Node::ConstBool(_) | Node::Clock(_) => 0,
+        Node::Scope(index) => scope_bit(*index),
+        Node::ReadFx(base, _) | Node::ReadBool(base, _) | Node::ReadRow(base, _) => of(base),
+        Node::Neg(inner) | Node::Not(inner) | Node::Math(_, inner) => of(inner),
+        Node::Arith(_, lhs, rhs)
+        | Node::CmpFx(_, lhs, rhs)
+        | Node::CmpBool(_, lhs, rhs)
+        | Node::CmpRow(_, lhs, rhs)
+        | Node::And(lhs, rhs)
+        | Node::Or(lhs, rhs) => of(lhs) | of(rhs),
+        Node::If(condition, then, otherwise) => of(condition) | of(then) | of(otherwise),
+        // `had_event` asks about the row of the primary scope.
+        Node::HadEvent(_, _, days) => scope_bit(0) | of(days),
+    }
 }
 
 impl Program {
+    /// The scopes (indices of [`Schema::scope_index`](crate::Schema::scope_index))
+    /// the expression reads, ascending. `had_event` counts as reading scope 0.
+    pub fn scopes_used(&self) -> Vec<usize> {
+        let mask = self
+            .scope_masks
+            .get(self.root as usize)
+            .copied()
+            .unwrap_or(0);
+        (0..63)
+            .filter(|index| mask & (1u64 << index) != 0)
+            .collect()
+    }
+
+    /// The scope mask of the whole expression.
+    pub(crate) fn root_scope_mask(&self) -> u64 {
+        self.scope_masks
+            .get(self.root as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The scope mask of a node when it is worth remembering across evaluations of
+    /// the same data: an operation (not a constant, scope or clock reading) that
+    /// reads one to four scopes.
+    pub(crate) fn memo_mask(&self, id: NodeId) -> Option<u64> {
+        match self.nodes[id as usize] {
+            Node::ConstFx(_)
+            | Node::ConstBool(_)
+            | Node::Scope(_)
+            | Node::Clock(_)
+            | Node::HadEvent(..) => None,
+            _ => {
+                let mask = self.scope_masks[id as usize];
+                (mask != 0 && mask & WIDE_SCOPES == 0 && mask.count_ones() <= 4).then_some(mask)
+            }
+        }
+    }
+
     /// Type of the expression's value.
     pub fn ty(&self) -> Ty {
         self.ty
@@ -335,6 +404,11 @@ pub fn lower(source: &str, expr: &TExpr) -> Program {
     let mut lowerer = Lowerer::default();
     let lowered = lowerer.lower(expr);
     let root = lowerer.materialize(lowered);
+    let mut scope_masks: Vec<u64> = Vec::with_capacity(lowerer.nodes.len());
+    for node in &lowerer.nodes {
+        let mask = node_scope_mask(node, &scope_masks);
+        scope_masks.push(mask);
+    }
     Program {
         source: source.to_string(),
         nodes: lowerer.nodes,
@@ -344,5 +418,6 @@ pub fn lower(source: &str, expr: &TExpr) -> Program {
         reads: lowerer.reads,
         events: lowerer.events,
         uses_clock: lowerer.uses_clock,
+        scope_masks,
     }
 }

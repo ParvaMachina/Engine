@@ -13,11 +13,17 @@
 //! effects of one list read the same state: they do not see each other's writes.
 //!
 //! Only canonical columns are writable: derived and `#[save(skip)]` columns are
-//! rejected with [`ErrorKind::NotWritable`].
+//! rejected with [`ErrorKind::NotWritable`]. When the schema declares its
+//! writable columns ([`Schema::writable`]) only those are accepted; a target
+//! outside the declaration is rejected at compile time with the same error kind.
+//!
+//! [`EffectProgram::explain`] answers "why this write": it shows which branch of
+//! each conditional ran and what every write's value came from.
 
 use std::collections::BTreeSet;
 
 use crate::eval::{Ctx, Value};
+use crate::explain::{BlockKind, ExplainKind, ExplainNode};
 use crate::ir::{self, Program};
 use crate::limits::{MAX_EFFECT_NESTING, MAX_EFFECTS};
 use crate::parser;
@@ -76,6 +82,7 @@ pub struct EffectError {
 /// One compiled write.
 #[derive(Clone, Debug)]
 pub struct Write {
+    target: String,
     base: Program,
     column: ColumnRef,
     op: WriteOp,
@@ -86,6 +93,11 @@ impl Write {
     /// The column written.
     pub fn column(&self) -> ColumnRef {
         self.column
+    }
+
+    /// The target path as written, e.g. `province.owner.treasury`.
+    pub fn target(&self) -> &str {
+        &self.target
     }
 
     /// How the value combines with the cell.
@@ -148,6 +160,21 @@ impl EffectProgram {
         &self.writes
     }
 
+    /// Explains the effects against `ctx`: one node per effect, in order. A write
+    /// shows the row its target path leads to and the value expression; a
+    /// conditional shows its condition, the branch that ran and the one that did
+    /// not ([`ExplainKind::NotTaken`]). The root value is the number of writes
+    /// [`plan`](EffectProgram::plan) returns.
+    pub fn explain(&self, ctx: &Ctx<'_>) -> ExplainNode {
+        let planned = i64::try_from(self.plan(ctx).len()).unwrap_or(i64::MAX);
+        ExplainNode::node(
+            ExplainKind::Block(BlockKind::Effects),
+            "effects",
+            Value::Fx(parva_det::Fx::from_int(planned)),
+            explain_list(&self.effects, ctx),
+        )
+    }
+
     /// Evaluates the effects against `ctx` and returns the writes they ask for,
     /// in source order. A write whose target path ends in "no row" (an unbound
     /// scope or a `none` relation) is dropped.
@@ -156,6 +183,71 @@ impl EffectProgram {
         plan_list(&self.effects, ctx, &mut out);
         out
     }
+}
+
+fn op_name(op: WriteOp) -> &'static str {
+    match op {
+        WriteOp::Set => "set",
+        WriteOp::Add => "add",
+    }
+}
+
+fn explain_list(effects: &[Effect], ctx: &Ctx<'_>) -> Vec<ExplainNode> {
+    let mut nodes = Vec::with_capacity(effects.len());
+    for effect in effects {
+        match effect {
+            Effect::Write(write) => {
+                let row = write.base.explain(ctx);
+                let value = write.value.explain(ctx);
+                let dropped = row.value.row().is_none();
+                let text = format!(
+                    "{} {}{}",
+                    op_name(write.op),
+                    write.target,
+                    if dropped { " (dropped: no row)" } else { "" }
+                );
+                nodes.push(ExplainNode::node(
+                    ExplainKind::Block(BlockKind::Write),
+                    text,
+                    value.value,
+                    vec![row, value],
+                ));
+            }
+            Effect::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let mut tree = condition.explain(ctx);
+                tree.kind = ExplainKind::Condition;
+                let holds = tree.value.bool();
+                let list = |label: &str, effects: &[Effect], taken: bool| {
+                    let mut node = ExplainNode::node(
+                        ExplainKind::Block(BlockKind::Effects),
+                        label,
+                        Value::Bool(taken),
+                        explain_list(effects, ctx),
+                    );
+                    if !taken {
+                        node.kind = ExplainKind::NotTaken;
+                    }
+                    node
+                };
+                let text = format!("if {}", crate::single_line(condition.source()));
+                nodes.push(ExplainNode::node(
+                    ExplainKind::Block(BlockKind::Branch),
+                    text,
+                    Value::Bool(holds),
+                    vec![
+                        tree,
+                        list("then", then, holds),
+                        list("otherwise", otherwise, !holds),
+                    ],
+                ));
+            }
+        }
+    }
+    nodes
 }
 
 fn plan_list(effects: &[Effect], ctx: &Ctx<'_>, out: &mut Vec<PlannedWrite>) {
@@ -310,6 +402,15 @@ impl Compiler<'_> {
                 )));
             }
         }
+        if !self.schema.is_writable(*column) {
+            return Err(target_err(Error::new(
+                ErrorKind::NotWritable,
+                format!(
+                    "column `{column}` is not declared writable; declare it with `Schema::writable`"
+                ),
+                typed.span,
+            )));
+        }
         if op == WriteOp::Add && typed.ty != Ty::Fx {
             return Err(target_err(Error::new(
                 ErrorKind::Type,
@@ -327,6 +428,7 @@ impl Compiler<'_> {
         self.reads.extend(value_program.read_set().iter().copied());
         self.writes.insert(*column);
         Ok(Effect::Write(Write {
+            target: target.to_string(),
             base: base_program,
             column: *column,
             op,

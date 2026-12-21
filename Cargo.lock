@@ -2409,6 +2409,7 @@ dependencies = [
  "insta",
  "parva_det",
  "parva_sim",
+ "proptest",
  "thiserror 2.0.21",
 ]
 

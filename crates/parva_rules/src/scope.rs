@@ -20,7 +20,7 @@
 //! rows seen and the outcome reports it as truncated; the cut depends only on
 //! counts, so it is the same on every run.
 
-use crate::eval::Ctx;
+use crate::eval::{Ctx, NodeMemo};
 use crate::ir::Program;
 use crate::limits::{MAX_SCOPE_ROWS, MAX_SCOPE_VISITS};
 use crate::schema::{Schema, Ty};
@@ -62,6 +62,7 @@ pub struct ScopeScanSpec {
 #[derive(Clone, Debug)]
 pub struct ScopeSwitch {
     scope: usize,
+    name: String,
     from: Program,
 }
 
@@ -69,6 +70,7 @@ pub struct ScopeSwitch {
 #[derive(Clone, Debug)]
 pub struct ScopeScan {
     scope: usize,
+    name: String,
     table: &'static str,
     filter: Option<Program>,
     quantifier: Quantifier,
@@ -117,7 +119,11 @@ impl ScopeSwitch {
                 ),
             ));
         }
-        Ok(ScopeSwitch { scope, from })
+        Ok(ScopeSwitch {
+            scope,
+            name: spec.scope.clone(),
+            from,
+        })
     }
 
     /// Index of the scope this switch rebinds.
@@ -125,23 +131,31 @@ impl ScopeSwitch {
         self.scope
     }
 
+    /// Name of the scope this switch rebinds.
+    pub fn scope_name(&self) -> &str {
+        &self.name
+    }
+
     /// The expression that picks the new row.
     pub fn from(&self) -> &Program {
         &self.from
     }
 
-    /// The row the scope is switched to, or `None` when the expression yields no row.
-    pub(crate) fn target(&self, ctx: &Ctx<'_>) -> Option<u32> {
-        self.from.eval_row(ctx)
-    }
-
     /// Runs `body` with the scope rebound, or yields `false` when there is no row.
-    pub(crate) fn enter(&self, ctx: &Ctx<'_>, body: impl FnOnce(&Ctx<'_>) -> bool) -> bool {
-        let Some(row) = self.target(ctx) else {
+    /// The row expression is program `slot` of the memo.
+    pub(crate) fn enter_in<M: NodeMemo>(
+        &self,
+        ctx: &Ctx<'_>,
+        memo: &mut M,
+        slot: u32,
+        body: impl FnOnce(&Ctx<'_>, &mut M) -> bool,
+    ) -> bool {
+        memo.enter(slot);
+        let Some(row) = self.from.eval_row_in(ctx, memo) else {
             return false;
         };
         let scopes = ctx.bindings_with(self.scope, row);
-        body(&Ctx::new(ctx.source(), &scopes))
+        body(&Ctx::new(ctx.source(), &scopes), memo)
     }
 }
 
@@ -208,6 +222,7 @@ impl ScopeScan {
             .map_err(|error| (ScanField::Filter, error))?;
         Ok(ScopeScan {
             scope,
+            name: spec.scope.clone(),
             table,
             filter,
             quantifier: spec.quantifier,
@@ -217,6 +232,11 @@ impl ScopeScan {
     /// Index of the scope this scan rebinds.
     pub fn scope(&self) -> usize {
         self.scope
+    }
+
+    /// Name of the scope this scan rebinds.
+    pub fn scope_name(&self) -> &str {
+        &self.name
     }
 
     /// Name of the table the scan enumerates.
@@ -236,11 +256,16 @@ impl ScopeScan {
 
     /// Visits the rows of the table, calls `body` for each row the filter accepts
     /// and applies the quantifier, stopping as soon as the answer is known.
-    pub(crate) fn run(
+    /// `rejected` hears about every row the filter turned down. The filter is
+    /// program `filter_slot` of the memo.
+    pub(crate) fn run_in<M: NodeMemo>(
         &self,
         ctx: &Ctx<'_>,
         budget: &mut Budget,
-        mut body: impl FnMut(&Ctx<'_>, &mut Budget) -> bool,
+        memo: &mut M,
+        filter_slot: u32,
+        mut body: impl FnMut(&Ctx<'_>, &mut Budget, &mut M) -> bool,
+        mut rejected: impl FnMut(u32, &Ctx<'_>),
     ) -> bool {
         let mut rows = ctx.source().rows(self.table, MAX_SCOPE_ROWS + 1);
         // Rows beyond the ceiling are never seen. That only makes the answer inexact
@@ -257,12 +282,14 @@ impl ScopeScan {
             }
             let scopes = ctx.bindings_with(self.scope, row);
             let inner = Ctx::new(ctx.source(), &scopes);
-            if let Some(filter) = &self.filter
-                && !filter.eval_bool(&inner)
-            {
-                continue;
+            if let Some(filter) = &self.filter {
+                memo.enter(filter_slot);
+                if !filter.eval_bool_in(&inner, memo) {
+                    rejected(row, &inner);
+                    continue;
+                }
             }
-            let holds = body(&inner, budget);
+            let holds = body(&inner, budget, memo);
             match self.quantifier {
                 Quantifier::Any if holds => return true,
                 Quantifier::All if !holds => return false,

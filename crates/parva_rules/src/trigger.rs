@@ -20,12 +20,17 @@
 
 use std::collections::BTreeSet;
 
-use crate::eval::Ctx;
-use crate::ir::Program;
+use std::cell::RefCell;
+
+use crate::cache::HoistMemo;
+use crate::eval::{Ctx, NoMemo, NodeMemo, Value};
+use crate::explain::{BlockKind, ExplainKind, ExplainNode, MAX_EXPLAIN_ROWS};
+use crate::ir::{Program, scope_bit};
 use crate::limits::{MAX_SCOPE_DEPTH, MAX_TRIGGER_NESTING, MAX_TRIGGER_NODES};
 use crate::schema::{ColumnRef, Schema};
 use crate::scope::{
-    Budget, ScanField, ScopeScan, ScopeScanSpec, ScopeSwitch, ScopeSwitchSpec, SwitchField,
+    Budget, Quantifier, ScanField, ScopeScan, ScopeScanSpec, ScopeSwitch, ScopeSwitchSpec,
+    SwitchField,
 };
 use crate::{Error, ErrorKind, LocatedError, Span, compile_condition};
 
@@ -63,14 +68,16 @@ impl TriggerSpec {
     }
 }
 
+/// A node of the compiled tree. Every expression has a *slot*, its position in
+/// compile order, which names it to the evaluation memo.
 #[derive(Clone, Debug)]
 enum TriggerNode {
-    Condition(Program),
+    Condition(Program, u32),
     All(Vec<TriggerNode>),
     Any(Vec<TriggerNode>),
     Not(Box<TriggerNode>),
-    Switch(ScopeSwitch, Box<TriggerNode>),
-    Scan(ScopeScan, Box<TriggerNode>),
+    Switch(ScopeSwitch, u32, Box<TriggerNode>),
+    Scan(ScopeScan, u32, Box<TriggerNode>),
 }
 
 /// A compiled trigger with its static dependencies.
@@ -82,6 +89,7 @@ pub struct Trigger {
     events: BTreeSet<String>,
     uses_clock: bool,
     nodes: usize,
+    scopes: u64,
 }
 
 /// The result of evaluating a trigger.
@@ -101,6 +109,8 @@ struct Compiler<'a> {
     events: BTreeSet<String>,
     uses_clock: bool,
     nodes: usize,
+    slots: u32,
+    scopes: u64,
 }
 
 fn limit_error(message: String) -> Error {
@@ -116,7 +126,13 @@ fn at(location: &str, field: &str) -> String {
 }
 
 impl Compiler<'_> {
+    fn slot(&mut self) -> u32 {
+        self.slots += 1;
+        self.slots - 1
+    }
+
     fn expression(&mut self, program: &Program) {
+        self.scopes |= program.root_scope_mask();
         self.reads.extend(program.read_set().iter().copied());
         self.events
             .extend(program.event_ids().into_iter().map(str::to_string));
@@ -157,7 +173,8 @@ impl Compiler<'_> {
                 let program = compile_condition(source, self.schema)
                     .map_err(|error| fail(&location, error))?;
                 self.expression(&program);
-                Ok(TriggerNode::Condition(program))
+                let slot = self.slot();
+                Ok(TriggerNode::Condition(program, slot))
             }
             TriggerSpec::All(list) | TriggerSpec::Any(list) => {
                 let name = if matches!(spec, TriggerSpec::All(_)) {
@@ -197,8 +214,10 @@ impl Compiler<'_> {
                         fail(&at(&here, field), error)
                     })?;
                 self.expression(compiled.from());
+                self.scopes |= scope_bit(compiled.scope());
+                let slot = self.slot();
                 let body = self.node(then, &at(&here, "then"), depth + 1, scope_depth + 1)?;
-                Ok(TriggerNode::Switch(compiled, Box::new(body)))
+                Ok(TriggerNode::Switch(compiled, slot, Box::new(body)))
             }
             TriggerSpec::Scan { scan, then } => {
                 let here = at(location, "scan");
@@ -215,8 +234,10 @@ impl Compiler<'_> {
                     self.expression(filter);
                 }
                 self.scans.insert(compiled.table());
+                self.scopes |= scope_bit(compiled.scope());
+                let slot = self.slot();
                 let body = self.node(then, &at(&here, "then"), depth + 1, scope_depth + 1)?;
-                Ok(TriggerNode::Scan(compiled, Box::new(body)))
+                Ok(TriggerNode::Scan(compiled, slot, Box::new(body)))
             }
         }
     }
@@ -250,6 +271,8 @@ pub fn compile_trigger(spec: &TriggerSpec, schema: &Schema) -> Result<Trigger, L
         events: BTreeSet::new(),
         uses_clock: false,
         nodes: 0,
+        slots: 0,
+        scopes: 0,
     };
     let root = compiler.node(spec, "", 1, 0)?;
     Ok(Trigger {
@@ -259,18 +282,183 @@ pub fn compile_trigger(spec: &TriggerSpec, schema: &Schema) -> Result<Trigger, L
         events: compiler.events,
         uses_clock: compiler.uses_clock,
         nodes: compiler.nodes,
+        scopes: compiler.scopes,
     })
 }
 
-fn run(node: &TriggerNode, ctx: &Ctx<'_>, budget: &mut Budget) -> bool {
+fn run<M: NodeMemo>(node: &TriggerNode, ctx: &Ctx<'_>, budget: &mut Budget, memo: &mut M) -> bool {
     match node {
-        TriggerNode::Condition(program) => program.eval_bool(ctx),
-        TriggerNode::All(list) => list.iter().all(|item| run(item, ctx, budget)),
-        TriggerNode::Any(list) => list.iter().any(|item| run(item, ctx, budget)),
-        TriggerNode::Not(inner) => !run(inner, ctx, budget),
-        TriggerNode::Switch(switch, body) => switch.enter(ctx, |inner| run(body, inner, budget)),
-        TriggerNode::Scan(scan, body) => {
-            scan.run(ctx, budget, |inner, budget| run(body, inner, budget))
+        TriggerNode::Condition(program, slot) => {
+            memo.enter(*slot);
+            program.eval_bool_in(ctx, memo)
+        }
+        TriggerNode::All(list) => list.iter().all(|item| run(item, ctx, budget, memo)),
+        TriggerNode::Any(list) => list.iter().any(|item| run(item, ctx, budget, memo)),
+        TriggerNode::Not(inner) => !run(inner, ctx, budget, memo),
+        TriggerNode::Switch(switch, slot, body) => {
+            switch.enter_in(ctx, memo, *slot, |inner, memo| {
+                run(body, inner, budget, memo)
+            })
+        }
+        TriggerNode::Scan(scan, slot, body) => scan.run_in(
+            ctx,
+            budget,
+            memo,
+            *slot,
+            |inner, budget, memo| run(body, inner, budget, memo),
+            |_, _| {},
+        ),
+    }
+}
+
+fn quantifier_name(quantifier: Quantifier) -> String {
+    match quantifier {
+        Quantifier::Any => "any".to_string(),
+        Quantifier::All => "all".to_string(),
+        Quantifier::AtLeast(wanted) => format!("at least {wanted}"),
+    }
+}
+
+fn block(
+    kind: BlockKind,
+    text: impl Into<String>,
+    holds: bool,
+    children: Vec<ExplainNode>,
+) -> ExplainNode {
+    ExplainNode::node(ExplainKind::Block(kind), text, Value::Bool(holds), children)
+}
+
+/// Explains the children of an `all` / `any` in order, stopping the *decisive*
+/// part where evaluation stops; the rest is shown as not taken, explained with a
+/// copy of the budget so it cannot change the answer.
+fn explain_list(
+    list: &[TriggerNode],
+    decisive: bool,
+    ctx: &Ctx<'_>,
+    budget: &mut Budget,
+) -> (bool, Vec<ExplainNode>) {
+    let mut children = Vec::with_capacity(list.len());
+    let mut decided = false;
+    for item in list {
+        if decided {
+            let mut spare = *budget;
+            let mut node = explain_in(item, ctx, &mut spare);
+            node.kind = ExplainKind::NotTaken;
+            children.push(node);
+            continue;
+        }
+        let node = explain_in(item, ctx, budget);
+        decided = node.value.bool() == decisive;
+        children.push(node);
+    }
+    (decided, children)
+}
+
+fn explain_in(node: &TriggerNode, ctx: &Ctx<'_>, budget: &mut Budget) -> ExplainNode {
+    match node {
+        TriggerNode::Condition(program, _) => {
+            let mut tree = program.explain(ctx);
+            tree.kind = ExplainKind::Condition;
+            tree
+        }
+        TriggerNode::All(list) => {
+            // `all` stops at the first child that does not hold.
+            let (stopped, children) = explain_list(list, false, ctx, budget);
+            block(BlockKind::All, "all", !stopped, children)
+        }
+        TriggerNode::Any(list) => {
+            // `any` stops at the first child that holds.
+            let (stopped, children) = explain_list(list, true, ctx, budget);
+            block(BlockKind::Any, "any", stopped, children)
+        }
+        TriggerNode::Not(inner) => {
+            let inner = explain_in(inner, ctx, budget);
+            block(BlockKind::Not, "not", !inner.value.bool(), vec![inner])
+        }
+        TriggerNode::Switch(switch, _, body) => {
+            let text = format!(
+                "switch {} := {}",
+                switch.scope_name(),
+                crate::single_line(switch.from().source())
+            );
+            let from = switch.from().explain(ctx);
+            let Some(row) = from.value.row() else {
+                return block(BlockKind::Switch, text, false, vec![from]);
+            };
+            let scopes = ctx.bindings_with(switch.scope(), row);
+            let inner = Ctx::new(ctx.source(), &scopes);
+            let body = explain_in(body, &inner, budget);
+            block(BlockKind::Switch, text, body.value.bool(), vec![from, body])
+        }
+        TriggerNode::Scan(scan, slot, body) => {
+            let text = format!(
+                "scan {} ({})",
+                scan.scope_name(),
+                quantifier_name(scan.quantifier())
+            );
+            let rows = RefCell::new(Vec::new());
+            let skipped = RefCell::new(0usize);
+            let push = |node: ExplainNode| {
+                let mut rows = rows.borrow_mut();
+                if rows.len() < MAX_EXPLAIN_ROWS {
+                    rows.push(node);
+                } else {
+                    *skipped.borrow_mut() += 1;
+                }
+            };
+            let label = |inner: &Ctx<'_>| match inner.scope(scan.scope()) {
+                Some(row) => format!("{} #{row}", scan.scope_name()),
+                None => scan.scope_name().to_string(),
+            };
+            let was_truncated = budget.truncated();
+            let holds = scan.run_in(
+                ctx,
+                budget,
+                &mut NoMemo,
+                *slot,
+                |inner, budget, _| {
+                    let mut children = Vec::new();
+                    if let Some(filter) = scan.filter() {
+                        let mut tree = filter.explain(inner);
+                        tree.kind = ExplainKind::Condition;
+                        children.push(tree);
+                    }
+                    let body = explain_in(body, inner, budget);
+                    let holds = body.value.bool();
+                    children.push(body);
+                    push(block(BlockKind::Row, label(inner), holds, children));
+                    holds
+                },
+                |_, inner| {
+                    let Some(filter) = scan.filter() else {
+                        return;
+                    };
+                    let mut tree = filter.explain(inner);
+                    tree.kind = ExplainKind::Condition;
+                    push(block(BlockKind::Rejected, label(inner), false, vec![tree]));
+                },
+            );
+            let mut children = rows.into_inner();
+            let skipped = skipped.into_inner();
+            if skipped > 0 {
+                children.push(ExplainNode::node(
+                    ExplainKind::Fact,
+                    format!("{skipped} more rows not shown"),
+                    Value::Fx(parva_det::Fx::from_int(
+                        i64::try_from(skipped).unwrap_or(i64::MAX),
+                    )),
+                    Vec::new(),
+                ));
+            }
+            if budget.truncated() && !was_truncated {
+                children.push(ExplainNode::node(
+                    ExplainKind::Fact,
+                    "scan cut short: the answer comes from a prefix of the rows",
+                    Value::Bool(true),
+                    Vec::new(),
+                ));
+            }
+            block(BlockKind::Scan, text, holds, children)
         }
     }
 }
@@ -279,11 +467,50 @@ impl Trigger {
     /// Evaluates the trigger.
     pub fn evaluate(&self, ctx: &Ctx<'_>) -> TriggerOutcome {
         let mut budget = Budget::new();
-        let holds = run(&self.root, ctx, &mut budget);
+        let holds = run(&self.root, ctx, &mut budget, &mut NoMemo);
         TriggerOutcome {
             holds,
             truncated: budget.truncated(),
         }
+    }
+
+    /// Evaluates the trigger remembering the value of every sub-expression for the
+    /// rows it read: an expression that does not depend on the row a scan is
+    /// visiting (`actor.treasury` inside a scan over provinces) is computed once
+    /// per pass instead of once per row. The outcome is always equal to
+    /// [`evaluate`](Trigger::evaluate)'s; only the number of reads differs.
+    pub fn evaluate_hoisted(&self, ctx: &Ctx<'_>) -> TriggerOutcome {
+        let mut budget = Budget::new();
+        let mut memo = HoistMemo::new();
+        let holds = run(&self.root, ctx, &mut budget, &mut memo);
+        TriggerOutcome {
+            holds,
+            truncated: budget.truncated(),
+        }
+    }
+
+    /// Explains the answer: the tree of blocks and conditions with the value of
+    /// each, following the evaluation order (what evaluation did not need to look
+    /// at is shown as [`ExplainKind::NotTaken`]). The root value equals
+    /// [`evaluate`](Trigger::evaluate)'s `holds`; for a trigger that did not fire,
+    /// [`ExplainNode::unmet`] lists the conditions that did not hold, with their
+    /// values.
+    pub fn explain(&self, ctx: &Ctx<'_>) -> ExplainNode {
+        let mut budget = Budget::new();
+        explain_in(&self.root, ctx, &mut budget)
+    }
+
+    /// The scopes any expression of the trigger reads (and any switch or scan
+    /// rebinds), ascending. Scopes from index 63 on are not listed.
+    pub fn scopes_used(&self) -> Vec<usize> {
+        (0..63)
+            .filter(|index| self.scopes & (1u64 << index) != 0)
+            .collect()
+    }
+
+    /// The scope mask (see [`Program::scopes_used`]); bit 63 marks scopes of index 63 or more.
+    pub(crate) fn scope_mask(&self) -> u64 {
+        self.scopes
     }
 
     /// Whether the trigger holds (see [`evaluate`](Trigger::evaluate) for the
