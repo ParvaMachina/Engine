@@ -27,6 +27,7 @@ use crate::events::{EventHandle, EventKind, EventQueue};
 use crate::observe::{ChunkHashes, DirtyChunk, DirtyCollector};
 use crate::resource::{Resource, ResourceSet};
 use crate::table::{AnyTable, Table};
+use crate::tag::TableTag;
 use crate::visit::CanonDump;
 
 /// Errors raised when assembling a world.
@@ -35,12 +36,22 @@ pub enum WorldError {
     /// A table with this name is already registered.
     #[error("table `{0}` is already registered")]
     DuplicateTable(&'static str),
+    /// Another table has the same [`TableTag`]: the engine tables that point at
+    /// "a row of some table" could not tell the two apart. Rename one of them.
+    #[error("table `{table}` has the same tag as table `{other}`")]
+    TagCollision {
+        /// The table being registered.
+        table: &'static str,
+        /// The table that already has its tag.
+        other: &'static str,
+    },
 }
 
 /// All simulation tables. See the [module docs](self).
 #[derive(Clone, Default)]
 pub struct World {
     tables: BTreeMap<&'static str, Arc<dyn AnyTable>>,
+    tags: BTreeMap<TableTag, &'static str>,
     tick: u64,
     events: Arc<EventQueue>,
     resources: Arc<ResourceSet>,
@@ -69,8 +80,18 @@ impl World {
         if self.tables.contains_key(name) {
             return Err(WorldError::DuplicateTable(name));
         }
+        let tag = TableTag::of(name);
+        if let Some(other) = self.tags.get(&tag) {
+            return Err(WorldError::TagCollision { table: name, other });
+        }
+        self.tags.insert(tag, name);
         self.tables.insert(name, Arc::new(table));
         Ok(())
+    }
+
+    /// The name of the table tagged `tag`, if the world has one.
+    pub fn table_by_tag(&self, tag: TableTag) -> Option<&'static str> {
+        self.tags.get(&tag).copied()
     }
 
     /// Names of the registered tables, in ascending order.

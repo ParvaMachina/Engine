@@ -45,6 +45,19 @@
 //! - [`TickObserver`], [`ChunkHashes`]: read-only observation of the tick (system
 //!   boundaries for a host's timings, chunk changes between two moments).
 //!
+//! A framework of engine tables that games share, none of it present until a game
+//! adds it ([`add_framework_tables`], [`register_processes`]):
+//!
+//! - [`process`]: durations and progression (`process` table, lazy progress, a
+//!   scheduled completion that is planned again when the rate changes) and
+//!   cooldowns (`cooldown` pair table);
+//! - [`group`]: entity groups (`group` table, `group_member` pair table);
+//! - [`template`]: where a row came from (`template_origin` pair table);
+//! - [`preview`]: [`Sim::preview`], what a command would do, run on a copy of the
+//!   world and reported as a diff;
+//! - [`tag`]: [`TableTag`] and [`TaggedRow`], how these tables name a row of any
+//!   table, and [`RowRefColumn`], which declares those references for a save.
+//!
 //! The crate root enforces the determinism rules of ADR-010: no floating-point
 //! arithmetic here, and `clippy.toml` bans `f32`, `f64`, `HashMap`, `HashSet`,
 //! `Instant` and `SystemTime`.
@@ -62,6 +75,8 @@ pub mod command;
 pub mod diff;
 pub mod effect;
 pub mod events;
+pub mod framework;
+pub mod group;
 pub mod hash;
 pub mod history;
 pub mod id;
@@ -71,6 +86,8 @@ pub mod notify;
 pub mod observe;
 pub mod pair;
 pub mod payload;
+pub mod preview;
+pub mod process;
 pub mod query;
 pub mod reflect;
 pub mod resource;
@@ -78,6 +95,8 @@ pub mod restore;
 pub mod schedule;
 pub mod system;
 pub mod table;
+pub mod tag;
+pub mod template;
 pub mod tick;
 pub mod visit;
 pub mod world;
@@ -106,6 +125,10 @@ pub use events::{
     EventAccessError, EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind,
     EventQueue, FilterFn, ScheduledEvent, Subscriber,
 };
+pub use framework::{add_framework_tables, register_processes};
+pub use group::{
+    Group, GroupId, GroupMember, GroupMemberId, GroupMemberTable, GroupTable, NO_DEF, group_id,
+};
 pub use hash::HashVisitor;
 pub use history::{
     HistoryEvery, HistorySampler, HistoryTable, MAX_HISTORY_LEN, Ring, history_systems,
@@ -122,6 +145,13 @@ pub use payload::{
     FieldKind, KeyHalf, LayoutError, NO_REFERENCE, PayloadError, PayloadLayout, PayloadSchema,
     RefMapper, RowColumn, RowTable,
 };
+pub use preview::{DEFAULT_PREVIEW_LIMIT, PreviewEnv, PreviewReport, preview_on};
+pub use process::{
+    Completed, Cooldown, CooldownId, CooldownTable, DonePayload, NO_DUE, Process, ProcessId,
+    ProcessInfo, ProcessSpec, ProcessTable, check_cooldown, completed_layout, cooldown_sweep,
+    done_layout, on_process_completed, on_process_done, process_access, process_id,
+    prune_cooldowns,
+};
 pub use query::{
     CmpOp, DEFAULT_QUERY_LIMIT, Dir, Filter, MAX_QUERY_LIMIT, Query, QueryError, QueryResult,
     QueryRow,
@@ -137,6 +167,8 @@ pub use system::{
     RegisteredSystem, RegistryError, SystemError, SystemRegistry, SystemSpec, TableAccessError,
 };
 pub use table::{AnyTable, RelationIndex, Table};
+pub use tag::{RawRef, RowRefColumn, TableTag, TagReader, TagSource, TaggedRow};
+pub use template::{TemplateOrigin, TemplateOriginId, TemplateOriginTable};
 pub use tick::{Sim, SimBuilder, SimConfig, SimError, TickError, TickReport};
 pub use visit::{CanonDump, TableVisitor, canonical_bytes};
 pub use world::{Snapshot, World, WorldError};

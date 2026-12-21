@@ -18,6 +18,8 @@
 //! boundary, in the engine's **internal lane**, after the commands that came from
 //! outside, validated and applied exactly like theirs and logged with its source.
 
+use std::cell::Cell;
+
 use parva_det::RngStream;
 use parva_det::rng::mix64;
 
@@ -232,6 +234,9 @@ pub struct ApplyCtx<'a> {
     stream: u32,
     salt: u64,
     issuer: Option<Issuer>,
+    /// How many times [`ApplyCtx::rng`] was called: an observation (the action
+    /// preview reports it), never state.
+    rng_calls: Cell<u32>,
 }
 
 impl<'a> ApplyCtx<'a> {
@@ -255,6 +260,7 @@ impl<'a> ApplyCtx<'a> {
             stream: origin.stream,
             salt: origin.salt,
             issuer: origin.issuer,
+            rng_calls: Cell::new(0),
         }
     }
 
@@ -332,6 +338,7 @@ impl<'a> ApplyCtx<'a> {
     /// of the same tick therefore never replay each other's draws, even for
     /// the same `entity` and `purpose`.
     pub fn rng(&self, entity: u64, purpose: u32) -> RngStream {
+        self.rng_calls.set(self.rng_calls.get().saturating_add(1));
         RngStream::new(
             self.seed,
             self.info.tick,
@@ -339,6 +346,13 @@ impl<'a> ApplyCtx<'a> {
             entity ^ self.salt,
             purpose,
         )
+    }
+
+    /// How many random streams this context handed out so far ([`ApplyCtx::rng`]).
+    /// Not state: it is in neither the hash nor a save, and nothing in a tick
+    /// reads it; the action preview uses it to tell whether a command drew.
+    pub fn rng_calls(&self) -> u32 {
+        self.rng_calls.get()
     }
 
     /// Schedules an event due at `tick`. A `tick` that is not in the future is
