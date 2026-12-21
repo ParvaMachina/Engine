@@ -411,3 +411,106 @@ fn an_explained_write_through_no_row_says_it_is_dropped() {
         tree.children[0].text
     );
 }
+
+// --- trigger_event -------------------------------------------------------------------
+
+fn trigger_event(id: &str, delay_days: u32, scope: Option<&str>) -> EffectSpec {
+    EffectSpec::TriggerEvent {
+        id: id.into(),
+        delay_days,
+        scope: scope.map(Into::into),
+    }
+}
+
+#[test]
+fn trigger_event_is_planned_next_to_the_writes_and_not_as_one() {
+    let data = world();
+    let scopes = scopes();
+    let specs = [
+        add("actor.treasury", "1"),
+        trigger_event("famine", 3, None),
+        EffectSpec::If {
+            condition: "province.coastal".into(),
+            then: vec![trigger_event("storm", 0, Some("province"))],
+            otherwise: vec![trigger_event("calm", 0, Some("province"))],
+        },
+        trigger_event("revolt", 9, Some("province.owner")),
+    ];
+    let program = compile_effects(&specs, &schema()).unwrap();
+    let plan = program.plan_full(&ctx(&data, &scopes));
+    assert_eq!(plan.writes.len(), 1);
+    // `plan` still answers with the writes only.
+    assert_eq!(program.plan(&ctx(&data, &scopes)), plan.writes);
+    let planned: Vec<_> = plan
+        .events
+        .iter()
+        .map(|event| (event.id.as_str(), event.delay_days, event.table, event.row))
+        .collect();
+    // No scope given: the primary one, `actor` (country 0). The coastal branch ran.
+    assert_eq!(
+        planned,
+        [
+            ("famine", 3, "country", 0),
+            ("storm", 0, "province", 0),
+            ("revolt", 9, "country", 0),
+        ]
+    );
+    // The program lists what it can start, both branches included.
+    let listed: Vec<_> = program
+        .triggered_events()
+        .iter()
+        .map(|event| (event.id.as_str(), event.table))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("famine", "country"),
+            ("storm", "province"),
+            ("calm", "province"),
+            ("revolt", "country"),
+        ]
+    );
+    // It is not a write: the write set holds only the treasury.
+    assert_eq!(names(program.write_set()), ["country.treasury"]);
+}
+
+#[test]
+fn a_chain_whose_scope_has_no_row_is_dropped() {
+    let data = world();
+    let unbound = [None, Some(0), Some(1)];
+    let program = compile_effects(&[trigger_event("famine", 0, None)], &schema()).unwrap();
+    assert!(program.plan_full(&ctx(&data, &unbound)).events.is_empty());
+}
+
+#[test]
+fn trigger_event_is_checked_at_compile_time() {
+    let at = |spec: EffectSpec| compile_effects(&[spec], &schema()).unwrap_err();
+    // The scope must be a row, not a number.
+    let error = at(trigger_event("famine", 0, Some("actor.treasury")));
+    assert_eq!(error.location, "[0].scope");
+    assert_eq!(error.error.kind, ErrorKind::Type);
+    // And an expression that compiles.
+    assert_eq!(
+        at(trigger_event("famine", 0, Some("nobody"))).error.kind,
+        ErrorKind::UnknownScope
+    );
+    assert_eq!(at(trigger_event("", 0, None)).error.kind, ErrorKind::Limit);
+    // A schema with no scope has no primary one to default to.
+    let bare =
+        parva_rules::Schema::new(&[<LonelyTable as parva_sim::Reflect>::table_meta()]).unwrap();
+    let error = compile_effects(&[trigger_event("famine", 0, None)], &bare).unwrap_err();
+    assert_eq!(error.error.kind, ErrorKind::UnknownScope);
+}
+
+#[test]
+fn trigger_event_is_explained_with_its_row() {
+    let data = world();
+    let scopes = scopes();
+    let program = compile_effects(&[trigger_event("famine", 2, None)], &schema()).unwrap();
+    let tree = program.explain(&ctx(&data, &scopes));
+    assert_eq!(tree.children.len(), 1);
+    let node = &tree.children[0];
+    assert_eq!(node.kind, ExplainKind::Block(BlockKind::Write));
+    assert!(node.text.starts_with("trigger_event famine (+2 days)"));
+    assert_eq!(node.value, Value::Row(Some(0)));
+}

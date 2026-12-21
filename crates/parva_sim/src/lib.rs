@@ -30,7 +30,14 @@
 //! - [`Command`], [`Denial`], [`CommandLog`]: the only way to change state from
 //!   outside, validated twice and replayable; a decide system asks for commands
 //!   too ([`EffectSink::command`]) and they take the same road, one boundary later;
-//! - [`EventQueue`]: the scheduled-event queue, part of the world state;
+//! - [`EventQueue`]: the scheduled-event queue, part of the world state; events
+//!   are published ([`ApplyCtx::publish`]), a kind has any number of
+//!   [`Subscriber`]s with optional [`FilterFn`]s, and a kind can declare which
+//!   bytes of its payload are content or row references ([`payload`]);
+//! - [`bus`]: the `event_history` and `pending_choice` tables and the
+//!   [`ChooseOption`] command (a choice is a command);
+//! - [`notify`]: [`Notification`]s, the simulation's output to the presentation,
+//!   which are not state;
 //! - [`Resource`]: shared, immutable game data (compiled content, a map) that
 //!   systems declare and read, carried by the world and its snapshots but not
 //!   part of the state;
@@ -48,6 +55,7 @@
 extern crate self as parva_sim;
 
 pub mod arena;
+pub mod bus;
 pub mod calendar;
 pub mod column;
 pub mod command;
@@ -59,8 +67,10 @@ pub mod history;
 pub mod id;
 pub mod invariant;
 pub mod log;
+pub mod notify;
 pub mod observe;
 pub mod pair;
+pub mod payload;
 pub mod query;
 pub mod reflect;
 pub mod resource;
@@ -73,6 +83,12 @@ pub mod visit;
 pub mod world;
 
 pub use arena::{Arena, ArenaError, MAX_SLOTS, Slot};
+pub use bus::{
+    ChooseOption, Chosen, EVENT_NONE_OPTION, EventHistory, EventHistoryId, EventHistoryTable,
+    MAX_CHOICE_OPTIONS, OpenChoice, PendingChoice, PendingChoiceId, PendingChoiceTable,
+    choose_in_history, chosen_layout, close_choice, decode_chosen, encode_chosen, event_history_id,
+    open_choice, pending_choice_id, record_event, row_columns, timeout_layout,
+};
 pub use calendar::{
     Calendar, CalendarError, Clock, Date, Day, DayCalendar, Era, MAX_YEAR, TickInfo,
     UniformCalendar,
@@ -88,7 +104,7 @@ pub use diff::{CellChange, Change, WorldDiff, diff};
 pub use effect::{ApplyCtx, Effect, EffectSink};
 pub use events::{
     EventAccessError, EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind,
-    EventQueue, ScheduledEvent,
+    EventQueue, FilterFn, ScheduledEvent, Subscriber,
 };
 pub use hash::HashVisitor;
 pub use history::{
@@ -97,10 +113,15 @@ pub use history::{
 pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
+pub use notify::{AnyRowId, Notification, NotificationBatch};
 pub use observe::{Boundary, ChunkHashes, DirtyChunk, Stage, TickObserver};
 pub use pair::{PairError, PairIndex};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
+pub use payload::{
+    FieldKind, KeyHalf, LayoutError, NO_REFERENCE, PayloadError, PayloadLayout, PayloadSchema,
+    RefMapper, RowColumn, RowTable,
+};
 pub use query::{
     CmpOp, DEFAULT_QUERY_LIMIT, Dir, Filter, MAX_QUERY_LIMIT, Query, QueryError, QueryResult,
     QueryRow,

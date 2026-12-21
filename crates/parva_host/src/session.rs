@@ -485,7 +485,8 @@ impl Host {
         let snapshot = self.sim.snapshot();
         self.metrics.record_publication(&snapshot);
         let hash = snapshot.hash();
-        self.publisher.publish(snapshot, hash);
+        let notifications = self.sim.drain_notifications();
+        self.publisher.publish(snapshot, hash, notifications);
     }
 
     /// Moves the queued commands into the simulation, which queues them for its

@@ -24,6 +24,7 @@ use parva_det::rng::mix64;
 use crate::calendar::{Date, TickInfo};
 use crate::command::{Command, DynCommand, Issuer};
 use crate::events::{EventAccessError, EventHandle, EventHandlers, EventKind};
+use crate::notify::{Notes, Notification};
 use crate::resource::{Resource, ResourceError};
 use crate::system::{Access, AccessMode, SystemError, TableAccessError};
 use crate::table::Table;
@@ -37,6 +38,7 @@ const EVENT_STREAM: u32 = u32::MAX - 1;
 const COMMAND_SALT_TAG: u64 = 0x434D_445F_5341_4C54; // "CMD_SALT"
 const INTERNAL_SALT_TAG: u64 = 0x494E_545F_5341_4C54; // "INT_SALT"
 const EVENT_SALT_TAG: u64 = 0x4556_545F_5341_4C54; // "EVT_SALT"
+const SUBSCRIBER_SALT_TAG: u64 = 0x5355_425F_5341_4C54; // "SUB_SALT"
 
 /// Salt that keeps the random draws of two commands of one tick apart.
 fn command_salt(issuer: Issuer, seq: u64) -> u64 {
@@ -46,6 +48,13 @@ fn command_salt(issuer: Issuer, seq: u64) -> u64 {
 /// Salt that keeps the random draws of two events of one tick apart.
 fn event_salt(seq: u64) -> u64 {
     mix64(seq ^ EVENT_SALT_TAG)
+}
+
+/// What a context writes besides the world: the notification buffer, and the
+/// ceiling of the event history.
+pub(crate) struct Outputs<'a> {
+    pub(crate) notes: &'a mut Notes,
+    pub(crate) history_capacity: u32,
 }
 
 /// What is running in a context: its random-stream coordinates and issuer.
@@ -87,11 +96,19 @@ impl Origin {
         }
     }
 
-    /// An event handler running the event with sequence number `seq`.
-    pub(crate) fn event(seq: u64) -> Origin {
+    /// The `index`-th subscriber (from `0`) running the event with sequence
+    /// number `seq`. The first one keeps the event's own draws; the others are
+    /// keyed apart so that two subscribers never replay each other's draws.
+    pub(crate) fn event(seq: u64, index: usize) -> Origin {
+        let base = event_salt(seq);
+        let salt = if index == 0 {
+            base
+        } else {
+            mix64(base ^ mix64(index as u64 ^ SUBSCRIBER_SALT_TAG))
+        };
         Origin {
             stream: EVENT_STREAM,
-            salt: event_salt(seq),
+            salt,
             issuer: None,
         }
     }
@@ -209,6 +226,8 @@ pub struct ApplyCtx<'a> {
     access: Option<&'a Access>,
     info: &'a TickInfo,
     handlers: &'a EventHandlers,
+    notes: &'a mut Notes,
+    history_capacity: usize,
     seed: u64,
     stream: u32,
     salt: u64,
@@ -221,6 +240,7 @@ impl<'a> ApplyCtx<'a> {
         access: Option<&'a Access>,
         info: &'a TickInfo,
         handlers: &'a EventHandlers,
+        outputs: Outputs<'a>,
         seed: u64,
         origin: Origin,
     ) -> ApplyCtx<'a> {
@@ -229,6 +249,8 @@ impl<'a> ApplyCtx<'a> {
             access,
             info,
             handlers,
+            notes: outputs.notes,
+            history_capacity: usize::try_from(outputs.history_capacity).unwrap_or(usize::MAX),
             seed,
             stream: origin.stream,
             salt: origin.salt,
@@ -335,6 +357,58 @@ impl<'a> ApplyCtx<'a> {
             )));
         }
         Ok(self.world.schedule_event(tick, order_key, kind, payload))
+    }
+
+    /// Publishes an event: schedules it for the **current** tick, so every
+    /// subscriber of `kind` runs for it the next time the queue is drained (in
+    /// the same tick when a handler publishes it, at the next tick boundary when
+    /// a system or effect does), in `(order_key, insertion)` order with the other
+    /// events due then. There is no immediate path: nothing runs inside this call.
+    pub fn publish(
+        &mut self,
+        kind: EventKind,
+        order_key: u64,
+        payload: Vec<u8>,
+    ) -> Result<EventHandle, SystemError> {
+        self.schedule_event(self.info.tick, order_key, kind, payload)
+    }
+
+    /// Raises a [notification](crate::notify) for the presentation. It is not
+    /// state: it changes neither the hash nor a save. Its tick is set here.
+    pub fn notify(&mut self, mut notification: Notification) {
+        notification.tick = self.info.tick;
+        self.notes.push(notification);
+    }
+
+    /// The most rows the `event_history` table keeps
+    /// ([`SimConfig::event_history_capacity`](crate::SimConfig::event_history_capacity)).
+    pub fn event_history_capacity(&self) -> usize {
+        self.history_capacity
+    }
+
+    /// The packed raw id (`generation << 32 | slot`) of the live row at `slot`
+    /// of `table`, `None` when the slot is free or past the table.
+    ///
+    /// # Errors
+    ///
+    /// The table must be declared for reading, and must exist in the world.
+    pub fn row_raw(&self, table: &'static str, slot: u32) -> Result<Option<u64>, TableAccessError> {
+        if let Some(access) = self.access
+            && !access.can_read(table)
+        {
+            return Err(TableAccessError::Undeclared {
+                table,
+                mode: AccessMode::Read,
+            });
+        }
+        let any = self
+            .world
+            .any_table(table)
+            .ok_or(TableAccessError::Missing { table })?;
+        Ok(match any.slot_info(slot) {
+            Some((generation, true)) => Some((u64::from(generation) << 32) | u64::from(slot)),
+            _ => None,
+        })
     }
 
     /// Cancels a queued event; `Ok(false)` when it already fired or was cancelled.

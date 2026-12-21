@@ -56,6 +56,7 @@ pub mod chance;
 pub mod derived;
 pub mod effect;
 pub mod eval;
+pub mod event;
 pub mod explain;
 pub mod ir;
 pub mod limits;
@@ -76,7 +77,8 @@ pub use derived::{
     MAX_ATTRIBUTE_ROWS, MAX_ATTRIBUTES, compile_attributes,
 };
 pub use effect::{
-    Effect, EffectError, EffectProgram, EffectSpec, PlannedWrite, WriteOp, compile_effects,
+    Effect, EffectError, EffectPlan, EffectProgram, EffectSpec, PlannedEvent, PlannedWrite,
+    TriggerEvent, TriggeredEvent, WriteOp, compile_effects,
 };
 pub use eval::{Ctx, DataSource, MemorySource, Value};
 pub use explain::{BlockKind, ExplainKind, ExplainNode, MAX_EXPLAIN_ROWS};

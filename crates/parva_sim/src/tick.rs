@@ -9,7 +9,10 @@
 //!    against the current state, then `apply`. Refusals are logged and leave the
 //!    state untouched; they are outcomes, not errors.
 //! 2. **Events.** Scheduled events due at this tick run in
-//!    `(tick, order_key, seq)` order, including ones the handlers schedule.
+//!    `(tick, order_key, seq)` order, including ones the handlers schedule or
+//!    publish. Every subscriber of an event's kind runs, in registration order,
+//!    unless its filter says no; each call counts against
+//!    [`SimConfig::max_events_per_tick`].
 //! 3. **Observe.** A snapshot of the state is taken (a pointer copy).
 //! 4. **Decide.** Due decide systems read the snapshot and emit effects and
 //!    commands.
@@ -19,6 +22,9 @@
 //!    queued for the next boundary.
 //! 6. The tick counter advances, invariants are checked, and the world hash is
 //!    appended to the tick hash log.
+//!
+//! What the tick tells the presentation (a notification) is raised through the
+//! contexts and kept outside the state; see [`Sim::drain_notifications`].
 //!
 //! The executor is sequential (ADR-009); the phase split and the declared
 //! accesses are what a parallel executor will later rely on.
@@ -36,10 +42,11 @@ use crate::command::{
     Command, CommandKey, CommandQueue, CommandRegistry, CommandRegistryError, CommandTicket,
     Denial, DynCommand, InternalEnvelope, Issuer, SubmitError,
 };
-use crate::effect::{ApplyCtx, EffectSink, Origin, PendingCommand, PendingEffect};
+use crate::effect::{ApplyCtx, EffectSink, Origin, Outputs, PendingCommand, PendingEffect};
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
+use crate::notify::{Notes, NotificationBatch};
 use crate::observe::{Boundary, Observers, Stage, TickObserver};
 use crate::resource::{Resource, ResourceSet, ResourceSetError};
 use crate::schedule::Slice;
@@ -77,6 +84,11 @@ pub struct SimConfig {
     pub internal_commands_per_system: u32,
     /// Whether to keep the tick hash log.
     pub record_hashes: bool,
+    /// Most notifications kept between two drains
+    /// ([`Sim::drain_notifications`]); the oldest are dropped past it.
+    pub max_notifications: u32,
+    /// Most rows the `event_history` table keeps; the oldest are dropped past it.
+    pub event_history_capacity: u32,
 }
 
 impl Default for SimConfig {
@@ -89,6 +101,8 @@ impl Default for SimConfig {
             command_queue_capacity: 4096,
             internal_commands_per_system: 1024,
             record_hashes: true,
+            max_notifications: 1024,
+            event_history_capacity: 4096,
         }
     }
 }
@@ -273,6 +287,31 @@ impl SimBuilder {
         Ok(self)
     }
 
+    /// Adds a subscriber to an event kind: several parties may listen to one
+    /// kind, each with its own access and optional filter, and they run in the
+    /// order they were added. [`add_event_handler`](SimBuilder::add_event_handler)
+    /// is the one-handler form.
+    pub fn subscribe(&mut self, subscriber: EventHandler) -> Result<&mut SimBuilder, SimError> {
+        self.handlers.subscribe(subscriber)?;
+        Ok(self)
+    }
+
+    /// Declares a table column that holds a row reference of a table another
+    /// column picks (see [`RowColumn`](crate::RowColumn)): the save side
+    /// reads it with [`EventHandlers::row_columns`].
+    pub fn declare_row_column(
+        &mut self,
+        column: crate::payload::RowColumn,
+    ) -> Result<&mut SimBuilder, SimError> {
+        self.handlers.declare_row_column(column)?;
+        Ok(self)
+    }
+
+    /// What every kind declared about its event payload, for the save side.
+    pub fn event_handlers(&self) -> &EventHandlers {
+        &self.handlers
+    }
+
     /// Registers command type `C`.
     pub fn register_command<C: Command>(&mut self) -> Result<&mut SimBuilder, SimError> {
         self.commands.register::<C>()?;
@@ -332,8 +371,10 @@ impl SimBuilder {
         let clock = Clock::new(self.calendar, self.config.start_day);
         clock.info_at(world.tick())?;
         world.bind_resources(self.resources);
+        let notes = Notes::new(self.config.max_notifications);
         Ok(Sim {
             world,
+            notes,
             config: self.config,
             clock,
             systems: self.systems,
@@ -362,6 +403,7 @@ pub struct Sim {
     command_log: CommandLog,
     hash_log: TickHashLog,
     observers: Observers,
+    notes: Notes,
     halted: bool,
 }
 
@@ -414,6 +456,25 @@ impl Sim {
     /// The registered systems.
     pub fn systems(&self) -> &SystemRegistry {
         &self.systems
+    }
+
+    /// The subscribers of every event kind, and the payload layouts they declared
+    /// ([`EventHandlers::payload_schema`]): what a save needs to rewrite the
+    /// references of queued events.
+    pub fn event_handlers(&self) -> &EventHandlers {
+        &self.handlers
+    }
+
+    /// Takes the notifications raised since the last drain, oldest first, and
+    /// how many were dropped to the bound. They are not state: the world, its
+    /// hash and its saves do not know them.
+    pub fn drain_notifications(&mut self) -> NotificationBatch {
+        self.notes.drain()
+    }
+
+    /// Number of notifications waiting for a drain.
+    pub fn pending_notifications(&self) -> usize {
+        self.notes.len()
     }
 
     /// The registered command types.
@@ -701,19 +762,28 @@ impl Sim {
                 // A failed `apply` may have written before it refused; keep the
                 // pre-command state (a pointer copy) to restore.
                 let backup = self.world.clone();
+                // A refused command takes its notifications with it.
+                let mut raised = Notes::new(self.config.max_notifications);
                 let result = {
                     let mut ctx = ApplyCtx::new(
                         &mut self.world,
                         None,
                         info,
                         &self.handlers,
+                        Outputs {
+                            notes: &mut raised,
+                            history_capacity: self.config.event_history_capacity,
+                        },
                         self.config.seed,
                         origin,
                     );
                     command.dyn_apply(&mut ctx)
                 };
                 match result {
-                    Ok(()) => CommandOutcome::Applied,
+                    Ok(()) => {
+                        self.notes.append(raised);
+                        CommandOutcome::Applied
+                    }
                     Err(denial) => {
                         self.world = backup;
                         CommandOutcome::Rejected { key: denial.key }
@@ -741,30 +811,41 @@ impl Sim {
     fn run_events(&mut self, info: &TickInfo, report: &mut TickReport) -> Result<(), TickError> {
         let limit = self.config.max_events_per_tick;
         while let Some((handle, kind, payload)) = self.world.pop_due_event(info.tick) {
-            if report.events_run >= limit {
-                return Err(TickError::EventStorm {
-                    tick: info.tick,
-                    limit,
-                });
+            let subscribers = self.handlers.subscribers(kind);
+            if subscribers.is_empty() {
+                return Err(TickError::UnhandledEvent(kind));
             }
-            report.events_run += 1;
-            let handler = self
-                .handlers
-                .get(kind)
-                .ok_or(TickError::UnhandledEvent(kind))?;
-            let mut ctx = ApplyCtx::new(
-                &mut self.world,
-                Some(handler.access()),
-                info,
-                &self.handlers,
-                self.config.seed,
-                Origin::event(handle.seq),
-            );
-            (handler.run)(&mut ctx, &payload).map_err(|source| TickError::Event {
-                name: handler.name(),
-                kind,
-                source,
-            })?;
+            for (index, handler) in subscribers.iter().enumerate() {
+                let mut ctx = ApplyCtx::new(
+                    &mut self.world,
+                    Some(handler.access()),
+                    info,
+                    &self.handlers,
+                    Outputs {
+                        notes: &mut self.notes,
+                        history_capacity: self.config.event_history_capacity,
+                    },
+                    self.config.seed,
+                    Origin::event(handle.seq, index),
+                );
+                if let Some(filter) = handler.filter
+                    && !filter(&ctx, &payload)
+                {
+                    continue;
+                }
+                if report.events_run >= limit {
+                    return Err(TickError::EventStorm {
+                        tick: info.tick,
+                        limit,
+                    });
+                }
+                report.events_run += 1;
+                (handler.run)(&mut ctx, &payload).map_err(|source| TickError::Event {
+                    name: handler.name(),
+                    kind,
+                    source,
+                })?;
+            }
         }
         Ok(())
     }
@@ -836,6 +917,10 @@ impl Sim {
                 Some(system.access()),
                 info,
                 &self.handlers,
+                Outputs {
+                    notes: &mut self.notes,
+                    history_capacity: self.config.event_history_capacity,
+                },
                 self.config.seed,
                 Origin::system(system.id()),
             );
@@ -863,6 +948,10 @@ impl Sim {
                 Some(system.access()),
                 info,
                 &self.handlers,
+                Outputs {
+                    notes: &mut self.notes,
+                    history_capacity: self.config.event_history_capacity,
+                },
                 self.config.seed,
                 Origin::system(system.id()),
             );
