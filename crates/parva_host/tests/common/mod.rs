@@ -3,8 +3,12 @@
 
 #![allow(dead_code, missing_docs)]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use parva_host::SaveContext;
+use parva_save::{SaveIdentity, TableRegistry};
 use parva_sim::{
     Access, ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecideCtx, DecodeError,
     Denial, DenialValue, Effect, EffectSink, Fx, Issuer, RowId, Schedule, Sim, SimBuilder,
@@ -208,4 +212,69 @@ pub fn reference_hash(seed: u64, ticks: u64) -> u64 {
     let mut sim = sim(seed);
     sim.run(ticks).unwrap();
     sim.world().hash()
+}
+
+/// The registry of the test game's tables.
+pub fn registry() -> TableRegistry {
+    let mut registry = TableRegistry::new();
+    registry
+        .register::<RegionTable>()
+        .unwrap()
+        .register::<LedgerTable>()
+        .unwrap();
+    registry
+}
+
+pub fn identity() -> SaveIdentity {
+    SaveIdentity {
+        game_id: "host-test".to_owned(),
+        game_version: "0.0.1".to_owned(),
+        content_fingerprint: [0x11; 32],
+        map_fingerprint: [0x22; 32],
+    }
+}
+
+pub fn save_context() -> SaveContext {
+    SaveContext::new(identity(), registry())
+}
+
+/// A directory of its own under the system temporary directory, removed on drop.
+pub struct TestDir(PathBuf);
+
+impl TestDir {
+    pub fn new(name: &str) -> TestDir {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "parva-host-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        TestDir(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The names in the directory, sorted.
+    pub fn names(&self) -> Vec<String> {
+        TestDir::names_of(&self.0)
+    }
+
+    pub fn names_of(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

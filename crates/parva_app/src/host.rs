@@ -8,7 +8,6 @@
 //! from before the swap.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use parva_host::{
     HostConfig, HostError, HostView, MetricsSnapshot, Published, Session, Speed, Status,
@@ -16,11 +15,6 @@ use parva_host::{
 use parva_sim::Sim;
 
 use crate::AppError;
-
-/// How long [`HostHandle::swap`] waits for the host's command queue to empty: this many attempts
-/// of [`DRAIN_WAIT`] each.
-const DRAIN_ATTEMPTS: u32 = 250;
-const DRAIN_WAIT: Duration = Duration::from_millis(2);
 
 /// A running simulation session and what the client needs to restart it.
 pub struct HostHandle {
@@ -107,7 +101,13 @@ impl HostHandle {
     }
 
     /// Stops the session, lends the simulation to `f`, and starts a session around the same
-    /// simulation at the speed it had. Commands still waiting on the host's queue are dropped.
+    /// simulation at the speed it had.
+    ///
+    /// No accepted command is lost: stopping the session closes its queue and hands every
+    /// command accepted before that to the simulation, which keeps it for its next tick
+    /// boundary (`Sim::pending_commands`; the new session runs it). A sender that still holds
+    /// the old session's view gets `SubmitError::Closed` from then on and must take the new
+    /// view ([`HostHandle::view`]); [`HostHandle::generation`] says when that happened.
     ///
     /// # Errors
     ///
@@ -115,16 +115,6 @@ impl HostHandle {
     /// handle is then dead: [`HostHandle::is_alive`] is false.
     pub fn swap<R>(&mut self, f: impl FnOnce(&mut Sim) -> R) -> Result<R, AppError> {
         let session = self.session.take().ok_or(HostError::Closed)?;
-        // A command still on the host's queue would be lost with the thread. Wake the thread, so
-        // that it hands the queue over to the simulation now instead of at its next idle frame,
-        // and wait for the queue to empty.
-        let _ = session.step(0);
-        for _ in 0..DRAIN_ATTEMPTS {
-            if session.view().sender().depth() == 0 {
-                break;
-            }
-            std::thread::sleep(DRAIN_WAIT);
-        }
         let mut sim = session.stop()?;
         let result = f(&mut sim);
         self.restart(sim)?;

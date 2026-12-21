@@ -19,6 +19,13 @@
 //!   so [`Host::seek`] can put the simulation at an earlier tick and replay forward
 //!   to the same hash a direct run reaches.
 //!
+//! - [`recovery`] writes the crash bundle of a failed tick, and [`autosave`] the
+//!   numbered autosaves, the exit save and the background saves, all through
+//!   `parva_save` and a [`SaveContext`].
+//!
+//! - [`FaultPlan`] (a development tool) makes a chosen tick fail on purpose, so
+//!   the paths that follow a halt can be tested against any game.
+//!
 //! None of these lets wall time reach the simulation. Pacing, metrics and
 //! budgets are host concerns; the state hash depends only on the seed, the
 //! content and the commands (ADR-010).
@@ -39,14 +46,24 @@
 
 #![deny(clippy::float_arithmetic)]
 
+pub mod autosave;
+pub mod fault;
 pub mod headless;
+mod json;
 pub mod metrics;
+pub mod persist;
 pub mod publish;
 pub mod queue;
+pub mod recovery;
 pub mod session;
 pub mod speed;
 pub mod timeline;
 
+pub use autosave::{
+    AutosaveConfig, SaveKind, SaveOutcome, autosave_file_name, autosave_number, exit_save_path,
+    list_autosaves,
+};
+pub use fault::{FaultKind, FaultPlan, SaveStall};
 pub use headless::{
     HeadlessError, HeadlessOptions, HeadlessReport, Until, run_headless, run_headless_with,
 };
@@ -54,10 +71,12 @@ pub use metrics::{
     CountStats, DurationStats, Metrics, MetricsSnapshot, Stopwatch, SystemTimeStats, SystemTimer,
     SystemTimings, TimeStats,
 };
+pub use persist::{PersistError, SaveContext};
 pub use publish::{Published, SnapshotReader};
 pub use queue::{CommandSender, Receipt, Refusal, SubmitError};
+pub use recovery::{CrashBundle, RecoveryConfig, write_headless_bundle};
 pub use session::{
-    FrameReport, HaltReason, Host, HostConfig, HostError, HostView, Session, Status,
+    FrameReport, HaltReason, Host, HostConfig, HostError, HostView, Session, Status, Stopped,
 };
 pub use speed::{MAX_TICKS_PER_SECOND, Pacer, PacerLimits, Speed};
 pub use timeline::{

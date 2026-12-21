@@ -17,10 +17,20 @@
 //! (a duplicate `(issuer, seq)`, a stale sequence number, its own queue being
 //! full) cannot be returned to the submitter, which has long returned; those end
 //! up in the host's refusal log ([`Refusal`]).
+//!
+//! # Closing
+//!
+//! When a host stops (a session restarted around its simulation, say), the
+//! queue is closed first, through a gate every submission passes: from then on a submission
+//! answers [`SubmitError::Closed`], and the host hands everything accepted
+//! before the close to the simulation. The gate makes "accepted" and "will be
+//! handed over" the same set: no submission can slip onto the queue after the
+//! host has looked at it for the last time.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parva_sim::{Command, Denial, DynCommand, Issuer, Snapshot, SubmitError as SimSubmitError};
@@ -79,6 +89,19 @@ pub(crate) struct QueuedCommand {
     pub(crate) payload: Vec<u8>,
 }
 
+/// Whether the queue still takes submissions. Submitters hold it shared while
+/// they check and send; closing takes it exclusively, so once [`Gate::close`]
+/// returns, no submission is in flight and none will start.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Gate(Arc<RwLock<bool>>);
+
+impl Gate {
+    /// Refuses every later submission, after waiting for the ones in flight.
+    pub(crate) fn close(&self) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
 /// The submitting end of the queue. Cheap to clone; shared by every thread
 /// that issues commands.
 #[derive(Clone, Debug)]
@@ -87,6 +110,7 @@ pub struct CommandSender {
     kinds: Arc<BTreeSet<&'static str>>,
     reader: SnapshotReader,
     halted: Arc<AtomicBool>,
+    gate: Gate,
 }
 
 impl CommandSender {
@@ -115,7 +139,14 @@ impl CommandSender {
             kind: C::KIND,
             payload: DynCommand::dyn_payload(&command),
         };
-        match self.tx.try_send(queued) {
+        // Held across the send: see [`Gate`].
+        let closed = self.gate.0.read().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(SubmitError::Closed);
+        }
+        let sent = self.tx.try_send(queued);
+        drop(closed);
+        match sent {
             Ok(()) => Ok(Receipt { issuer, seq }),
             Err(TrySendError::Full(_)) => Err(SubmitError::Busy),
             Err(TrySendError::Disconnected(_)) => Err(SubmitError::Closed),
@@ -152,21 +183,25 @@ impl CommandSender {
     }
 }
 
-/// Builds the queue: the sender side and the receiving side the host loop drains.
+/// Builds the queue: the sender side, the receiving side the host loop drains
+/// and the gate that closes the sender side.
 pub(crate) fn queue(
     capacity: usize,
     kinds: BTreeSet<&'static str>,
     reader: SnapshotReader,
     halted: Arc<AtomicBool>,
-) -> (CommandSender, Receiver<QueuedCommand>) {
+) -> (CommandSender, Receiver<QueuedCommand>, Gate) {
     let (tx, rx) = bounded(capacity);
+    let gate = Gate::default();
     (
         CommandSender {
             tx,
             kinds: Arc::new(kinds),
             reader,
             halted,
+            gate: gate.clone(),
         },
         rx,
+        gate,
     )
 }

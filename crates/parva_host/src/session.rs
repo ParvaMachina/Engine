@@ -29,6 +29,20 @@
 //! survives (D1 of the architecture); the command and hash logs of the
 //! simulation reproduce the failure and are reachable through [`Session::stop`].
 //!
+//! The host keeps no copy of the world to go back to. A halted simulation is
+//! neither published nor saved; recovery uses the last state that was
+//! published, a complete boundary, plus the commands the simulation ran after
+//! it. With [`Host::enable_recovery`] the host writes that as a crash bundle
+//! (see [`recovery`](crate::recovery)) the moment a tick fails.
+//!
+//! # Saving
+//!
+//! With a [`SaveContext`] ([`Host::set_save_context`]) a host writes files:
+//! autosaves with rotation ([`Host::enable_autosave`]), a save on request that
+//! a thread of its own writes while the simulation runs on
+//! ([`Host::save_in_background`]), and the exit save of a clean shutdown
+//! ([`Session::exit`]); see [`autosave`](crate::autosave).
+//!
 //! # The timeline
 //!
 //! A host can keep a [`Timeline`] ([`Host::enable_timeline`]), a development
@@ -41,6 +55,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -48,11 +63,20 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use parva_save::SimResume;
 use parva_sim::{Command, CommandOutcome, CommandRecord, Issuer, Sim, TickReport};
 
+use crate::autosave::{
+    AutosaveConfig, AutosaveState, BackgroundSaver, Outcomes, SaveJob, SaveKind, SaveOutcome,
+    autosave_file_name, exit_save_path, push_outcome,
+};
+use crate::persist::{PersistError, SaveContext};
+use crate::recovery::{self, Boundary, CrashBundle, RecoveryConfig};
+
+use crate::fault::{FaultKind, FaultPlan, FaultSlot, SaveStall};
 use crate::metrics::{Metrics, MetricsSnapshot, SAMPLE_WINDOW, Stopwatch, SystemTimings};
 use crate::publish::{Published, Publisher, SnapshotReader};
-use crate::queue::{CommandSender, QueuedCommand, Receipt, Refusal, SubmitError, queue};
+use crate::queue::{CommandSender, Gate, QueuedCommand, Receipt, Refusal, SubmitError, queue};
 use crate::speed::{MAX_TICKS_PER_SECOND, Pacer, PacerLimits, Speed};
 use crate::timeline::{SeekError, SeekReport, Timeline, TimelineConfig, TimelineError};
 
@@ -137,6 +161,9 @@ pub enum HostError {
     /// The timeline could not be set up.
     #[error(transparent)]
     Timeline(#[from] TimelineError),
+    /// Saving or recovery could not be set up.
+    #[error(transparent)]
+    Persist(#[from] PersistError),
 }
 
 /// Why a host halted.
@@ -189,6 +216,10 @@ struct Shared {
     refusals: Mutex<VecDeque<Refusal>>,
     /// What the last [`Session::seek`] came to, until somebody takes it.
     seek: Mutex<Option<Result<SeekReport, SeekError>>>,
+    /// What became of the last crash bundle, until somebody takes it.
+    crash: Mutex<Option<Result<CrashBundle, PersistError>>>,
+    /// The background saves that finished and have not been taken.
+    saves: Outcomes,
 }
 
 /// Everything a thread other than the host's can do with a running host:
@@ -251,6 +282,28 @@ impl HostView {
             .take()
     }
 
+    /// Takes what became of the crash bundle of a failed tick: the bundle that
+    /// was written, or why none could be (`None` when no tick failed since the
+    /// last call, or the host has no recovery, see [`Host::enable_recovery`]).
+    pub fn take_crash_report(&self) -> Option<Result<CrashBundle, PersistError>> {
+        self.shared
+            .crash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Takes the background saves that finished since the last call (written or
+    /// failed), oldest first.
+    pub fn take_save_outcomes(&self) -> Vec<SaveOutcome> {
+        self.shared
+            .saves
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
     /// Takes the commands the simulation refused after the host accepted them
     /// (duplicate or stale `(issuer, seq)`, its own queue full), oldest first.
     pub fn take_refusals(&self) -> Vec<Refusal> {
@@ -270,6 +323,7 @@ pub struct Host {
     pacer: Pacer,
     steps_pending: u64,
     commands: Receiver<QueuedCommand>,
+    gate: Gate,
     publisher: Publisher,
     metrics: Metrics,
     shared: Arc<Shared>,
@@ -278,6 +332,19 @@ pub struct Host {
     /// Whether the simulation's observer is this host's own.
     timed: bool,
     timeline: Option<Timeline>,
+    fault: FaultSlot,
+    context: Option<Arc<SaveContext>>,
+    recovery: Option<RecoveryState>,
+    autosave: Option<AutosaveState>,
+    saver: BackgroundSaver,
+    save_stall: Option<SaveStall>,
+}
+
+/// Crash bundles: their settings and the last complete boundary to recover from.
+#[derive(Debug)]
+struct RecoveryState {
+    config: RecoveryConfig,
+    boundary: Boundary,
 }
 
 impl std::fmt::Debug for Host {
@@ -301,7 +368,7 @@ impl Host {
         let reader = publisher.reader();
         let halted = Arc::new(AtomicBool::new(false));
         let kinds: BTreeSet<&'static str> = sim.command_registry().kinds().collect();
-        let (sender, commands) = queue(
+        let (sender, commands, gate) = queue(
             config.command_capacity,
             kinds,
             reader.clone(),
@@ -325,11 +392,14 @@ impl Host {
         } else {
             Status::Running
         };
+        let saves = Outcomes::default();
         let shared = Arc::new(Shared {
             metrics: ArcSwap::from_pointee(metrics.snapshot()),
             status: ArcSwap::from_pointee(status),
             refusals: Mutex::new(VecDeque::new()),
             seek: Mutex::new(None),
+            crash: Mutex::new(None),
+            saves: Arc::clone(&saves),
         });
         let pacer = Pacer::new(
             config.speed,
@@ -345,6 +415,7 @@ impl Host {
             pacer,
             steps_pending: 0,
             commands,
+            gate,
             publisher,
             metrics,
             view: HostView {
@@ -356,6 +427,12 @@ impl Host {
             halted,
             timed: config_time_systems,
             timeline: None,
+            fault: FaultSlot::default(),
+            context: None,
+            recovery: None,
+            autosave: None,
+            saver: BackgroundSaver::new(saves),
+            save_stall: None,
         })
     }
 
@@ -405,6 +482,10 @@ impl Host {
                 self.set_status(Status::Paused);
                 self.metrics.prime_publication(&self.sim.snapshot());
                 self.publish();
+                let tick = self.sim.tick();
+                if let Some(autosave) = self.autosave.as_mut() {
+                    autosave.next_tick = tick.saturating_add(autosave.config.interval_ticks);
+                }
             }
             Err(error) if error.leaves_state_intact() => {}
             Err(error) => {
@@ -430,7 +511,16 @@ impl Host {
     }
 
     /// Consumes the host and returns the simulation, with its command and hash logs.
+    ///
+    /// The command queue is closed first (later submissions answer
+    /// [`SubmitError::Closed`]) and every command accepted before that is handed
+    /// to the simulation, which holds it for its tick boundary
+    /// ([`Sim::pending_commands`]). Nothing a submitter was told was accepted is
+    /// lost with the host.
     pub fn into_sim(mut self) -> Sim {
+        self.gate.close();
+        self.hand_over_commands();
+        self.saver.wait();
         if self.timed {
             // The host's own timer goes; the simulation is handed back as it came.
             self.sim.take_observer();
@@ -478,6 +568,255 @@ impl Host {
         !self.is_halted() && (self.steps_pending > 0 || !self.pacer.speed().is_paused())
     }
 
+    /// Schedules a failure: when the tick `plan` names is about to run, the host
+    /// fails it on purpose (see [`FaultPlan`]). A development tool for testing
+    /// what follows a halt; a later call replaces an earlier plan, and the plan
+    /// is spent when it fires.
+    pub fn inject_fault(&mut self, plan: FaultPlan) {
+        self.fault.set(plan);
+    }
+
+    /// Drops a plan that has not fired.
+    pub fn clear_fault(&mut self) {
+        self.fault.clear();
+    }
+
+    /// The plan that has not fired yet.
+    pub fn pending_fault(&self) -> Option<FaultPlan> {
+        self.fault.pending()
+    }
+
+    /// Gives the host what it needs to write files: the identity of the game,
+    /// the registry of its tables and the ceilings of a container. Saving,
+    /// autosave and recovery need it; call it first, and again when the content
+    /// changes (a new fingerprint).
+    pub fn set_save_context(&mut self, context: SaveContext) {
+        self.context = Some(Arc::new(context));
+    }
+
+    /// Switches crash bundles on (see [`recovery`](crate::recovery)): when a tick
+    /// fails, the host writes the bundle of the failure into
+    /// [`RecoveryConfig::directory`] and says so through
+    /// [`HostView::take_crash_report`]. The host remembers the state it
+    /// publishes from now on, as the point a bundle recovers to.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::InvalidConfig`] without a save context
+    /// ([`Host::set_save_context`]) or on a halted host (it has no state to recover to).
+    pub fn enable_recovery(&mut self, config: RecoveryConfig) -> Result<(), HostError> {
+        if self.context.is_none() {
+            return Err(HostError::InvalidConfig(
+                "recovery needs a save context; call set_save_context first",
+            ));
+        }
+        if self.is_halted() {
+            return Err(HostError::InvalidConfig(
+                "recovery cannot start on a halted host",
+            ));
+        }
+        let snapshot = self.sim.snapshot();
+        self.recovery = Some(RecoveryState {
+            config,
+            boundary: Boundary::of(&self.sim, snapshot),
+        });
+        Ok(())
+    }
+
+    /// Switches the autosave on (see [`autosave`](crate::autosave)): every
+    /// [`AutosaveConfig::interval_ticks`] ticks a numbered file is written in the
+    /// background, and only the newest [`AutosaveConfig::keep`] stay.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::InvalidConfig`] for a setting out of range or without a save
+    /// context; [`HostError::Persist`] when the directory cannot be made.
+    pub fn enable_autosave(&mut self, config: AutosaveConfig) -> Result<(), HostError> {
+        if self.context.is_none() {
+            return Err(HostError::InvalidConfig(
+                "autosave needs a save context; call set_save_context first",
+            ));
+        }
+        config.check().map_err(HostError::InvalidConfig)?;
+        self.autosave = Some(AutosaveState::start(config, self.sim.tick())?);
+        Ok(())
+    }
+
+    /// Saves the state the simulation is in now to `path`, on a thread of its own:
+    /// the simulation runs on while the file is written, and the file holds the
+    /// tick and hash of this moment. The result arrives through
+    /// [`HostView::take_save_outcomes`].
+    ///
+    /// # Errors
+    ///
+    /// [`PersistError::InProgress`] while another background save runs,
+    /// [`PersistError::Halted`] on a halted host (a stopped simulation is not
+    /// saved), [`PersistError::NoContext`] without [`Host::set_save_context`].
+    pub fn save_in_background(&mut self, path: impl Into<PathBuf>) -> Result<(), PersistError> {
+        self.start_save(SaveKind::Manual, path.into(), None)
+    }
+
+    /// Whether a background save is running.
+    pub fn is_saving(&self) -> bool {
+        self.saver.is_busy()
+    }
+
+    /// Waits for the background save in flight, if any.
+    pub fn wait_for_saves(&mut self) {
+        self.saver.wait();
+    }
+
+    /// Holds every later background save at `stall` until it is released: a
+    /// development tool for tests (see [`SaveStall`]).
+    pub fn stall_saves(&mut self, stall: SaveStall) {
+        self.save_stall = Some(stall);
+    }
+
+    /// Writes the save of a clean shutdown, `exit.prvs` in the autosave
+    /// directory, and returns its path. It waits for a background save in flight
+    /// and writes on the calling thread. Commands accepted but not yet at their
+    /// tick boundary are not part of the world and are not in the file.
+    ///
+    /// # Errors
+    ///
+    /// [`PersistError::NotEnabled`] without [`Host::enable_autosave`],
+    /// [`PersistError::Halted`] on a halted host.
+    pub fn write_exit_save(&mut self) -> Result<PathBuf, PersistError> {
+        if self.is_halted() {
+            return Err(PersistError::Halted);
+        }
+        let directory = self
+            .autosave
+            .as_ref()
+            .ok_or(PersistError::NotEnabled("autosave"))?
+            .config
+            .directory
+            .clone();
+        let context = self.context.clone().ok_or(PersistError::NoContext)?;
+        self.saver.wait();
+        let waiting = self.commands.len() + self.sim.pending_commands();
+        if waiting > 0 {
+            tracing::warn!(
+                waiting,
+                "commands still waiting for their tick are not in the exit save"
+            );
+        }
+        let path = exit_save_path(&directory);
+        let job = SaveJob {
+            kind: SaveKind::Exit,
+            snapshot: self.sim.snapshot(),
+            resume: SimResume::of(&self.sim),
+            context,
+            path: path.clone(),
+            rotate_to: None,
+            stall: None,
+        };
+        job.write()?;
+        Ok(path)
+    }
+
+    fn start_save(
+        &mut self,
+        kind: SaveKind,
+        path: PathBuf,
+        rotate_to: Option<usize>,
+    ) -> Result<(), PersistError> {
+        if self.is_halted() {
+            return Err(PersistError::Halted);
+        }
+        let context = self.context.clone().ok_or(PersistError::NoContext)?;
+        if self.saver.is_busy() {
+            return Err(PersistError::InProgress);
+        }
+        let job = SaveJob {
+            kind,
+            snapshot: self.sim.snapshot(),
+            resume: SimResume::of(&self.sim),
+            context,
+            path,
+            rotate_to,
+            stall: self.save_stall.clone(),
+        };
+        self.saver.start(job)
+    }
+
+    /// Starts an autosave when one is due. At a tick boundary, after the frame's
+    /// ticks; never on a halted host.
+    fn autosave_if_due(&mut self) {
+        if self.is_halted() {
+            return;
+        }
+        let tick = self.sim.tick();
+        let Some(state) = self.autosave.as_ref() else {
+            return;
+        };
+        if tick < state.next_tick {
+            return;
+        }
+        let path = state
+            .config
+            .directory
+            .join(autosave_file_name(state.next_number));
+        let keep = state.config.keep;
+        match self.start_save(SaveKind::Autosave, path.clone(), Some(keep)) {
+            Ok(()) => {
+                if let Some(state) = self.autosave.as_mut() {
+                    state.next_number = state.next_number.saturating_add(1);
+                    state.next_tick = tick.saturating_add(state.config.interval_ticks);
+                }
+            }
+            // The thread is still writing the last one: ask again next frame.
+            Err(PersistError::InProgress) => {}
+            Err(error) => {
+                tracing::error!(tick, %error, "an autosave could not start");
+                if let Some(state) = self.autosave.as_mut() {
+                    state.next_tick = tick.saturating_add(state.config.interval_ticks);
+                }
+                push_outcome(
+                    &self.shared.saves,
+                    SaveOutcome {
+                        kind: SaveKind::Autosave,
+                        path,
+                        tick,
+                        world_hash: self.sim.world().hash(),
+                        result: Err(error),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Records the bundle of a failed tick, when the host has recovery.
+    fn record_crash(&mut self, reason: &HaltReason, backtrace: Option<&str>) {
+        let (Some(recovery), Some(context)) = (self.recovery.as_ref(), self.context.as_ref())
+        else {
+            return;
+        };
+        let result = recovery::write_host_bundle(
+            &recovery.config,
+            context,
+            &recovery.boundary,
+            &self.sim,
+            reason,
+            backtrace,
+            &self.metrics.snapshot(),
+        );
+        if let Err(error) = &result {
+            tracing::error!(%error, "the crash bundle could not be written");
+        }
+        *self
+            .shared
+            .crash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(result);
+    }
+
+    /// Halts the host and writes the crash bundle.
+    fn fail(&mut self, reason: HaltReason, backtrace: Option<String>) {
+        self.halt(reason.clone());
+        self.record_crash(&reason, backtrace.as_deref());
+    }
+
     /// Runs one frame, `elapsed` after the previous one.
     pub fn frame(&mut self, elapsed: Duration) -> FrameReport {
         profiling::scope!("host::frame");
@@ -497,6 +836,7 @@ impl Host {
         if report.ticks_run > 0 && !self.is_halted() {
             self.publish();
             report.published = true;
+            self.autosave_if_due();
         }
         self.metrics
             .record_frame(report.over_budget, report.dropped_ticks);
@@ -534,15 +874,35 @@ impl Host {
         {
             let tick = self.sim.tick();
             tracing::error!(tick, %error, "the timeline could not feed a recorded command; the host halts");
-            self.halt(HaltReason::TickFailed {
-                tick,
-                message: format!("the timeline could not feed a recorded command: {error}"),
-            });
+            self.fail(
+                HaltReason::TickFailed {
+                    tick,
+                    message: format!("the timeline could not feed a recorded command: {error}"),
+                },
+                None,
+            );
             return false;
         }
+        let fault = self.fault.take_for(self.sim.tick());
+        let capture_backtrace = self
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.config.capture_backtrace);
+        if capture_backtrace {
+            recovery::arm_backtrace();
+        }
         let timer = Stopwatch::start();
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.sim.step()));
+        let outcome = catch_unwind(AssertUnwindSafe(|| match fault {
+            Some(plan) if plan.kind() == FaultKind::Panic => panic!("{}", plan.message()),
+            Some(plan) => Err(plan.message()),
+            None => self.sim.step().map_err(|error| error.to_string()),
+        }));
         let took = timer.elapsed();
+        let backtrace = if capture_backtrace {
+            recovery::take_backtrace()
+        } else {
+            None
+        };
         let tick = self.sim.tick();
         match outcome {
             Ok(Ok(report)) => {
@@ -552,18 +912,15 @@ impl Host {
                 }
                 true
             }
-            Ok(Err(error)) => {
-                tracing::error!(tick, %error, "tick failed; the host halts");
-                self.halt(HaltReason::TickFailed {
-                    tick,
-                    message: error.to_string(),
-                });
+            Ok(Err(message)) => {
+                tracing::error!(tick, %message, "tick failed; the host halts");
+                self.fail(HaltReason::TickFailed { tick, message }, None);
                 false
             }
             Err(payload) => {
                 let message = panic_message(payload.as_ref());
                 tracing::error!(tick, %message, "tick panicked; the host halts");
-                self.halt(HaltReason::Panicked { tick, message });
+                self.fail(HaltReason::Panicked { tick, message }, backtrace);
                 false
             }
         }
@@ -587,6 +944,12 @@ impl Host {
         profiling::scope!("host::publish");
         let snapshot = self.sim.snapshot();
         self.metrics.record_publication(&snapshot);
+        if self.recovery.is_some() {
+            let boundary = Boundary::of(&self.sim, snapshot.clone());
+            if let Some(recovery) = self.recovery.as_mut() {
+                recovery.boundary = boundary;
+            }
+        }
         let hash = snapshot.hash();
         let notifications = self.sim.drain_notifications();
         self.publisher.publish(snapshot, hash, notifications);
@@ -669,7 +1032,19 @@ enum Control {
     SetSpeed(Speed),
     Step(u64),
     Seek(u64),
-    Stop,
+    InjectFault(FaultPlan),
+    Save(PathBuf),
+    Stop { save_exit: bool },
+}
+
+/// What a stopped session hands back.
+#[derive(Debug)]
+pub struct Stopped {
+    /// The simulation, with its logs.
+    pub sim: Sim,
+    /// What became of the exit save, when one was asked for
+    /// ([`Session::exit`]).
+    pub exit_save: Option<Result<PathBuf, PersistError>>,
 }
 
 /// A [`Host`] on its own thread, paced by wall time.
@@ -680,7 +1055,7 @@ enum Control {
 pub struct Session {
     view: HostView,
     control: Sender<Control>,
-    thread: Option<JoinHandle<Sim>>,
+    thread: Option<JoinHandle<Stopped>>,
 }
 
 impl Session {
@@ -764,16 +1139,49 @@ impl Session {
             .map_err(|_| HostError::Closed)
     }
 
+    /// Schedules a failure in the session's host (see [`Host::inject_fault`]).
+    pub fn inject_fault(&self, plan: FaultPlan) -> Result<(), HostError> {
+        self.control
+            .send(Control::InjectFault(plan))
+            .map_err(|_| HostError::Closed)
+    }
+
+    /// Saves the simulation to `path` in the background (see
+    /// [`Host::save_in_background`]). The request returns at once;
+    /// [`HostView::take_save_outcomes`] says what came of it, a refusal (a save
+    /// already running, a halted host) included.
+    pub fn save_in_background(&self, path: impl Into<PathBuf>) -> Result<(), HostError> {
+        self.control
+            .send(Control::Save(path.into()))
+            .map_err(|_| HostError::Closed)
+    }
+
     /// Whether the session's thread has ended.
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Stops the thread and returns the simulation, with its logs.
-    pub fn stop(mut self) -> Result<Sim, HostError> {
+    ///
+    /// The command queue is closed first and every command accepted before that
+    /// waits in the returned simulation for its tick boundary; a submission after
+    /// the close answers [`SubmitError::Closed`] (see [`Host::into_sim`]).
+    pub fn stop(self) -> Result<Sim, HostError> {
+        self.finish(false).map(|stopped| stopped.sim)
+    }
+
+    /// Stops the thread as [`Session::stop`] does, after it has written the exit
+    /// save ([`Host::write_exit_save`]): the way a game closes cleanly. The
+    /// result of the save is in [`Stopped::exit_save`]; a failed save does not
+    /// keep the session from stopping.
+    pub fn exit(self) -> Result<Stopped, HostError> {
+        self.finish(true)
+    }
+
+    fn finish(mut self, save_exit: bool) -> Result<Stopped, HostError> {
         let thread = self.thread.take().ok_or(HostError::Closed)?;
         // A dead thread has dropped its inbox; the join below reports why.
-        let _ = self.control.send(Control::Stop);
+        let _ = self.control.send(Control::Stop { save_exit });
         thread.join().map_err(|_| HostError::ThreadPanicked)
     }
 }
@@ -781,15 +1189,15 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            let _ = self.control.send(Control::Stop);
+            let _ = self.control.send(Control::Stop { save_exit: false });
             let _ = thread.join();
         }
     }
 }
 
-fn run_thread(mut host: Host, inbox: &Receiver<Control>) -> Sim {
+fn run_thread(mut host: Host, inbox: &Receiver<Control>) -> Stopped {
     let mut clock = Stopwatch::start();
-    'frames: loop {
+    let save_exit = 'frames: loop {
         let wait = if host.has_work() {
             host.config.frame_interval
         } else {
@@ -797,27 +1205,40 @@ fn run_thread(mut host: Host, inbox: &Receiver<Control>) -> Sim {
         };
         match inbox.recv_timeout(wait) {
             Ok(message) => {
-                if !apply(&mut host, message) {
-                    break 'frames;
+                if let Flow::Stop { save_exit } = apply(&mut host, message) {
+                    break 'frames save_exit;
                 }
                 while let Ok(message) = inbox.try_recv() {
-                    if !apply(&mut host, message) {
-                        break 'frames;
+                    if let Flow::Stop { save_exit } = apply(&mut host, message) {
+                        break 'frames save_exit;
                     }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break 'frames,
+            Err(RecvTimeoutError::Disconnected) => break 'frames false,
         }
         let elapsed = clock.lap();
         host.frame(elapsed);
-    }
+    };
     tracing::info!(tick = host.sim().tick(), "session stopped");
-    host.into_sim()
+    let exit_save = save_exit.then(|| host.write_exit_save());
+    if let Some(Err(error)) = &exit_save {
+        tracing::error!(%error, "the exit save failed");
+    }
+    Stopped {
+        sim: host.into_sim(),
+        exit_save,
+    }
 }
 
-/// Applies a control message; `false` to stop.
-fn apply(host: &mut Host, message: Control) -> bool {
+/// What a control message means for the thread.
+enum Flow {
+    Continue,
+    Stop { save_exit: bool },
+}
+
+/// Applies a control message.
+fn apply(host: &mut Host, message: Control) -> Flow {
     match message {
         Control::SetSpeed(speed) => host.set_speed(speed),
         Control::Step(ticks) => host.step(ticks),
@@ -829,7 +1250,22 @@ fn apply(host: &mut Host, message: Control) -> bool {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
         }
-        Control::Stop => return false,
+        Control::InjectFault(plan) => host.inject_fault(plan),
+        Control::Save(path) => {
+            if let Err(error) = host.save_in_background(path.clone()) {
+                push_outcome(
+                    &host.shared.saves,
+                    SaveOutcome {
+                        kind: SaveKind::Manual,
+                        path,
+                        tick: host.sim.tick(),
+                        world_hash: host.sim.world().hash(),
+                        result: Err(error),
+                    },
+                );
+            }
+        }
+        Control::Stop { save_exit } => return Flow::Stop { save_exit },
     }
-    true
+    Flow::Continue
 }

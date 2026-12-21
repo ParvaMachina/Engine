@@ -2328,6 +2328,7 @@ dependencies = [
  "arc-swap",
  "crossbeam-channel",
  "parva_det",
+ "parva_save",
  "parva_sim",
  "profiling",
  "thiserror 2.0.21",

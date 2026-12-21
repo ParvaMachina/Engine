@@ -14,12 +14,15 @@ use parva_app::{
     Overlay, OverlayCx,
 };
 use parva_gfx::{GfxError, wgpu};
-use parva_host::{HostConfig, Speed};
+use parva_host::{HostConfig, Speed, Stopwatch, SubmitError};
 use parva_map::{
     BakedMap, BorderPolyline, Borders, IdRaster, MapGraph, MapSize, Province, ProvinceId,
     ProvinceKind,
 };
-use parva_sim::{DayCalendar, Sim, SimBuilder, World};
+use parva_sim::{
+    ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecodeError, Denial, Issuer, Sim,
+    SimBuilder, Snapshot, World,
+};
 use parva_ui::UiEvent;
 
 fn env_is_one(name: &str) -> bool {
@@ -400,4 +403,72 @@ fn a_session_restarted_around_its_simulation_keeps_the_state_and_counts_restarts
     assert_eq!(host.generation(), 2);
     assert_eq!(host.speed(), Speed::running(100).expect("a speed"));
     assert!(host.latest().tick >= 9);
+}
+
+/// A command that does nothing but exist, for the queue tests.
+struct Note;
+
+impl Command for Note {
+    const KIND: &'static str = "test.note";
+
+    fn encode(&self, _out: &mut CanonWriter<Vec<u8>>) {}
+
+    fn decode(_input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Note)
+    }
+
+    fn validate(&self, _view: &Snapshot, _issuer: Issuer) -> Result<(), Denial> {
+        Ok(())
+    }
+
+    fn apply(&self, _ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        Ok(())
+    }
+}
+
+fn sim_with_notes() -> Sim {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder.register_command::<Note>().expect("a command");
+    builder.build(World::new()).expect("a simulation")
+}
+
+#[test]
+fn a_swap_loses_no_command_and_a_stale_sender_is_told_the_session_is_gone() {
+    let mut host = HostHandle::spawn(sim_with_notes(), paused()).expect("a session");
+    let old_view = host.view().clone();
+    for seq in 1..=20 {
+        old_view.submit(Issuer(1), seq, Note).expect("accepted");
+    }
+
+    // The swap answers at once (no waiting for an idle frame) and the simulation it lends holds
+    // every command that was accepted.
+    let started = Stopwatch::start();
+    let pending = host.swap(|sim| sim.pending_commands()).expect("the swap");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(pending, 20);
+    assert_eq!(host.generation(), 1);
+
+    // The old view is closed for good; the handle's own view works.
+    assert_eq!(
+        old_view.submit(Issuer(1), 21, Note),
+        Err(SubmitError::Closed)
+    );
+    host.view()
+        .submit(Issuer(1), 21, Note)
+        .expect("the new session takes commands");
+
+    // The commands run in the new session, at the first tick: 21 of them were accepted.
+    host.step(1).expect("a step");
+    let waited = Stopwatch::start();
+    while host.latest().tick < 1 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(30),
+            "the tick never ran"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let applied = host
+        .swap(|sim| sim.command_log().records().len())
+        .expect("swap");
+    assert_eq!(applied, 21);
 }
