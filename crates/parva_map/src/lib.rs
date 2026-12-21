@@ -6,7 +6,11 @@
 //!
 //! - [`format`]: the artifact container and its reader/writer ([`BakedMap`]).
 //! - [`graph`]: provinces and the CSR province graph ([`MapGraph`]).
-//! - [`path`]: deterministic shortest paths and travel time.
+//! - [`path`]: deterministic shortest paths and travel time: plain distance paths and weighted
+//!   paths ([`find_path`]) with their shortest-path trees ([`PathTree`]).
+//! - [`nav`]: the data a weighted path reads: [`NavMap`], [`NavProfile`] (cost per mover class),
+//!   [`Passability`] (movement restrictions) and [`NavOverrides`] (what the game state closes).
+//! - [`path_cache`]: the bounded, deterministic [`PathCache`] of shortest-path trees.
 //! - [`coord`]: wrap-aware map coordinates ([`MapSize`], [`MapPos`]).
 //! - [`raster`]: the province id raster and CPU picking ([`IdRaster`]).
 //! - [`border`]: baked border polylines for rendering.
@@ -22,7 +26,9 @@ pub mod feature;
 pub mod format;
 pub mod geography;
 pub mod graph;
+pub mod nav;
 pub mod path;
+pub mod path_cache;
 pub mod projection;
 pub mod raster;
 pub mod region;
@@ -38,7 +44,15 @@ pub use geography::{Geography, GeographyData, GeographyError};
 pub use graph::{
     Edge, EdgeFlags, GraphError, Link, MapGraph, Province, ProvinceId, ProvinceKind, Traversal,
 };
-pub use path::{Mobility, Path, shortest_path, travel_time};
+pub use nav::{
+    MAX_PERMILLE, NavMap, NavOverrides, NavProfile, NavProfileBuilder, PERMILLE_ONE, Passability,
+    TRAVERSALS,
+};
+pub use path::{
+    Mobility, NavQuery, Path, PathTree, WeightedPath, find_path, shortest_path, shortest_path_tree,
+    travel_time,
+};
+pub use path_cache::{CacheStats, DEFAULT_CAPACITY, PathCache};
 pub use projection::{Georef, GeorefError};
 pub use raster::{IdRaster, RasterError};
 pub use region::{Region, RegionError, RegionId, check_regions};
