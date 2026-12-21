@@ -15,6 +15,15 @@
 //! [`ShaderLibrary::module`]). Textures and buffers that asked for a CPU copy are re-uploaded;
 //! the rest come back empty and are reported by [`Resources::sync`].
 //!
+//! # Hot reload and capture
+//!
+//! [`ShaderLibrary::reload`] and [`Batcher2d::reload_shader`] swap a shader for new text and keep
+//! the old one when the new text is broken; neither touches the file system, so the layer that
+//! owns the file watcher (`parva_watch`) decides where the text comes from. The [`capture`]
+//! module reads a texture back as an [`capture::Image`], writes and reads PNG files and
+//! compares images under a tolerance (the visual tests of the engine crates and of games use the
+//! same comparator).
+//!
 //! # Colour
 //!
 //! Nothing in this crate converts colour spaces. [`SurfaceOptions`] prefers a non-sRGB surface
@@ -29,13 +38,15 @@ mod surface;
 mod timing;
 mod types;
 
-pub use batch2d::{Batcher2d, DrawList, MeshVertex, QuadInstance};
+pub mod capture;
+
+pub use batch2d::{Batcher2d, DrawList, MeshVertex, QUAD_SHADER, QuadInstance};
 pub use device::{AdapterSummary, Gpu, GpuConfig};
 pub use passes::{OffscreenTarget, PassList, PassTarget, Submission};
 pub use resources::{
     BufferDesc, BufferId, Resources, SyncReport, TextureDesc, TextureEntry, TextureId,
 };
-pub use shader::{ShaderLibrary, ShaderSource, compile_wgsl};
+pub use shader::{ShaderLibrary, ShaderSource, compile_wgsl, with_validation};
 pub use surface::{Acquire, SkipReason, SurfaceFrame, SurfaceOptions, WindowSurface, open_window};
 pub use timing::{GpuFrameTime, GpuTimer, MAX_TIMED_PASSES, StampClass, StampTally, TimerSlot};
 pub use types::{Color, Rect};
@@ -73,8 +84,11 @@ pub enum GfxError {
     /// The call's arguments are inconsistent (size mismatch, zero extent, ...).
     #[error("invalid argument: {0}")]
     Invalid(String),
-    /// Reading a shader file failed.
-    #[error("cannot read `{path}`: {message}")]
+    /// Encoding or decoding a PNG failed.
+    #[error("image error: {0}")]
+    Image(String),
+    /// Reading a shader file, or writing a capture, failed.
+    #[error("cannot access `{path}`: {message}")]
     Io {
         /// Path that failed.
         path: String,

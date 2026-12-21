@@ -4,8 +4,21 @@
 //! for the provinces that changed (or for all of them when the mode changes) and writes the
 //! result into the [`Palette`](crate::Palette); nothing else about the frame depends on the mode.
 //!
-//! M1 has two modes: [`MapMode::Political`] (owner colours) and [`MapMode::Data`] (a value per
-//! province on a two-colour ramp).
+//! There are three modes: [`MapMode::Political`] (owner colours), [`MapMode::Data`] (a value per
+//! province on a two-colour ramp) and [`MapMode::Debug`] (every province, water and ice
+//! included, gets a distinct palette colour from the value of one table column).
+//!
+//! # The debug mode
+//!
+//! A developer wants to see what a column holds over the whole map: which provinces carry which
+//! value. The host reads the column (through the simulation's reflection, which this crate does
+//! not know) and gives each province the cell as a number with
+//! [`MapRenderer::update_values`](crate::MapRenderer::update_values): a bool as `0` or `1`, an
+//! enum as its variant index, an integer as itself. Equal values get equal colours and the
+//! colours of different values stay apart ([`debug_color`]); `0` is a neutral grey
+//! ([`ModeColors::debug_zero`]) so empty cells recede. The mode writes the palette like every
+//! other mode: switching to it costs one palette upload and leaves the id raster and the
+//! borders alone.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +34,9 @@ pub enum MapMode {
         /// The value that gets the high end of the ramp (clamped; `0` paints everything low).
         max: u32,
     },
+    /// Every province is coloured by [`ProvinceFacts::value`] through [`debug_color`], whatever
+    /// its kind: a debug view shows the column as it is.
+    Debug,
 }
 
 /// What the renderer needs to know about a province, supplied by the host from the simulation.
@@ -29,7 +45,7 @@ pub struct ProvinceFacts {
     /// Owner key; `0` is "nobody". Two land provinces with different owners are separated by a
     /// country border.
     pub owner: u32,
-    /// The scalar shown by [`MapMode::Data`].
+    /// The scalar shown by [`MapMode::Data`] and [`MapMode::Debug`].
     pub value: u32,
 }
 
@@ -46,6 +62,8 @@ pub struct ModeColors {
     pub ramp_low: [u8; 4],
     /// High end of the data ramp.
     pub ramp_high: [u8; 4],
+    /// The debug mode's colour for the value `0`.
+    pub debug_zero: [u8; 4],
 }
 
 impl Default for ModeColors {
@@ -56,6 +74,7 @@ impl Default for ModeColors {
             unowned: [112, 112, 104, 255],
             ramp_low: [42, 54, 96, 255],
             ramp_high: [240, 208, 96, 255],
+            debug_zero: [74, 76, 82, 255],
         }
     }
 }
@@ -68,6 +87,16 @@ pub fn owner_color(owner: u32) -> [u8; 4] {
     // Alternate the brightness a little so owners that land near each other stay apart.
     let value = if owner.is_multiple_of(2) { 0.86 } else { 0.72 };
     hsv(hue, 0.55, value)
+}
+
+/// The debug mode's colour for a column value (`0` is [`ModeColors::debug_zero`] and has no
+/// entry here): golden-ratio hues keep neighbouring values apart and three brightness steps keep
+/// values that land on similar hues apart. Stable across runs and machines.
+pub fn debug_color(value: u32) -> [u8; 4] {
+    const GOLDEN: f64 = 0.618_033_988_749_894_9;
+    let hue = (f64::from(value) * GOLDEN).fract();
+    let brightness = [0.95, 0.78, 0.62][(value % 3) as usize];
+    hsv(hue, 0.78, brightness)
 }
 
 fn hsv(hue: f64, saturation: f64, value: f64) -> [u8; 4] {
@@ -116,6 +145,13 @@ pub fn province_color(
     colors: &ModeColors,
     overrides: &BTreeMap<u32, [u8; 4]>,
 ) -> [u8; 4] {
+    if mode == MapMode::Debug {
+        return if facts.value == 0 {
+            colors.debug_zero
+        } else {
+            debug_color(facts.value)
+        };
+    }
     match kind {
         ProvinceKind::Water => colors.water,
         ProvinceKind::Impassable => colors.impassable,
@@ -126,6 +162,8 @@ pub fn province_color(
                 .copied()
                 .unwrap_or_else(|| owner_color(facts.owner)),
             MapMode::Data { max } => lerp(colors.ramp_low, colors.ramp_high, facts.value, max),
+            // Handled above.
+            MapMode::Debug => colors.debug_zero,
         },
     }
 }
@@ -155,6 +193,36 @@ mod tests {
         assert_eq!(at(7, 0), colors.ramp_low);
         let mid = at(50, 100);
         assert!(mid[0] > colors.ramp_low[0] && mid[0] < colors.ramp_high[0]);
+    }
+
+    #[test]
+    fn debug_colours_are_stable_distinct_and_never_the_zero_colour() {
+        let colors = ModeColors::default();
+        assert_eq!(debug_color(41), debug_color(41));
+        let all: Vec<_> = (1..=256).map(debug_color).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert_ne!(*a, colors.debug_zero, "value {}", i + 1);
+            for (j, b) in all.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "values {} and {} share a colour", i + 1, j + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn debug_mode_colours_every_kind_by_value() {
+        let colors = ModeColors::default();
+        let none = BTreeMap::new();
+        let facts = |value| ProvinceFacts { owner: 5, value };
+        for kind in [
+            ProvinceKind::Land,
+            ProvinceKind::Water,
+            ProvinceKind::Impassable,
+        ] {
+            let at = |value| province_color(MapMode::Debug, kind, facts(value), &colors, &none);
+            assert_eq!(at(0), colors.debug_zero, "{kind:?}");
+            assert_eq!(at(9), debug_color(9), "{kind:?}");
+            assert_ne!(at(9), at(10), "{kind:?}");
+        }
     }
 
     #[test]

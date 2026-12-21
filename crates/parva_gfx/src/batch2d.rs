@@ -5,7 +5,9 @@
 //! tested without an adapter. [`Batcher2d`] owns the pipelines and buffers, uploads a
 //! [`DrawList`] in [`Batcher2d::prepare`] and records it in [`Batcher2d::draw`].
 //!
-//! Two pipelines share one shader module (`shaders/quad.wgsl`):
+//! Two pipelines share one shader module (`shaders/quad.wgsl`, registered in the batcher's
+//! [`ShaderLibrary`] as [`QUAD_SHADER`] so it can be reloaded while the program runs, see
+//! [`Batcher2d::reload_shader`]):
 //!
 //! * **Quads** are instanced. Each instance carries its own clip rectangle, so any number of
 //!   clip regions stay in one draw call. Rectangles, glyphs and images are quads.
@@ -18,7 +20,11 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::resources::TextureId;
-use crate::{Color, GfxError, Gpu, Rect, Resources, compile_wgsl};
+use crate::{Color, GfxError, Gpu, Rect, Resources, ShaderLibrary, ShaderSource, with_validation};
+
+/// Name of the batcher's shader module in its [`ShaderLibrary`] (the argument of
+/// [`Batcher2d::reload_shader`]).
+pub const QUAD_SHADER: &str = "parva_gfx::quad";
 
 const INITIAL_CAPACITY: usize = 256;
 /// Pixels of anti-aliasing fringe on each side of a line.
@@ -437,6 +443,7 @@ struct GpuState {
 /// Draws a [`DrawList`] into a render pass.
 pub struct Batcher2d {
     format: wgpu::TextureFormat,
+    shaders: ShaderLibrary,
     built_for: u64,
     state: Option<GpuState>,
     list: DrawList,
@@ -480,8 +487,14 @@ fn growable(
 impl Batcher2d {
     /// Creates the batcher for render targets of `format`.
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<Self, GfxError> {
+        let mut shaders = ShaderLibrary::new();
+        shaders.register(
+            QUAD_SHADER,
+            ShaderSource::Embedded(include_str!("shaders/quad.wgsl")),
+        );
         let mut batcher = Self {
             format,
+            shaders,
             built_for: gpu.generation(),
             state: None,
             list: DrawList::new(),
@@ -489,7 +502,7 @@ impl Batcher2d {
             viewport: (1, 1),
             frame: 0,
         };
-        batcher.state = Some(Self::build(gpu, format)?);
+        batcher.state = Some(Self::build(gpu, format, &mut batcher.shaders)?);
         Ok(batcher)
     }
 
@@ -503,10 +516,142 @@ impl Batcher2d {
         self.list.begin(width, height);
     }
 
-    fn build(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<GpuState, GfxError> {
-        let device = gpu.device();
-        let shader = compile_wgsl(gpu, "quad.wgsl", include_str!("shaders/quad.wgsl"))?;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    /// Replaces the batcher's WGSL (`name` is [`QUAD_SHADER`]) with `source` and rebuilds the
+    /// pipelines, so the next frame draws with the new shader. Buffers, textures and bind groups
+    /// stay as they are.
+    ///
+    /// When the text does not compile, or the pipelines cannot be built from it (a missing entry
+    /// point, a binding that no longer matches), the error comes back and the old shader keeps
+    /// drawing. The text is kept for the next device rebuild.
+    pub fn reload_shader(&mut self, gpu: &Gpu, name: &str, source: &str) -> Result<(), GfxError> {
+        gpu.ensure_alive()?;
+        if name != QUAD_SHADER {
+            return Err(GfxError::Invalid(format!("unknown shader `{name}`")));
+        }
+        let current = self.state.is_some() && self.built_for == gpu.generation();
+        let mut rebuilt = None;
+        let format = self.format;
+        // Without a current state (after a device loss, before the next `prepare`) the
+        // pipelines are still checked, against a layout of the same shape, so a text that
+        // cannot make them is refused here and not at the next frame.
+        let spare_layout = (!current).then(|| Self::bind_group_layout(gpu.device()));
+        let layout = match (&self.state, &spare_layout) {
+            (Some(state), None) => &state.layout,
+            (_, Some(spare)) => spare,
+            (None, None) => return Err(GfxError::InvalidHandle),
+        };
+        self.shaders.reload_checked(gpu, name, source, |module| {
+            let pipelines = Self::checked_pipelines(gpu, layout, module, format, name)?;
+            if current {
+                rebuilt = Some(pipelines);
+            }
+            Ok(())
+        })?;
+        if let (Some((quad, mesh)), Some(state)) = (rebuilt, self.state.as_mut()) {
+            state.quad_pipeline = quad;
+            state.mesh_pipeline = mesh;
+        }
+        Ok(())
+    }
+
+    /// Builds both pipelines and reports a validation failure as an error.
+    fn checked_pipelines(
+        gpu: &Gpu,
+        layout: &wgpu::BindGroupLayout,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+        label: &str,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), GfxError> {
+        with_validation(gpu, label, |device| {
+            Self::make_pipelines(device, layout, shader, format)
+        })
+    }
+
+    fn make_pipelines(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("batcher2d pipeline layout"),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        let targets = [Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let quad_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x4,
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Float32x4,
+            6 => Float32x4,
+        ];
+        let mesh_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Unorm8x4,
+        ];
+        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("batcher2d quads"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_quad"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &quad_attributes,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_quad"),
+                compilation_options: Default::default(),
+                targets: &targets,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("batcher2d meshes"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_mesh"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &mesh_attributes,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_mesh"),
+                compilation_options: Default::default(),
+                targets: &targets,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        (quad_pipeline, mesh_pipeline)
+    }
+
+    fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("batcher2d bind group layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -536,81 +681,18 @@ impl Batcher2d {
                     count: None,
                 },
             ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("batcher2d pipeline layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let targets = [Some(wgpu::ColorTargetState {
-            format,
-            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
-        let quad_attributes = wgpu::vertex_attr_array![
-            0 => Float32x2,
-            1 => Float32x2,
-            2 => Float32x4,
-            3 => Float32x4,
-            4 => Float32x4,
-            5 => Float32x4,
-            6 => Float32x4,
-        ];
-        let mesh_attributes = wgpu::vertex_attr_array![
-            0 => Float32x2,
-            1 => Float32x2,
-            2 => Unorm8x4,
-        ];
-        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("batcher2d quads"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_quad"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &quad_attributes,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_quad"),
-                compilation_options: Default::default(),
-                targets: &targets,
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("batcher2d meshes"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_mesh"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &mesh_attributes,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mesh"),
-                compilation_options: Default::default(),
-                targets: &targets,
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        })
+    }
+
+    fn build(
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        shaders: &mut ShaderLibrary,
+    ) -> Result<GpuState, GfxError> {
+        let device = gpu.device();
+        let shader = shaders.module(gpu, QUAD_SHADER)?.clone();
+        let layout = Self::bind_group_layout(device);
+        let (quad_pipeline, mesh_pipeline) = Self::make_pipelines(device, &layout, &shader, format);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("batcher2d globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -705,7 +787,7 @@ impl Batcher2d {
         gpu.ensure_alive()?;
         if self.state.is_none() || self.built_for != gpu.generation() {
             self.state = None;
-            self.state = Some(Self::build(gpu, self.format)?);
+            self.state = Some(Self::build(gpu, self.format, &mut self.shaders)?);
             self.built_for = gpu.generation();
         }
         let Some(state) = self.state.as_mut() else {
