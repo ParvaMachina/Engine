@@ -53,6 +53,7 @@ pub mod compile;
 pub mod db;
 pub mod describe;
 pub mod diag;
+pub mod events;
 pub mod fingerprint;
 pub mod jsonc;
 pub mod layer;
@@ -66,6 +67,7 @@ pub mod template;
 pub mod types;
 pub mod vfs;
 
+mod fork;
 mod validate;
 mod walk;
 
@@ -77,6 +79,10 @@ pub use describe::{FieldDoc, FieldRole, KindDoc};
 pub use diag::{
     Code, Diagnostic, Diagnostics, Location, Related, Severity, SourceMap, Span, catalogue,
 };
+pub use events::{
+    EVENT_KIND, EventContent, EventKinds, EventOptionContent, QuantifierDef, RECURRING_KIND,
+    RecurringContent, ScopeScanDef, ScopeSwitchDef, TriggerDef,
+};
 pub use fingerprint::Fingerprint;
 pub use layer::{Conflict, ConflictReason, OpKind};
 pub use limits::Limits;
@@ -85,6 +91,7 @@ pub use report::{ConflictReport, DefinitionConflicts, LayerPairConflicts};
 pub use resolve::DefRef;
 pub use schema::{KindRegistry, SchemaError};
 pub use types::{
-    AcyclicRef, ConditionExpr, EffectDef, EffectList, KindName, NumberExpr, Ref, RefTo, TextKey,
+    AcyclicRef, AnyExpr, ConditionExpr, EffectDef, EffectList, KindName, NumberExpr, Ref, RefTo,
+    TextKey,
 };
 pub use vfs::{DiskSource, FileSource, MemorySource, VPath, Vfs, VfsError};

@@ -12,7 +12,7 @@
 //! | [`AcyclicRef<K>`] | `x-parva-ref` + `x-parva-acyclic` | as `Ref`, and following these links must never loop (`requires`, `parent`) |
 //! | [`ConditionExpr`] | `x-parva-expr: condition` | compiled by `parva_rules` as a `Bool` expression |
 //! | [`NumberExpr`] | `x-parva-expr: number` | compiled as a number expression |
-//! | [`EffectList`] | `x-parva-effects` | compiled to an effect program with read and write sets |
+//! | [`EffectList`] | `x-parva-effects` | compiled to an effect program with read and write sets; a `trigger_event` effect ([`EffectDef::TriggerEvent`]) names an event definition, resolved like a reference |
 //! | [`TextKey`] | `x-parva-text-key` | checked for shape; collected for the localisation tables (M2) |
 //!
 //! The same keywords can be put on any plain `String` field with
@@ -34,6 +34,9 @@ pub const ACYCLIC_KEYWORD: &str = "x-parva-acyclic";
 pub const EXPR_KEYWORD: &str = "x-parva-expr";
 /// Schema keyword: the value is an effect list.
 pub const EFFECTS_KEYWORD: &str = "x-parva-effects";
+/// Schema keyword: the value is a trigger, a tree the loader bounds before the
+/// schema checks it (see [`limits`](crate::limits)).
+pub const TRIGGER_KEYWORD: &str = "x-parva-trigger";
 /// Schema keyword: the value is a localisation key.
 pub const TEXT_KEY_KEYWORD: &str = "x-parva-text-key";
 
@@ -154,6 +157,12 @@ string_newtype!(
     "condition"
 );
 string_newtype!(
+    /// An expression of the rule language of any type (a scope switch needs a row).
+    AnyExpr,
+    "x-parva-expr",
+    "any"
+);
+string_newtype!(
     /// A number expression of the rule language.
     NumberExpr,
     "x-parva-expr",
@@ -186,6 +195,20 @@ pub enum EffectDef {
         /// Number expression.
         value: String,
     },
+    /// Starts the event definition `id` after `delay_days`, for the row `scope`
+    /// evaluates to. The id is resolved like a reference: in the namespace of the
+    /// definition that holds the effect first, then among the bare ids.
+    TriggerEvent {
+        /// Id (or alias) of the event definition started.
+        #[schemars(length(min = 1, max = crate::limits::MAX_ID_LEN))]
+        id: String,
+        /// Days to wait before it fires (`0`: when the queue is next drained).
+        #[serde(default)]
+        #[schemars(range(max = crate::limits::MAX_EVENT_DAYS))]
+        delay_days: u32,
+        /// Row expression for the row it fires for; absent, the schema's primary scope.
+        scope: Option<String>,
+    },
     /// Conditional block.
     If {
         /// `Bool` expression.
@@ -210,6 +233,15 @@ impl EffectDef {
                 target: target.clone(),
                 value: value.clone(),
             },
+            EffectDef::TriggerEvent {
+                id,
+                delay_days,
+                scope,
+            } => EffectSpec::TriggerEvent {
+                id: id.clone(),
+                delay_days: *delay_days,
+                scope: scope.clone(),
+            },
             EffectDef::If {
                 condition,
                 then,
@@ -219,6 +251,29 @@ impl EffectDef {
                 then: then.iter().map(EffectDef::to_spec).collect(),
                 otherwise: otherwise.iter().map(EffectDef::to_spec).collect(),
             },
+        }
+    }
+}
+
+/// Calls `visit(pointer, id)` for every `trigger_event` effect of `effects`,
+/// nested blocks included, in document order. `pointer` is the JSON pointer of
+/// the `id` field, given the pointer `base` of the list; `visit` may rewrite the id.
+pub(crate) fn visit_chains(
+    effects: &mut [EffectDef],
+    base: &str,
+    visit: &mut impl FnMut(&str, &mut String),
+) {
+    for (index, effect) in effects.iter_mut().enumerate() {
+        let here = format!("{base}/{index}");
+        match effect {
+            EffectDef::TriggerEvent { id, .. } => visit(&format!("{here}/id"), id),
+            EffectDef::If {
+                then, otherwise, ..
+            } => {
+                visit_chains(then, &format!("{here}/then"), visit);
+                visit_chains(otherwise, &format!("{here}/otherwise"), visit);
+            }
+            EffectDef::Set { .. } | EffectDef::Add { .. } => {}
         }
     }
 }

@@ -77,6 +77,11 @@ Notes:
 | `content.effects` | An effect list is structurally invalid. |
 | `content.encoding` | A file is not valid UTF-8. |
 | `content.envelope` | A definition operation is malformed (missing `kind`, unknown key, ...). |
+| `content.event_fork` | Events start each other in a loop that forks (a firing starts two or more events of the loop) and no event of the loop has `once` or a cooldown to bound it. |
+| `content.event_loop` | Events start each other without any delay, forever. |
+| `content.event_option` | The options of an event are invalid (too many, a repeated id, an unknown default option). |
+| `content.event_scope` | An event or recurring action is scoped to something the rule schema does not declare, or a chain fires an event for a row of another table than the event is scoped to. |
+| `content.event_timing` | The timing of an event or recurring action does not fit (`chance` and `mtth` together, a chance on an event only a chain starts, an offset not below the period). |
 | `content.internal` | An invariant of the loader itself failed. |
 | `content.invalid_value` | A value violates the schema in another way (enum, range, length, ...). |
 | `content.io` | A file or directory could not be read. |
@@ -93,6 +98,7 @@ Notes:
 | `content.template` | A template cannot be used (unknown `extends` target, chain too deep, malformed template). |
 | `content.template_cycle` | Templates extend each other in a cycle. |
 | `content.text_key` | A text (localisation) key is malformed. |
+| `content.unknown_event` | A rule expression asks `had_event` about an event that does not exist. |
 | `content.unknown_field` | A field the kind does not declare. |
 | `content.unknown_kind` | A definition names a kind the game did not register. |
 | `content.unknown_target` | `replace`, `patch` or `remove` of an id that does not exist. |

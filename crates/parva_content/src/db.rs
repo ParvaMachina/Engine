@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use parva_rules::event::EventSet;
 use parva_rules::{EffectProgram, Program};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -186,6 +187,7 @@ pub struct ContentDb {
     pub(crate) layers: Vec<String>,
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) text_keys: Vec<TextKeyRef>,
+    pub(crate) events: Option<EventSet>,
 }
 
 impl ContentDb {
@@ -277,6 +279,14 @@ impl ContentDb {
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// The compiled events and recurring actions, when the compiler was given the
+    /// kinds that hold them
+    /// ([`ContentCompiler::with_events`](crate::ContentCompiler::with_events)).
+    /// The index of an event in the set is its dense index in the event kind.
+    pub fn events(&self) -> Option<&EventSet> {
+        self.events.as_ref()
     }
 
     /// Every localisation key the content uses, sorted. The tables that define

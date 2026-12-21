@@ -909,3 +909,131 @@ fn install_declares_the_row_columns_of_the_engine_tables() {
     let tables: Vec<_> = columns.iter().map(|column| column.table).collect();
     assert_eq!(tables, ["event_history", "pending_choice"]);
 }
+
+// --- runtime: the budget of chained firings per tick ------------------------------------
+
+/// `seed` is drawn once for the first realm and starts `fork`, which starts
+/// itself twice a day later: the queue doubles every day. The compiler of
+/// events accepts it (refusing it is the content layer's job).
+fn forking_chain() -> Vec<EventSpec> {
+    vec![
+        EventSpec {
+            trigger: when("actor.stability < 50"),
+            immediate: vec![chain("fork", 1)],
+            once: true,
+            ..EventSpec::new("seed", "actor")
+        },
+        EventSpec {
+            immediate: vec![add("actor.gold", "1"), chain("fork", 1), chain("fork", 1)],
+            triggered_only: true,
+            ..EventSpec::new("fork", "actor")
+        },
+    ]
+}
+
+fn sim_with(events: &[EventSpec], budget: u32, seed: u64) -> Sim {
+    let set = compile_events(events, &[], &schema()).unwrap();
+    let config = EventConfig {
+        chain_fire_budget: budget,
+        ..config()
+    };
+    let runtime = EventRuntime::new(set, binding(), config, [7; 32]).unwrap();
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar)).seed(seed);
+    runtime.install(&mut builder).unwrap();
+    builder.build(world()).unwrap()
+}
+
+/// Firings recorded at each tick.
+fn firings_per_tick(sim: &Sim) -> std::collections::BTreeMap<u64, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (tick, _, _) in history(sim) {
+        *counts.entry(tick).or_insert(0) += 1;
+    }
+    counts
+}
+
+#[test]
+fn the_budget_cannot_exceed_what_the_history_ring_can_count() {
+    // The firings of a tick are counted in the ring, so a ring of 16 rows caps
+    // the budget at 16 however large it is set.
+    let set = compile_events(&forking_chain(), &[], &schema()).unwrap();
+    let config = EventConfig {
+        chain_fire_budget: u32::MAX,
+        ..config()
+    };
+    let runtime = EventRuntime::new(set, binding(), config, [7; 32]).unwrap();
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar))
+        .seed(1)
+        .config(parva_sim::SimConfig {
+            event_history_capacity: 16,
+            ..parva_sim::SimConfig::default()
+        });
+    runtime.install(&mut builder).unwrap();
+    let mut sim = builder.build(world()).unwrap();
+    sim.run(40).unwrap();
+    let counts = firings_per_tick(&sim);
+    assert!(counts.values().all(|count| *count <= 16), "{counts:?}");
+    assert_eq!(counts.values().max().copied(), Some(16));
+}
+
+#[test]
+fn the_budget_bounds_a_forking_chain_and_tells_the_presentation() {
+    let budget = 8;
+    let mut sim = sim_with(&forking_chain(), budget, 1);
+    sim.run(60).unwrap();
+    assert!(!sim.is_halted());
+    let counts = firings_per_tick(&sim);
+    // Never more than the budget in a tick, and the chain did reach it.
+    assert!(
+        counts.values().all(|count| *count <= budget as usize),
+        "{counts:?}"
+    );
+    assert_eq!(counts.values().max().copied(), Some(budget as usize));
+    // The queue stays small: at most about twice the budget is waiting.
+    assert!(sim.world().events().len() <= 2 * budget as usize + 2);
+    let notes = keys(&mut sim);
+    assert!(notes.iter().any(|key| key == "event.chain_dropped"));
+    assert!(notes.iter().any(|key| key == "event.fired"));
+}
+
+#[test]
+fn what_the_budget_drops_is_decided_by_the_queue_order_and_is_reproducible() {
+    let run = || {
+        let mut sim = sim_with(&forking_chain(), 8, 1);
+        sim.run(40).unwrap();
+        (
+            sim.world().hash(),
+            sim.world().hash_from_scratch(),
+            history(&sim),
+        )
+    };
+    let first = run();
+    assert_eq!(first, run());
+    assert_eq!(first.0, first.1);
+}
+
+#[test]
+fn a_run_within_the_budget_is_bit_for_bit_what_it_was_without_one() {
+    let run = |budget| {
+        let mut sim = sim_with(&famine_and_relief(), budget, 1);
+        sim.run_until(60).unwrap();
+        (sim.world().hash(), history(&sim), keys(&mut sim))
+    };
+    let default = run(EventConfig::default().chain_fire_budget);
+    assert_eq!(default, run(u32::MAX));
+    assert_eq!(default, run(2));
+    assert!(!default.1.is_empty());
+    assert!(default.2.iter().all(|key| key != "event.chain_dropped"));
+}
+
+#[test]
+fn a_budget_of_zero_drops_chains_but_not_what_the_pulse_draws() {
+    let mut sim = sim_with(&famine_and_relief(), 0, 1);
+    sim.run_until(20).unwrap();
+    // `famine` was drawn and fired; its chained `relief` was dropped.
+    assert_eq!(history(&sim), [(1, 0, u32::MAX)]);
+    let notes = keys(&mut sim);
+    assert!(notes.iter().any(|key| key == "event.fired"));
+    assert!(notes.iter().any(|key| key == "event.chain_dropped"));
+    assert_eq!(realm(&sim, 0).1, Fx::from_int(90));
+}

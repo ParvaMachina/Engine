@@ -80,6 +80,12 @@ codes! {
     TEMPLATE = "content.template", "A template cannot be used (unknown `extends` target, chain too deep, malformed template).";
     TEMPLATE_CYCLE = "content.template_cycle", "Templates extend each other in a cycle.";
     MISSING_TEXT_KEY = "content.missing_text_key", "A text key the content uses is not defined by the localisation tables (warning).";
+    UNKNOWN_EVENT = "content.unknown_event", "A rule expression asks `had_event` about an event that does not exist.";
+    EVENT_SCOPE = "content.event_scope", "An event or recurring action is scoped to something the rule schema does not declare, or a chain fires an event for a row of another table than the event is scoped to.";
+    EVENT_OPTION = "content.event_option", "The options of an event are invalid (too many, a repeated id, an unknown default option).";
+    EVENT_TIMING = "content.event_timing", "The timing of an event or recurring action does not fit (`chance` and `mtth` together, a chance on an event only a chain starts, an offset not below the period).";
+    EVENT_FORK = "content.event_fork", "Events start each other in a loop that forks (a firing starts two or more events of the loop) and no event of the loop has `once` or a cooldown to bound it.";
+    EVENT_LOOP = "content.event_loop", "Events start each other without any delay, forever.";
     INTERNAL = "content.internal", "An invariant of the loader itself failed.";
 }
 

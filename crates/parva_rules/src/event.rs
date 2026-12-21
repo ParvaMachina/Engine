@@ -39,7 +39,9 @@
 //!   draw succeeds (one draw per row and event), the event is queued for
 //!   `delay_days` later;
 //! - **fire** (`EventKind::FIRE`): re-checks what may have changed while the event
-//!   was queued, applies the `immediate` effects, starts the events they chain,
+//!   was queued (a chained event is also dropped, with an `event.chain_dropped`
+//!   notification, when the tick already had [`EventConfig::chain_fire_budget`]
+//!   firings), applies the `immediate` effects, starts the events they chain,
 //!   records the firing in `event_history`, raises a notification, and, when
 //!   the event has options, opens a `pending_choice` for the row's owner;
 //! - **choose** (`EventKind::CHOICE_CHOSEN`, published by the `ChooseOption`
@@ -906,45 +908,75 @@ fn validate_references(set: &EventSet) -> Result<(), EventCompileError> {
             .iter()
             .filter_map(|index| set.get(*index).map(EventDef::id))
             .collect();
+        // A loop through tens of thousands of events is named by its ends.
+        let shown = if names.len() > 17 {
+            format!(
+                "{} -> ... ({} events) ... -> {}",
+                names[..8].join(" -> "),
+                names.len() - 1,
+                names[names.len() - 8..].join(" -> ")
+            )
+        } else {
+            names.join(" -> ")
+        };
         return Err(EventCompileError::new(
             names.first().copied().unwrap_or(""),
             "",
-            EventErrorKind::ZeroDelayLoop(names.join(" -> ")),
+            EventErrorKind::ZeroDelayLoop(shown),
         ));
     }
     Ok(())
 }
 
 /// A cycle of the graph as a path that ends where it starts, if there is one.
+///
+/// Depth-first, without recursion: a chain of events is as long as the content
+/// makes it (tens of thousands of events is a file under the size ceiling), and a
+/// recursive walk would use the stack of the thread once per event.
 fn find_cycle(edges: &BTreeMap<u32, BTreeSet<u32>>) -> Option<Vec<u32>> {
-    fn visit(
-        node: u32,
-        edges: &BTreeMap<u32, BTreeSet<u32>>,
-        path: &mut Vec<u32>,
-        done: &mut BTreeSet<u32>,
-    ) -> Option<Vec<u32>> {
-        if let Some(start) = path.iter().position(|seen| *seen == node) {
-            let mut cycle = path[start..].to_vec();
-            cycle.push(node);
-            return Some(cycle);
+    let mut done: BTreeSet<u32> = BTreeSet::new();
+    let mut on_path: BTreeSet<u32> = BTreeSet::new();
+    let mut path: Vec<u32> = Vec::new();
+    // The neighbours of each node of `path`, and how many were tried.
+    let mut frames: Vec<(Vec<u32>, usize)> = Vec::new();
+    for &start in edges.keys() {
+        if done.contains(&start) {
+            continue;
         }
-        if done.contains(&node) {
-            return None;
-        }
-        path.push(node);
-        for next in edges.get(&node).into_iter().flatten() {
-            if let Some(cycle) = visit(*next, edges, path, done) {
-                return Some(cycle);
+        let mut entering = Some(start);
+        loop {
+            if let Some(node) = entering.take() {
+                if on_path.contains(&node) {
+                    let from = path.iter().position(|seen| *seen == node)?;
+                    let mut cycle = path[from..].to_vec();
+                    cycle.push(node);
+                    return Some(cycle);
+                }
+                if done.contains(&node) {
+                    // Nothing to do: it was explored and has no cycle.
+                } else {
+                    path.push(node);
+                    on_path.insert(node);
+                    let next = edges
+                        .get(&node)
+                        .map(|set| set.iter().copied().collect())
+                        .unwrap_or_default();
+                    frames.push((next, 0));
+                }
             }
-        }
-        path.pop();
-        done.insert(node);
-        None
-    }
-    let mut done = BTreeSet::new();
-    for start in edges.keys() {
-        if let Some(cycle) = visit(*start, edges, &mut Vec::new(), &mut done) {
-            return Some(cycle);
+            let Some((next, tried)) = frames.last_mut() else {
+                break;
+            };
+            if let Some(&node) = next.get(*tried) {
+                *tried += 1;
+                entering = Some(node);
+            } else {
+                frames.pop();
+                if let Some(node) = path.pop() {
+                    on_path.remove(&node);
+                    done.insert(node);
+                }
+            }
         }
     }
     None
@@ -1051,6 +1083,27 @@ pub struct EventConfig {
     pub max_scope_rows: usize,
     /// Tables the binding reads besides the ones rules read (an owner table, say).
     pub extra_read_tables: Vec<&'static str>,
+    /// The budget of firings per tick that chained events respect: once a tick
+    /// has this many firings, the chained events still due that tick are dropped,
+    /// in queue order, and each raises an `event.chain_dropped` notification.
+    ///
+    /// The firings of the tick are counted in the `event_history` ring, so the
+    /// budget is at most the ring's capacity, and **all** firings count, those a
+    /// pulse drew as well: a tick in which pulses alone fill the budget drops
+    /// every chained event due that tick. Only chained events are dropped; the
+    /// pulse's draws never are. `0` drops every chained event; without a history
+    /// ring (capacity `0`) there is nothing to count and the budget does not
+    /// apply.
+    ///
+    /// It stops content whose chains fork (an event that starts itself twice,
+    /// each a day later) from growing the queue without bound: each tick starts
+    /// at most the budget's worth of firings, so what waits in the queue is at
+    /// most the budget times the events one firing starts times the longest delay
+    /// in days (up to a thousand years of content, so a ceiling to be sized
+    /// against memory, not a small number). The count is read from state, so a
+    /// tick that stays within the budget behaves, and hashes, exactly as without
+    /// one; only a tick that exceeds it differs, deterministically.
+    pub chain_fire_budget: u32,
 }
 
 impl Default for EventConfig {
@@ -1061,6 +1114,7 @@ impl Default for EventConfig {
             default_choice_timeout_days: 30,
             max_scope_rows: 65_536,
             extra_read_tables: Vec::new(),
+            chain_fire_budget: 1024,
         }
     }
 }
@@ -1378,6 +1432,33 @@ fn notification(key: &str, def: &EventDef, scope: u64) -> Notification {
         .subject_raw(def.table, scope)
 }
 
+/// Whether this tick has already had as many firings as the budget of chained
+/// events allows ([`EventConfig::chain_fire_budget`]). Reads the history only.
+fn chain_budget_spent(ctx: &ApplyCtx<'_>, runtime: &EventRuntime) -> Result<bool, SystemError> {
+    let capacity = ctx.event_history_capacity();
+    if capacity == 0 {
+        return Ok(false);
+    }
+    let limit = usize::try_from(runtime.config().chain_fire_budget)
+        .unwrap_or(usize::MAX)
+        .min(capacity);
+    if limit == 0 {
+        return Ok(true);
+    }
+    let now = ctx.tick();
+    let history = ctx.table::<EventHistoryTable>()?;
+    let mut fired = 0usize;
+    for id in history.ids() {
+        if history.get_tick(id) == Some(now) {
+            fired += 1;
+            if fired >= limit {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The event fires.
 fn fire(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
     let fire = Fire::decode(payload)?;
@@ -1388,6 +1469,13 @@ fn fire(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
     let slot = slot_of(fire.scope);
     // The row may have gone while the event was queued.
     if ctx.row_raw(def.table, slot)? != Some(fire.scope) {
+        return Ok(());
+    }
+    if fire.origin == ORIGIN_CHAIN && chain_budget_spent(ctx, &runtime)? {
+        ctx.notify(notification("event.chain_dropped", def, fire.scope).param(
+            "budget",
+            DenialValue::Int(i64::from(runtime.config().chain_fire_budget)),
+        ));
         return Ok(());
     }
     let (plan, available) = {

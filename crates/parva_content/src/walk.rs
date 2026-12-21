@@ -13,7 +13,10 @@
 
 use serde_json::{Map, Value};
 
-use crate::types::{ACYCLIC_KEYWORD, EFFECTS_KEYWORD, EXPR_KEYWORD, REF_KEYWORD, TEXT_KEY_KEYWORD};
+use crate::limits::Limits;
+use crate::types::{
+    ACYCLIC_KEYWORD, EFFECTS_KEYWORD, EXPR_KEYWORD, REF_KEYWORD, TEXT_KEY_KEYWORD, TRIGGER_KEYWORD,
+};
 
 const MAX_DEPTH: usize = 256;
 const MAX_REF_HOPS: usize = 32;
@@ -416,4 +419,198 @@ impl<'a> Walker<'a> {
             }
         }
     }
+}
+
+// --- ceilings before the schema ---------------------------------------------------------
+
+/// Most oversize trees reported for one definition.
+const MAX_OVERSIZE_REPORTED: usize = 4;
+
+/// Most schema nodes one definition's pre-check visits.
+const MAX_GUARD_VISITS: usize = 4_000_000;
+
+/// A trigger or effect list over a ceiling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Oversize {
+    /// JSON pointer of the tree.
+    pub(crate) pointer: String,
+    /// What is wrong with it.
+    pub(crate) message: String,
+}
+
+/// Which ceiling a tree broke.
+enum Excess {
+    Values,
+    Depth,
+}
+
+/// Counts the JSON values of `root` (without keys), giving up as soon as there
+/// are more than `cap`, or the nesting passes `max_depth`. Runs in time and memory
+/// bounded by `cap`, however large `root` is.
+fn measure(root: &Value, cap: usize, max_depth: usize) -> Result<usize, Excess> {
+    let mut count = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 1)];
+    while let Some((value, depth)) = stack.pop() {
+        count += 1;
+        if count > cap {
+            return Err(Excess::Values);
+        }
+        if depth > max_depth {
+            return Err(Excess::Depth);
+        }
+        let children = match value {
+            Value::Array(items) => items.len(),
+            Value::Object(map) => map.len(),
+            _ => 0,
+        };
+        if count + stack.len() + children > cap {
+            return Err(Excess::Values);
+        }
+        match value {
+            Value::Array(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
+            Value::Object(map) => stack.extend(map.values().map(|item| (item, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(count)
+}
+
+struct Guard<'a> {
+    walker: Walker<'a>,
+    limits: &'a Limits,
+    /// Values all the trees of the definition may still hold together.
+    left: usize,
+    found: Vec<Oversize>,
+    visits: usize,
+}
+
+impl<'a> Guard<'a> {
+    fn visit(&mut self, schema: &'a Value, instance: &Value, pointer: &mut String, depth: usize) {
+        if depth > MAX_DEPTH
+            || self.found.len() >= MAX_OVERSIZE_REPORTED
+            || self.visits >= MAX_GUARD_VISITS
+        {
+            return;
+        }
+        self.visits += 1;
+        let Some(object) = schema.as_object() else {
+            return;
+        };
+        let tree = if object.get(TRIGGER_KEYWORD) == Some(&Value::Bool(true)) {
+            Some(("trigger", self.limits.max_trigger_values))
+        } else if object.get(EFFECTS_KEYWORD) == Some(&Value::Bool(true)) && instance.is_array() {
+            Some(("effect list", self.limits.max_effect_values))
+        } else {
+            None
+        };
+        if let Some((what, ceiling)) = tree {
+            let cap = ceiling.min(self.left);
+            match measure(instance, cap, self.limits.max_rule_depth) {
+                Ok(count) => self.left -= count,
+                Err(Excess::Depth) => self.found.push(Oversize {
+                    pointer: pointer.clone(),
+                    message: format!(
+                        "this {what} is nested deeper than {} levels",
+                        self.limits.max_rule_depth
+                    ),
+                }),
+                Err(Excess::Values) => {
+                    let together = cap < ceiling;
+                    self.found.push(Oversize {
+                        pointer: pointer.clone(),
+                        message: if together {
+                            format!(
+                                "the triggers and effect lists of this definition together have more than {} values",
+                                self.limits.max_rule_values
+                            )
+                        } else {
+                            format!("this {what} has more than {ceiling} values")
+                        },
+                    });
+                    if together {
+                        // One diagnostic says it; the rest only add to the pile.
+                        self.visits = MAX_GUARD_VISITS;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(target) = self.walker.follow(object) {
+            self.visit(target, instance, pointer, depth + 1);
+        }
+        if let Some(Value::Array(branches)) = object.get("allOf") {
+            for branch in branches {
+                self.visit(branch, instance, pointer, depth + 1);
+            }
+        }
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(Value::Array(branches)) = object.get(keyword) {
+                for branch in branches {
+                    if self.walker.matches(branch, instance, 0) {
+                        self.visit(branch, instance, pointer, depth + 1);
+                    }
+                }
+            }
+        }
+        match instance {
+            Value::Object(map) => {
+                let properties = object.get("properties").and_then(Value::as_object);
+                let additional = object.get("additionalProperties").filter(|v| v.is_object());
+                for (key, value) in map {
+                    let child = properties.and_then(|p| p.get(key)).or(additional);
+                    if let Some(child) = child {
+                        let mark = pointer.len();
+                        pointer.push('/');
+                        pointer.push_str(&crate::jsonc::escape_pointer(key));
+                        self.visit(child, value, pointer, depth + 1);
+                        pointer.truncate(mark);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                let prefix = object.get("prefixItems").and_then(Value::as_array);
+                let rest = object.get("items").filter(|v| v.is_object());
+                for (index, item) in items.iter().enumerate() {
+                    let child = prefix.and_then(|p| p.get(index)).or(rest);
+                    if let Some(child) = child {
+                        let mark = pointer.len();
+                        pointer.push('/');
+                        pointer.push_str(&index.to_string());
+                        self.visit(child, item, pointer, depth + 1);
+                        pointer.truncate(mark);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The triggers and effect lists of `instance` (found through the standalone
+/// schema `root`, as [`collect`] finds them) that pass a ceiling of `limits`:
+/// their size, their depth, or the size of all of them together.
+///
+/// Meant to run **before** the schema validation of the definition: the schema
+/// check of a wrong tree keeps a copy of the offending subtree for every level of
+/// nesting, so what it costs grows with size times depth, and a tree of a few
+/// hundred kilobytes exhausted memory. The trees are never descended into here;
+/// each is measured with a bounded count, so this costs time and memory in
+/// proportion to the part of the definition outside them, and at most the
+/// ceilings for each tree.
+pub(crate) fn oversize(root: &Value, instance: &Value, limits: &Limits) -> Vec<Oversize> {
+    let mut guard = Guard {
+        walker: Walker {
+            root,
+            out: Annotations::default(),
+            budget: 0,
+            exhausted: false,
+        },
+        limits,
+        left: limits.max_rule_values,
+        found: Vec::new(),
+        visits: 0,
+    };
+    let mut pointer = String::new();
+    guard.visit(root, instance, &mut pointer, 0);
+    guard.found
 }

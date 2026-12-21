@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use parva_rules::event::EventSet;
 use parva_rules::{Schema, Ty};
 use serde_json::{Value, json};
 
@@ -31,6 +32,7 @@ use crate::bundle::ContentBundle;
 use crate::cache::{BuildStore, CacheError};
 use crate::db::{Compiled, ContentDb, Definition, KindTable, TextKeyRef};
 use crate::diag::{Code, Diagnostic, Diagnostics, Location, Severity, SourceMap};
+use crate::events::{self, EVENT_KIND, EventKinds, EventLink};
 use crate::fingerprint::{Fingerprint, FingerprintHasher, write_json};
 use crate::jsonc;
 use crate::layer::{self, Conflict};
@@ -38,9 +40,11 @@ use crate::limits::Limits;
 use crate::namespace::{self, MANIFEST_FILE};
 use crate::resolve::{self, DefRef, Edge, KindIds, PostDef, clip};
 use crate::schema::{KindRegistry, SchemaError};
+use crate::types::visit_chains;
 use crate::types::{EffectDef, is_valid_text_key};
 use crate::validate::validate;
 use crate::vfs::{RawFile, Vfs};
+use crate::walk::RefUse;
 use crate::walk::{self, ExprMode};
 
 /// A build failed; there is no database.
@@ -99,6 +103,7 @@ pub struct ContentCompiler {
     kinds_fingerprint: Fingerprint,
     rules_fingerprint: Fingerprint,
     text_key_check: Option<TextKeyCheck>,
+    events: Option<EventKinds>,
 }
 
 impl fmt::Debug for ContentCompiler {
@@ -125,7 +130,33 @@ impl ContentCompiler {
             kinds_fingerprint,
             rules_fingerprint,
             text_key_check: None,
+            events: None,
         })
+    }
+
+    /// Compiles the events and recurring actions of the content: every
+    /// definition of the kinds in `kinds` (registered with
+    /// [`EventContent`](crate::EventContent) and
+    /// [`RecurringContent`](crate::RecurringContent)) goes through
+    /// `parva_rules::event::compile_events`, and the result is
+    /// [`ContentDb::events`](crate::ContentDb::events). A problem is a
+    /// diagnostic at the field that causes it. The content itself, its
+    /// fingerprint and the build cache do not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a kind is not registered or was registered with another type.
+    pub fn with_events(mut self, kinds: EventKinds) -> Result<ContentCompiler, SchemaError> {
+        kinds.check(&self.kinds)?;
+        self.events = Some(kinds);
+        Ok(self)
+    }
+
+    /// The name of the kind `trigger_event` effects refer to.
+    fn event_kind_name(&self) -> &str {
+        self.events
+            .as_ref()
+            .map_or(EVENT_KIND, |kinds| kinds.event.as_str())
     }
 
     /// Checks every text key the content uses with `is_defined` (a lookup in the
@@ -362,8 +393,23 @@ impl ContentCompiler {
                         .map_or_else(|| "?".to_string(), |at| at.to_string())
                 );
             }
-            let valid =
-                !def.broken && validate(kind, &def.data, &data, &label, sources, diagnostics);
+            // Ceilings on the trees the rule engine reads come before the schema,
+            // whose error reporting of a huge wrong tree costs more than its size.
+            let oversize = if def.broken {
+                Vec::new()
+            } else {
+                walk::oversize(&kind.schema, &data, limits)
+            };
+            for tree in &oversize {
+                diagnostics.push_lazy(Severity::Error, || {
+                    Diagnostic::error(Code::LIMIT, format!("{label}: {}", tree.message))
+                        .at(sources.location(def.data.nearest(&tree.pointer).span))
+                        .with_help("split it into several definitions or events, or shorten it")
+                });
+            }
+            let valid = !def.broken
+                && oversize.is_empty()
+                && validate(kind, &def.data, &data, &label, sources, diagnostics);
             defs.push(PostDef {
                 kind: def.kind,
                 id_location: sources.location(def.id_span),
@@ -400,6 +446,7 @@ impl ContentCompiler {
             refs: vec![BTreeMap::new(); defs.len()],
             programs: vec![BTreeMap::new(); defs.len()],
             text_keys: Vec::new(),
+            events: None,
         };
         let mut edges = Vec::new();
         let mut annotation_budget = limits.max_annotation_bytes;
@@ -462,8 +509,15 @@ impl ContentCompiler {
                 }
             }
             for effects in &annotations.effects {
-                if let Some(program) = self.compile_effect_list(effects, def, sources, diagnostics)
-                {
+                if let Some(program) = self.compile_effect_list(
+                    effects,
+                    def,
+                    &linked.ids,
+                    structural_ok,
+                    &mut linked.refs[position],
+                    sources,
+                    diagnostics,
+                ) {
                     linked.programs[position]
                         .insert(effects.pointer.clone(), Compiled::Effects(program));
                 }
@@ -511,6 +565,24 @@ impl ContentCompiler {
         resolve::find_cycles(defs, &edges, &self.kinds, sources, diagnostics);
         linked.text_keys.sort();
         linked.text_keys.dedup();
+        if let Some(names) = &self.events
+            && structural_ok
+            && !diagnostics.has_errors()
+        {
+            linked.events = events::build(
+                &EventLink {
+                    kinds: &self.kinds,
+                    rules: &self.rules,
+                    names,
+                    defs,
+                    positions: &positions,
+                    ids: &linked.ids,
+                    refs: &linked.refs,
+                    sources,
+                },
+                diagnostics,
+            );
+        }
         linked
     }
 
@@ -543,14 +615,18 @@ impl ContentCompiler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_effect_list(
         &self,
         effects: &walk::EffectsUse,
         def: &PostDef,
+        ids: &[KindIds],
+        resolve_chains: bool,
+        refs: &mut BTreeMap<String, DefRef>,
         sources: &SourceMap,
         diagnostics: &mut Diagnostics,
     ) -> Option<parva_rules::EffectProgram> {
-        let list: Vec<EffectDef> = match serde_json::from_value(effects.value.clone()) {
+        let mut list: Vec<EffectDef> = match serde_json::from_value(effects.value.clone()) {
             Ok(list) => list,
             Err(error) => {
                 diagnostics.push(
@@ -563,6 +639,9 @@ impl ContentCompiler {
                 return None;
             }
         };
+        if resolve_chains {
+            self.resolve_chains(&mut list, effects, def, ids, refs, sources, diagnostics);
+        }
         let specs: Vec<_> = list.iter().map(EffectDef::to_spec).collect();
         match parva_rules::compile_effects(&specs, &self.rules) {
             Ok(program) => Some(program),
@@ -585,6 +664,61 @@ impl ContentCompiler {
         }
     }
 
+    /// Resolves the event ids of the `trigger_event` effects of `list` like
+    /// references (namespace rule included) and rewrites them to the canonical
+    /// ids, so the compiled program names the event definition itself.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_chains(
+        &self,
+        list: &mut [EffectDef],
+        effects: &walk::EffectsUse,
+        def: &PostDef,
+        ids: &[KindIds],
+        refs: &mut BTreeMap<String, DefRef>,
+        sources: &SourceMap,
+        diagnostics: &mut Diagnostics,
+    ) {
+        let kind = self.event_kind_name();
+        // Without `with_events` the kind of that name is the game's own, whatever
+        // shape it has: a chain into it would compile and then never run.
+        let registered = self.events.is_some() && self.kinds.index_of(kind).is_some();
+        visit_chains(list, &effects.pointer, &mut |pointer, id| {
+            if !registered {
+                diagnostics.push_lazy(Severity::Error, || {
+                    Diagnostic::error(
+                        Code::UNKNOWN_KIND,
+                        format!(
+                            "{}: `trigger_event` starts an event, but the game did not ask for the engine's events (kind `{kind}`)",
+                            def.label(&self.kinds)
+                        ),
+                    )
+                    .at(def.locate(sources, pointer))
+                    .with_help(format!(
+                        "register the kind `{kind}` with `EventContent` and call `ContentCompiler::with_events`"
+                    ))
+                });
+                return;
+            }
+            let reference = RefUse {
+                pointer: pointer.to_string(),
+                kind: kind.to_string(),
+                acyclic: false,
+                id: id.clone(),
+            };
+            if let Some(target) =
+                resolve::resolve_ref(&reference, def, &self.kinds, ids, sources, diagnostics)
+            {
+                refs.insert(pointer.to_string(), target);
+                if let Some(canonical) = ids
+                    .get(target.kind)
+                    .and_then(|table| table.ids.get(target.index as usize))
+                {
+                    id.clone_from(canonical);
+                }
+            }
+        });
+    }
+
     fn expression_error(
         &self,
         def: &PostDef,
@@ -593,26 +727,7 @@ impl ContentCompiler {
         source: &str,
         error: &parva_rules::Error,
     ) -> Diagnostic {
-        let location = def.node.as_ref().and_then(|root| {
-            let node = root.nearest(pointer);
-            let literal = sources.slice(node.span);
-            match (node.as_str(), literal) {
-                // Without escapes the expression text is the literal's text, so a
-                // byte offset inside the expression maps straight into the file.
-                (Some(_), Some(literal)) if !literal.contains('\\') && !source.is_empty() => {
-                    let offset = (node.span.start as usize + 1 + error.span.start)
-                        .min(node.span.end.saturating_sub(1) as usize);
-                    sources.location_at(node.span.file, offset)
-                }
-                _ => sources.location(node.span),
-            }
-        });
-        Diagnostic::error(
-            Code::from_rules(error.kind),
-            format!("{}: {}", def.label(&self.kinds), error.message),
-        )
-        .at(location.or_else(|| def.locate(sources, pointer)))
-        .with_help(format!("in the expression `{}`", clip(source)))
+        expression_diagnostic(&self.kinds, def, sources, pointer, source, error)
     }
 
     fn assemble(
@@ -629,7 +744,7 @@ impl ContentCompiler {
             refs,
             programs,
             text_keys,
-            ..
+            events,
         } = linked;
         let mut tables: Vec<KindTable> = self
             .kinds
@@ -660,6 +775,7 @@ impl ContentCompiler {
             layers: vfs.layer_names().into_iter().map(str::to_string).collect(),
             conflicts,
             text_keys,
+            events,
         }
     }
 
@@ -721,6 +837,39 @@ impl ContentCompiler {
     }
 }
 
+/// The diagnostic of a rule-language error inside the expression at `pointer`
+/// of `def`, positioned at the offending character of the literal when it can
+/// be (the literal has no escapes), else at the field.
+pub(crate) fn expression_diagnostic(
+    kinds: &KindRegistry,
+    def: &PostDef,
+    sources: &SourceMap,
+    pointer: &str,
+    source: &str,
+    error: &parva_rules::Error,
+) -> Diagnostic {
+    let location = def.node.as_ref().and_then(|root| {
+        let node = root.nearest(pointer);
+        let literal = sources.slice(node.span);
+        match (node.as_str(), literal) {
+            // Without escapes the expression text is the literal's text, so a
+            // byte offset inside the expression maps straight into the file.
+            (Some(_), Some(literal)) if !literal.contains('\\') && !source.is_empty() => {
+                let offset = (node.span.start as usize + 1 + error.span.start)
+                    .min(node.span.end.saturating_sub(1) as usize);
+                sources.location_at(node.span.file, offset)
+            }
+            _ => sources.location(node.span),
+        }
+    });
+    Diagnostic::error(
+        Code::from_rules(error.kind),
+        format!("{}: {}", def.label(kinds), error.message),
+    )
+    .at(location.or_else(|| def.locate(sources, pointer)))
+    .with_help(format!("in the expression `{}`", clip(source)))
+}
+
 fn fail(mut diagnostics: Diagnostics) -> ContentError {
     diagnostics.sort();
     ContentError { diagnostics }
@@ -731,10 +880,11 @@ struct Linked {
     refs: Vec<BTreeMap<String, DefRef>>,
     programs: Vec<BTreeMap<String, Compiled>>,
     text_keys: Vec<TextKeyRef>,
+    events: Option<EventSet>,
 }
 
 /// `[1].then[0].value` to `/1/then/0/value`.
-fn effect_location_to_pointer(location: &str) -> String {
+pub(crate) fn effect_location_to_pointer(location: &str) -> String {
     let mut pointer = String::new();
     let mut chars = location.chars().peekable();
     while let Some(c) = chars.next() {

@@ -46,6 +46,26 @@ expression: value
           "summary": "A definition operation is malformed (missing `kind`, unknown key, ...)."
         },
         {
+          "code": "content.event_fork",
+          "summary": "Events start each other in a loop that forks (a firing starts two or more events of the loop) and no event of the loop has `once` or a cooldown to bound it."
+        },
+        {
+          "code": "content.event_loop",
+          "summary": "Events start each other without any delay, forever."
+        },
+        {
+          "code": "content.event_option",
+          "summary": "The options of an event are invalid (too many, a repeated id, an unknown default option)."
+        },
+        {
+          "code": "content.event_scope",
+          "summary": "An event or recurring action is scoped to something the rule schema does not declare, or a chain fires an event for a row of another table than the event is scoped to."
+        },
+        {
+          "code": "content.event_timing",
+          "summary": "The timing of an event or recurring action does not fit (`chance` and `mtth` together, a chance on an event only a chain starts, an offset not below the period)."
+        },
+        {
           "code": "content.internal",
           "summary": "An invariant of the loader itself failed."
         },
@@ -108,6 +128,10 @@ expression: value
         {
           "code": "content.text_key",
           "summary": "A text (localisation) key is malformed."
+        },
+        {
+          "code": "content.unknown_event",
+          "summary": "A rule expression asks `had_event` about an event that does not exist."
         },
         {
           "code": "content.unknown_field",
