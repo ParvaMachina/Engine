@@ -2469,7 +2469,9 @@ name = "parva_ui"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "parva_det",
  "parva_gfx",
+ "parva_l10n",
  "parva_platform",
  "parva_text",
  "png",

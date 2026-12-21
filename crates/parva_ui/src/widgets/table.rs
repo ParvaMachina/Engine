@@ -306,6 +306,11 @@ impl Table {
         self.id
     }
 
+    /// Number of columns.
+    pub fn column_count(&self) -> usize {
+        self.titles.len()
+    }
+
     /// The card node.
     pub fn node(&self) -> NodeId {
         self.root
@@ -408,13 +413,39 @@ impl Table {
         }
         self.sort = sort;
         self.view_stale = true;
-        for (index, node) in self.headers.iter().enumerate() {
-            let arrow = match sort {
-                Some((column, true)) if column == index => " \u{2191}",
-                Some((column, false)) if column == index => " \u{2193}",
-                _ => "",
-            };
-            tree.set_text(*node, &format!("{}{arrow}", self.titles[index]));
+        for index in 0..self.headers.len() {
+            self.refresh_header(tree, index);
+        }
+    }
+
+    /// The header text of `column`: its title and the arrow of the sort order.
+    fn header_text(&self, column: usize) -> String {
+        let arrow = match self.sort {
+            Some((sorted, true)) if sorted == column => " \u{2191}",
+            Some((sorted, false)) if sorted == column => " \u{2193}",
+            _ => "",
+        };
+        format!(
+            "{}{arrow}",
+            self.titles.get(column).map_or("", String::as_str)
+        )
+    }
+
+    fn refresh_header(&self, tree: &mut Tree, column: usize) {
+        if let Some(node) = self.headers.get(column) {
+            tree.set_text(*node, &self.header_text(column));
+        }
+    }
+
+    /// Changes the title of `column` (a translated heading after a locale change). The sort
+    /// arrow stays.
+    pub fn set_title(&mut self, tree: &mut Tree, column: usize, title: &str) {
+        let Some(current) = self.titles.get_mut(column) else {
+            return;
+        };
+        if current != title {
+            title.clone_into(current);
+            self.refresh_header(tree, column);
         }
     }
 

@@ -4,12 +4,19 @@
 
 use parva_gfx::Rect;
 use parva_platform::{InputEvent, Modifiers, PointerButton};
-use parva_ui::{RowSource, SortKey, TextMeasure, TextSpec, Ui};
+use parva_text::LinkRect;
+use parva_ui::{RichSpec, RowSource, SortKey, TextMeasure, TextSpec, Ui};
+
+pub mod world;
 
 /// 8 px per character, 16 px per line; wrapping breaks at `wrap` pixels.
 pub struct Fake;
 
 impl TextMeasure for Fake {
+    fn rich_links(&mut self, spec: &RichSpec) -> Vec<LinkRect> {
+        Fake::links(spec)
+    }
+
     fn measure_text(&mut self, spec: &TextSpec) -> (f32, f32) {
         let chars = spec.text.chars().count() as f32;
         let full = chars * 8.0;
@@ -21,6 +28,31 @@ impl TextMeasure for Fake {
             }
             _ => (full, 16.0),
         }
+    }
+}
+
+impl Fake {
+    /// The fixed-advance links of a rich text: each linked span is a rectangle of its characters
+    /// on one line.
+    fn links(spec: &RichSpec) -> Vec<LinkRect> {
+        spec.rich
+            .spans
+            .iter()
+            .filter_map(|(range, style)| {
+                let link = style.link?;
+                let before = spec.rich.text[..range.start as usize].chars().count() as f32;
+                let inside = spec.rich.text[range.start as usize..range.end as usize]
+                    .chars()
+                    .count() as f32;
+                Some(LinkRect {
+                    link,
+                    x: before * 8.0,
+                    y: 0.0,
+                    width: inside * 8.0,
+                    height: 16.0,
+                })
+            })
+            .collect()
     }
 }
 

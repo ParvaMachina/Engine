@@ -11,6 +11,18 @@
 //! type. A [`Binding`] remembers the versions it saw when it last ran its query; while every
 //! column it reads still reports the same version, [`Binding::refresh`] does nothing, so a
 //! panel costs nothing on frames where the simulation did not touch what it shows.
+//!
+//! The tracking has two levels. A read of a whole column compares the column's version; a read
+//! of one row ([`ColumnRef::row`]) compares [`Snapshot::row_version`], which an application
+//! backed by chunked storage answers with the hash of the chunk the row lives in. A panel that
+//! shows the selected province then ignores writes to the other provinces.
+//!
+//! Letter case is the localisation crate's business (`parva_l10n::casing`); this module keeps
+//! only the Turkish collation key.
+
+use std::sync::OnceLock;
+
+use parva_l10n::{Locale, casing};
 
 /// Names a simulation column in the UI's terms. The application assigns the numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -19,35 +31,98 @@ pub struct ColumnKey(pub u32);
 /// A counter that changes whenever the column was written. Only equality matters.
 pub type ColumnVersion = u64;
 
+/// What a binding reads: a whole column, or one row of it.
+///
+/// A row-level read (`row` is `Some`) is compared through [`Snapshot::row_version`], so a write
+/// to another row of the same column leaves the binding alone. This is the second step of the
+/// change tracking: the first (a column version) is cheap but coarse, the second needs the
+/// application's snapshot to know which chunk a row lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ColumnRef {
+    /// The column.
+    pub column: ColumnKey,
+    /// The row; `None` reads the whole column.
+    pub row: Option<u32>,
+}
+
+impl ColumnRef {
+    /// A read of a whole column.
+    pub const fn column(column: ColumnKey) -> Self {
+        Self { column, row: None }
+    }
+
+    /// A read of one row of a column.
+    pub const fn row(column: ColumnKey, row: u32) -> Self {
+        Self {
+            column,
+            row: Some(row),
+        }
+    }
+}
+
+impl From<ColumnKey> for ColumnRef {
+    fn from(column: ColumnKey) -> Self {
+        Self::column(column)
+    }
+}
+
 /// A read-only view of the simulation as the UI sees it.
 pub trait Snapshot {
     /// The current version of `column`.
     fn column_version(&self, column: ColumnKey) -> ColumnVersion;
+
+    /// The current version of one row of `column`. An application that can tell which chunk of
+    /// the column holds the row returns that chunk's hash; the default is the version of the
+    /// whole column, which is correct but coarse.
+    fn row_version(&self, column: ColumnKey, _row: u32) -> ColumnVersion {
+        self.column_version(column)
+    }
 }
 
-/// A query result cached against the versions of the columns it read.
+/// A query result cached against the versions of what it read.
 #[derive(Debug)]
 pub struct Binding<T> {
-    reads: Vec<ColumnKey>,
+    reads: Vec<ColumnRef>,
     seen: Vec<ColumnVersion>,
+    epoch: u64,
     value: Option<T>,
     runs: u64,
 }
 
 impl<T> Binding<T> {
-    /// A binding that reads `reads`. It has no value until the first refresh.
+    /// A binding that reads whole columns. It has no value until the first refresh.
     pub fn new(reads: impl Into<Vec<ColumnKey>>) -> Self {
+        let reads: Vec<ColumnKey> = reads.into();
+        Self::with_refs(reads.into_iter().map(ColumnRef::column).collect::<Vec<_>>())
+    }
+
+    /// A binding that reads columns or single rows of them.
+    pub fn with_refs(reads: impl Into<Vec<ColumnRef>>) -> Self {
         Self {
             reads: reads.into(),
             seen: Vec::new(),
+            epoch: 0,
             value: None,
             runs: 0,
         }
     }
 
-    /// The columns the query reads.
-    pub fn reads(&self) -> &[ColumnKey] {
+    /// What the query reads.
+    pub fn reads(&self) -> &[ColumnRef] {
         &self.reads
+    }
+
+    /// Replaces what the query reads. The cached value is forgotten when the list differs
+    /// (a binding scoped to the selected province must re-run when another one is selected,
+    /// whatever the versions say). Returns whether it changed.
+    pub fn retarget(&mut self, reads: &[ColumnRef]) -> bool {
+        if self.reads == reads {
+            return false;
+        }
+        self.reads.clear();
+        self.reads.extend_from_slice(reads);
+        self.value = None;
+        true
     }
 
     /// The cached value.
@@ -60,15 +135,30 @@ impl<T> Binding<T> {
         self.runs
     }
 
-    /// Whether the query has to run again: it never ran, or a column it reads changed.
+    fn version_of<S: Snapshot + ?Sized>(snapshot: &S, read: &ColumnRef) -> ColumnVersion {
+        match read.row {
+            Some(row) => snapshot.row_version(read.column, row),
+            None => snapshot.column_version(read.column),
+        }
+    }
+
+    /// Whether the query has to run again: it never ran, or something it reads changed.
     pub fn is_stale<S: Snapshot + ?Sized>(&self, snapshot: &S) -> bool {
+        self.is_stale_at(snapshot, 0)
+    }
+
+    /// Like [`Binding::is_stale`] for a binding that also depends on a counter outside the
+    /// snapshot (the localisation version, which behaves like one more column): stale when
+    /// `epoch` differs from the one of the last run.
+    pub fn is_stale_at<S: Snapshot + ?Sized>(&self, snapshot: &S, epoch: u64) -> bool {
         self.value.is_none()
+            || self.epoch != epoch
             || self.seen.len() != self.reads.len()
             || self
                 .reads
                 .iter()
                 .zip(&self.seen)
-                .any(|(column, seen)| snapshot.column_version(*column) != *seen)
+                .any(|(read, seen)| Self::version_of(snapshot, read) != *seen)
     }
 
     /// Forgets the cached value: the next refresh runs the query.
@@ -83,7 +173,17 @@ impl<T> Binding<T> {
         snapshot: &S,
         query: impl FnOnce(&S) -> T,
     ) -> Option<&T> {
-        if !self.is_stale(snapshot) {
+        self.refresh_at(snapshot, 0, query)
+    }
+
+    /// [`Binding::refresh`] with an outside counter, see [`Binding::is_stale_at`].
+    pub fn refresh_at<S: Snapshot + ?Sized>(
+        &mut self,
+        snapshot: &S,
+        epoch: u64,
+        query: impl FnOnce(&S) -> T,
+    ) -> Option<&T> {
+        if !self.is_stale_at(snapshot, epoch) {
             return None;
         }
         // Versions are read before the query so a write racing in between is seen next time.
@@ -91,8 +191,9 @@ impl<T> Binding<T> {
         self.seen.extend(
             self.reads
                 .iter()
-                .map(|column| snapshot.column_version(*column)),
+                .map(|read| Self::version_of(snapshot, read)),
         );
+        self.epoch = epoch;
         self.runs += 1;
         self.value = Some(query(snapshot));
         self.value.as_ref()
@@ -135,25 +236,21 @@ pub trait RowSource {
     fn sort_key(&self, row: usize, column: usize) -> SortKey;
 }
 
-/// Lowercases with Turkish rules: `I` becomes `ı` and `İ` becomes `i`.
-pub fn lower_tr(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            'I' => out.push('ı'),
-            'İ' => out.push('i'),
-            other => out.extend(other.to_lowercase()),
-        }
-    }
-    out
+/// The Turkish locale letter case is mapped with.
+fn turkish() -> &'static Locale {
+    static TURKISH: OnceLock<Locale> = OnceLock::new();
+    TURKISH.get_or_init(|| {
+        // "tr" is a well-formed tag; the fallback is only a way not to panic.
+        Locale::parse("tr").unwrap_or_else(|_| unreachable!("`tr` is a valid language tag"))
+    })
 }
 
 /// Turkish collation key: compare keys lexicographically to order text by the Turkish alphabet
 /// (c < ç, g < ğ, ı < i, o < ö, s < ş, u < ü). Letters outside the alphabet and other
-/// characters sort after it, by code point.
+/// characters sort after it, by code point. Letter case comes from `parva_l10n`.
 pub fn collation_key(text: &str) -> Vec<u32> {
     const ALPHABET: &str = "abcçdefgğhıijklmnoöprsştuüvyz";
-    lower_tr(text)
+    casing::lower(turkish(), text)
         .chars()
         .map(|c| match ALPHABET.chars().position(|a| a == c) {
             Some(position) => 100 + u32::try_from(position).unwrap_or(0),

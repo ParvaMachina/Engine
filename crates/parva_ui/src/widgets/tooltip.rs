@@ -15,9 +15,12 @@ use taffy::{NodeId, Position, Style};
 
 use crate::explain::{MAX_TOOLTIP_DEPTH, TooltipContent};
 use crate::input::Interact;
+use crate::localize::parse_markup;
+use crate::rich::RichSpec;
 use crate::style::{
     TextSpec, Visual, all_sides, border_width, flex_column, flex_row, gap, lpa, pal, px, sides,
 };
+use crate::theme::Theme;
 use crate::tree::{Content, NodeData, Tree};
 
 /// Design constants in logical pixels.
@@ -79,6 +82,7 @@ pub struct TooltipStack {
     levels: Vec<Level>,
     locked: usize,
     labels: TooltipLabels,
+    theme: Theme,
 }
 
 impl Default for TooltipStack {
@@ -94,7 +98,18 @@ impl TooltipStack {
             levels: Vec::new(),
             locked: 0,
             labels,
+            theme: Theme::default(),
         }
+    }
+
+    /// The theme colour tokens and icons of markup content resolve against.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    /// The node of the level at `depth` (1-based).
+    pub fn level_node(&self, depth: usize) -> Option<NodeId> {
+        self.levels.get(depth.checked_sub(1)?).map(|l| l.node)
     }
 
     /// Replaces the hint texts.
@@ -152,6 +167,24 @@ impl TooltipStack {
         pointer: (f32, f32),
         anchor: Option<NodeId>,
     ) {
+        let anchor = anchor.and_then(|node| {
+            let content = tree.data(node)?.interact.tooltip.clone()?;
+            Some((node, content))
+        });
+        self.update_with(tree, scale, pointer, anchor);
+    }
+
+    /// [`TooltipStack::update`] with the content given by the caller: the node the tooltip
+    /// hangs off and what it shows. A link in rich text uses this, because the content belongs
+    /// to the link and not to the whole node. The caller keeps the `Arc` stable while the
+    /// pointer stays on the same link, otherwise the level reopens every frame.
+    pub fn update_with(
+        &mut self,
+        tree: &mut Tree,
+        scale: f32,
+        pointer: (f32, f32),
+        anchor: Option<(NodeId, Arc<TooltipContent>)>,
+    ) {
         self.prune(tree);
         let (x, y) = pointer;
         let mut inside = 0;
@@ -181,11 +214,14 @@ impl TooltipStack {
             }
         }
         if want.is_none()
-            && inside == 0
-            && let Some(node) = anchor
-            && let Some(content) = tree.data(node).and_then(|d| d.interact.tooltip.clone())
+            && let Some((node, content)) = anchor
         {
-            want = Some((0, TooltipAnchor::Node(node), content));
+            if inside == 0 {
+                want = Some((0, TooltipAnchor::Node(node), content));
+            } else if let Some(owner) = self.level_of(tree, node) {
+                // A link in the text of an open level opens its concept as the next one.
+                want = Some((owner + 1, TooltipAnchor::Node(node), content));
+            }
         }
 
         let mut keep = inside;
@@ -203,6 +239,37 @@ impl TooltipStack {
             }
         }
         self.close_from(tree, keep.max(self.locked));
+    }
+
+    /// Moves the levels hanging off `old` to `new`: the same logical node after a reloaded
+    /// definition rebuilt it. The content stays what it was until the pointer moves; a locked
+    /// chain keeps its place.
+    pub fn reanchor(&mut self, old: NodeId, new: NodeId) {
+        for level in &mut self.levels {
+            if level.anchor == TooltipAnchor::Node(old) {
+                level.anchor = TooltipAnchor::Node(new);
+            }
+        }
+    }
+
+    /// The node the first level hangs off, if it hangs off a node.
+    pub fn root_anchor(&self) -> Option<NodeId> {
+        match self.levels.first()?.anchor {
+            TooltipAnchor::Node(node) => Some(node),
+            TooltipAnchor::Line { .. } => None,
+        }
+    }
+
+    /// The index of the level whose card contains `node`.
+    fn level_of(&self, tree: &Tree, node: NodeId) -> Option<usize> {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if let Some(index) = self.levels.iter().position(|level| level.node == id) {
+                return Some(index);
+            }
+            current = tree.parent(id);
+        }
+        None
     }
 
     /// Closes the first level whose anchor node was removed or hidden (a rebuilt panel took it
@@ -313,22 +380,53 @@ impl TooltipStack {
             Visual::default(),
             TextSpec::new(self.labels.unlocked.clone(), HINT_SIZE * scale, pal::MUTED),
         );
+        // One text of the content: markup when the content says so, plain text otherwise.
+        let theme = self.theme.clone();
+        let add = |tree: &mut Tree,
+                   parent: NodeId,
+                   text: &str,
+                   size: f32,
+                   color: parva_gfx::Color,
+                   bold: bool,
+                   wrap: f32,
+                   inset: f32| {
+            if content.markup {
+                let mut spec =
+                    RichSpec::from_marked(&parse_markup(text), &theme, size * scale, color)
+                        .wrapped(wrap)
+                        .inset(inset);
+                spec.bold = bold;
+                tree.add_rich(parent, Style::default(), Visual::default(), spec);
+            } else {
+                let mut spec = TextSpec::new(text, size * scale, color)
+                    .wrapped(wrap)
+                    .inset(inset);
+                spec.bold = bold;
+                tree.add_text(parent, Style::default(), Visual::default(), spec);
+            }
+        };
         if !content.title.is_empty() {
-            tree.add_text(
+            add(
+                tree,
                 node,
-                Style::default(),
-                Visual::default(),
-                TextSpec::new(content.title.clone(), TITLE_SIZE * scale, pal::TEXT)
-                    .bold()
-                    .wrapped(text_width),
+                &content.title,
+                TITLE_SIZE,
+                pal::TEXT,
+                true,
+                text_width,
+                0.0,
             );
         }
         if let Some(body) = &content.body {
-            tree.add_text(
+            add(
+                tree,
                 node,
-                Style::default(),
-                Visual::default(),
-                TextSpec::new(body.clone(), TEXT_SIZE * scale, pal::TEXT).wrapped(text_width),
+                body,
+                TEXT_SIZE,
+                pal::TEXT,
+                false,
+                text_width,
+                0.0,
             );
         }
         let mut rows = Vec::new();
@@ -356,29 +454,30 @@ impl TooltipStack {
                         },
                     },
                 );
-                tree.add_text(
+                add(
+                    tree,
                     row,
-                    Style::default(),
-                    Visual::default(),
-                    TextSpec::new(
-                        format!("{} \u{203a}", line.text),
-                        TEXT_SIZE * scale,
-                        pal::ACCENT,
-                    )
-                    .wrapped(text_width - 16.0 * scale),
+                    &format!("{} \u{203a}", line.text),
+                    TEXT_SIZE,
+                    pal::ACCENT,
+                    false,
+                    text_width - 16.0 * scale,
+                    0.0,
                 );
                 rows.push(NestedRow {
                     line: index,
                     node: row,
                 });
             } else {
-                tree.add_text(
+                add(
+                    tree,
                     node,
-                    Style::default(),
-                    Visual::default(),
-                    TextSpec::new(line.text.clone(), TEXT_SIZE * scale, pal::TEXT)
-                        .wrapped(text_width - inset)
-                        .inset(inset),
+                    &line.text,
+                    TEXT_SIZE,
+                    pal::TEXT,
+                    false,
+                    text_width - inset,
+                    inset,
                 );
             }
         }

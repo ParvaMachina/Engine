@@ -2,9 +2,10 @@
 //! probes it with a pointer position.
 
 use parva_gfx::Rect;
-use parva_text::{TextStyle, TextSystem};
+use parva_text::{LinkRect, TextStyle, TextSystem};
 use taffy::{AvailableSpace, Display, NodeId, Size};
 
+use crate::rich::RichSpec;
 use crate::style::TextSpec;
 use crate::tree::{Content, NodeData, Tree};
 
@@ -16,11 +17,30 @@ pub const NO_CLIP: Rect = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
 pub trait TextMeasure {
     /// Size in physical pixels the text occupies (wrapped at `spec.wrap` if set).
     fn measure_text(&mut self, spec: &TextSpec) -> (f32, f32);
+
+    /// Size in physical pixels of rich text. A measurer that cannot shape styled text measures
+    /// the visible text as one plain run.
+    fn measure_rich(&mut self, spec: &RichSpec) -> (f32, f32) {
+        self.measure_text(&spec.as_plain())
+    }
+
+    /// Where each link of `spec` ended up after line breaking, relative to the top-left corner
+    /// of the text block. A measurer that cannot shape styled text reports none, which leaves
+    /// the links unreachable.
+    fn rich_links(&mut self, _spec: &RichSpec) -> Vec<LinkRect> {
+        Vec::new()
+    }
 }
 
 /// The shaping style of a text node. Sizes in a [`TextSpec`] are physical pixels, so text is
 /// shaped at scale 1.
 pub fn text_style(spec: &TextSpec) -> TextStyle {
+    let style = TextStyle::system_ui(spec.size);
+    if spec.bold { style.bold() } else { style }
+}
+
+/// The shaping style of a rich text node (the spans modify it).
+pub fn rich_style(spec: &RichSpec) -> TextStyle {
     let style = TextStyle::system_ui(spec.size);
     if spec.bold { style.bold() } else { style }
 }
@@ -31,6 +51,22 @@ impl TextMeasure for TextSystem {
             return (0.0, 0.0);
         }
         self.measure(&spec.text, &text_style(spec), spec.wrap, 1.0)
+    }
+
+    fn measure_rich(&mut self, spec: &RichSpec) -> (f32, f32) {
+        if spec.rich.text.is_empty() {
+            return (0.0, 0.0);
+        }
+        self.measure_rich(&spec.rich, &rich_style(spec), spec.wrap, 1.0)
+    }
+
+    fn rich_links(&mut self, spec: &RichSpec) -> Vec<LinkRect> {
+        if spec.rich.text.is_empty() || !spec.has_links() {
+            return Vec::new();
+        }
+        self.shape_rich(&spec.rich, &rich_style(spec), spec.wrap, 1.0)
+            .link_rects()
+            .to_vec()
     }
 }
 
@@ -66,6 +102,16 @@ pub fn compute(tree: &mut Tree, width: f32, height: f32, measure: &mut dyn TextM
                             ..
                         }) => {
                             let (w, h) = measure.measure_text(spec);
+                            Size {
+                                width: known.width.unwrap_or(w),
+                                height: known.height.unwrap_or(h),
+                            }
+                        }
+                        Some(NodeData {
+                            content: Content::Rich(spec),
+                            ..
+                        }) => {
+                            let (w, h) = measure.measure_rich(spec);
                             Size {
                                 width: known.width.unwrap_or(w),
                                 height: known.height.unwrap_or(h),
