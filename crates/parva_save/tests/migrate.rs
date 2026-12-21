@@ -730,9 +730,14 @@ fn a_step_must_accept_old_fingerprints_explicitly() {
             content: vec![[1; 32], content],
             map: vec![map],
         });
+        // The queue holds two events; this test is about the fingerprints. The
+        // internal command cannot be declared plain, only rewritten by a step.
+        step.ops.push(MigrationOp::MapEvents {
+            kind: EventKind::INTERNAL_COMMAND.0,
+            f: |event, _| Ok(event),
+        });
         let mut registry = registry_v2_with(step);
-        // The queue holds two events; this test is about the fingerprints.
-        registry.declare_plain_events(&[PING.0, EventKind::INTERNAL_COMMAND.0]);
+        registry.declare_plain_events(&[PING.0]);
         registry
     };
     // Accepting the wrong content fingerprint changes nothing.
@@ -1371,4 +1376,63 @@ fn queued_events_are_left_alone_when_nothing_they_could_point_at_moved() {
     // The ordinary migration of this file carries events through untouched.
     let loaded = load_v2(save_v1());
     assert!(loaded.world.events().iter().count() == 2);
+}
+
+#[test]
+fn a_table_the_game_does_not_have_is_an_error_for_event_mappings() {
+    let (bytes, order, _) = rows_with_events();
+    let with = |f: parva_save::EventMapFn| {
+        rows_registry_with(
+            vec![
+                reorder_op(&order),
+                MigrationOp::MapEvents { kind: AIMED.0, f },
+            ],
+            &[],
+        )
+    };
+    // A misspelled name is an error, whatever the index (even "no row").
+    for index in [0, 99, u32::MAX] {
+        let error = load_with(
+            bytes.clone(),
+            &with(match index {
+                0 => |mut event, ctx| {
+                    event.order_key = u64::from(ctx.row("provnce", 0)?);
+                    Ok(event)
+                },
+                99 => |mut event, ctx| {
+                    event.order_key = u64::from(ctx.row("provnce", 99)?);
+                    Ok(event)
+                },
+                _ => |mut event, ctx| {
+                    event.order_key = u64::from(ctx.row("provnce", u32::MAX)?);
+                    Ok(event)
+                },
+            }),
+            &Expect::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, SaveError::MigrationFailed { reason, .. }
+                if reason.contains("`provnce`") && reason.contains("not a table of the game")),
+            "{index}: {error}"
+        );
+    }
+    // A table of the game that no step reordered keeps its indices.
+    let loaded = load_with(
+        bytes,
+        &with(|mut event, ctx| {
+            event.order_key =
+                u64::from(ctx.row("army", 3)?) + u64::from(ctx.row("army", u32::MAX)?);
+            Ok(event)
+        }),
+        &Expect::default(),
+    )
+    .unwrap();
+    assert!(
+        loaded
+            .world
+            .events()
+            .iter()
+            .all(|event| event.handle.order_key == 3 + u64::from(u32::MAX))
+    );
 }

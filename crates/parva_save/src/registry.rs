@@ -21,7 +21,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use parva_sim::{ColumnMeta, Reflect, Snapshot, Table, TableMeta, TableParts, TableVisitor, World};
+use parva_sim::{
+    ColumnMeta, EventHandlers, EventKind, FieldKind, KeyHalf, PayloadLayout, PayloadSchema,
+    Reflect, RowColumn, Snapshot, Table, TableMeta, TableParts, TableVisitor, World,
+};
 
 use crate::cell::ring_type_name;
 use crate::error::SaveError;
@@ -106,6 +109,8 @@ pub struct TableRegistry {
     content_refs: Vec<ContentRefColumn>,
     content_ids: BTreeMap<String, KindIds>,
     plain_events: BTreeSet<u32>,
+    typed_events: BTreeMap<u32, PayloadLayout>,
+    row_columns: Vec<RowColumn>,
     event_kinds: BTreeSet<String>,
 }
 
@@ -118,6 +123,8 @@ impl Default for TableRegistry {
             content_refs: Vec::new(),
             content_ids: BTreeMap::new(),
             plain_events: BTreeSet::new(),
+            typed_events: BTreeMap::new(),
+            row_columns: Vec::new(),
             event_kinds: BTreeSet::new(),
         }
     }
@@ -246,8 +253,10 @@ impl TableRegistry {
     /// refuses unless a migration step accepts it (`MigrationOp::AcceptFingerprints`),
     /// and a save without the id table of a kind is refused in that case unless a
     /// step gives the old ids (`MigrationOp::ProvideContentIds`). Queued events
-    /// are not remapped by themselves: see
-    /// [`declare_plain_events`](Self::declare_plain_events).
+    /// are remapped through their declared layout
+    /// ([`declare_event_payloads`](Self::declare_event_payloads)); one that
+    /// declared none is refused unless declared plain
+    /// ([`declare_plain_events`](Self::declare_plain_events)) or mapped by a step.
     pub fn declare_content_ref(
         &mut self,
         table: &str,
@@ -334,13 +343,138 @@ impl TableRegistry {
     /// differs (`AcceptFingerprints`), it refuses a queue that holds an event of any
     /// other kind unless a `MigrationOp::MapEvents` rewrites that kind: an event
     /// that still points at the old index would fire on the wrong target.
+    /// The engine's internal-command kind (`EventKind::INTERNAL_COMMAND`) is
+    /// ignored here: it is refused whenever something moves.
+    /// A kind that declared its payload layout needs neither:
+    /// [`declare_event_payloads`](Self::declare_event_payloads).
     pub fn declare_plain_events(&mut self, kinds: &[u32]) -> &mut TableRegistry {
         self.plain_events.extend(kinds.iter().copied());
         self
     }
 
+    /// Whether `kind` was declared plain. The engine's internal-command kind is
+    /// never plain, whatever was declared: it carries a command whose payload
+    /// the save cannot read (`ChooseOption` holds a `pending_choice` row), so a
+    /// load that moved anything refuses it.
     pub(crate) fn is_plain_event(&self, kind: u32) -> bool {
-        self.plain_events.contains(&kind)
+        kind != EventKind::INTERNAL_COMMAND.0 && self.plain_events.contains(&kind)
+    }
+
+    /// The payload layout `kind` declared, when it holds references.
+    pub(crate) fn typed_event(&self, kind: u32) -> Option<&PayloadLayout> {
+        self.typed_events.get(&kind)
+    }
+
+    /// The table columns that hold a row reference picked by another column.
+    pub(crate) fn row_columns(&self) -> &[RowColumn] {
+        &self.row_columns
+    }
+
+    /// Reads what a game declared about its event payloads and engine table
+    /// columns (`SimBuilder::event_handlers` / `Sim::event_handlers`), so that
+    /// the references inside them follow a change of content or of rows without
+    /// a hand-written migration step:
+    ///
+    /// - a kind whose payload layout holds no reference is declared plain, as by
+    ///   [`declare_plain_events`](Self::declare_plain_events);
+    /// - a kind whose layout holds content or row references is rewritten
+    ///   through the layout whenever a load moves rows or content ids (or
+    ///   accepts a content or map fingerprint that differs), and every content
+    ///   kind it names is declared ([`declare_content_kind`](Self::declare_content_kind);
+    ///   give its ids with [`set_content_ids`](Self::set_content_ids)). A
+    ///   `MigrationOp::MapEvents` for the kind takes precedence;
+    /// - a kind that declared nothing stays opaque: as before, it refuses a
+    ///   load that moved anything, unless declared plain or mapped by hand;
+    /// - every row column (`scope` of `event_history` and `pending_choice`) has
+    ///   its content column declared as a content reference
+    ///   ([`declare_content_ref`](Self::declare_content_ref), unless it already
+    ///   is, for the same kind) and its row reference rewritten on load. Register
+    ///   the tables first.
+    ///
+    /// The declaration is all or nothing: on an error the registry is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Registry`] for a kind already declared plain whose layout
+    /// holds references, a row column of a table that is not registered or whose
+    /// columns have the wrong type, or a content kind with an unusable name.
+    pub fn declare_event_payloads(
+        &mut self,
+        handlers: &EventHandlers,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        let mut staged = self.clone();
+        for (kind, schema) in handlers.payload_schemas() {
+            let PayloadSchema::Declared(layout) = schema else {
+                continue;
+            };
+            if !layout.has_references() {
+                staged.plain_events.insert(kind.0);
+                continue;
+            }
+            if staged.plain_events.contains(&kind.0) {
+                return Err(SaveError::Registry(format!(
+                    "event kind {} is declared plain, but its payload layout holds references",
+                    kind.0
+                )));
+            }
+            for content_kind in layout_content_kinds(layout) {
+                staged.declare_content_kind(content_kind)?;
+            }
+            staged.typed_events.insert(kind.0, layout.clone());
+        }
+        for column in handlers.row_columns() {
+            staged.declare_row_column(column)?;
+        }
+        *self = staged;
+        Ok(self)
+    }
+
+    fn declare_row_column(&mut self, column: &RowColumn) -> Result<(), SaveError> {
+        let (table, name) = (column.table, column.column);
+        let entry = self
+            .entries
+            .get(table)
+            .ok_or_else(|| SaveError::Registry(format!("table `{table}` is not registered")))?;
+        let meta = entry.meta.column(name).filter(|meta| meta.canonical);
+        let meta = meta.ok_or_else(|| {
+            SaveError::Registry(format!("`{table}` has no saved column `{name}`"))
+        })?;
+        if meta.ty != "u64" || meta.relation.is_some() {
+            return Err(SaveError::Registry(format!(
+                "`{table}.{name}` is `{}`, a row column is a plain u64 (a packed row id)",
+                meta.ty
+            )));
+        }
+        if let Some(known) = self
+            .row_columns
+            .iter()
+            .find(|known| known.table == table && known.column == name)
+        {
+            if known == column {
+                return Ok(());
+            }
+            return Err(SaveError::Registry(format!(
+                "row column `{table}.{name}` is declared twice, differently"
+            )));
+        }
+        match self
+            .content_refs
+            .iter()
+            .find(|known| known.table == table && known.column == column.content_column)
+        {
+            Some(known) if known.kind == column.content_kind => {}
+            Some(known) => {
+                return Err(SaveError::Registry(format!(
+                    "`{table}.{}` is declared as content kind `{}`, the row column `{name}` needs `{}`",
+                    column.content_column, known.kind, column.content_kind
+                )));
+            }
+            None => {
+                self.declare_content_ref(table, column.content_column, column.content_kind)?;
+            }
+        }
+        self.row_columns.push(column.clone());
+        Ok(())
     }
 
     pub(crate) fn content_refs(&self) -> &[ContentRefColumn] {
@@ -385,6 +519,22 @@ impl TableRegistry {
             ))
         })
     }
+}
+
+/// The content kinds a layout's fields and order key hold indices of.
+fn layout_content_kinds(layout: &PayloadLayout) -> BTreeSet<&'static str> {
+    let mut kinds = BTreeSet::new();
+    for field in layout.fields() {
+        if let FieldKind::Content(kind) = field {
+            kinds.insert(*kind);
+        }
+    }
+    for half in [layout.key_high(), layout.key_low()] {
+        if let KeyHalf::Content(kind) = half {
+            kinds.insert(*kind);
+        }
+    }
+    kinds
 }
 
 fn visit_table<T: Table>(snapshot: &Snapshot, visitor: &mut dyn TableVisitor) -> bool {

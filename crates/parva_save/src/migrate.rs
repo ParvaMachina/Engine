@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use parva_sim::CellValue;
+use parva_sim::{CellValue, RefMapper};
 
 use crate::codec::Codec;
 use crate::container::{Container, encode_container};
@@ -42,12 +42,20 @@ pub type EventMapFn = fn(SavedEvent, &EventMapContext<'_>) -> Result<SavedEvent,
 pub struct EventMapContext<'a> {
     rows: &'a BTreeMap<String, Vec<u32>>,
     content: &'a ContentRemap,
+    registry: &'a TableRegistry,
 }
 
 impl EventMapContext<'_> {
     /// The slot index row `index` of `table` has now. A table no `RemapRows`
-    /// reordered keeps its indices, and `u32::MAX` (no row) stays itself.
+    /// reordered keeps its indices, and `u32::MAX` (no row) stays itself. A
+    /// `table` the game does not register is an error, whatever the index: a
+    /// misspelled name must not look like a table nothing moved in.
     pub fn row(&self, table: &str, index: u32) -> Result<u32, String> {
+        if self.registry.entry(table).is_none() {
+            return Err(format!(
+                "`{table}` is not a table of the game, its rows cannot be mapped"
+            ));
+        }
         let Some(moved) = self.rows.get(table) else {
             return Ok(index);
         };
@@ -65,6 +73,20 @@ impl EventMapContext<'_> {
     /// content no longer has it. `u32::MAX` (no reference) stays itself.
     pub fn content(&self, kind: &str, index: u32) -> Result<u32, String> {
         self.content.map_index(kind, index)
+    }
+}
+
+/// Lends an [`EventMapContext`] to a payload layout or a row column
+/// (`parva_sim::RefMapper`).
+struct ContextMapper<'c, 'a>(&'c EventMapContext<'a>);
+
+impl RefMapper for ContextMapper<'_, '_> {
+    fn content(&mut self, kind: &str, index: u32) -> Result<u32, String> {
+        self.0.content(kind, index)
+    }
+
+    fn row(&mut self, table: &str, index: u32) -> Result<u32, String> {
+        self.0.row(table, index)
     }
 }
 
@@ -156,8 +178,10 @@ pub enum MigrationOp {
     /// or `kind`; the queue is put back in firing order afterwards.
     ///
     /// When a load reorders rows, remaps content ids or accepts content or map
-    /// fingerprints that differ, a queued event that no `MapEvents` handles and whose kind the registry did not declare plain
-    /// refuses the load.
+    /// fingerprints that differ, a queued event that no `MapEvents` handles and
+    /// whose kind the registry neither declared plain nor gave a payload layout
+    /// (`TableRegistry::declare_event_payloads`, which rewrites such events by
+    /// itself) refuses the load. A `MapEvents` for a kind with a layout wins.
     MapEvents {
         /// The event kind.
         kind: u32,
@@ -456,6 +480,10 @@ pub(crate) fn migrate_container(
                 .map_err(|error| failed(&stage, error))?;
         }
     }
+    // The row columns read the content indices as the save wrote them, so they
+    // go before the content columns are rewritten.
+    remap_row_columns(&mut doc, registry, remap, &events, &mut manifest)
+        .map_err(|error| failed("row columns", error))?;
     remap
         .apply(&mut doc, registry, &mut manifest)
         .map_err(|error| failed("content ids", error))?;
@@ -789,8 +817,93 @@ fn remap_rows(
     Ok(())
 }
 
-/// Rewrites the queued events the steps map, and refuses a queue that holds
-/// an event nobody answers for when rows or content ids moved.
+/// Rewrites the row references that live in table columns (the `scope` of
+/// `event_history` and `pending_choice`, ...) when rows or content ids moved.
+///
+/// Each live cell is rewritten from the content index **as the save wrote it**
+/// (`RowColumn::remap` maps it itself, and looks the row up in the table of the
+/// new content index), so this must run before the content columns are.
+fn remap_row_columns(
+    doc: &mut SaveDoc,
+    registry: &TableRegistry,
+    remap: &ContentRemap,
+    plan: &EventPlan,
+    manifest: &mut Vec<ManifestEntry>,
+) -> Result<(), SaveError> {
+    if plan.rows.is_empty() && remap.is_identity() {
+        return Ok(());
+    }
+    let context = EventMapContext {
+        rows: &plan.rows,
+        content: remap,
+        registry,
+    };
+    let mut mapper = ContextMapper(&context);
+    for declared in registry.row_columns() {
+        let Some(table) = doc.tables.get_mut(declared.table) else {
+            continue;
+        };
+        let live = table.live_flags()?;
+        let Some(contents) = table.column(declared.content_column) else {
+            continue;
+        };
+        let contents: Vec<u32> = contents
+            .cells()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|cell| u32::from_le_bytes(*cell))
+            .collect();
+        let Some(target) = table.column_mut(declared.column) else {
+            continue;
+        };
+        let mut changed = false;
+        for (row, cell) in target
+            .cells_mut()
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            // A free slot holds defaults, not a reference.
+            if !live.get(row).copied().unwrap_or(false) {
+                continue;
+            }
+            let content = contents.get(row).copied().unwrap_or(u32::MAX);
+            // The same refusal the content column itself gets, whether or not
+            // this row's scope is set.
+            remap.check_index(
+                declared.table,
+                declared.content_column,
+                row,
+                declared.content_kind,
+                content,
+            )?;
+            let old = u64::from_le_bytes(*cell);
+            let new = declared.remap(content, old, &mut mapper).map_err(|error| {
+                fail(format!(
+                    "`{}.{}` row {row}: {error}",
+                    declared.table, declared.column
+                ))
+            })?;
+            if new != old {
+                *cell = new.to_le_bytes();
+                changed = true;
+            }
+        }
+        if changed {
+            manifest.push(ManifestEntry::ColumnMapped {
+                table: declared.table.to_owned(),
+                column: declared.column.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites the queued events the steps map or whose kind declared a payload
+/// layout, and refuses a queue that holds an event nobody answers for when rows
+/// or content ids moved. A `MapEvents` for a kind goes before its layout.
 fn map_events(
     doc: &mut SaveDoc,
     registry: &TableRegistry,
@@ -807,17 +920,20 @@ fn map_events(
         || fingerprints.map_accepted;
     if moved
         && let Some(event) = doc.events.events.iter().find(|event| {
-            !plan.mappers.contains_key(&event.kind) && !registry.is_plain_event(event.kind)
+            !plan.mappers.contains_key(&event.kind)
+                && registry.typed_event(event.kind).is_none()
+                && !registry.is_plain_event(event.kind)
         })
     {
         return Err(fail(format!(
-            "the queued event of kind {} (due at tick {}) may point at rows or content ids that moved (or at content a step accepted as different); rewrite it with MapEvents or declare its kind plain",
+            "the queued event of kind {} (due at tick {}) may point at rows or content ids that moved (or at content a step accepted as different); rewrite it with MapEvents, declare its payload layout (declare_event_payloads) or declare its kind plain",
             event.kind, event.tick
         )));
     }
     let context = EventMapContext {
         rows: &plan.rows,
         content: remap,
+        registry,
     };
     for (kind, f) in &plan.mappers {
         let mut count = 0u64;
@@ -843,6 +959,34 @@ fn map_events(
         }
         if count > 0 {
             manifest.push(ManifestEntry::EventsMapped { kind: *kind, count });
+        }
+    }
+    if moved {
+        let mut mapper = ContextMapper(&context);
+        let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
+        for event in doc.events.events.iter_mut() {
+            if plan.mappers.contains_key(&event.kind) {
+                continue;
+            }
+            let Some(layout) = registry.typed_event(event.kind) else {
+                continue;
+            };
+            let (order_key, payload) = layout
+                .remap(event.order_key, &event.payload, &mut mapper)
+                .map_err(|error| {
+                fail(format!(
+                    "event of kind {} due at tick {}: {error}",
+                    event.kind, event.tick
+                ))
+            })?;
+            if order_key != event.order_key || payload != event.payload {
+                event.order_key = order_key;
+                event.payload = payload;
+                *counts.entry(event.kind).or_default() += 1;
+            }
+        }
+        for (kind, count) in counts {
+            manifest.push(ManifestEntry::EventsMapped { kind, count });
         }
     }
     doc.events

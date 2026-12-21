@@ -24,10 +24,15 @@
 //! the load is refused unless the step gives the old ids
 //! (`MigrationOp::ProvideContentIds`).
 //!
-//! Event payloads are not touched by the table remapping. When ids change (or
-//! a step accepts that content or map fingerprints differ), a
-//! queued event of a kind that is neither declared plain
-//! (`TableRegistry::declare_plain_events`) nor rewritten by a
+//! **Queued events and row columns.** The table remapping does not look inside
+//! an event payload. A kind that declared its payload layout
+//! ([`TableRegistry::declare_event_payloads`]) is rewritten through it when ids
+//! or rows move, and so are the row references that live in table columns
+//! (`event_history.scope`, `pending_choice.scope`: the table a row belongs to
+//! depends on the row's own content index). A kind that declared nothing is
+//! opaque: when ids change (or a step accepts that content or map fingerprints
+//! differ), a queued event of a kind that is neither declared plain
+//! (`TableRegistry::declare_plain_events`) nor typed nor rewritten by a
 //! `MigrationOp::MapEvents` (which can ask [`EventMapContext`](crate::EventMapContext)
 //! for the new index of a content id) is a refused load, not a silent
 //! mis-aimed event.
@@ -166,6 +171,46 @@ impl ContentRemap {
                 "content index {old} is past the {} ids of kind `{kind}` in the save",
                 remap.saved.len()
             )),
+        }
+    }
+
+    /// Checks that the content index `old`, read from `row` of `table.column`
+    /// (a live cell the caller rewrites itself), has an id in the save and in the
+    /// current content, with the errors [`remap_column`] gives for the same cell:
+    /// the id is gone ([`SaveError::MissingContentId`]) or the index is past the
+    /// saved ids ([`SaveError::ContentRefOutOfRange`]). A kind with no id change
+    /// and `u32::MAX` pass.
+    pub(crate) fn check_index(
+        &self,
+        table: &str,
+        column: &str,
+        row: usize,
+        kind: &str,
+        old: u32,
+    ) -> Result<(), SaveError> {
+        let Some(remap) = self.kinds.get(kind).filter(|kind| !kind.identity) else {
+            return Ok(());
+        };
+        if old == NO_CONTENT {
+            return Ok(());
+        }
+        match usize::try_from(old)
+            .ok()
+            .and_then(|old| remap.mapping.get(old))
+        {
+            Some(Some(_)) => Ok(()),
+            Some(None) => Err(SaveError::MissingContentId {
+                kind: kind.to_owned(),
+                id: remap.saved[old as usize].clone(),
+            }),
+            None => Err(SaveError::ContentRefOutOfRange {
+                table: table.to_owned(),
+                column: column.to_owned(),
+                row: row as u64,
+                index: old,
+                kind: kind.to_owned(),
+                len: remap.saved.len() as u64,
+            }),
         }
     }
 
