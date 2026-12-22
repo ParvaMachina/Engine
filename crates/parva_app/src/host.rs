@@ -8,9 +8,11 @@
 //! from before the swap.
 
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 
 use parva_host::{
-    HostConfig, HostError, HostView, MetricsSnapshot, Published, Session, Speed, Status,
+    Host, HostConfig, HostError, HostView, MetricsSnapshot, Published, Session, Speed, Status,
+    TimelineConfig, TimelineStats,
 };
 use parva_sim::Sim;
 
@@ -21,6 +23,7 @@ pub struct HostHandle {
     session: Option<Session>,
     view: HostView,
     config: HostConfig,
+    timeline: Option<TimelineConfig>,
     generation: u64,
 }
 
@@ -31,12 +34,32 @@ impl HostHandle {
     ///
     /// Fails when the configuration is invalid or the thread cannot start.
     pub fn spawn(sim: Sim, config: HostConfig) -> Result<HostHandle, AppError> {
-        let session = Session::spawn(sim, config.clone())?;
+        HostHandle::spawn_with_timeline(sim, config, None)
+    }
+
+    /// Starts a session around `sim` under `config`, with a timeline that keeps keyframes of the
+    /// world and the commands that ran when `timeline` is `Some` (a development tool: the host
+    /// must be in development mode). [`HostHandle::seek`] works on a session that has one.
+    ///
+    /// A restart of the session ([`HostHandle::swap`], [`HostHandle::replace`]) starts a new
+    /// timeline at the tick it finds: after a content swap there is no seeking to before it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the configuration is invalid, the timeline cannot start (release mode, a bad
+    /// interval) or the thread cannot start.
+    pub fn spawn_with_timeline(
+        sim: Sim,
+        config: HostConfig,
+        timeline: Option<TimelineConfig>,
+    ) -> Result<HostHandle, AppError> {
+        let session = start(sim, &config, timeline)?;
         let view = session.view().clone();
         Ok(HostHandle {
             session: Some(session),
             view,
             config,
+            timeline,
             generation: 0,
         })
     }
@@ -67,14 +90,83 @@ impl HostHandle {
         self.generation
     }
 
-    /// The speed the session runs at.
+    /// The speed the session is set to ([`HostView::speed`]): the last one asked for, or
+    /// [`Speed::Paused`] once a seek has landed. A restart of the session keeps it.
     pub fn speed(&self) -> Speed {
-        self.config.speed
+        self.view.speed()
     }
 
     /// Whether the session is running (it is not after a failed swap).
     pub fn is_alive(&self) -> bool {
         self.session.as_ref().is_some_and(|s| !s.is_finished())
+    }
+
+    /// Reads the running host without stopping it: `read` runs on the simulation's thread between
+    /// two frames and gets a shared reference to the [`Host`], so it can look at the command log,
+    /// the causality log, the write attribution ([`Host::sim`]) and the timeline
+    /// ([`Host::timeline`]) and change none of them. The session does not restart, and
+    /// [`HostHandle::generation`] stays. See [`Session::inspect`] for what it costs.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is gone or does not answer.
+    pub fn inspect<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Host) -> R + Send + 'static,
+    ) -> Result<R, AppError> {
+        let session = self.session.as_ref().ok_or(HostError::Closed)?;
+        Ok(session.inspect(read)?)
+    }
+
+    /// [`HostHandle::inspect`] without the wait: queues `read` for the simulation's thread and
+    /// returns the channel its result arrives on, to be polled with `try_recv` (the render thread
+    /// must not wait out a slow tick or a seek). The channel disconnects without a result when
+    /// `read` panicked or the session stopped before it got to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is gone.
+    pub fn inspect_later<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Host) -> R + Send + 'static,
+    ) -> Result<Receiver<R>, AppError> {
+        let session = self.session.as_ref().ok_or(HostError::Closed)?;
+        let (reply, answer) = mpsc::channel();
+        session.post_read(move |host| {
+            // The asker may have dropped the receiver; nobody needs the answer then.
+            let _ = reply.send(read(host));
+        })?;
+        Ok(answer)
+    }
+
+    /// What the session's timeline holds: its totals and the ticks that have a keyframe, ascending.
+    /// `None` when the session records no timeline ([`HostHandle::spawn_with_timeline`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is gone or does not answer.
+    pub fn timeline_info(&self) -> Result<Option<(TimelineStats, Vec<u64>)>, AppError> {
+        self.inspect(|host| {
+            host.timeline()
+                .map(|timeline| (timeline.stats(), timeline.keyframe_ticks().collect()))
+        })
+    }
+
+    /// Asks the host to seek the simulation to `tick` and returns at once; what came of it is in
+    /// [`HostView::take_seek_result`].
+    ///
+    /// A seek is a host operation, not a command: it puts the simulation at that tick, **drops the
+    /// commands that wait for a tick boundary**, **pauses** the host and publishes the state it
+    /// reached. Running on from a tick behind the newest one re-lives the recorded history until a
+    /// new command forks it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is gone.
+    pub fn seek(&self, tick: u64) -> Result<(), AppError> {
+        let session = self.session.as_ref().ok_or(HostError::Closed)?;
+        session.seek(tick)?;
+        Ok(())
     }
 
     /// Sets the speed.
@@ -85,7 +177,6 @@ impl HostHandle {
     pub fn set_speed(&mut self, speed: Speed) -> Result<(), AppError> {
         let session = self.session.as_ref().ok_or(HostError::Closed)?;
         session.set_speed(speed)?;
-        self.config.speed = speed;
         Ok(())
     }
 
@@ -135,10 +226,26 @@ impl HostHandle {
     }
 
     fn restart(&mut self, sim: Sim) -> Result<(), AppError> {
-        let session = Session::spawn(sim, self.config.clone())?;
+        // The old thread has applied everything that was asked of it before it stopped, so this is
+        // the speed it ended at: paused after a seek.
+        self.config.speed = self.view.speed();
+        let session = start(sim, &self.config, self.timeline)?;
         self.view = session.view().clone();
         self.session = Some(session);
         self.generation += 1;
         Ok(())
     }
+}
+
+/// A session around `sim`, with a timeline when one is asked for.
+fn start(
+    sim: Sim,
+    config: &HostConfig,
+    timeline: Option<TimelineConfig>,
+) -> Result<Session, HostError> {
+    let mut host = Host::new(sim, config.clone())?;
+    if let Some(timeline) = timeline {
+        host.enable_timeline(timeline)?;
+    }
+    Session::spawn_host(host)
 }

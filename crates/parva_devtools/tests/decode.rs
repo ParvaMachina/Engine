@@ -115,3 +115,76 @@ fn a_table_larger_than_one_chunk_decodes_across_chunks() {
         .expect("debt");
     assert_eq!(format_cell(debt, 2_499), (-7_497).to_string());
 }
+
+// --- history rings --------------------------------------------------------------------------
+
+use parva_devtools::{format_series, series_floats};
+use parva_sim::{CellValue, HistoryEvery, HistoryTable};
+
+#[derive(Table)]
+#[table(name = "nation", id = NationId, kind = Dynamic)]
+pub struct Nation {
+    #[history(len = 4, every = "monthly")]
+    pub treasury: Fx,
+    pub name_len: u32,
+}
+
+fn nations() -> NationTable {
+    let mut table = NationTable::new();
+    for (treasury, name_len) in [(1, 5), (2, 6)] {
+        table
+            .insert(Nation {
+                treasury: Fx::from_int(treasury),
+                name_len,
+            })
+            .expect("a row");
+    }
+    table
+}
+
+#[test]
+fn a_history_ring_decodes_as_a_series_not_as_a_number() {
+    let mut table = nations();
+    for _ in 0..2 {
+        table.sample_history(HistoryEvery::Monthly);
+        let ids: Vec<NationId> = table.ids().collect();
+        for id in ids {
+            let now = table.get_treasury(id).expect("a value");
+            table.set_treasury(id, now + Fx::ONE);
+        }
+    }
+    let decoded = decode_table(&table as &dyn AnyTable);
+    assert!(decoded.columns.iter().all(|column| column.ok));
+    assert_eq!(decoded.rows, 2);
+    let ring = decoded
+        .columns
+        .iter()
+        .find(|column| column.name == "treasury_history")
+        .expect("the ring column");
+    assert_eq!(ring.ty, "Ring");
+    assert_eq!(ring.series.len(), 2, "one series per row");
+    // Row 0 sampled 1 and 2 (the ring has 4 slots, the older two are still the default).
+    let newest: Vec<String> = ring.series[0]
+        .iter()
+        .rev()
+        .take(2)
+        .map(|sample| match sample {
+            CellValue::Fx(value) => value.to_string(),
+            other => panic!("not a fixed-point sample: {other:?}"),
+        })
+        .collect();
+    assert_eq!(newest, ["2", "1"]);
+    assert_eq!(ring.values[0], 4, "the count of samples the ring holds");
+    assert_eq!(format_cell(ring, 0), "0 0 1 2 (4 samples)");
+    assert_eq!(format_cell(ring, 1), "0 0 2 3 (4 samples)");
+    assert_eq!(series_floats(&ring.series[1]), [0.0, 0.0, 2.0, 3.0]);
+    assert_eq!(format_series(&ring.series[0][..0]), "empty");
+
+    // The plain column next to it still decodes by its bytes.
+    let plain = decoded
+        .columns
+        .iter()
+        .find(|column| column.name == "name_len")
+        .expect("name_len");
+    assert_eq!(format_cell(plain, 1), "6");
+}

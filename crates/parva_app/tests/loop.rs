@@ -14,7 +14,7 @@ use parva_app::{
     Overlay, OverlayCx,
 };
 use parva_gfx::{GfxError, wgpu};
-use parva_host::{HostConfig, Speed, Stopwatch, SubmitError};
+use parva_host::{HostConfig, Speed, Stopwatch, SubmitError, TimelineConfig};
 use parva_map::{
     BakedMap, BorderPolyline, Borders, IdRaster, MapGraph, MapSize, Province, ProvinceId,
     ProvinceKind,
@@ -136,11 +136,14 @@ struct Recorder {
     events: Vec<UiEvent>,
     split_passes: bool,
     gpu_times: Vec<parva_gfx::GpuFrameTime>,
+    /// Whether the session the loop started records a timeline.
+    has_timeline: Option<bool>,
 }
 
 impl GameModule for Recorder {
-    fn build(&mut self, _cx: &mut FrameCx<'_>) -> Result<(), AppError> {
+    fn build(&mut self, cx: &mut FrameCx<'_>) -> Result<(), AppError> {
         self.builds += 1;
+        self.has_timeline = Some(cx.host.timeline_info()?.is_some());
         Ok(())
     }
 
@@ -171,7 +174,16 @@ fn run(
     overlay: Option<Box<dyn Overlay>>,
     frames: u64,
 ) -> Option<parva_app::OffscreenOutcome<Recorder>> {
-    let mut app = App::new(AppConfig::default(), tiny_map(), empty_sim(), module);
+    run_with(AppConfig::default(), module, overlay, frames)
+}
+
+fn run_with(
+    config: AppConfig,
+    module: Recorder,
+    overlay: Option<Box<dyn Overlay>>,
+    frames: u64,
+) -> Option<parva_app::OffscreenOutcome<Recorder>> {
+    let mut app = App::new(config, tiny_map(), empty_sim(), module);
     if let Some(overlay) = overlay {
         app = app.with_overlay(overlay);
     }
@@ -194,6 +206,24 @@ fn run(
         }
         Err(other) => panic!("the offscreen run failed: {other}"),
     }
+}
+
+#[test]
+fn the_session_records_a_timeline_only_when_the_configuration_asks_for_one() {
+    // The default configuration records none.
+    let Some(outcome) = run(Recorder::default(), None, 1) else {
+        return;
+    };
+    assert_eq!(outcome.module.has_timeline, Some(false));
+
+    let config = AppConfig {
+        timeline: Some(TimelineConfig::default()),
+        ..AppConfig::default()
+    };
+    let Some(outcome) = run_with(config, Recorder::default(), None, 1) else {
+        return;
+    };
+    assert_eq!(outcome.module.has_timeline, Some(true));
 }
 
 #[test]

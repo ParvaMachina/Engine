@@ -62,7 +62,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use parva_save::SimResume;
 use parva_sim::{Command, CommandOutcome, CommandRecord, Issuer, Sim, TickReport};
 
@@ -172,6 +172,10 @@ pub enum HostError {
     /// A development tool was asked for in release mode.
     #[error(transparent)]
     DevOnly(#[from] ModeError),
+    /// A read of the running host ([`Session::inspect`]) did not give an answer: the thread did not
+    /// get to it in time, or the reading code panicked. The session itself is unaffected.
+    #[error("a read of the host failed: {0}")]
+    Inspect(String),
 }
 
 /// Why a host halted.
@@ -221,6 +225,8 @@ pub struct FrameReport {
 struct Shared {
     metrics: ArcSwap<MetricsSnapshot>,
     status: ArcSwap<Status>,
+    /// The speed in force, see [`HostView::speed`].
+    speed: ArcSwap<Speed>,
     refusals: Mutex<VecDeque<Refusal>>,
     /// What the last [`Session::seek`] came to, until somebody takes it.
     seek: Mutex<Option<Result<SeekReport, SeekError>>>,
@@ -280,6 +286,14 @@ impl HostView {
     /// What the host is doing.
     pub fn status(&self) -> Status {
         (**self.shared.status.load()).clone()
+    }
+
+    /// The speed the host is set to: what [`Host::set_speed`] or [`Session::set_speed`] asked for
+    /// last, or [`Speed::Paused`] once a seek has landed, since a seek pauses the host. A halted
+    /// host keeps the speed it was set to. A [`Session::set_speed`] shows here as soon as it
+    /// returns; a seek shows when the thread has carried it out.
+    pub fn speed(&self) -> Speed {
+        **self.shared.speed.load()
     }
 
     /// Takes what the last [`Session::seek`] came to (`None` while it has not
@@ -421,6 +435,7 @@ impl Host {
         let shared = Arc::new(Shared {
             metrics: ArcSwap::from_pointee(metrics.snapshot()),
             status: ArcSwap::from_pointee(status),
+            speed: ArcSwap::from_pointee(config.speed),
             refusals: Mutex::new(VecDeque::new()),
             seek: Mutex::new(None),
             crash: Mutex::new(None),
@@ -588,6 +603,7 @@ impl Host {
                 self.halted.store(false, Ordering::Release);
                 self.steps_pending = 0;
                 self.pacer.set_speed(Speed::Paused);
+                self.shared.speed.store(Arc::new(Speed::Paused));
                 self.set_status(Status::Paused);
                 self.metrics.prime_publication(&self.sim.snapshot());
                 self.publish();
@@ -650,6 +666,7 @@ impl Host {
     /// Sets the speed. A halted host stays halted.
     pub fn set_speed(&mut self, speed: Speed) {
         self.pacer.set_speed(speed);
+        self.shared.speed.store(Arc::new(speed));
         if !self.is_halted() {
             self.set_status(if speed.is_paused() {
                 Status::Paused
@@ -1150,6 +1167,19 @@ impl std::fmt::Debug for SwapJob {
     }
 }
 
+/// A read-only look at the host, on its way to the thread of a session.
+struct InspectJob(Box<dyn FnOnce(&Host) + Send>);
+
+impl std::fmt::Debug for InspectJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InspectJob").finish_non_exhaustive()
+    }
+}
+
+/// How long [`Session::inspect`] waits for the thread to get to a read. The thread answers between
+/// frames, so this is far more than a frame; a long wait means the thread is stuck in a tick.
+const INSPECT_WAIT: Duration = Duration::from_secs(5);
+
 /// How many swap results are kept for [`HostView::take_swap_results`].
 const SWAP_RESULTS_KEPT: usize = 32;
 
@@ -1160,6 +1190,7 @@ enum Control {
     SetSpeed(Speed),
     Step(u64),
     Seek(u64),
+    Inspect(InspectJob),
     InjectFault(FaultPlan),
     Save(PathBuf),
     Stop { save_exit: bool },
@@ -1241,9 +1272,14 @@ impl Session {
 
     /// Sets the speed.
     pub fn set_speed(&self, speed: Speed) -> Result<(), HostError> {
-        self.control
-            .send(Control::SetSpeed(speed))
-            .map_err(|_| HostError::Closed)
+        // Stored before it is sent, so that the caller reads its own request at once and whatever
+        // the thread stores, for this request or for a seek another thread queued, comes after:
+        // the last word is what the host does.
+        let before = self.view.shared.speed.swap(Arc::new(speed));
+        self.control.send(Control::SetSpeed(speed)).map_err(|_| {
+            self.view.shared.speed.store(before);
+            HostError::Closed
+        })
     }
 
     /// Pauses: no ticks run on their own.
@@ -1264,6 +1300,67 @@ impl Session {
     pub fn seek(&self, tick: u64) -> Result<(), HostError> {
         self.control
             .send(Control::Seek(tick))
+            .map_err(|_| HostError::Closed)
+    }
+
+    /// Reads the running host without stopping it: `read` runs on the session's thread, between two
+    /// frames, with a shared reference to the [`Host`], and what it returns comes back here. This
+    /// is how a tool looks at what only the simulation holds (its command log, causality log and
+    /// write attribution through [`Host::sim`], the timeline through [`Host::timeline`]).
+    ///
+    /// The read cannot change anything: it gets `&Host`, so the simulation, the queue, the logs and
+    /// the world hash are as they were, the session does not restart and no command is sent. It does
+    /// take the thread's time while it runs (no tick runs meanwhile) and this call waits for it, so
+    /// ask for anything large on demand, and never wait like this once per rendered frame
+    /// ([`Session::post_read`] does not wait).
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Closed`] when the thread is gone; [`HostError::Inspect`] when it did not get to
+    /// the read in time or `read` panicked (the session carries on).
+    pub fn inspect<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Host) -> R + Send + 'static,
+    ) -> Result<R, HostError> {
+        let (reply, answer) = bounded(1);
+        self.post_read(move |host| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| read(host)))
+                .map_err(|p| panic_message(p.as_ref()));
+            // The asker may have given up waiting; nobody needs the answer then.
+            let _ = reply.send(outcome);
+        })?;
+        match answer.recv_timeout(INSPECT_WAIT) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(message)) => Err(HostError::Inspect(format!("the read panicked: {message}"))),
+            Err(RecvTimeoutError::Timeout) => Err(HostError::Inspect(format!(
+                "the simulation thread did not answer within {} s",
+                INSPECT_WAIT.as_secs()
+            ))),
+            Err(RecvTimeoutError::Disconnected) => Err(HostError::Closed),
+        }
+    }
+
+    /// Queues `read` for the session's thread and returns at once: [`Session::inspect`] without
+    /// the wait, for a caller that must not block (a render thread, while a tick or a seek takes
+    /// long). `read` runs between two frames with a shared reference to the [`Host`] and sends
+    /// what it finds through a channel it captured.
+    ///
+    /// A read that panics is caught and logged, and the session carries on. `read` is dropped
+    /// without having sent anything then, and also when the session stops before it got to it, so
+    /// a receiver sees its channel disconnect.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Closed`] when the thread is gone.
+    pub fn post_read(&self, read: impl FnOnce(&Host) + Send + 'static) -> Result<(), HostError> {
+        let job = InspectJob(Box::new(move |host| {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| read(host))) {
+                let message = panic_message(payload.as_ref());
+                tracing::warn!(%message, "a read of the host panicked");
+            }
+        }));
+        self.control
+            .send(Control::Inspect(job))
             .map_err(|_| HostError::Closed)
     }
 
@@ -1408,6 +1505,7 @@ fn apply(host: &mut Host, message: Control) -> Flow {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
         }
+        Control::Inspect(job) => (job.0)(&*host),
         Control::InjectFault(plan) => host.inject_fault(plan),
         Control::SwapContent(job) => {
             let outcome = host.swap_content_with(job.request, job.commit);

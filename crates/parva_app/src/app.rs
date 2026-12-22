@@ -13,7 +13,7 @@ use parva_gfx::{
     Acquire, AdapterSummary, GfxError, Gpu, GpuConfig, GpuFrameTime, OffscreenTarget, PassTarget,
     SkipReason, StampTally, SurfaceOptions, WindowSurface, open_window,
 };
-use parva_host::HostConfig;
+use parva_host::{HostConfig, TimelineConfig};
 use parva_map::BakedMap;
 use parva_map_render::{MapRenderError, MapTheme};
 use parva_platform::winit::event::WindowEvent;
@@ -57,6 +57,11 @@ pub struct AppConfig {
     pub window: WindowConfig,
     /// How the simulation session runs.
     pub host: HostConfig,
+    /// The session's timeline, a development tool: with `Some` the host keeps keyframes, so
+    /// [`HostHandle::seek`] and the developer window's timeline tab work. `None`, the default,
+    /// records nothing. The host must be in development mode: in a release build a run with
+    /// `Some` fails to start.
+    pub timeline: Option<TimelineConfig>,
     /// The map's colours.
     pub theme: MapTheme,
     /// Adapter selection and device features.
@@ -188,7 +193,7 @@ impl<M: GameModule> App<M> {
             overlay,
             shader_reload,
         } = self;
-        let host = HostHandle::spawn(sim, config.host.clone())?;
+        let host = HostHandle::spawn_with_timeline(sim, config.host.clone(), config.timeline)?;
         let runner = Runner {
             shader_reload,
             setup: Some(Setup {
@@ -245,7 +250,7 @@ impl<M: GameModule> App<M> {
             overlay,
             mut shader_reload,
         } = self;
-        let host = HostHandle::spawn(sim, config.host.clone())?;
+        let host = HostHandle::spawn_with_timeline(sim, config.host.clone(), config.timeline)?;
         let gpu = Gpu::new(config.gpu)?;
         let adapter = gpu.summary().clone();
         let format = wgpu::TextureFormat::Rgba8Unorm;
