@@ -1,0 +1,2 @@
+// The namespace of the mod: every definition it adds is `test_mod:<id>`.
+{ "namespace": "test_mod" }

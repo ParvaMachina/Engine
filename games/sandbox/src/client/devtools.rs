@@ -9,9 +9,9 @@ use parva_sim::{AnyTable, Snapshot};
 
 use super::commands::{Attempt, CommandPort, submit_tax};
 use super::names::parse_fx;
-use crate::sim::tables::{ArmyTable, CountryId, CountryTable, ProvinceTable, SetupTable};
+use crate::sim::tables::{ArmyTable, CountryId, CountryTable, OpinionTable, ProvinceTable};
 
-/// The four tables of the sandbox world.
+/// The tables of the sandbox world the inspector shows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SandboxTables;
 
@@ -27,7 +27,7 @@ impl TableSource for SandboxTables {
         if let Some(table) = snapshot.table::<ArmyTable>() {
             tables.push(table);
         }
-        if let Some(table) = snapshot.table::<SetupTable>() {
+        if let Some(table) = snapshot.table::<OpinionTable>() {
             tables.push(table);
         }
         tables

@@ -1,5 +1,6 @@
 //! The simulation of the sandbox: tables, calendar, systems, commands, AI,
-//! events and the game that ties them to the engine's command line.
+//! events, construction, diplomacy, the save migration and the game that ties
+//! them to the engine's command line.
 //!
 //! [`SandboxGame`] implements [`parva_cli::Game`], so the same code runs under
 //! `sandbox run --headless`, in the tests, and (later) in the windowed client.
@@ -17,16 +18,24 @@ use parva_cli::game::SetupFinding;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::Fx;
+use parva_rules::event::EventRuntime;
 use parva_save::TableRegistry;
-use parva_sim::{Access, ContentSwap, Schedule, Sim, SimBuilder, SimConfig, SystemSpec, World};
+use parva_sim::{
+    Access, ContentSwap, CooldownTable, EventHistoryTable, GroupMemberTable, GroupTable,
+    PendingChoiceTable, ProcessTable, Schedule, Sim, SimBuilder, SimConfig, SystemSpec,
+    TemplateOriginTable, World, cooldown_sweep, history_systems, register_processes,
+};
 use std::sync::Arc;
 
 pub mod ai;
 pub mod calendar;
 pub mod commands;
+pub mod construction;
 pub mod content;
+pub mod diplomacy;
 pub mod events;
 pub mod map;
+pub mod migration;
 pub mod resources;
 pub mod setup;
 pub mod systems;
@@ -35,7 +44,7 @@ pub mod view;
 
 use content::Runtime;
 use map::MapRoutes;
-use tables::{ArmyTable, CountryTable, ProvinceTable};
+use tables::{ArmyTable, CountryTable, OpinionTable, ProvinceTable};
 
 /// [`tables::Province::kind`] of a land province.
 pub const KIND_LAND: u8 = 0;
@@ -89,6 +98,39 @@ pub const WAR_SPREAD_DAYS: u64 = 360;
 /// Days after a peace before either country may be drawn into a new war.
 pub const TRUCE_DAYS: u64 = 1095;
 
+/// Gold a construction costs.
+pub const BUILD_COST: Fx = Fx::from_int(60);
+/// Work a construction takes.
+pub const BUILD_WORK: Fx = Fx::from_int(100);
+/// Work a country does in a day at the normal construction speed: a construction
+/// then takes 200 days.
+pub const BUILD_WORK_PER_DAY: Fx = Fx::from_ratio(5, 10);
+/// Development a finished construction adds to its province.
+pub const BUILD_DEVELOPMENT_GAIN: Fx = Fx::from_int(1);
+/// Days after a construction before the province may be developed again.
+pub const BUILD_COOLDOWN_DAYS: u64 = 730;
+/// The `kind` of a construction in the `process` table.
+pub const PROCESS_BUILD: u32 = 1;
+/// The cooldown key of a province that was just developed.
+pub const COOLDOWN_BUILD: u32 = 1;
+
+/// The best opinion a country can have of another.
+pub const MAX_OPINION: Fx = Fx::from_int(100);
+/// The worst opinion a country can have of another.
+pub const MIN_OPINION: Fx = Fx::from_int(-100);
+/// The opinion a country drifts to of a neighbour it is at peace with.
+pub const NEIGHBOUR_OPINION: Fx = Fx::from_int(20);
+/// How far an opinion drifts in a month.
+pub const OPINION_DRIFT: Fx = Fx::from_int(1);
+/// What a declaration of war costs the aggressor in its target's eyes.
+pub const DECLARATION_OPINION_TARGET: Fx = Fx::from_int(-50);
+/// What a declaration of war costs the target in the aggressor's eyes.
+pub const DECLARATION_OPINION_AGGRESSOR: Fx = Fx::from_int(-25);
+/// What taking a province costs the taker in the eyes of who lost it.
+pub const CAPTURE_OPINION: Fx = Fx::from_int(-5);
+
+/// The treasury an AI country wants before it develops a province.
+pub const AI_BUILD_TREASURY: Fx = Fx::from_int(150);
 /// The AI never sets a tax rate above this.
 pub const AI_MAX_TAX_RATE: Fx = Fx::from_ratio(4, 10);
 /// The AI never sets a tax rate below this.
@@ -103,8 +145,8 @@ pub const AI_MIN_ARMY_STRENGTH_FOR_WAR: Fx = Fx::from_int(50);
 pub const AI_WAR_THRESHOLD: Fx = Fx::from_int(10);
 
 /// Puts a simulation together: the world (new, or the loaded one), the resources
-/// (the compiled content and the map's routes), the systems, the event handlers,
-/// the commands and the invariants.
+/// (the compiled content and events, and the map's routes), the systems, the
+/// event handlers, the commands and the invariants.
 ///
 /// Returns the builder and the world instead of a finished [`Sim`], so that a
 /// caller can still add to it. [`SandboxGame::build_sim`] finishes it.
@@ -120,10 +162,9 @@ pub fn assemble(
     start: SimStart<'_>,
 ) -> Result<(SimBuilder, World), BoxError> {
     let runtime = Arc::new(Runtime::build(content)?);
+    let events = content::event_runtime(content)?;
     let world = match start {
-        SimStart::New { scenario } => {
-            setup::build_world(content, content::content_key(content), scenario)?
-        }
+        SimStart::New { scenario } => setup::build_world(content, scenario)?,
         SimStart::Loaded { world } => world,
     };
 
@@ -134,7 +175,37 @@ pub fn assemble(
     });
     builder
         .resource(runtime)?
-        .resource(Arc::new(MapRoutes::new()))?
+        .resource(Arc::new(MapRoutes::new()))?;
+    add_systems(&mut builder, &events)?;
+    register_processes(&mut builder)?;
+    builder.subscribe(construction::completion_handler())?;
+    for handler in events::handlers() {
+        builder.add_event_handler(handler)?;
+    }
+    builder
+        .register_command::<commands::SetTaxRate>()?
+        .register_command::<commands::MoveArmy>()?
+        .register_command::<commands::DeclareWar>()?
+        .register_command::<commands::Build>()?
+        .register_command::<commands::SetController>()?;
+    for invariant in systems::invariants() {
+        builder.add_invariant(invariant)?;
+    }
+    Ok((builder, world))
+}
+
+/// The access of a system that evaluates modifiers, whose conditions may ask
+/// `had_event`.
+fn rules_access(access: Access) -> Access {
+    access
+        .resource::<Runtime>()
+        .resource::<EventRuntime>()
+        .read::<EventHistoryTable>()
+}
+
+/// Registers the systems, in the order their effects apply.
+fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), BoxError> {
+    builder
         .add_system(SystemSpec::decide(
             "march",
             Schedule::daily(),
@@ -153,51 +224,56 @@ pub fn assemble(
             Access::new()
                 .read::<ArmyTable>()
                 .read::<CountryTable>()
-                .write::<ProvinceTable>(),
+                .write::<ProvinceTable>()
+                .write::<OpinionTable>(),
             systems::siege,
         ))?
         .add_system(SystemSpec::decide(
             "economy",
             Schedule::monthly().staggered(),
-            Access::new()
-                .resource::<Runtime>()
+            rules_access(Access::new())
                 .write::<CountryTable>()
                 .write::<ProvinceTable>()
                 .write::<ArmyTable>(),
             systems::economy,
         ))?
         .add_system(SystemSpec::decide(
-            "draw_events",
+            "construction",
             Schedule::monthly().staggered(),
-            Access::new()
-                .resource::<Runtime>()
-                .read::<CountryTable>()
-                .read::<ProvinceTable>()
-                .events(&[events::EVENT_CONTENT]),
-            events::draw_events,
+            construction::progress_access()
+                .resource::<EventRuntime>()
+                .read::<EventHistoryTable>(),
+            construction::progress,
         ))?
         .add_system(SystemSpec::decide(
-            "ai",
+            "diplomacy",
             Schedule::monthly().staggered(),
-            // The AI writes nothing itself: it asks for commands.
             Access::new()
-                .resource::<MapRoutes>()
-                .read::<ProvinceTable>()
                 .read::<CountryTable>()
-                .read::<ArmyTable>(),
-            ai::think,
+                .read::<ProvinceTable>()
+                .write::<OpinionTable>(),
+            diplomacy::drift,
         ))?;
-    for handler in events::handlers() {
-        builder.add_event_handler(handler)?;
+    events.install(builder)?;
+    builder.add_system(SystemSpec::decide(
+        "ai",
+        Schedule::monthly().staggered(),
+        // The AI writes nothing itself: it asks for commands.
+        Access::new()
+            .resource::<MapRoutes>()
+            .read::<ProvinceTable>()
+            .read::<CountryTable>()
+            .read::<ArmyTable>()
+            .read::<OpinionTable>()
+            .read::<ProcessTable>()
+            .read::<CooldownTable>(),
+        ai::think,
+    ))?;
+    for sampler in history_systems::<CountryTable>() {
+        builder.add_system(sampler)?;
     }
-    builder
-        .register_command::<commands::SetTaxRate>()?
-        .register_command::<commands::MoveArmy>()?
-        .register_command::<commands::DeclareWar>()?;
-    for invariant in systems::invariants() {
-        builder.add_invariant(invariant)?;
-    }
-    Ok((builder, world))
+    builder.add_system(cooldown_sweep())?;
+    Ok(())
 }
 
 /// The sandbox as a game of the engine's command line.
@@ -227,10 +303,21 @@ impl Game for SandboxGame {
     fn table_registry(&self) -> Result<TableRegistry, BoxError> {
         let mut registry = TableRegistry::new();
         registry
-            .register::<tables::SetupTable>()?
             .register::<tables::ProvinceTable>()?
             .register::<tables::CountryTable>()?
-            .register::<tables::ArmyTable>()?;
+            .register::<tables::ArmyTable>()?
+            .register::<tables::OpinionTable>()?
+            .register::<EventHistoryTable>()?
+            .register::<PendingChoiceTable>()?
+            .register::<ProcessTable>()?
+            .register::<CooldownTable>()?
+            .register::<GroupTable>()?
+            .register::<GroupMemberTable>()?
+            .register::<TemplateOriginTable>()?
+            .set_save_schema(migration::SAVE_SCHEMA)?
+            .add_migration(migration::m1_to_m2()?)?;
+        // Queued events of these kinds hold only row ids no migration step moves.
+        registry.declare_plain_events(&[events::EVENT_PEACE.0, events::EVENT_M1_CONTENT.0]);
         Ok(registry)
     }
 
@@ -242,12 +329,20 @@ impl Game for SandboxGame {
         setup::check_content(content)
     }
 
-    /// The content resource of `content`: what a replay of a run that swapped
-    /// content puts under the simulation at the boundary the run swapped at.
-    /// The map does not depend on content, so only the runtime is replaced.
+    /// The content resources of `content`: what a running host that swaps
+    /// content, or a replay of such a run, puts under the simulation at the
+    /// boundary of the swap. The map does not depend on content.
+    ///
+    /// A swap only changes what existing definitions say: the engine refuses one
+    /// that adds, removes or reorders definitions (`swap.needs_restart`), so the
+    /// indices the event history, the pending choices and the queue hold stay
+    /// right.
     fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
         let runtime = Runtime::build(content)?;
-        Ok(ContentSwap::new(*content.fingerprint().as_bytes()).with_resource(Arc::new(runtime)))
+        let events = content::event_runtime(content)?;
+        Ok(ContentSwap::new(*content.fingerprint().as_bytes())
+            .with_resource(Arc::new(runtime))
+            .with_resource(Arc::new(events)))
     }
 
     fn build_sim(

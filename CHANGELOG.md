@@ -56,4 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `schema errors` lists `validate_diagnostics`; a test keeps `docs/error-codes.md` equal to the catalogues in code.
 - Archive of the M1 build: `games/sandbox/tests/fixtures/m1/` holds the save and replay of seed 1 at year 10 written by the M1 binary.
 
+### Changed (sandbox)
+
+- The reference game uses the rule framework: content events that chain and offer a choice, a recurring action, constructions that take months and leave a cooldown (`sandbox.build`), opinions between countries, a treasury history, modifier layers and keys (tax efficiency, construction speed), country templates, a namespaced test mod and rule tests. `sandbox.set_controller` hands a country to a player or back to the AI, with its open event choices; orders the AI gave before the handover are refused. The AI's commands and choices carry an issuer of their own (the country's issuer with the top bit set).
+- The sandbox map has regions, terrain and typed edges; armies follow the cheapest route and cannot cross a ridge.
+- Sandbox saves are save schema `2`. A save of M1 is migrated on load (the `setup` table is dropped; M1's content and map fingerprints are accepted). A replay of M1 is refused (`save.identity_mismatch`): it was recorded on other content.
+- The columns sandbox content may write are declared in its rule schema, so writing another one is a content diagnostic (it was `setup.invalid`).
+- The golden hashes of the sandbox moved.
+
 [Unreleased]: https://github.com/ParvaMachina/Engine/commits/main

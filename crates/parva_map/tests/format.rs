@@ -218,9 +218,10 @@ fn only_versions_one_and_two_are_read() {
 }
 
 #[test]
-fn the_committed_sandbox_artifact_still_loads() {
-    // Baked with format version 1; games/sandbox/map/baked is regenerated only in Phase 20.
-    let bytes = include_bytes!("../../../games/sandbox/map/baked/sandbox.pmap");
+fn a_version_one_artifact_of_the_sandbox_still_loads() {
+    // The sandbox map as M1 shipped it, baked with format version 1 and kept here
+    // so that a real version 1 artifact stays covered; never rebaked.
+    let bytes = include_bytes!("fixtures/sandbox-v1.pmap");
     assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 1);
     let map = BakedMap::decode(bytes).expect("the version 1 sandbox map decodes");
     assert!(map.graph().province_count() > 0);

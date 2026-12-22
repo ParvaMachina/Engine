@@ -443,14 +443,20 @@ impl SmokeScript {
         let Some(player) = client.player else {
             return;
         };
+        // The modifiers of the tax efficiency; those of the construction speed
+        // are another key.
         let modifiers = client
             .db
             .kind(crate::sim::content::KIND_MODIFIER)
-            .map_or(0, |kind| kind.len());
+            .map_or(0, |kind| {
+                kind.iter()
+                    .filter(|definition| definition.data()["key"] != "construction_speed")
+                    .count()
+            });
         match explain::tax_efficiency_tooltip(snapshot, &client.db, player) {
             Some((breakdown, tooltip)) => {
                 self.check(
-                    "the explanation itemises every content modifier",
+                    "the explanation itemises every tax modifier",
                     breakdown.items.len() == modifiers
                         && tooltip.lines.len() == modifiers
                         && modifiers > 0,

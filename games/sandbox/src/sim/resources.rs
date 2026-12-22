@@ -2,9 +2,10 @@
 //! reads one: a snapshot (command validation, the interface), a decide system's
 //! context, an effect or event handler's context.
 //!
-//! The sandbox has two resources: the compiled content ([`super::content::Runtime`])
-//! and the map's route lookups ([`super::map::MapRoutes`]). Both are immutable data
-//! that is not state; see [`parva_sim::resource`].
+//! The sandbox has three resources: the compiled content ([`super::content::Runtime`]),
+//! the compiled events ([`parva_rules::event::EventRuntime`]) and the map's route
+//! lookups ([`super::map::MapRoutes`]). All are immutable data that is not state;
+//! see [`parva_sim::resource`].
 
 use parva_sim::{ApplyCtx, DecideCtx, Resource, ResourceError, Snapshot};
 

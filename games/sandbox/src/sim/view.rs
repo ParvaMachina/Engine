@@ -3,9 +3,14 @@
 //! context. Commands and the AI share their checks through it, and the rule
 //! language reads the tables through [`WorldData`].
 
-use parva_rules::{ColumnRef, DataSource, Value};
-use parva_sim::{ApplyCtx, DecideCtx, Fx, RowId, Snapshot, Table, TableAccessError};
+use parva_rules::event::{EventRuntime, event_age_days_in_slot};
+use parva_rules::{ColumnRef, DataSource, Moment, Value};
+use parva_sim::{
+    ApplyCtx, DecideCtx, EventHistoryTable, Fx, RowId, Snapshot, Table, TableAccessError,
+};
 
+use super::calendar::date_of;
+use super::resources::Resources;
 use super::tables::{CountryTable, ProvinceTable};
 
 /// Read access to the world's tables.
@@ -67,10 +72,47 @@ fn number(value: u64) -> Value {
 ///
 /// A table the reader may not read, a row that does not exist and a column the
 /// rules cannot read all answer `None`, which the language turns into the type's
-/// default.
-pub struct WorldData<'a, V: View + ?Sized>(pub &'a V);
+/// default. `had_event` needs the event runtime resource and the
+/// `event_history` table; a reader that declared neither sees no event.
+pub struct WorldData<'a, V: View + Resources + ?Sized>(pub &'a V);
 
-impl<V: View + ?Sized> DataSource for WorldData<'_, V> {
+impl<V: View + Resources + ?Sized> DataSource for WorldData<'_, V> {
+    fn moment(&self) -> Moment {
+        let tick = self.0.now();
+        let date = date_of(tick);
+        Moment {
+            tick,
+            year: date.year,
+            month: date.month,
+            day: date.day,
+        }
+    }
+
+    fn event_age(&self, id: &str, table: &'static str, row: u32) -> Option<u64> {
+        let runtime = self.0.resource::<EventRuntime>().ok()?;
+        let history = self.0.table::<EventHistoryTable>().ok()?;
+        // Countries and provinces are never removed, so a slot names one row.
+        event_age_days_in_slot(runtime.set(), history, self.0.now(), id, table, row)
+    }
+
+    fn rows(&self, table: &'static str, limit: usize) -> Vec<u32> {
+        fn slots<I: RowId>(ids: impl Iterator<Item = I>, limit: usize) -> Vec<u32> {
+            ids.take(limit).map(RowId::index).collect()
+        }
+        match table {
+            "country" => self
+                .0
+                .table::<CountryTable>()
+                .map(|table| slots(table.ids(), limit)),
+            "province" => self
+                .0
+                .table::<ProvinceTable>()
+                .map(|table| slots(table.ids(), limit)),
+            _ => return Vec::new(),
+        }
+        .unwrap_or_default()
+    }
+
     fn read(&self, column: ColumnRef, row: u32) -> Option<Value> {
         let row = usize::try_from(row).ok()?;
         match column.table {

@@ -167,14 +167,14 @@ fn the_command_line_tells_the_client_from_the_commands() {
 }
 
 #[test]
-fn the_inspector_reads_every_table_of_the_world_through_reflection() {
+fn the_inspector_reads_its_tables_through_reflection() {
     let db = base_db();
     let sim = new_sim(&db, SEED);
     let snapshot = sim.snapshot();
     let tables = SandboxTables.tables(&snapshot);
     assert_eq!(
         tables.iter().map(|table| table.name()).collect::<Vec<_>>(),
-        ["country", "province", "army", "setup"]
+        ["country", "province", "army", "opinion"]
     );
 
     let provinces = tables
@@ -318,10 +318,14 @@ fn the_tax_explanation_lists_every_modifier_with_its_source() {
         explain::tax_efficiency_tooltip(&snapshot, &db, ita).expect("a breakdown");
     assert!(breakdown.is_consistent());
     assert_eq!(tooltip.title, "Tax efficiency");
+    // Every modifier of the tax efficiency; those of the construction speed are
+    // another key.
     let modifiers = db
         .kind(sandbox::sim::content::KIND_MODIFIER)
         .expect("modifiers")
-        .len();
+        .iter()
+        .filter(|definition| definition.data()["key"] != "construction_speed")
+        .count();
     assert_eq!(breakdown.items.len(), modifiers);
     assert_eq!(tooltip.lines.len(), modifiers);
     let text: Vec<&str> = tooltip

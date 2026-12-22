@@ -1,17 +1,18 @@
-//! A new world: the map's provinces, the content's countries and their armies.
+//! A new world: the map's provinces, the content's countries and their armies,
+//! and the empty tables the engine's events and processes need.
 
 use parva_cli::DEFAULT_SCENARIO;
 use parva_cli::game::SetupFinding;
 use parva_content::{ContentDb, Definition, KindTable};
 use parva_det::Fx;
 use parva_map::{MapGraph, ProvinceKind};
-use parva_sim::{World, WorldError};
+use parva_sim::{EventHistoryTable, PendingChoiceTable, World, WorldError, add_framework_tables};
 
-use super::content::{CountryDef, KIND_COUNTRY, Runtime};
+use super::content::{CountryDef, KIND_COUNTRY, Runtime, event_runtime};
 use super::map::{MapError, graph};
 use super::tables::{
-    Army, ArmyTable, Country, CountryId, CountryTable, Province, ProvinceId, ProvinceTable, Setup,
-    SetupTable,
+    Army, ArmyTable, Country, CountryId, CountryTable, OpinionTable, Province, ProvinceId,
+    ProvinceTable,
 };
 use super::{KIND_IMPASSABLE, KIND_LAND, KIND_WATER, START_STABILITY};
 
@@ -134,13 +135,12 @@ fn resolve_country(
 }
 
 /// Everything about `content` that keeps it from starting a game, found without
-/// building the world: the content the systems cannot run on (an event writing a
-/// column content may not write, a definition that does not parse) and every
-/// country that does not fit the map. `validate` reports these; `run` would stop
-/// at the first of them.
+/// building the world: the content the systems cannot run on (a definition that
+/// does not parse) and every country that does not fit the map. `validate`
+/// reports these; `run` would stop at the first of them.
 pub fn check_content(content: &ContentDb) -> Vec<SetupFinding> {
     let mut findings = Vec::new();
-    if let Err(error) = Runtime::build(content) {
+    if let Err(error) = Runtime::build(content).and_then(|_| event_runtime(content).map(drop)) {
         let at = error
             .definition()
             .and_then(|(kind, id)| content.kind(kind)?.by_id(id)?.origin().cloned());
@@ -175,17 +175,12 @@ pub fn check_content(content: &ContentDb) -> Vec<SetupFinding> {
     findings
 }
 
-/// Builds the world of a new game of `scenario` from `content`; its `setup` row
-/// records `content_key`, the short form of the content's fingerprint.
+/// Builds the world of a new game of `scenario` from `content`.
 ///
 /// # Errors
 ///
 /// Fails when the scenario is unknown or the content does not fit the map.
-pub fn build_world(
-    content: &ContentDb,
-    content_key: u64,
-    scenario: &str,
-) -> Result<World, SetupError> {
+pub fn build_world(content: &ContentDb, scenario: &str) -> Result<World, SetupError> {
     if scenario != DEFAULT_SCENARIO {
         return Err(SetupError::UnknownScenario(scenario.to_owned()));
     }
@@ -268,15 +263,13 @@ pub fn build_world(
         }
     }
 
-    let mut setup = SetupTable::new();
-    setup
-        .insert(Setup { content_key })
-        .ok_or(SetupError::TableFull("setup"))?;
-
     let mut world = World::new();
-    world.insert(setup)?;
     world.insert(provinces)?;
     world.insert(countries)?;
     world.insert(armies)?;
+    world.insert(OpinionTable::new())?;
+    world.insert(EventHistoryTable::new())?;
+    world.insert(PendingChoiceTable::new())?;
+    add_framework_tables(&mut world)?;
     Ok(world)
 }

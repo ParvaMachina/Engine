@@ -122,7 +122,22 @@ fn the_state_commands_read_a_sandbox_world() {
         .iter()
         .map(|table| table["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tables, ["army", "country", "province", "setup"]);
+    assert_eq!(
+        tables,
+        [
+            "army",
+            "cooldown",
+            "country",
+            "event_history",
+            "group",
+            "group_member",
+            "opinion",
+            "pending_choice",
+            "process",
+            "province",
+            "template_origin"
+        ]
+    );
     let systems: Vec<&str> = result["systems"]
         .as_array()
         .unwrap()

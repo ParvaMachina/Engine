@@ -31,12 +31,12 @@ fn the_test_mod_patches_definitions_of_the_base_layer() {
     assert_eq!(data(&base, "country", "ita")["treasury"], json!(150));
     assert_eq!(data(&modded, "country", "ita")["treasury"], json!(500));
     assert_eq!(
-        data(&base, "event", "harvest_failure")["chance_permille"],
-        json!(30)
+        data(&base, "event", "harvest_failure")["chance"],
+        json!("0.03")
     );
     assert_eq!(
-        data(&modded, "event", "harvest_failure")["chance_permille"],
-        json!(120)
+        data(&modded, "event", "harvest_failure")["chance"],
+        json!("0.12")
     );
     // ...and the rest of those definitions did not.
     let mut patched = data(&modded, "country", "ita");
@@ -47,8 +47,17 @@ fn the_test_mod_patches_definitions_of_the_base_layer() {
         data(&modded, "country", "fra")
     );
 
-    // The mod adds nothing: the same definitions exist.
-    for kind in ["country", "modifier", "event"] {
+    // The mod adds one modifier, named in its namespace; nothing else.
+    assert!(
+        modded
+            .kind("modifier")
+            .is_some_and(|table| table.by_id("test_mod:golden_age").is_some())
+    );
+    assert_eq!(
+        base.kind("modifier").map(|table| table.len() + 1),
+        modded.kind("modifier").map(|table| table.len())
+    );
+    for kind in ["country", "event", "recurring_action"] {
         assert_eq!(
             base.kind(kind).map(|table| table.len()),
             modded.kind(kind).map(|table| table.len()),

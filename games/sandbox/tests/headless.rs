@@ -120,10 +120,9 @@ fn validate_reports_the_content_of_the_game() {
             .map(|entry| entry["definitions"].as_u64().unwrap_or(0))
     };
     assert_eq!(count("country"), Some(19));
-    assert_eq!(count("modifier"), Some(4));
-    // The brief asks for five to ten conditional events.
-    let events = count("event").expect("the event kind");
-    assert!((5..=10).contains(&events), "{events} events");
+    assert_eq!(count("modifier"), Some(8));
+    assert_eq!(count("event"), Some(11));
+    assert_eq!(count("recurring_action"), Some(1));
 }
 
 #[test]
@@ -133,7 +132,8 @@ fn the_content_schema_is_published() {
     for needle in [
         "CountryDef",
         "ModifierDef",
-        "EventDef",
+        "EventContent",
+        "RecurringContent",
         "x-parva-effects",
         "x-parva-expr",
     ] {
@@ -184,8 +184,8 @@ fn content_with_a_mistake_is_refused_with_a_diagnostic_that_says_where() {
         "bad_content",
         r#"
         { "kind": "event", "id": "typo",
-          "data": { "title": "event.typo.title", "trigger": "actor.stabilty > 3",
-                    "chance_permille": 10, "delay_days": 0, "effects": [] } },
+          "data": { "title": "event.typo.title", "scope": "actor",
+                    "trigger": "actor.stabilty > 3", "chance": "0.01" } },
         { "kind": "country", "id": "xyz",
           "data": { "name": "country.xyz.name", "capital": "ita_roma", "treasury": 1,
                     "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true,
@@ -215,24 +215,21 @@ fn content_with_a_mistake_is_refused_with_a_diagnostic_that_says_where() {
     }
 }
 
+/// An event that writes a column the rule schema does not open for writing.
+const CHEAT: &str = r#"
+    { "kind": "event", "id": "cheat",
+      "data": { "title": "event.cheat.title", "scope": "actor", "trigger": "true",
+                "chance": "0.01",
+                "immediate": [ { "op": "set", "target": "actor.at_war", "value": "true" } ] } }
+"#;
+
 #[test]
 fn an_event_that_writes_a_column_content_may_not_write_stops_the_run_before_it_starts() {
-    let extra = layer_with(
-        "unwritable",
-        r#"
-        { "kind": "event", "id": "cheat",
-          "data": { "title": "event.cheat.title", "trigger": "true",
-                    "chance_permille": 10, "delay_days": 0,
-                    "effects": [ { "op": "set", "target": "actor.at_war", "value": "true" } ] } }
-        "#,
-    );
+    let extra = layer_with("unwritable", CHEAT);
     let out = with_base(&extra, &["run", "--headless", "--years", "1"]);
-    assert_ne!(out.code, 0);
+    assert_eq!(out.code, parva_cli::exit::CONTENT, "{}", out.stdout);
     let value = document(&out);
-    assert_eq!(value["error"]["code"], "game.setup_failed");
-    let message = value["error"]["message"].as_str().unwrap_or("");
-    assert!(message.contains("cannot write"), "{message}");
-    assert!(message.contains("country.at_war"), "{message}");
+    assert_eq!(value["error"]["code"], "content.invalid");
 }
 
 #[test]
@@ -264,7 +261,17 @@ fn bench_times_every_system_of_the_game() {
         .iter()
         .filter_map(|entry| entry["name"].as_str())
         .collect();
-    for name in ["march", "combat", "siege", "economy", "draw_events", "ai"] {
+    for name in [
+        "march",
+        "combat",
+        "siege",
+        "economy",
+        "construction",
+        "diplomacy",
+        "events.pulse",
+        "events.ai_choice",
+        "ai",
+    ] {
         assert!(names.contains(&name), "{name} is not timed: {names:?}");
     }
 }
@@ -367,21 +374,18 @@ fn validate_refuses_an_id_that_is_not_a_tag_and_an_event_that_writes_what_it_may
     );
     assert!(findings[0]["help"].as_str().unwrap().contains("four"));
 
-    let cheat = layer_with(
-        "validate_unwritable",
-        r#"
-        { "kind": "event", "id": "cheat",
-          "data": { "title": "event.cheat.title", "trigger": "true",
-                    "chance_permille": 10, "delay_days": 0,
-                    "effects": [ { "op": "set", "target": "actor.at_war", "value": "true" } ] } }
-        "#,
-    );
-    let findings = setup_findings(&cheat);
-    assert_eq!(findings.len(), 1, "{findings:#?}");
-    let message = findings[0]["message"].as_str().unwrap();
-    assert!(message.contains("country.at_war"), "{message}");
+    let cheat = layer_with("validate_unwritable", CHEAT);
+    let out = with_base(&cheat, &["validate"]);
+    assert_eq!(out.code, parva_cli::exit::CONTENT, "{}", out.stdout);
+    let value = document(&out);
+    let diagnostics = value["result"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    let message = diagnostics[0]["message"].as_str().unwrap();
+    assert!(message.contains("at_war"), "{message}");
     assert!(
-        findings[0]["file"]
+        diagnostics[0]["file"]
             .as_str()
             .unwrap()
             .ends_with("extra.jsonc")
@@ -536,7 +540,7 @@ fn the_m1_archive_is_still_read_and_its_state_resumes() {
 }
 
 #[test]
-fn the_m1_replay_archive_is_still_read_but_no_longer_reproduces() {
+fn the_m1_replay_archive_is_still_read_but_belongs_to_other_content() {
     let replay =
         parva_save::read_replay_file(&fixture("seed1-y10.prvr"), &parva_save::Limits::default())
             .expect("the archived replay is readable");
@@ -549,15 +553,15 @@ fn the_m1_replay_archive_is_still_read_but_no_longer_reproduces() {
         Some(0x81b1_d755_8a76_294d)
     );
 
-    // M2 does not play M1's game: running it says where the two part ways.
+    // M2 has other content: a replay is played only on the content it recorded.
     let out = sandbox(&[
         "replay",
         text(&fixture("seed1-y10.prvr")),
         "--format",
         "json",
     ]);
-    assert_eq!(out.code, parva_cli::exit::DIVERGED, "{}", out.stdout);
-    assert_eq!(document(&out)["error"]["code"], "replay.diverged");
+    assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
+    assert_eq!(document(&out)["error"]["code"], "save.identity_mismatch");
 }
 
 // --- the bounds of a run --------------------------------------------------------------

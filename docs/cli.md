@@ -103,7 +103,7 @@ The JSON `result` carries the game and its version, the content summary (fingerp
 
 ### `sandbox validate`
 
-Compiles the content and reports every problem. Content that compiles is then checked by the game for what only the game knows (for the sandbox: every country's capital is a land province of the map that no other country owns, every event writes only columns content may write), so what validates here starts a game in `run`.
+Compiles the content and reports every problem. Content that compiles is then checked by the game for what only the game knows (for the sandbox: every country's capital is a land province of the map that no other country owns), so what validates here starts a game in `run`.
 
 | Option | Meaning |
 |---|---|

@@ -2,7 +2,7 @@
 
 The minimal reference game of the ParvaMachina Engine. It is small on purpose: just enough game to drive every part of the engine from end to end, and the best worked example of how a game uses it. It is not a product and its balance is not a design.
 
-The world is a Natural Earth based map of 710 provinces (566 land, 143 water, 1 impassable) with 19 countries on it. Each country has a treasury, a tax rate, stability and armies. Taxes, upkeep, stability and growth run monthly; armies march along the map's shortest paths, fight, besiege provinces and take them; countries declare wars that end by a scheduled peace; content events (a harvest failure, a trade boom, ...) happen by chance when their trigger holds; an AI plays every country the player does not.
+The world is a Natural Earth based map of 710 provinces (566 land, 143 water, 1 impassable) with 19 countries on it. Each country has a treasury (with two years of history), a tax rate, stability, armies and an opinion of others. Taxes, upkeep, stability and growth run monthly; armies march along the cheapest route over terrain, rivers, passes and straits (a ridge cannot be crossed), fight, besiege provinces and take them; countries declare wars that end by a scheduled peace, and develop provinces by constructions that take months; content events happen by chance when their trigger holds, some start further events and some ask for a choice; an AI plays every country the player does not.
 
 ## Run it
 
@@ -22,6 +22,15 @@ cargo run -q -p sandbox --no-default-features -- validate
 # Print the schema of the content files, and the error code catalogue.
 cargo run -q -p sandbox --no-default-features -- schema content
 cargo run -q -p sandbox --no-default-features -- schema errors
+```
+
+Run the rule tests of the content, and carry a save of M1 on (it is migrated as it loads):
+
+```bash
+cargo run -q -p sandbox --no-default-features -- test-rules games/sandbox/content/rule_tests \
+  --content games/sandbox/content/base
+cargo run -q -p sandbox --no-default-features -- run --headless --years 1 \
+  --from-save games/sandbox/tests/fixtures/m1/seed1-y10.prvs
 ```
 
 Record a run, replay it and bisect it against a trace:
@@ -63,23 +72,27 @@ tools/dev/run.sh sh -c 'PARVA_REQUIRE_GPU=1 cargo run --release -p sandbox -- --
 
 | Path | Contents |
 |---|---|
-| `src/sim/` | The simulation: `tables.rs` (setup, province, country, army), `systems.rs` (march, combat, siege, economy), `commands.rs` (set tax rate, move army, declare war), `events.rs`, `ai.rs`, `content.rs` (the content kinds and their compiled runtime), `calendar.rs`, `map.rs`, `setup.rs`, `view.rs`. `SandboxGame` in `mod.rs` implements the engine's `Game` trait. |
+| `src/sim/` | The simulation: `tables.rs` (province, country, army, opinion), `systems.rs` (march, combat, siege, economy), `construction.rs`, `diplomacy.rs`, `commands.rs` (set tax rate, move army, declare war, build, set controller), `events.rs` (peace, and how the engine's content events read the sandbox), `ai.rs`, `content.rs` (the content kinds, the writable columns, the modifier keys and the compiled runtime), `migration.rs` (M1 saves), `calendar.rs`, `map.rs`, `setup.rs`, `view.rs`. `SandboxGame` in `mod.rs` implements the engine's `Game` trait. |
 | `src/client/` | The windowed client, a `GameModule` of `parva_app`: HUD, province panel, country table, map modes, explanations, save and load, the offscreen smoke script and the frame-time benchmark. Behind the `client` feature. |
-| `content/base/` | The base content layer: `countries.jsonc`, `modifiers.jsonc`, `events.jsonc`. |
-| `content/mods/test_mod/` | A test mod: a richer Italy and a harsher harvest failure, as two `patch` operations. |
+| `content/base/` | The base content layer: `countries.jsonc` (with templates), `modifiers.jsonc`, `events.jsonc`, `recurring.jsonc`. |
+| `content/mods/test_mod/` | A test mod with the namespace `test_mod`: two `patch` operations and a modifier of its own. |
+| `content/rule_tests/` | Rule tests for `sandbox test-rules`. |
 | `map/` | The map: `source/` (province raster and definitions), `baked/sandbox.pmap` (the artifact), `ATTRIBUTION.md`. |
 | `tools/mapsrc/` | The map curation tool, a standalone package outside the workspace. See its README. |
-| `tests/` | Golden hashes, headless runs, save and load, bisect, commands, the mod layer, border level of detail, the offscreen client. |
+| `tests/` | Golden hashes, headless runs, save and load, the M1 migration, bisect, commands, the event chain, hot reload, crash bundles, rule tests, the mod layer, border level of detail, the offscreen client. |
 
 The `sim` module is built always; the `client` feature adds the presentation crates. `cargo xtask check-headless -p sandbox` proves that the headless build reaches none of them.
 
 ## Content
 
-Three kinds of definitions, each a Rust type whose JSON Schema is generated (`sandbox schema content`):
+Four kinds of definitions, each a Rust type whose JSON Schema is generated (`sandbox schema content`):
 
-- `country`: a country and where it starts (name key, capital, treasury, tax rate in thousandths, armies, whether the AI plays it);
-- `modifier`: a contribution to every country's tax efficiency, with an optional condition;
-- `event`: a monthly chance of something happening to a country, with a trigger and effects written in the rule language (`"actor.capital.development > 4 and not actor.at_war"`).
+- `country`: a country and where it starts (name key, capital, treasury, tax rate in thousandths, armies, whether the AI plays it); what countries share lives in templates they `extends`;
+- `modifier`: a contribution to every country's tax efficiency or construction speed, in the `flat`, `increase` or `multiply` layer, with an optional condition;
+- `event`: the engine's event kind: a trigger, a monthly `chance` (or `mtth`), delays, effects and options, written in the rule language (`"actor.capital.development > 4 and not actor.at_war"`). A harvest failure in an uneasy realm starts a chain: bread riots, then demands the country answers, and suppressing them may end in an uprising;
+- `recurring_action`: effects run every so many days.
+
+Content may write `country.treasury`, `country.tax_rate`, `country.stability`, `province.development` and `province.population`. A run that watches its content takes changed values of existing definitions; adding, removing or reordering definitions needs a restart, and a save made with other content is refused.
 
 Add layers on top of the base with `--content`, base first:
 

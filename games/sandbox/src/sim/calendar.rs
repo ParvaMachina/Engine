@@ -25,3 +25,11 @@ pub fn start_day() -> Day {
         .day_of(Date::new(START_YEAR, 1, 1))
         .unwrap_or(Day(0))
 }
+
+/// The date of tick `tick`; the first day, for a tick no date exists for.
+pub fn date_of(tick: u64) -> Date {
+    let days = i64::try_from(tick).unwrap_or(i64::MAX);
+    DayCalendar
+        .date_of(Day(start_day().0.saturating_add(days)))
+        .unwrap_or(Date::new(START_YEAR, 1, 1))
+}

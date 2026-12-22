@@ -1,0 +1,69 @@
+// Rule tests of the events, above all of the chain a harvest failure starts.
+{
+  "tests": [
+    {
+      "name": "a harvest failure in an uneasy realm leads to bread riots",
+      "world": { "country": { "0": { "treasury": 100, "stability": 50 } } },
+      "scopes": { "actor": 0 },
+      "effects": { "from": { "kind": "event", "id": "harvest_failure", "field": "/immediate" } },
+      "expect": {
+        "writes": [
+          { "target": "country.treasury", "row": 0, "op": "add", "value": -20 },
+          { "target": "country.stability", "row": 0, "op": "add", "value": -3 },
+        ],
+        "events": [{ "id": "bread_riots", "row": 0, "delay_days": 30 }],
+      },
+    },
+    {
+      "name": "a calm realm weathers a harvest failure",
+      "world": { "country": { "0": { "treasury": 100, "stability": 80 } } },
+      "scopes": { "actor": 0 },
+      "effects": { "from": { "kind": "event", "id": "harvest_failure", "field": "/immediate" } },
+      "expect": {
+        "writes": [
+          { "target": "country.treasury", "row": 0, "op": "add", "value": -20 },
+          { "target": "country.stability", "row": 0, "op": "add", "value": -3 },
+        ],
+      },
+    },
+    {
+      "name": "conceding costs gold and calms the realm",
+      "world": { "country": { "0": { "treasury": 100, "stability": 40 } } },
+      "scopes": { "actor": 0 },
+      "effects": { "from": { "kind": "event", "id": "peasant_demands", "field": "/options/0/effects" } },
+      "expect": {
+        "writes": [
+          { "target": "country.treasury", "row": 0, "op": "add", "value": -40 },
+          { "target": "country.stability", "row": 0, "op": "add", "value": 10 },
+        ],
+      },
+    },
+    {
+      "name": "suppressing the peasants may end in an uprising",
+      "world": { "country": { "0": { "treasury": 100, "stability": 40 } } },
+      "scopes": { "actor": 0 },
+      "effects": { "from": { "kind": "event", "id": "peasant_demands", "field": "/options/1/effects" } },
+      "expect": {
+        "writes": [
+          { "target": "country.treasury", "row": 0, "op": "add", "value": -10 },
+          { "target": "country.stability", "row": 0, "op": "add", "value": -8 },
+        ],
+        "events": [{ "id": "uprising", "row": 0, "delay_days": 90 }],
+      },
+    },
+    {
+      "name": "a restless country with money starts to reform",
+      "world": { "country": { "0": { "treasury": 150, "stability": 40 } } },
+      "scopes": { "actor": 0 },
+      "condition": { "from": { "kind": "event", "id": "reform_movement", "field": "/trigger" } },
+      "expect": true,
+    },
+    {
+      "name": "a country at war does not hold a coronation festival",
+      "world": { "country": { "0": { "treasury": 500, "at_war": true } } },
+      "scopes": { "actor": 0 },
+      "condition": { "from": { "kind": "event", "id": "coronation_festival", "field": "/trigger" } },
+      "expect": false,
+    },
+  ],
+}

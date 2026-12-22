@@ -1,28 +1,48 @@
-//! Scheduled events (ADR-009): the end of a war, and the effects of a content
-//! event that was drawn some days ago.
+//! Scheduled events (ADR-009) and what the engine's content events need of the
+//! sandbox.
 //!
-//! Events are plain data in the world's queue, so a save needs no code for them;
-//! the two handlers here are registered by [`super::assemble`].
+//! Events are plain data in the world's queue, so a save needs no code for them.
+//! The sandbox has two kinds of its own:
+//!
+//! - [`EVENT_PEACE`]: a war ends;
+//! - [`EVENT_M1_CONTENT`]: the effects of a content event drawn by an M1 game
+//!   that were still waiting when it was saved. Nothing schedules it any more; its
+//!   handler starts the engine's event of the same id.
+//!
+//! The content events themselves are the engine's ([`parva_rules::event`]); what
+//! only the sandbox knows about them is the [`binding`]: how to read its tables,
+//! who owns a row and which owners the AI answers for.
 
-use parva_rules::Ctx;
+use parva_rules::DataSource;
+use parva_rules::event::{EventBinding, EventRuntime};
 use parva_sim::{
-    Access, ApplyCtx, ByteReader, CanonWriter, DecideCtx, Effect, EffectSink, EventHandler,
-    EventKind, RowId, SystemError,
+    Access, ApplyCtx, ByteReader, CanonWriter, DecideCtx, EventHandler, EventKind, Issuer, RowId,
+    SystemError,
 };
 
 use super::TRUCE_DAYS;
-use super::commands::id_from_raw;
-use super::content::{Runtime, apply_writes, runtime_of};
-use super::tables::{CountryId, CountryTable, ProvinceTable};
+use super::commands::{controller_issuer, id_from_raw, is_ai_issuer};
+use super::content::apply_writes;
+use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::WorldData;
 
 /// A war ends in a white peace.
 pub const EVENT_PEACE: EventKind = EventKind(1);
-/// The effects of a content event are applied.
-pub const EVENT_CONTENT: EventKind = EventKind(2);
+/// The effects of a content event of an M1 save are due.
+pub const EVENT_M1_CONTENT: EventKind = EventKind(2);
 
-/// Random-stream purposes of event draws start here; the event's index is added.
-const PURPOSE_EVENT_DRAW: u32 = 1000;
+/// The ids of the events of M1, in the order M1 numbered them: the payload of an
+/// [`EVENT_M1_CONTENT`] event names an event by this index.
+pub const M1_EVENT_IDS: [&str; 8] = [
+    "harvest_failure",
+    "bumper_harvest",
+    "trade_boom",
+    "bankruptcy_riots",
+    "war_fever",
+    "plague",
+    "reform_movement",
+    "coronation_festival",
+];
 
 /// Payload of a peace event: the two countries at war.
 pub fn encode_peace(a: CountryId, b: CountryId) -> Vec<u8> {
@@ -47,27 +67,6 @@ fn decode_peace(payload: &[u8]) -> Result<(CountryId, CountryId), SystemError> {
     Ok((id_from_raw(a), id_from_raw(b)))
 }
 
-fn encode_content_event(rule: u32, country: CountryId) -> Vec<u8> {
-    let mut out = CanonWriter::new_vec();
-    out.write_u32(rule).write_u64(country.to_raw());
-    out.into_inner()
-}
-
-fn decode_content_event(payload: &[u8]) -> Result<(u32, CountryId), SystemError> {
-    let mut input = ByteReader::new(payload);
-    let failed = |error: parva_sim::DecodeError| {
-        SystemError::Failed(format!("content event payload: {error}"))
-    };
-    let rule = input.read_u32().map_err(failed)?;
-    let country = input.read_u64().map_err(failed)?;
-    if !input.is_empty() {
-        return Err(SystemError::Failed(
-            "content event payload has trailing bytes".to_owned(),
-        ));
-    }
-    Ok((rule, id_from_raw(country)))
-}
-
 /// Ends the war between two countries, if it is still on, and starts a truce.
 fn make_peace(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
     let (a, b) = decode_peace(payload)?;
@@ -83,33 +82,43 @@ fn make_peace(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError>
     Ok(())
 }
 
-/// Applies the effects of a content event, if its trigger still holds.
-fn fire_content_event(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
-    let (rule_index, country) = decode_content_event(payload)?;
-    let planned = {
-        let runtime = runtime_of(&*ctx)?;
-        let Some(rule) = usize::try_from(rule_index)
-            .ok()
-            .and_then(|index| runtime.events.get(index))
-        else {
-            return Err(SystemError::Failed(format!(
-                "content event {rule_index} does not exist"
-            )));
-        };
-        let mut scopes = vec![None; runtime.actor_scope + 1];
-        scopes[runtime.actor_scope] = Some(country.index());
-        let data = WorldData(&*ctx);
-        let rules_ctx = Ctx::new(&data, &scopes);
-        // The world moved on while the event was queued: it only happens if it still can.
-        if !rule.trigger.eval_bool(&rules_ctx) {
-            return Ok(());
-        }
-        rule.effects.plan(&rules_ctx)
+fn decode_m1_content_event(payload: &[u8]) -> Result<(u32, u64), SystemError> {
+    let mut input = ByteReader::new(payload);
+    let failed = |error: parva_sim::DecodeError| {
+        SystemError::Failed(format!("content event payload: {error}"))
     };
-    apply_writes(ctx, &planned)
+    let rule = input.read_u32().map_err(failed)?;
+    let country = input.read_u64().map_err(failed)?;
+    if !input.is_empty() {
+        return Err(SystemError::Failed(
+            "content event payload has trailing bytes".to_owned(),
+        ));
+    }
+    Ok((rule, country))
 }
 
-/// The handlers of both event kinds.
+/// Starts the event an M1 game drew, as the engine's event of the same id: its
+/// trigger is checked again when it fires, as M1 did. An id the content no longer
+/// defines is dropped.
+fn start_m1_event(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
+    let (rule, country) = decode_m1_content_event(payload)?;
+    let id = usize::try_from(rule)
+        .ok()
+        .and_then(|index| M1_EVENT_IDS.get(index))
+        .ok_or_else(|| SystemError::Failed(format!("M1 has no content event {rule}")))?;
+    let Some(def) = ctx.resource::<EventRuntime>()?.set().index_of(id) else {
+        return Ok(());
+    };
+    // The payload of `EventKind::FIRE` (`parva_rules::event::fire_layout`): the
+    // event, the row it fires for and `0` for an event a pulse drew.
+    let mut out = CanonWriter::new_vec();
+    out.write_u32(def).write_u64(country).write_u8(0);
+    let tick = ctx.tick();
+    ctx.schedule_event(tick, u64::from(def), EventKind::FIRE, out.into_inner())?;
+    Ok(())
+}
+
+/// The handlers of the sandbox's own event kinds.
 pub fn handlers() -> [EventHandler; 2] {
     [
         EventHandler::new(
@@ -119,71 +128,50 @@ pub fn handlers() -> [EventHandler; 2] {
             make_peace,
         ),
         EventHandler::new(
-            EVENT_CONTENT,
-            "content_event",
+            EVENT_M1_CONTENT,
+            "m1_content_event",
             Access::new()
-                .resource::<Runtime>()
-                .write::<CountryTable>()
-                .write::<ProvinceTable>(),
-            fire_content_event,
+                .resource::<EventRuntime>()
+                .schedules(&[EventKind::FIRE]),
+            start_m1_event,
         ),
     ]
 }
 
-/// Queues the effects of a drawn event for its day.
-struct QueueEvent {
-    rule: u32,
-    country: CountryId,
-    delay_days: u32,
+// --- the binding of the content events ------------------------------------------
+
+fn decide_source<'a, 'b>(ctx: &'a DecideCtx<'b>) -> Box<dyn DataSource + 'a> {
+    Box::new(WorldData(ctx))
 }
 
-impl Effect for QueueEvent {
-    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
-        let due = ctx.tick().saturating_add(u64::from(self.delay_days));
-        let order = (u64::from(self.rule) << 32) | u64::from(self.country.index());
-        ctx.schedule_event(
-            due,
-            order,
-            EVENT_CONTENT,
-            encode_content_event(self.rule, self.country),
-        )?;
-        Ok(())
-    }
+fn apply_source<'a, 'b>(ctx: &'a ApplyCtx<'b>) -> Box<dyn DataSource + 'a> {
+    Box::new(WorldData(ctx))
 }
 
-/// Monthly, spread over the month by country: draws the content events whose
-/// trigger holds for a country, and queues the ones drawn.
-pub fn draw_events(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
-    let runtime = runtime_of(ctx)?;
-    let countries = ctx.table::<CountryTable>()?;
-    let data = WorldData(ctx);
-    for country in countries.ids() {
-        if !ctx.owns(u64::from(country.index())) {
-            continue;
-        }
-        let mut scopes = vec![None; runtime.actor_scope + 1];
-        scopes[runtime.actor_scope] = Some(country.index());
-        let rules_ctx = Ctx::new(&data, &scopes);
-        for (index, rule) in runtime.events.iter().enumerate() {
-            if !rule.trigger.eval_bool(&rules_ctx) {
-                continue;
-            }
-            let rule_index = u32::try_from(index).unwrap_or(u32::MAX);
-            let mut dice = ctx.rng(
-                country.to_raw(),
-                PURPOSE_EVENT_DRAW.saturating_add(rule_index),
-            );
-            if dice.chance(u64::from(rule.chance_permille), 1000) {
-                out.emit(
-                    country.to_raw(),
-                    QueueEvent {
-                        rule: rule_index,
-                        country,
-                        delay_days: rule.delay_days,
-                    },
-                );
-            }
-        }
+/// Who owns the row `slot` of `table`: the country itself, or the owner of the
+/// province.
+fn owner_of(ctx: &ApplyCtx<'_>, table: &'static str, slot: u32) -> Option<Issuer> {
+    let country = match table {
+        "country" => CountryId::new(slot, 0),
+        "province" => ctx
+            .table::<ProvinceTable>()
+            .ok()?
+            .get_owner(ProvinceId::new(slot, 0))?,
+        _ => return None,
+    };
+    let ai = ctx.table::<CountryTable>().ok()?.get_ai(country)?;
+    // The choices of a country belong to whoever controls it
+    // (`SetController` hands the open ones over).
+    Some(controller_issuer(country, ai))
+}
+
+/// How the event runtime reaches the sandbox.
+pub fn binding() -> EventBinding {
+    EventBinding {
+        decide_source,
+        apply_source,
+        apply_writes,
+        owner_of,
+        is_ai: is_ai_issuer,
     }
-    Ok(())
 }

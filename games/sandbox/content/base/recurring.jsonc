@@ -1,0 +1,14 @@
+// Actions that run on their own every so many days, for every row of their scope
+// their trigger holds for.
+{
+  "definitions": [
+    // A full treasury is spent on the court once a year.
+    { "kind": "recurring_action", "id": "court_expenses",
+      "data": {
+        "scope": "actor",
+        "every_days": 360,
+        "trigger": "actor.treasury > 500",
+        "effects": [{ "op": "add", "target": "actor.treasury", "value": "-25" }],
+      } },
+  ],
+}

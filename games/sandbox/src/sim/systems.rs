@@ -10,7 +10,8 @@
 //! - `siege` (daily): an army standing in an enemy or ownerless province takes it;
 //! - `economy` (monthly, staggered by country): taxes, upkeep, stability, growth.
 //!
-//! The content events and the AI have their own modules.
+//! Construction, diplomacy, the sandbox's own scheduled events and the AI have
+//! their own modules; the content events are the engine's.
 
 use std::collections::BTreeMap;
 
@@ -19,14 +20,15 @@ use parva_rules::{Ctx, ModifierTarget};
 use parva_sim::{ApplyCtx, DecideCtx, Effect, EffectSink, Invariant, RowId, SystemError, World};
 
 use super::commands::start_leg;
-use super::content::{TAX_EFFICIENCY, runtime_of};
+use super::content::{Runtime, TAX_EFFICIENCY, runtime_of};
+use super::diplomacy::shift_opinion;
 use super::map::MapRoutes;
 use super::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::WorldData;
 use super::{
     ARMY_DEBT_LOSS, ARMY_MAX_STRENGTH, ARMY_RECOVERY, BASE_STABILITY, BATTLE_ATTRITION,
-    GROWTH_PER_MONTH, KIND_LAND, MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE, MONTHLY_TAX_FACTOR,
-    SIEGE_DAYS, STABILITY_PER_TAX_POINT, STABILITY_SMOOTHING, TAX_RATE_NEUTRAL,
+    CAPTURE_OPINION, GROWTH_PER_MONTH, KIND_LAND, MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE,
+    MONTHLY_TAX_FACTOR, SIEGE_DAYS, STABILITY_PER_TAX_POINT, STABILITY_SMOOTHING, TAX_RATE_NEUTRAL,
     TREASURY_DEBT_STABILITY_COST, UPKEEP_PER_STRENGTH, WAR_STABILITY_COST,
 };
 
@@ -209,6 +211,9 @@ impl Effect for Siege {
             provinces.set_owner(id, self.besieger);
             provinces.set_besieger(id, CountryId::NONE);
             provinces.set_siege_days(id, 0);
+            if !province.owner.is_none() {
+                shift_opinion(ctx, province.owner, self.besieger, CAPTURE_OPINION)?;
+            }
         } else {
             provinces.set_siege_days(id, days);
         }
@@ -323,19 +328,7 @@ pub fn economy(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
         let mut scopes = vec![None; runtime.actor_scope + 1];
         scopes[runtime.actor_scope] = Some(id.index());
         let rules_ctx = Ctx::new(&data, &scopes);
-        let efficiency = runtime
-            .modifiers
-            .breakdown(
-                ModifierTarget {
-                    table: "country",
-                    row: id.index(),
-                },
-                TAX_EFFICIENCY,
-                Fx::ZERO,
-                runtime.actor_scope,
-                &rules_ctx,
-            )
-            .total;
+        let efficiency = efficiency_breakdown(runtime, id, &rules_ctx)?.total;
         let tax_base: Fx = provinces
             .by_owner(id)
             .iter()
@@ -371,6 +364,29 @@ pub fn economy(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
     Ok(())
 }
 
+/// The tax efficiency of `country` with the caps of the key. It fails only on a
+/// bug in the content module (a key the schema does not declare for countries).
+fn efficiency_breakdown(
+    runtime: &Runtime,
+    country: CountryId,
+    rules_ctx: &Ctx<'_>,
+) -> Result<parva_rules::Breakdown, SystemError> {
+    runtime
+        .modifiers
+        .breakdown_in(
+            &runtime.schema,
+            ModifierTarget {
+                table: "country",
+                row: country.index(),
+            },
+            TAX_EFFICIENCY,
+            Fx::ZERO,
+            runtime.actor_scope,
+            rules_ctx,
+        )
+        .map_err(|error| SystemError::Failed(format!("tax efficiency: {error}")))
+}
+
 /// The tax efficiency of one country itemised: the base and what every modifier
 /// adds, with the ones whose condition is false listed as inactive. This is what
 /// the interface shows when a player asks why a country earns what it earns.
@@ -388,16 +404,7 @@ pub fn tax_efficiency(
     let mut scopes = vec![None; runtime.actor_scope + 1];
     scopes[runtime.actor_scope] = Some(country.index());
     let rules_ctx = Ctx::new(&data, &scopes);
-    Some(runtime.modifiers.breakdown(
-        ModifierTarget {
-            table: "country",
-            row: country.index(),
-        },
-        TAX_EFFICIENCY,
-        Fx::ZERO,
-        runtime.actor_scope,
-        &rules_ctx,
-    ))
+    efficiency_breakdown(runtime, country, &rules_ctx).ok()
 }
 
 // --- invariants -----------------------------------------------------------------
