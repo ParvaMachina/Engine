@@ -12,9 +12,12 @@ use parva_host::{
     run_headless, write_headless_bundle,
 };
 use parva_save::{
-    Expect, Limits, ReplayError, ReplayStart, load_save_file, read_replay_file, verify_replay,
+    Expect, Limits, Replay, ReplayError, ReplayStart, load_save_file, read_replay_file,
+    verify_replay,
 };
-use parva_sim::{Issuer, Sim};
+use parva_sim::{
+    Access, DecideCtx, EffectSink, Issuer, Schedule, Sim, SimBuilder, SystemError, SystemSpec,
+};
 
 use common::*;
 
@@ -257,12 +260,102 @@ fn an_injected_fault_leaves_a_bundle_too() {
     let sim = recovered_sim(&bundle, Fault::None);
     assert_eq!(sim.tick(), 0);
     let replay = read_replay_file(&bundle.replay_path(), &Limits::default()).unwrap();
-    assert_eq!(replay.end_tick, 9);
+    // The fault took the place of tick 8: the replay ends before it.
+    assert_eq!(replay.end_tick, 8);
     assert_eq!(
         replay.tick_hashes.len(),
         8,
         "the ticks 0..8 ran and are recorded"
     );
+}
+
+/// Asks for a command of its own every tick, as an AI does.
+fn bot(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    out.command(Issuer(9), grant(1));
+    Ok(())
+}
+
+fn with_bot(fault: Fault) -> SimBuilder {
+    let mut builder = builder(SEED, fault);
+    builder
+        .add_system(SystemSpec::decide(
+            "bot",
+            Schedule::daily(),
+            Access::new(),
+            bot,
+        ))
+        .unwrap();
+    builder
+}
+
+/// Runs a game with internal commands into a failure after `published` ticks and
+/// returns the replay of its bundle with the simulation to verify it on.
+fn failed_bot_run(
+    name: &str,
+    fault: Fault,
+    plan: Option<FaultPlan>,
+    published: u64,
+) -> (Replay, Sim, CrashBundle, TestDir) {
+    let dir = TestDir::new(name);
+    let sim = with_bot(fault).build(test_world()).unwrap();
+    let mut host = Host::new(sim, HostConfig::default()).unwrap();
+    host.set_save_context(save_context());
+    host.enable_recovery(RecoveryConfig::new(dir.path(), "test-build-1"))
+        .unwrap();
+    if let Some(plan) = plan {
+        host.inject_fault(plan);
+    }
+    run_frames(&mut host, published);
+    run_frames(&mut host, 100);
+    assert!(host.is_halted());
+    let bundle = host.view().take_crash_report().unwrap().unwrap();
+    let loaded = load_save_file(
+        &bundle.recovery_path(),
+        &registry(),
+        &Expect::default(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let mut recovered = with_bot(fault).build(loaded.world).unwrap();
+    loaded.resume.apply_to(&mut recovered);
+    let replay = read_replay_file(&bundle.replay_path(), &Limits::default()).unwrap();
+    (replay, recovered, bundle, dir)
+}
+
+#[test]
+fn the_replay_of_an_injected_fault_ends_before_it_and_verifies() {
+    for plan in [FaultPlan::panic_at(8), FaultPlan::error_at(8)] {
+        // From the start, from a later boundary, and from the fault tick itself.
+        for published in [0, 3, 8] {
+            let (replay, mut sim, bundle, _dir) =
+                failed_bot_run("injected_bot", Fault::None, Some(plan), published);
+            assert_eq!(bundle.failed_tick, 8);
+            assert_eq!(replay.start_tick, published);
+            assert_eq!(replay.end_tick, 8);
+            if published < 8 {
+                assert!(!replay.derived.is_empty(), "the bot's commands ran");
+            }
+            let report = verify_replay(&mut sim, &replay)
+                .unwrap_or_else(|error| panic!("{plan:?} after {published}: {error}"));
+            assert_eq!(report.derived_commands, replay.derived.len() as u64);
+        }
+    }
+}
+
+#[test]
+fn the_replay_of_a_real_failure_still_reproduces_it_with_internal_commands() {
+    let (replay, mut sim, bundle, _dir) = failed_bot_run("panic_bot", Fault::Panic, None, 3);
+    assert_eq!(bundle.failed_tick, FAULT_TICK);
+    assert_eq!(replay.end_tick, FAULT_TICK + 1);
+    assert!(catch_unwind(AssertUnwindSafe(|| verify_replay(&mut sim, &replay))).is_err());
+
+    let (replay, mut sim, bundle, _dir) = failed_bot_run("error_bot", Fault::Error, None, 3);
+    assert_eq!(bundle.failed_tick, FAULT_TICK);
+    assert_eq!(replay.end_tick, FAULT_TICK + 1);
+    assert!(matches!(
+        verify_replay(&mut sim, &replay),
+        Err(ReplayError::Tick(_))
+    ));
 }
 
 #[test]

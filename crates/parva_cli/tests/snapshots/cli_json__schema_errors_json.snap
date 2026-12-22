@@ -248,6 +248,11 @@ expression: value
           "summary": "a file could not be read"
         },
         {
+          "code": "io.would_overwrite",
+          "exit_code": 2,
+          "summary": "an output file exists already; pass `--force` to replace it"
+        },
+        {
           "code": "io.write_failed",
           "exit_code": 3,
           "summary": "a file could not be written"
@@ -288,6 +293,16 @@ expression: value
           "summary": "a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it"
         },
         {
+          "code": "rules.test_failed",
+          "exit_code": 1,
+          "summary": "one or more rule tests did not hold; the result says which and why"
+        },
+        {
+          "code": "rules.test_invalid",
+          "exit_code": 3,
+          "summary": "a rule test file is not valid, too large, or no rule test was found"
+        },
+        {
           "code": "save.identity_mismatch",
           "exit_code": 5,
           "summary": "the replay or save was made by another game, content or map than the one running"
@@ -313,9 +328,19 @@ expression: value
           "summary": "the save is older than this build's save schema and no chain of migration steps leads to it"
         },
         {
+          "code": "sim.cache_mismatch",
+          "exit_code": 1,
+          "summary": "with `--verify-caches`, a cache disagrees with its recomputation; the simulation halted"
+        },
+        {
           "code": "sim.failed",
           "exit_code": 1,
           "summary": "a tick returned an error or panicked; the simulation halted"
+        },
+        {
+          "code": "sim.undeclared_event_access",
+          "exit_code": 1,
+          "summary": "with `--shuffle-order`, a system schedules, publishes or cancels events without declaring it, so its order cannot be shuffled safely"
         },
         {
           "code": "state.needs_replay",
@@ -326,6 +351,31 @@ expression: value
           "code": "state.tick_out_of_range",
           "exit_code": 2,
           "summary": "the requested tick is outside the range the file spans, or too many ticks away for a command to play"
+        },
+        {
+          "code": "swap.bind_failed",
+          "exit_code": 4,
+          "summary": "the game could not make resources of the changed content"
+        },
+        {
+          "code": "swap.build_failed",
+          "exit_code": 4,
+          "summary": "changed content did not build, so the run kept the old content"
+        },
+        {
+          "code": "swap.needs_restart",
+          "exit_code": 4,
+          "summary": "changed content adds, removes or reorders rows, which a running simulation cannot take; restart to use it"
+        },
+        {
+          "code": "swap.rejected",
+          "exit_code": 1,
+          "summary": "the simulation refused the content swap"
+        },
+        {
+          "code": "swap.stale",
+          "exit_code": 4,
+          "summary": "the content changed again while a swap was being prepared"
         },
         {
           "code": "trace.invalid",
@@ -393,9 +443,34 @@ expression: value
       "unparsed_command": "a command line that does not parse is reported with the `command` it was aimed at, or `parse` when no command could be told",
       "validate_diagnostics": [
         {
+          "code": "l10n.markup",
+          "severity": "error",
+          "summary": "a message uses the rich-text tags wrongly (unknown, unbalanced or malformed)"
+        },
+        {
+          "code": "l10n.syntax",
+          "severity": "error",
+          "summary": "a Fluent file has a syntax error; the broken entry is skipped"
+        },
+        {
+          "code": "l10n.unknown_message",
+          "severity": "warning",
+          "summary": "a locale has messages the base locale lacks; nothing asks for them"
+        },
+        {
+          "code": "l10n.unreadable",
+          "severity": "error",
+          "summary": "a translation file or directory cannot be read: a link, a name that is no locale, text that is not UTF-8, or a size or count above the limits"
+        },
+        {
+          "code": "l10n.untranslated",
+          "severity": "warning",
+          "summary": "a locale lacks messages the base locale has; the base text shows"
+        },
+        {
           "code": "layer.empty",
           "severity": "warning",
-          "summary": "a content layer holds no `.json` or `.jsonc` file, so it changes nothing"
+          "summary": "a content layer holds no content file (`.json` or `.jsonc` besides its `layer.jsonc` manifest, or `.ftl` translations), so it changes nothing"
         },
         {
           "code": "setup.invalid",

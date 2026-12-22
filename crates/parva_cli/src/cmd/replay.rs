@@ -4,6 +4,7 @@
 //! command that reached a tick boundary, and the world hash after the recorded
 //! ticks. Running it again on the same game and content must reproduce every
 //! hash; the first one that differs is where the simulation diverged (exit 6).
+//! A replay longer than `run` accepts is refused (`state.tick_out_of_range`).
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +15,8 @@ use parva_sim::Sim;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::playback::{GameSwaps, swap_error};
+use super::playback::{ReplaySwaps, swap_error};
+use super::state::check_playable;
 use super::{ContentArgs, ContentInfo, GameInfo, hash, hex32, load_content, path_text, save_error};
 use crate::codes;
 use crate::game::{Game, SimStart};
@@ -255,6 +257,14 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
         Ok(prepared) => prepared,
         Err(error) => return Done::failed(error),
     };
+    if let Err(error) = check_playable(
+        &args.file,
+        prepared.replay.start_tick,
+        prepared.replay.end_tick,
+        "there is no way to verify a replay that long",
+    ) {
+        return Done::failed(error);
+    }
     let base = ReplayResult {
         game: GameInfo::of(game),
         file: path_text(&args.file),
@@ -273,7 +283,7 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
         divergence: None,
     };
     let replay = &prepared.replay;
-    let mut swaps = GameSwaps::new(game);
+    let mut swaps = ReplaySwaps::new(game);
     let verified = match catch_sim(&mut prepared.sim, |sim| {
         verify_replay_with(sim, replay, &mut swaps)
     }) {

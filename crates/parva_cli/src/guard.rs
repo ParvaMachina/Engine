@@ -21,11 +21,12 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 
 use parva_content::{ContentCompiler, ContentDb};
+use parva_host::ContentBinder;
 use parva_save::TableRegistry;
-use parva_sim::Sim;
+use parva_sim::{ContentSwap, Sim};
 
 use crate::codes;
 use crate::game::{BoxError, ContentLayer, Game, SetupFinding, SimStart};
@@ -171,8 +172,16 @@ impl Game for Guarded<'_> {
         call("map_fingerprint", || self.0.map_fingerprint())
     }
 
+    fn base_locale(&self) -> &str {
+        call("base_locale", || self.0.base_locale())
+    }
+
     fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
         call("check_setup", || self.0.check_setup(content))
+    }
+
+    fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
+        call("bind_content", || self.0.bind_content(content))
     }
 
     fn build_sim(
@@ -182,6 +191,60 @@ impl Game for Guarded<'_> {
         start: SimStart<'_>,
     ) -> Result<Sim, BoxError> {
         call("build_sim", || self.0.build_sim(content, seed, start))
+    }
+}
+
+/// The game's [`bind_content`](Game::bind_content) as the host's content binder
+/// (`replay`, `bisect` and `run --watch-content`).
+///
+/// The binder cannot let a panic unwind: the caller would report it as the
+/// failure of a tick. It keeps the panic instead and the command reports it as
+/// `game.panicked` ([`Binder::panic_error`]).
+pub(crate) struct Binder<'a> {
+    game: &'a dyn Game,
+    panicked: Mutex<Option<String>>,
+}
+
+impl<'a> Binder<'a> {
+    pub(crate) fn new(game: &'a dyn Game) -> Binder<'a> {
+        Binder {
+            game,
+            panicked: Mutex::new(None),
+        }
+    }
+
+    /// `game.panicked`, when `bind_content` panicked: that, and not the swap
+    /// error that came of it, is what to report.
+    pub(crate) fn panic_error(&self) -> Option<CliError> {
+        self.panicked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|message| {
+                CliError::new(
+                    codes::GAME_PANICKED,
+                    format!("the game panicked in `bind_content`: {message}"),
+                )
+                .with_details(serde_json::json!({ "callback": "bind_content" }))
+            })
+    }
+}
+
+impl ContentBinder for Binder<'_> {
+    fn bind(&self, db: &ContentDb) -> Result<ContentSwap, String> {
+        // The command's panic guard is on (`contain`), so nothing is printed.
+        match catch_unwind(AssertUnwindSafe(|| self.game.bind_content(db))) {
+            Ok(bound) => bound.map_err(|error| error.to_string()),
+            Err(payload) => {
+                let message = match payload.downcast_ref::<GamePanic>() {
+                    Some(panic) => panic.message.clone(),
+                    None => panic_text(payload.as_ref()),
+                };
+                *self.panicked.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(message.clone());
+                Err(format!("the game panicked in `bind_content`: {message}"))
+            }
+        }
     }
 }
 

@@ -28,7 +28,7 @@ expression: value
         "file": null,
         "help": "check the directory the layer points at, or drop the layer",
         "line": null,
-        "message": "layer `empty_mod` (<tmp>/empty_mod) holds no `.json` or `.jsonc` file",
+        "message": "layer `empty_mod` (<tmp>/empty_mod) holds no content file (`.json`, `.jsonc` or translations)",
         "severity": "warning"
       }
     ],

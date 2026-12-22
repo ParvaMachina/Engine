@@ -1,6 +1,6 @@
 //! The static check, and the source scanner against awkward input.
 
-use parva_l10n::{Locale, Localization, check};
+use parva_l10n::{Locale, Localization, check, message_id};
 
 fn locale(tag: &str) -> Locale {
     Locale::parse(tag).expect("valid tag")
@@ -148,4 +148,39 @@ fn the_base_side_is_the_base_locale_whatever_it_requested() {
     let other = localization("tr", &[("tr", "a = Ä\n")]);
     let report = check(&base, &other, &[]);
     assert_eq!(report.missing_in_other, ["b"]);
+}
+
+#[test]
+fn a_dotted_text_key_is_the_hyphenated_message() {
+    let en = "event-harvest_failure-title = Harvest failed\ncard = Card\n    .title = Title\n";
+    let tr = "event-harvest_failure-title = Hasat kötü\n";
+    let base = localization("en", &[("en", en)]);
+    let other = localization("tr", &[("tr", tr)]);
+    assert_eq!(
+        message_id("event.harvest_failure.title"),
+        "event-harvest_failure-title"
+    );
+    assert_eq!(message_id("card"), "card");
+
+    // The lookup at run time and the check agree.
+    assert!(base.has_message("event.harvest_failure.title"));
+    assert!(base.has_message("event-harvest_failure-title"));
+    assert_eq!(
+        other.format("event.harvest_failure.title", &[]),
+        "Hasat kötü"
+    );
+    assert_eq!(
+        other.format_markup("event.harvest_failure.title", &[]),
+        "Hasat kötü"
+    );
+    // An attribute is asked for by name; a dotted key is a message, not an attribute.
+    assert!(!base.has_message("card.title"));
+    assert_eq!(base.format_attr("card", "title", &[]), "Title");
+    let report = check(
+        &base,
+        &other,
+        &["event.harvest_failure.title", "card.title"],
+    );
+    assert_eq!(report.used_missing_in_base, ["card.title"]);
+    assert_eq!(report.used_missing_in_other, ["card.title"]);
 }

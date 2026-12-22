@@ -28,11 +28,21 @@ struct Out {
     stderr: String,
 }
 
+/// The data directory of the runs that name none, so that no test reads or
+/// writes the user's own directories.
+fn user_data() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_json-user-data")
+}
+
 fn game(game: &TestGame, args: &[&str]) -> Out {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut argv = vec!["test-game"];
     argv.extend_from_slice(args);
+    let data = user_data();
+    if args.first() == Some(&"run") && !args.contains(&"--data-dir") {
+        argv.splice(2..2, ["--data-dir", p(&data)]);
+    }
     let code = run_game(
         game,
         argv,
@@ -144,8 +154,9 @@ fn assert_failure(out: &Out, value: &Value, code: &str) {
     assert_eq!(out.code, entry.exit);
 }
 
-/// Replaces what depends on the machine: the scratch directory, the crate
-/// directory, path separators and timings.
+/// Replaces what depends on the machine: the scratch and data directories, the
+/// crate directory, path separators, timings and the size of a replay (it names
+/// the build that recorded it).
 fn normalise(value: &mut Value, scratch: Option<&Path>) {
     const TIMINGS: [&str; 5] = ["total_ns", "ticks_per_second", "p50_ns", "p99_ns", "max_ns"];
     match value {
@@ -154,11 +165,15 @@ fn normalise(value: &mut Value, scratch: Option<&Path>) {
             if let Some(scratch) = scratch {
                 result = result.replace(&scratch.to_str().unwrap().replace('\\', "/"), "<tmp>");
             }
+            result = result.replace(&p(&user_data()).replace('\\', "/"), "<data>");
             let manifest = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
             *text = result.replace(&manifest, "<crate>");
         }
         Value::Array(items) => items.iter_mut().for_each(|item| normalise(item, scratch)),
         Value::Object(map) => {
+            if map.get("kind") == Some(&Value::from("replay")) && map.contains_key("bytes") {
+                map.insert("bytes".to_owned(), Value::from(0));
+            }
             for (key, item) in map.iter_mut() {
                 if TIMINGS.contains(&key.as_str()) || key == "mean_ns" {
                     *item = Value::from(0);
@@ -2338,7 +2353,7 @@ fn bisect_against_needs_replays_that_start_together() {
     assert_failure(&out, &value, "usage.invalid_arguments");
 
     // A trace and a second replay are two answers to one question.
-    let (_, trace) = recorded_run(&dir, &[]);
+    let (_, trace) = recorded_run(&dir, &["--force"]);
     let out = game(
         &clean(),
         &[
@@ -2914,4 +2929,995 @@ fn the_catalogue_is_consistent() {
     sorted_exits.sort_unstable();
     sorted_exits.dedup();
     assert_eq!(exits, sorted_exits, "exit codes are ascending and unique");
+}
+
+// --- capabilities and schema docs ----------------------------------------------------
+
+fn scoped() -> TestGame {
+    TestGame {
+        scoped: true,
+        ..TestGame::default()
+    }
+}
+
+fn json_of(subject: &TestGame, command: OutputCommand, args: &[&str]) -> (u8, Value) {
+    let mut argv = args.to_vec();
+    argv.extend(["--format", "json"]);
+    let out = game(subject, &argv);
+    (out.code, envelope(&out, command))
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn capabilities_lists_every_command_and_schema() {
+    let (code, value) = json_of(&clean(), OutputCommand::Capabilities, &["capabilities"]);
+    assert_eq!(code, 0, "{value}");
+    let result = &value["result"];
+    let commands: Vec<&str> = result["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["name"].as_str().unwrap())
+        .collect();
+    // Every command of the binary that has output is listed, and has a schema.
+    for command in OutputCommand::ALL {
+        let name = command.name();
+        if !matches!(command, OutputCommand::BakeMap | OutputCommand::SaveDump) {
+            assert!(
+                commands.contains(&name),
+                "{name} is not listed: {commands:?}"
+            );
+        }
+        assert!(strings(&result["output_schemas"]).contains(&name), "{name}");
+        assert_eq!(output_schema(command)["type"], "object", "{name}");
+    }
+    assert_eq!(commands.len(), OutputCommand::ALL.len() - 2);
+    for command in result["commands"].as_array().unwrap() {
+        assert_eq!(command["output_schema"], command["name"], "{command}");
+    }
+    let run = &result["commands"].as_array().unwrap()[0];
+    let flags: Vec<&str> = run["arguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|argument| argument["flag"].as_str())
+        .collect();
+    for flag in [
+        "--dry-run",
+        "--force",
+        "--shuffle-order",
+        "--verify-caches",
+        "--watch-content",
+        "--inject-fault",
+        "--autosave",
+    ] {
+        assert!(flags.contains(&flag), "{flag}: {flags:?}");
+    }
+    assert_eq!(result["content_kinds"], serde_json::json!(["region"]));
+    assert_eq!(
+        result["error_codes"].as_array().unwrap().len(),
+        CATALOGUE.len()
+    );
+    assert_eq!(
+        result["exit_codes"].as_array().unwrap().len(),
+        exit::DOCUMENTED.len()
+    );
+    assert!(strings(&result["tool_commands"]).contains(&"bake-map"));
+
+    let text = game(&clean(), &["capabilities"]);
+    assert_eq!(text.code, 0);
+    assert!(text.stdout.contains("test-rules"), "{}", text.stdout);
+}
+
+#[test]
+fn schema_docs_and_rules_describe_the_game() {
+    let (code, value) = json_of(&clean(), OutputCommand::Schema, &["schema", "docs"]);
+    assert_eq!(code, 0, "{value}");
+    let document = &value["result"]["document"];
+    assert_eq!(document["content_kinds"][0]["kind"], "region");
+    assert!(
+        document["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "test-rules")
+    );
+
+    let (code, value) = json_of(&scoped(), OutputCommand::Schema, &["schema", "rules"]);
+    assert_eq!(code, 0, "{value}");
+    let document = &value["result"]["document"];
+    assert_eq!(document["scopes"][0]["name"], "region");
+    let tables: Vec<&str> = document["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|table| table["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tables, ["ledger", "region"]);
+
+    let text = game(&scoped(), &["schema", "rules"]);
+    assert!(
+        text.stdout.starts_with("# Rule vocabulary"),
+        "{}",
+        text.stdout
+    );
+    let text = game(&clean(), &["schema", "docs"]);
+    assert!(text.stdout.contains("## `region`"), "{}", text.stdout);
+
+    // The `parva` binary has no game to describe.
+    for target in ["docs", "rules"] {
+        let out = tool(&["schema", target, "--format", "json"]);
+        let value = envelope(&out, OutputCommand::Schema);
+        assert_failure(&out, &value, "usage.requires_game");
+    }
+}
+
+// --- test-rules -------------------------------------------------------------------
+
+/// A content layer with the regions of the test game and one label with rules.
+fn label_layer(dir: &Path) -> PathBuf {
+    let layer = dir.join("labels");
+    std::fs::create_dir_all(&layer).unwrap();
+    std::fs::copy(
+        fixtures().join("content/regions.jsonc"),
+        layer.join("regions.jsonc"),
+    )
+    .unwrap();
+    std::fs::write(
+        layer.join("labels.jsonc"),
+        r#"{ "definitions": [ { "kind": "label", "id": "harvest", "data": {
+            "title": "harvest.title",
+            "when": { "all": [ "region.open", "region.wealth > 50" ] },
+            "then": [ { "op": "add", "target": "region.wealth", "value": "0 - 10" } ]
+        } } ] }"#,
+    )
+    .unwrap();
+    layer
+}
+
+fn write_tests(dir: &Path, name: &str, tests: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!("// rule tests\n{{ \"tests\": [ {tests} ] }}\n"),
+    )
+    .unwrap();
+    path
+}
+
+const PASSING: &str = r#"
+{ "name": "rich and open", "world": { "region": { "0": { "wealth": 100, "open": true } } },
+  "scopes": { "region": 0 }, "condition": "region.open and region.wealth > 50", "expect": true },
+{ "name": "half", "world": { "region": { "0": { "wealth": 5 } } },
+  "scopes": { "region": 0 }, "value": "region.wealth / 2", "expect": 2.5 },
+{ "name": "the harvest costs ten", "world": { "region": { "0": { "wealth": 100 } } },
+  "scopes": { "region": 0 },
+  "effects": { "from": { "kind": "label", "id": "harvest", "field": "/then" } },
+  "expect": { "writes": [ { "target": "region.wealth", "row": 0, "op": "add", "value": "-10" } ] } },
+{ "name": "the trigger of content", "world": { "region": { "0": { "wealth": 100, "open": true } } },
+  "scopes": { "region": 0 },
+  "condition": { "from": { "kind": "label", "id": "harvest", "field": "/when" } },
+  "expect": true }
+"#;
+
+#[test]
+fn test_rules_runs_conditions_values_effects_and_content_rules() {
+    let dir = scratch("rules_pass");
+    let layer = label_layer(&dir);
+    let folder = dir.join("tests");
+    std::fs::create_dir_all(folder.join("nested")).unwrap();
+    let tests = write_tests(&folder, "rules.jsonc", PASSING);
+    write_tests(
+        &folder.join("nested"),
+        "more.json",
+        r#"{ "name": "arithmetic", "value": "1 + 1", "expect": 2 }"#,
+    );
+    let run = |path: &Path| {
+        json_of(
+            &scoped(),
+            OutputCommand::TestRules,
+            &["test-rules", p(path), "--content", p(&layer)],
+        )
+    };
+    let (code, value) = run(&tests);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["total"], 4);
+    assert_eq!(value["result"]["passed"], 4);
+
+    // A directory is searched, below it too.
+    let (code, value) = run(&folder);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["total"], 5);
+    // A content file is no test file.
+    let (code, value) = run(&dir);
+    assert_eq!(code, 3, "{value}");
+    assert_eq!(value["error"]["code"], "rules.test_invalid");
+}
+
+#[test]
+fn a_failing_rule_test_fails_the_command() {
+    let dir = scratch("rules_fail");
+    let tests = write_tests(
+        &dir,
+        "rules.jsonc",
+        r#"
+        { "name": "poor", "world": { "region": { "0": { "wealth": 1, "open": true } } },
+          "scopes": { "region": 0 }, "condition": "region.wealth > 50", "expect": true },
+        { "name": "no such column", "condition": "region.wheat > 1",
+          "scopes": { "region": 0 }, "expect": true },
+        { "name": "wrong value", "value": "1 + 1", "expect": 3 },
+        { "name": "wrong writes", "world": { "region": { "0": {} } }, "scopes": { "region": 0 },
+          "effects": [ { "op": "set", "target": "region.wealth", "value": "7" } ],
+          "expect": {} }
+        "#,
+    );
+    let (code, value) = json_of(
+        &scoped(),
+        OutputCommand::TestRules,
+        &["test-rules", p(&tests)],
+    );
+    assert_eq!(code, 1, "{value}");
+    assert_eq!(value["error"]["code"], "rules.test_failed");
+    assert_eq!(value["result"]["failed"], 4);
+    let message = |index: usize| {
+        value["result"]["tests"][index]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(message(0).contains("region.wealth > 50"), "{}", message(0));
+    assert!(message(1).contains("wheat"), "{}", message(1));
+    assert!(message(2).contains("expected 3, got 2"), "{}", message(2));
+    assert!(
+        message(3).contains("set region.wealth[0] 7"),
+        "{}",
+        message(3)
+    );
+    let text = game(&scoped(), &["test-rules", p(&tests)]);
+    assert_eq!(text.code, 1);
+    assert!(text.stdout.contains("FAIL"), "{}", text.stdout);
+}
+
+#[test]
+fn a_test_file_that_cannot_be_used_is_refused() {
+    let dir = scratch("rules_invalid");
+    let cases = [
+        ("syntax", "{ \"name\": }"),
+        (
+            "unknown_key",
+            r#"{ "name": "x", "value": "1", "expect": 1, "wrld": {} }"#,
+        ),
+        ("no_rule", r#"{ "name": "x", "expect": 1 }"#),
+        (
+            "two_rules",
+            r#"{ "name": "x", "value": "1", "condition": "true", "expect": 1 }"#,
+        ),
+        (
+            "bad_row",
+            r#"{ "name": "x", "value": "1", "expect": 1, "world": { "region": { "a": {} } } }"#,
+        ),
+        ("none", ""),
+    ];
+    for (name, tests) in cases {
+        let path = write_tests(&dir, &format!("{name}.jsonc"), tests);
+        let (code, value) = json_of(
+            &scoped(),
+            OutputCommand::TestRules,
+            &["test-rules", p(&path)],
+        );
+        assert_eq!(code, 3, "{name}: {value}");
+        assert_eq!(value["error"]["code"], "rules.test_invalid", "{name}");
+    }
+    let (_, value) = json_of(
+        &scoped(),
+        OutputCommand::TestRules,
+        &["test-rules", p(&dir.join("absent.jsonc"))],
+    );
+    assert_eq!(value["error"]["code"], "io.read_failed");
+}
+
+// --- output guards and dry runs ---------------------------------------------------
+
+#[test]
+fn an_existing_output_is_replaced_only_with_force() {
+    let dir = scratch("overwrite");
+    let save = dir.join("run.prva");
+    std::fs::write(&save, b"precious").unwrap();
+    let args = ["run", "--ticks", "10", "--save-out", p(&save)];
+    let (code, value) = json_of(&clean(), OutputCommand::Run, &args);
+    assert_eq!(code, 2, "{value}");
+    assert_eq!(value["error"]["code"], "io.would_overwrite");
+    assert_eq!(value["error"]["details"]["kind"], "save");
+    assert_eq!(std::fs::read(&save).unwrap(), b"precious");
+
+    let mut forced = args.to_vec();
+    forced.push("--force");
+    let (code, value) = json_of(&clean(), OutputCommand::Run, &forced);
+    assert_eq!(code, 0, "{value}");
+    assert_ne!(std::fs::read(&save).unwrap(), b"precious");
+
+    // Two outputs in one file would lose one of them.
+    let both = dir.join("both");
+    let (code, value) = json_of(
+        &clean(),
+        OutputCommand::Run,
+        &[
+            "run",
+            "--ticks",
+            "10",
+            "--save-out",
+            p(&both),
+            "--replay-out",
+            p(&both),
+        ],
+    );
+    assert_eq!(code, 2, "{value}");
+    assert_eq!(value["error"]["code"], "usage.invalid_arguments");
+    assert!(!both.exists());
+
+    // However the one file is spelled.
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    for other in [dir.join("./both"), dir.join("sub/../both")] {
+        let (code, value) = json_of(
+            &clean(),
+            OutputCommand::Run,
+            &[
+                "run",
+                "--ticks",
+                "10",
+                "--save-out",
+                p(&both),
+                "--replay-out",
+                p(&other),
+            ],
+        );
+        assert_eq!(code, 2, "{}: {value}", other.display());
+        assert_eq!(value["error"]["code"], "usage.invalid_arguments");
+        assert!(!both.exists());
+    }
+
+    let map = dir.join("map.prvm");
+    std::fs::write(&map, b"old").unwrap();
+    let source = tiny_map();
+    let bake = ["bake-map", p(&source), "-o", p(&map), "--format", "json"];
+    let out = tool(&bake);
+    let value = envelope(&out, OutputCommand::BakeMap);
+    assert_failure(&out, &value, "io.would_overwrite");
+    assert_eq!(std::fs::read(&map).unwrap(), b"old");
+    let mut forced = bake.to_vec();
+    forced.push("--force");
+    let out = tool(&forced);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_ne!(std::fs::read(&map).unwrap(), b"old");
+}
+
+#[test]
+fn a_dry_run_writes_nothing() {
+    let dir = scratch("dry_run");
+    let data = dir.join("data");
+    let save = dir.join("run.prva");
+    let (code, value) = json_of(
+        &clean(),
+        OutputCommand::Run,
+        &[
+            "run",
+            "--ticks",
+            "10",
+            "--data-dir",
+            p(&data),
+            "--save-out",
+            p(&save),
+            "--replay-out",
+            p(&dir.join("run.prvr")),
+            "--trace-out",
+            p(&dir.join("run.json")),
+            "--autosave",
+            "--inject-fault",
+            "panic@3",
+            "--mode",
+            "dev",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0, "{value}");
+    let result = &value["result"];
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(result["ticks_run"], 0);
+    assert_eq!(result["planned"]["ticks"], 10);
+    assert_eq!(result["planned"]["end_tick"], 10);
+    assert_eq!(result["planned"]["files"].as_array().unwrap().len(), 3);
+    assert_eq!(result["files"], serde_json::json!([]));
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "nothing written"
+    );
+
+    let map = dir.join("map.prvm");
+    let source = tiny_map();
+    let out = tool(&[
+        "bake-map",
+        p(&source),
+        "-o",
+        p(&map),
+        "--dry-run",
+        "--format",
+        "json",
+    ]);
+    let value = envelope(&out, OutputCommand::BakeMap);
+    assert_eq!(out.code, 0, "{value}");
+    assert_eq!(value["result"]["would_write"], p(&map));
+    assert!(!map.exists());
+}
+
+// --- development flags ------------------------------------------------------------
+
+/// The final hash of a run of 150 ticks with `extra` flags.
+fn final_hash(subject: &TestGame, extra: &[&str]) -> Value {
+    let mut args = vec!["run", "--ticks", "150", "--seed", SEED];
+    args.extend_from_slice(extra);
+    let (code, value) = json_of(subject, OutputCommand::Run, &args);
+    assert_eq!(code, 0, "{extra:?}: {value}");
+    value["result"]["final_hash"].clone()
+}
+
+#[test]
+fn development_tools_do_not_change_the_hash() {
+    let dir = scratch("dev_hashes");
+    let plain = final_hash(&clean(), &[]);
+    for extra in [
+        &["--mode", "dev", "--shuffle-order", "7"][..],
+        &["--mode", "dev", "--shuffle-order", "7:entities"],
+        &["--mode", "dev", "--verify-caches"],
+        &["--mode", "dev", "--watch-content"],
+        &["--mode", "dev", "--set", "dev.attribution=true"],
+        &["--mode", "dev", "--set", "dev.causality=1000"],
+        &[
+            "--autosave",
+            "--set",
+            "autosave.interval_ticks=30",
+            "--data-dir",
+            p(&dir),
+        ],
+    ] {
+        assert_eq!(final_hash(&clean(), extra), plain, "{extra:?}");
+    }
+}
+
+#[test]
+fn development_flags_are_refused_in_release_mode() {
+    let dir = scratch("release_mode");
+    for extra in [
+        &["--shuffle-order", "1"][..],
+        &["--verify-caches"],
+        &["--watch-content"],
+        &["--inject-fault", "panic@3"],
+        &["--set", "dev.shuffle=systems"],
+    ] {
+        let mut args = vec![
+            "run",
+            "--ticks",
+            "10",
+            "--mode",
+            "release",
+            "--data-dir",
+            p(&dir),
+        ];
+        args.extend_from_slice(extra);
+        let (code, value) = json_of(&clean(), OutputCommand::Run, &args);
+        assert_eq!(code, 2, "{extra:?}: {value}");
+        assert_eq!(value["error"]["code"], "mode.dev_only", "{extra:?}");
+    }
+    let (code, value) = json_of(
+        &clean(),
+        OutputCommand::Run,
+        &["run", "--ticks", "10", "--set", "no.such_key=1"],
+    );
+    assert_eq!(code, 3, "{value}");
+    assert_eq!(value["error"]["code"], "config.unknown_key");
+}
+
+#[test]
+fn an_injected_fault_stops_the_run_and_leaves_a_crash_bundle() {
+    for (kind, detail) in [("panic", "panic"), ("error", "tick_error")] {
+        let dir = scratch(&format!("fault_{kind}"));
+        let data = dir.join("data");
+        let replay = dir.join("run.prvr");
+        let fault = format!("{kind}@100");
+        let (code, value) = json_of(
+            &clean(),
+            OutputCommand::Run,
+            &[
+                "run",
+                "--ticks",
+                "200",
+                "--mode",
+                "dev",
+                "--data-dir",
+                p(&data),
+                "--replay-out",
+                p(&replay),
+                "--inject-fault",
+                &fault,
+            ],
+        );
+        assert_eq!(code, 1, "{kind}: {value}");
+        assert_eq!(value["error"]["code"], "sim.failed");
+        let details = &value["error"]["details"];
+        assert_eq!(details["tick"], 100);
+        assert_eq!(details["kind"], detail);
+        assert_eq!(details["injected"], true);
+        let bundle = PathBuf::from(details["crash_bundle"]["directory"].as_str().unwrap());
+        assert!(bundle.starts_with(&data), "{}", bundle.display());
+        assert!(bundle.join("replay.prvr").exists());
+        // The run's own replay plays to the failure.
+        let (code, value) = json_of(&clean(), OutputCommand::Replay, &["replay", p(&replay)]);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["result"]["hashes_checked"], 100);
+    }
+    let (code, value) = json_of(
+        &clean(),
+        OutputCommand::Run,
+        &[
+            "run",
+            "--ticks",
+            "10",
+            "--mode",
+            "dev",
+            "--inject-fault",
+            "panic@10",
+        ],
+    );
+    assert_eq!(code, 2, "{value}");
+    assert_eq!(value["error"]["code"], "usage.invalid_arguments");
+}
+
+#[test]
+fn a_failed_run_leaves_a_crash_bundle_unless_recovery_is_off() {
+    let dir = scratch("crash_bundle");
+    let args = ["run", "--ticks", "100", "--data-dir", p(&dir)];
+    let (_, value) = json_of(&panicky(), OutputCommand::Run, &args);
+    assert_eq!(value["error"]["code"], "sim.failed");
+    let bundle = value["error"]["details"]["crash_bundle"]["directory"]
+        .as_str()
+        .unwrap();
+    let bundle_replay = Path::new(bundle).join("replay.prvr");
+    // The bundle's replay reproduces the failure.
+    let (code, replayed) = json_of(
+        &panicky(),
+        OutputCommand::Replay,
+        &["replay", p(&bundle_replay)],
+    );
+    assert_eq!(code, 1, "{replayed}");
+    assert_eq!(replayed["error"]["code"], "sim.failed");
+    assert_eq!(
+        replayed["error"]["details"]["tick"],
+        value["error"]["details"]["tick"]
+    );
+
+    let mut off = args.to_vec();
+    off.extend(["--set", "recovery.enabled=false"]);
+    let (_, value) = json_of(&panicky(), OutputCommand::Run, &off);
+    assert_eq!(value["error"]["details"]["crash_bundle"], Value::Null);
+}
+
+#[test]
+fn a_shuffle_names_an_undeclared_event_access() {
+    let dir = scratch("undeclared");
+    let subject = TestGame {
+        undeclared: true,
+        ..TestGame::default()
+    };
+    // Without the shuffle it runs.
+    final_hash(&subject, &[]);
+    for extra in [&[][..], &["--autosave"]] {
+        let mut args = vec![
+            "run",
+            "--ticks",
+            "10",
+            "--mode",
+            "dev",
+            "--data-dir",
+            p(&dir),
+            "--shuffle-order",
+            "1",
+        ];
+        args.extend_from_slice(extra);
+        let (code, value) = json_of(&subject, OutputCommand::Run, &args);
+        assert_eq!(code, 1, "{extra:?}: {value}");
+        assert_eq!(value["error"]["code"], "sim.undeclared_event_access");
+    }
+}
+
+#[test]
+fn a_wrong_cache_halts_a_verifying_run() {
+    let dir = scratch("broken_cache");
+    let subject = TestGame {
+        broken_cache: true,
+        ..TestGame::default()
+    };
+    final_hash(&subject, &[]);
+    for extra in [&[][..], &["--autosave"]] {
+        let mut args = vec![
+            "run",
+            "--ticks",
+            "100",
+            "--mode",
+            "dev",
+            "--data-dir",
+            p(&dir),
+            "--verify-caches",
+        ];
+        args.extend_from_slice(extra);
+        let (code, value) = json_of(&subject, OutputCommand::Run, &args);
+        assert_eq!(code, 1, "{extra:?}: {value}");
+        assert_eq!(value["error"]["code"], "sim.cache_mismatch");
+    }
+}
+
+#[test]
+fn autosave_writes_numbered_saves_and_the_exit_save() {
+    let dir = scratch("autosave");
+    let (code, value) = json_of(
+        &clean(),
+        OutputCommand::Run,
+        &[
+            "run",
+            "--ticks",
+            "100",
+            "--data-dir",
+            p(&dir),
+            "--autosave",
+            "--set",
+            "autosave.interval_ticks=30",
+        ],
+    );
+    assert_eq!(code, 0, "{value}");
+    let autosave = &value["result"]["autosave"];
+    assert_eq!(autosave["failures"], serde_json::json!([]));
+    assert!(!autosave["saves"].as_array().unwrap().is_empty(), "{value}");
+    for save in autosave["saves"].as_array().unwrap() {
+        assert!(Path::new(save["path"].as_str().unwrap()).exists());
+    }
+    assert!(Path::new(autosave["exit_save"].as_str().unwrap()).exists());
+    // The log of the run is in the data directory too.
+    assert!(
+        std::fs::read_dir(dir.join("logs"))
+            .unwrap()
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
+fn autosave_lists_only_the_saves_that_are_still_there() {
+    let dir = scratch("autosave_rotation");
+    let (code, value) = json_of(
+        &clean(),
+        OutputCommand::Run,
+        &[
+            "run",
+            "--ticks",
+            "200",
+            "--data-dir",
+            p(&dir),
+            "--autosave",
+            "--set",
+            "autosave.interval_ticks=1",
+            "--set",
+            "autosave.keep=2",
+        ],
+    );
+    assert_eq!(code, 0, "{value}");
+    let autosave = &value["result"]["autosave"];
+    assert_eq!(autosave["failures"], serde_json::json!([]));
+    let saves = autosave["saves"].as_array().unwrap();
+    assert!((1..=2).contains(&saves.len()), "{value}");
+    for save in saves {
+        assert!(
+            Path::new(save["path"].as_str().unwrap()).exists(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn an_exit_save_that_cannot_be_written_fails_the_run() {
+    let dir = scratch("exit_save_blocked");
+    let save = dir.join("final.prvs");
+    let args = [
+        "run",
+        "--ticks",
+        "5",
+        "--data-dir",
+        p(&dir),
+        "--autosave",
+        "--save-out",
+        p(&save),
+        "--force",
+    ];
+    let (code, value) = json_of(&clean(), OutputCommand::Run, &args);
+    assert_eq!(code, 0, "{value}");
+    // A directory where the file goes.
+    let exit_save = PathBuf::from(value["result"]["autosave"]["exit_save"].as_str().unwrap());
+    std::fs::remove_file(&exit_save).unwrap();
+    std::fs::create_dir_all(exit_save.join("in-the-way")).unwrap();
+    std::fs::remove_file(&save).unwrap();
+
+    let (code, value) = json_of(&clean(), OutputCommand::Run, &args);
+    assert_eq!(code, 3, "{value}");
+    assert_eq!(value["error"]["code"], "io.write_failed");
+    assert_eq!(value["error"]["details"]["kind"], "exit_save");
+    // The other outputs are written all the same.
+    assert!(save.is_file());
+}
+
+/// Runs a watching run of 300 ticks while `edit` changes the
+/// content layer it watches.
+fn watched_run(dir: &Path, edit: impl FnOnce(&Path) + Send) -> (Value, PathBuf) {
+    let layer = dir.join("live");
+    std::fs::create_dir_all(&layer).unwrap();
+    std::fs::copy(
+        fixtures().join("content/regions.jsonc"),
+        layer.join("regions.jsonc"),
+    )
+    .unwrap();
+    let replay = dir.join("run.prvr");
+    let value = std::thread::scope(|scope| {
+        scope.spawn(|| edit(&layer.join("regions.jsonc")));
+        let (code, value) = json_of(
+            &clean(),
+            OutputCommand::Run,
+            &[
+                "run",
+                "--ticks",
+                "300",
+                "--seed",
+                SEED,
+                "--mode",
+                "dev",
+                "--content",
+                p(&layer),
+                "--watch-content",
+                "--ticks-per-second",
+                "100",
+                "--replay-out",
+                p(&replay),
+                "--save-out",
+                p(&dir.join("run.prvs")),
+            ],
+        );
+        assert_eq!(code, 0, "{value}");
+        value
+    });
+    (value, replay)
+}
+
+#[test]
+fn the_save_of_a_reloaded_run_belongs_to_the_swapped_content() {
+    let dir = scratch("watch_save");
+    let (value, _) = watched_run(&dir, |file| {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        std::fs::copy(fixtures().join("content_alt/regions.jsonc"), file).unwrap();
+    });
+    assert_eq!(
+        value["result"]["watch"]["swaps"].as_array().unwrap().len(),
+        1,
+        "{value}"
+    );
+    let save = dir.join("run.prvs");
+    let resume = |content: &Path| {
+        json_of(
+            &clean(),
+            OutputCommand::Run,
+            &[
+                "run",
+                "--ticks",
+                "5",
+                "--from-save",
+                p(&save),
+                "--content",
+                p(content),
+            ],
+        )
+    };
+    // The layer now holds the content the run ended with.
+    let (code, value) = resume(&dir.join("live"));
+    assert_eq!(code, 0, "{value}");
+    let (code, value) = resume(&fixtures().join("content"));
+    assert_eq!(code, 5, "{value}");
+    assert_eq!(value["error"]["code"], "save.identity_mismatch");
+}
+
+#[test]
+fn watched_content_is_swapped_in_and_recorded() {
+    let dir = scratch("watch_swap");
+    let (value, replay) = watched_run(&dir, |file| {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        std::fs::copy(fixtures().join("content_alt/regions.jsonc"), file).unwrap();
+    });
+    let swaps = value["result"]["watch"]["swaps"].as_array().unwrap();
+    assert_eq!(swaps.len(), 1, "{value}");
+    let tick = swaps[0]["tick"].as_u64().unwrap();
+    assert!(tick > 0 && tick < 300, "{value}");
+    assert_eq!(value["result"]["watch"]["errors"], serde_json::json!([]));
+    assert_eq!(value["result"]["commands"]["applied"], 0);
+
+    let (code, replayed) = json_of(&clean(), OutputCommand::Replay, &["replay", p(&replay)]);
+    assert_eq!(code, 0, "{replayed}");
+    assert_eq!(replayed["result"]["hashes_checked"], 300);
+    let recorded = parva_save::read_replay_file(&replay, &parva_save::Limits::default()).unwrap();
+    assert_eq!(recorded.swaps.len(), 1);
+}
+
+#[test]
+fn a_broken_content_change_keeps_the_old_content() {
+    let dir = scratch("watch_broken");
+    let (value, _) = watched_run(&dir, |file| {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        std::fs::write(file, "{ \"definitions\": [ { broken").unwrap();
+    });
+    let watch = &value["result"]["watch"];
+    assert_eq!(watch["swaps"], serde_json::json!([]));
+    let errors = watch["errors"].as_array().unwrap();
+    assert!(!errors.is_empty(), "{value}");
+    assert_eq!(errors[0]["code"], "swap.build_failed");
+    assert!(!errors[0]["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_game_that_panics_binding_watched_content_is_reported_as_such() {
+    let dir = scratch("watch_bind_panic");
+    let layer = dir.join("live");
+    std::fs::create_dir_all(&layer).unwrap();
+    let file = layer.join("regions.jsonc");
+    std::fs::copy(fixtures().join("content/regions.jsonc"), &file).unwrap();
+    let broken = TestGame {
+        bind_panic: true,
+        ..TestGame::default()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            std::fs::copy(fixtures().join("content_alt/regions.jsonc"), &file).unwrap();
+        });
+        let (code, value) = json_of(
+            &broken,
+            OutputCommand::Run,
+            &[
+                "run",
+                "--ticks",
+                "300",
+                "--mode",
+                "dev",
+                "--content",
+                p(&layer),
+                "--watch-content",
+                "--ticks-per-second",
+                "100",
+            ],
+        );
+        assert_eq!(code, 1, "{value}");
+        assert_eq!(value["error"]["code"], "game.panicked");
+        assert_eq!(value["error"]["details"]["callback"], "bind_content");
+    });
+}
+
+#[test]
+fn bench_and_replay_hold_the_tick_ceiling() {
+    for args in [["--ticks", "4000001"], ["--years", "10001"]] {
+        let mut argv = vec!["bench"];
+        argv.extend(args);
+        let (code, value) = json_of(&clean(), OutputCommand::Bench, &argv);
+        assert_eq!(code, 2, "{value}");
+        assert_eq!(value["error"]["code"], "usage.invalid_arguments");
+    }
+    let dir = scratch("replay_ceiling");
+    let (_, path) = run_to(&dir, "run", "50", false, true);
+    let mut replay = parva_save::read_replay_file(&path, &parva_save::Limits::default()).unwrap();
+    replay.end_tick = 5_000_000;
+    let long = dir.join("long.prvr");
+    write_replay_file(&long, &replay, &SaveOptions::default()).unwrap();
+    let (code, value) = json_of(&clean(), OutputCommand::Replay, &["replay", p(&long)]);
+    assert_eq!(code, 2, "{value}");
+    assert_eq!(value["error"]["code"], "state.tick_out_of_range");
+}
+
+// --- validate: translations -------------------------------------------------------
+
+#[test]
+fn validate_checks_the_translations_of_the_layers() {
+    let dir = scratch("translations");
+    let layer = label_layer(&dir);
+    let l10n = layer.join("l10n");
+    std::fs::create_dir_all(l10n.join("tr")).unwrap();
+    std::fs::write(
+        l10n.join("en.ftl"),
+        "harvest-title = Harvest\nextra = More\n",
+    )
+    .unwrap();
+    std::fs::write(
+        l10n.join("tr/main.ftl"),
+        "harvest-title = Hasat\nunknown = Ne\n",
+    )
+    .unwrap();
+    let args = ["validate", "--content", p(&layer)];
+    let (code, value) = json_of(&scoped(), OutputCommand::Validate, &args);
+    assert_eq!(code, 0, "{value}");
+    let codes_of = |value: &Value| -> Vec<String> {
+        value["result"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| diagnostic["code"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        codes_of(&value),
+        ["l10n.untranslated", "l10n.unknown_message"],
+        "{value}"
+    );
+
+    // A text key the base locale lacks is an error on its own, and an
+    // attribute does not stand in for it.
+    std::fs::write(
+        l10n.join("en.ftl"),
+        "harvest =\n    .title = Harvest\nextra = More\n",
+    )
+    .unwrap();
+    let (code, value) = json_of(&scoped(), OutputCommand::Validate, &args);
+    assert_eq!(code, 4, "{value}");
+    let missing = value["result"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "content.missing_text_key")
+        .unwrap_or_else(|| panic!("{value}"));
+    assert_eq!(missing["severity"], "error", "{value}");
+
+    // Without translations the content passes as it is.
+    std::fs::rename(&l10n, dir.join("set-aside")).unwrap();
+    let (code, value) = json_of(&scoped(), OutputCommand::Validate, &args);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["diagnostics"], serde_json::json!([]));
+    std::fs::rename(dir.join("set-aside"), &l10n).unwrap();
+
+    // A text key the base locale lacks, a syntax error.
+    std::fs::write(l10n.join("en.ftl"), "other = Other\nbroken = {\n").unwrap();
+    let (code, value) = json_of(&scoped(), OutputCommand::Validate, &args);
+    assert_eq!(code, 4, "{value}");
+    let found = codes_of(&value);
+    assert!(
+        found.contains(&"content.missing_text_key".to_owned()),
+        "{value}"
+    );
+    assert!(found.contains(&"l10n.syntax".to_owned()), "{value}");
+}
+
+#[test]
+fn a_layer_with_only_a_manifest_is_empty() {
+    let dir = scratch("manifest_only");
+    let layer = dir.join("mod");
+    std::fs::create_dir_all(&layer).unwrap();
+    std::fs::write(layer.join("layer.jsonc"), "{}").unwrap();
+    let base = fixtures().join("content");
+    let args = ["validate", "--content", p(&base), "--content", p(&layer)];
+    let (code, value) = json_of(&clean(), OutputCommand::Validate, &args);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["diagnostics"][0]["code"], "layer.empty");
+
+    // Translations are content.
+    std::fs::create_dir_all(layer.join("l10n")).unwrap();
+    std::fs::write(layer.join("l10n/en.ftl"), "hello = Hello\n").unwrap();
+    let (code, value) = json_of(&clean(), OutputCommand::Validate, &args);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["diagnostics"], serde_json::json!([]));
 }

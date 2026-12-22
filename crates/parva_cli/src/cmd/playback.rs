@@ -7,13 +7,15 @@
 //! order, so a run it plays is the run the replay recorded: the content swaps
 //! of the boundary first, then the recorded commands, then the tick.
 //!
-//! The content of a swap comes out of the replay: [`GameSwaps`] decodes the
-//! bundle the replay embeds, compiles it with the game's compiler and asks the
-//! game to bind it ([`Game::bind_content`]). A replay recorded with
-//! `--replay-content fingerprint` has no bundle, and this tool has no cache to
-//! find the content in, so it is refused with `replay.swap_failed`.
+//! The content of a swap comes out of the replay: [`ReplaySwaps`] hands it to
+//! the host's [`ReplaySwapSource`], which decodes the bundle the replay embeds,
+//! compiles it with the game's compiler and asks the game to bind it
+//! ([`Game::bind_content`]). A replay recorded with `--replay-content
+//! fingerprint` has no bundle, and this tool has no cache to find the content
+//! in, so it is refused with `replay.swap_failed`.
 
-use parva_content::{ContentBundle, ContentCompiler, Limits as ContentLimits};
+use parva_content::{ContentCompiler, Limits as ContentLimits};
+use parva_host::ReplaySwapSource;
 use parva_save::replay::{SwapReplayError, SwapSource};
 use parva_save::{Replay, ReplayError};
 use parva_sim::{CommandOutcome, CommandRecord, ContentSwap, Issuer, Sim, TickReport};
@@ -21,53 +23,38 @@ use parva_sim::{CommandOutcome, CommandRecord, ContentSwap, Issuer, Sim, TickRep
 use super::replay::{Prepared, replay_error};
 use crate::codes;
 use crate::game::Game;
-use crate::guard::catch_sim;
+use crate::guard::{Binder, catch_sim};
 use crate::output::CliError;
 
-/// Rebuilds the content of a recorded swap from the replay's embedded bundle.
-pub(crate) struct GameSwaps<'a> {
+/// The swap source of a replay played by this tool.
+pub(crate) struct ReplaySwaps<'a> {
     game: &'a dyn Game,
     compiler: Option<ContentCompiler>,
-    /// The text of a panic in the game's `bind_content`, which the swap error
-    /// that came of it cannot carry: a panic is the game's bug, not the replay's.
-    panicked: Option<String>,
+    binder: Binder<'a>,
 }
 
-impl<'a> GameSwaps<'a> {
-    pub(crate) fn new(game: &'a dyn Game) -> GameSwaps<'a> {
-        GameSwaps {
+impl<'a> ReplaySwaps<'a> {
+    pub(crate) fn new(game: &'a dyn Game) -> ReplaySwaps<'a> {
+        ReplaySwaps {
             game,
             compiler: None,
-            panicked: None,
+            binder: Binder::new(game),
         }
     }
 
     /// `game.panicked`, when the game's `bind_content` panicked while a swap was
     /// being redone: that, and not the swap error, is what to report.
     pub(crate) fn panic_error(&self) -> Option<CliError> {
-        self.panicked.as_ref().map(|message| {
-            CliError::new(
-                codes::GAME_PANICKED,
-                format!("the game panicked in `bind_content`: {message}"),
-            )
-            .with_details(serde_json::json!({ "callback": "bind_content" }))
-        })
+        self.binder.panic_error()
     }
 }
 
-impl SwapSource for GameSwaps<'_> {
+impl SwapSource for ReplaySwaps<'_> {
     fn swap(
         &mut self,
         fingerprint: &[u8; 32],
         bundle: Option<&[u8]>,
     ) -> Result<ContentSwap, String> {
-        let wanted = parva_content::Fingerprint::from_bytes(*fingerprint);
-        let Some(bytes) = bundle else {
-            return Err(format!(
-                "content {} is not embedded in the replay (it was recorded without its bundle)",
-                wanted.to_hex()
-            ));
-        };
         if self.compiler.is_none() {
             self.compiler = Some(
                 self.game
@@ -79,36 +66,9 @@ impl SwapSource for GameSwaps<'_> {
             return Err("no content compiler".to_owned());
         };
         // The bundle is input from the replay file: decoded and compiled under
-        // the content crate's ceilings.
-        let limits = ContentLimits::default();
-        let bundle = ContentBundle::decode(bytes, &limits)
-            .map_err(|error| format!("the embedded content is not a bundle: {error}"))?;
-        let build = compiler
-            .build_bundle(&bundle, &limits)
-            .map_err(|error| format!("the embedded content does not build: {error}"))?;
-        if build.db.fingerprint() != wanted {
-            return Err(format!(
-                "the embedded content builds to {}, not to the recorded {}",
-                build.db.fingerprint().to_hex(),
-                wanted.to_hex()
-            ));
-        }
-        // The command's panic guard is on (`contain`), so nothing is printed.
-        let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.game.bind_content(&build.db)
-        }));
-        let swap = match bound {
-            Ok(bound) => bound.map_err(|error| error.to_string())?,
-            Err(payload) => {
-                let message = crate::guard::panic_text(payload.as_ref());
-                self.panicked = Some(message.clone());
-                return Err(format!("the game panicked in `bind_content`: {message}"));
-            }
-        };
-        if swap.fingerprint() != *fingerprint {
-            return Err("the game bound the content to another fingerprint".to_owned());
-        }
-        Ok(swap)
+        // the content crate's ceilings. There is no local content cache.
+        ReplaySwapSource::new(compiler, &self.binder, ContentLimits::default(), |_| None)
+            .swap(fingerprint, bundle)
     }
 }
 
@@ -142,7 +102,7 @@ pub(crate) fn swap_error(file: &std::path::Path, error: &SwapReplayError) -> Cli
 pub(crate) struct Player<'a> {
     pub(crate) replay: Replay,
     pub(crate) sim: Sim,
-    swaps: GameSwaps<'a>,
+    swaps: ReplaySwaps<'a>,
     next_command: usize,
     next_swap: usize,
 }
@@ -153,7 +113,7 @@ impl<'a> Player<'a> {
         Player {
             replay: prepared.replay,
             sim: prepared.sim,
-            swaps: GameSwaps::new(game),
+            swaps: ReplaySwaps::new(game),
             next_command: 0,
             next_swap: 0,
         }

@@ -89,7 +89,10 @@ impl SetupFinding {
 }
 
 /// What the commands need from a game.
-pub trait Game {
+///
+/// A game is `Send + Sync`: the commands hand it to the host's content binder,
+/// which a running session may call from its own thread.
+pub trait Game: Send + Sync {
     /// Identifier of the game, as written into saves and replays.
     fn id(&self) -> &str;
 
@@ -107,6 +110,12 @@ pub trait Game {
 
     /// Fingerprint of the baked map the game runs on (all zeroes for none).
     fn map_fingerprint(&self) -> [u8; 32];
+
+    /// The locale every message exists in, the end of every fallback chain.
+    /// `validate` compares the other translations with it.
+    fn base_locale(&self) -> &str {
+        "en"
+    }
 
     /// Checks that `content`, which compiled, can start a game of this game's
     /// default scenario: what the content names in the game's own data (a

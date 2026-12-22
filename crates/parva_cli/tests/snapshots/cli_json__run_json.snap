@@ -7,6 +7,7 @@ expression: value
   "error": null,
   "ok": true,
   "result": {
+    "autosave": null,
     "commands": {
       "applied": 0,
       "rejected": 0
@@ -24,11 +25,12 @@ expression: value
         "base"
       ]
     },
+    "dry_run": false,
     "end_date": "0001-05-01",
     "end_tick": 120,
     "files": [
       {
-        "bytes": 1508,
+        "bytes": 0,
         "kind": "replay",
         "path": "<tmp>/run.prvr"
       },
@@ -58,11 +60,13 @@ expression: value
       "tick_time": null,
       "ticks": 120
     },
+    "planned": null,
     "scenario": "default",
     "seed": 7,
     "start": "scenario",
     "start_tick": 0,
-    "ticks_run": 120
+    "ticks_run": 120,
+    "watch": null
   },
   "schema_version": 1
 }

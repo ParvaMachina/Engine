@@ -3,8 +3,8 @@
 //! Two binaries use them:
 //!
 //! - a game's binary calls [`run_game`]: `run`, `validate`, `replay`, `bisect`,
-//!   `inspect`, `query`, `diff`, `explain`, `schema`, `bench`, all of which need
-//!   the game;
+//!   `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`,
+//!   `schema`, `bench`, all of which need the game;
 //! - the `parva` binary calls [`run_tools`]: `bake-map`, `save-dump` and the
 //!   game-independent parts of `schema`.
 //!
@@ -24,24 +24,29 @@ use crate::codes;
 use crate::exit;
 use crate::game::{ContentLayer, Game};
 use crate::guard::{Guarded, contain};
-use crate::hooks::Hooked;
 use crate::output::{CliError, Format, Io, emit, emit_error, hash_text, hex};
 
 pub mod bake_map;
 pub mod bench;
 pub mod bisect;
+pub mod capabilities;
 mod cells;
 mod columns;
 pub mod diff;
 pub mod explain;
+mod hosted;
 pub mod inspect;
+mod outputs;
 mod playback;
 pub mod query;
 pub mod replay;
 pub mod run;
 pub mod save_dump;
 pub mod schema;
+mod settings;
 mod state;
+pub mod test_rules;
+mod translations;
 pub mod validate;
 
 /// Options every command takes.
@@ -123,6 +128,10 @@ enum GameCommand {
     Diff(diff::DiffArgs),
     /// Explain an expression, a cell or the decisions of a tick.
     Explain(explain::ExplainArgs),
+    /// Run rule unit tests: conditions, values and effects against a small world.
+    TestRules(test_rules::TestRulesArgs),
+    /// List the commands, flags, schemas and codes of this binary.
+    Capabilities(capabilities::CapabilitiesArgs),
     /// Print a published schema: content files, command output, error codes.
     Schema(schema::SchemaArgs),
     /// Time the simulation tick by tick.
@@ -160,7 +169,8 @@ where
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    init_logging(cli.global.log_level);
+    let log_level = cli.global.log_level;
+    init_logging(log_level);
     let format = cli.global.format;
     let name = match &cli.command {
         GameCommand::Run(_) => "run",
@@ -171,14 +181,15 @@ where
         GameCommand::Query(_) => "query",
         GameCommand::Diff(_) => "diff",
         GameCommand::Explain(_) => "explain",
+        GameCommand::TestRules(_) => "test-rules",
+        GameCommand::Capabilities(_) => "capabilities",
         GameCommand::Schema(_) => "schema",
         GameCommand::Bench(_) => "bench",
     };
     contain(name, format, io, |io| {
-        let guarded = Guarded(game);
-        let game = &Hooked::new(&guarded, game);
+        let game = &Guarded(game);
         match cli.command {
-            GameCommand::Run(args) => emit("run", format, run::run(game, &args), io),
+            GameCommand::Run(args) => emit("run", format, run::run(game, &args, log_level), io),
             GameCommand::Validate(args) => emit("validate", format, validate::run(game, &args), io),
             GameCommand::Replay(args) => emit("replay", format, replay::run(game, &args), io),
             GameCommand::Bisect(args) => emit("bisect", format, bisect::run(game, &args), io),
@@ -186,6 +197,12 @@ where
             GameCommand::Query(args) => emit("query", format, query::run(game, &args), io),
             GameCommand::Diff(args) => emit("diff", format, diff::run(game, &args), io),
             GameCommand::Explain(args) => emit("explain", format, explain::run(game, &args), io),
+            GameCommand::TestRules(args) => {
+                emit("test-rules", format, test_rules::run(game, &args), io)
+            }
+            GameCommand::Capabilities(args) => {
+                emit("capabilities", format, capabilities::run(game, &args), io)
+            }
             GameCommand::Schema(args) => emit("schema", format, schema::run(Some(game), &args), io),
             GameCommand::Bench(args) => emit("bench", format, bench::run(game, &args), io),
         }
@@ -193,8 +210,19 @@ where
 }
 
 /// The commands of a game's binary, for naming the command of a usage error.
-const GAME_COMMANDS: [&str; 10] = [
-    "run", "validate", "replay", "bisect", "inspect", "query", "diff", "explain", "schema", "bench",
+const GAME_COMMANDS: [&str; 12] = [
+    "run",
+    "validate",
+    "replay",
+    "bisect",
+    "inspect",
+    "query",
+    "diff",
+    "explain",
+    "test-rules",
+    "capabilities",
+    "schema",
+    "bench",
 ];
 
 /// The commands of the `parva` binary.

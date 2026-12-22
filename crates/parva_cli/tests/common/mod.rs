@@ -8,13 +8,16 @@ use std::sync::Arc;
 
 use parva_cli::game::SetupFinding;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
+use parva_content::events::TriggerDef;
+use parva_content::types::{EffectDef, TextKey};
 use parva_content::{ContentCompiler, ContentDb, KindRegistry};
 use parva_rules::Schema;
 use parva_save::TableRegistry;
 use parva_sim::{
     Access, ApplyCtx, ByteReader, CanonWriter, Command, ContentSwap, DayCalendar, DecideCtx,
-    DecodeError, Denial, DenialValue, Effect, EffectSink, Fx, Issuer, Reflect, Resource, RowId,
-    Schedule, Sim, Snapshot, SystemError, SystemSpec, Table, World,
+    DecodeError, Denial, DenialValue, Effect, EffectSink, EventHandler, EventKind, Fx, Issuer,
+    Reflect, Resource, RowId, Schedule, Sim, Snapshot, SystemError, SystemSpec, Table, Verifiable,
+    World,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -23,6 +26,9 @@ use serde::Deserialize;
 pub const MAX_INCOME: i64 = 1_000;
 pub const GLITCH_TICK: u64 = 40;
 pub const PANIC_TICK: u64 = 40;
+/// The tick from which the broken cache of [`TestGame::broken_cache`] is wrong.
+pub const CACHE_TICK: u64 = 20;
+const PING: EventKind = EventKind(40);
 
 #[derive(Table)]
 #[table(name = "region", id = RegionId, kind = Static)]
@@ -43,6 +49,18 @@ pub struct Ledger {
 pub struct RegionDef {
     pub income: i64,
     pub open: bool,
+}
+
+/// Only in [`TestGame::scoped`]: a definition with a text key and rules.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabelDef {
+    /// The text shown.
+    pub title: TextKey,
+    /// A rule over the scoped region.
+    pub when: Option<TriggerDef>,
+    /// Effects on the scoped region.
+    pub then: Option<Vec<EffectDef>>,
 }
 
 /// What the content tunes: the income of all regions above what the default
@@ -101,6 +119,12 @@ pub struct TestGame {
     pub panic: bool,
     /// `bind_content` panics: a game whose content binding is broken.
     pub bind_panic: bool,
+    /// The rules have the scope `region`, and content has the kind `label`.
+    pub scoped: bool,
+    /// A system schedules events without declaring it.
+    pub undeclared: bool,
+    /// A registered cache is wrong from [`CACHE_TICK`] on.
+    pub broken_cache: bool,
 }
 
 pub struct Gift {
@@ -201,6 +225,24 @@ fn explode(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
     Ok(())
 }
 
+fn plan_ping(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    let due = ctx.tick() + 2;
+    ctx.schedule_event(due, 0, PING, Vec::new())?;
+    Ok(())
+}
+
+fn ping(_ctx: &mut ApplyCtx<'_>, _payload: &[u8]) -> Result<(), SystemError> {
+    Ok(())
+}
+
+fn goes_wrong(world: &World) -> Result<(), String> {
+    if world.tick() >= CACHE_TICK {
+        Err(format!("holds the value of tick {CACHE_TICK}"))
+    } else {
+        Ok(())
+    }
+}
+
 fn rules_schema() -> Schema {
     Schema::new(&[RegionTable::table_meta(), LedgerTable::table_meta()]).unwrap()
 }
@@ -250,8 +292,13 @@ impl Game for TestGame {
     }
 
     fn content_compiler(&self) -> Result<ContentCompiler, BoxError> {
-        let kinds = KindRegistry::new().register::<RegionDef>("region")?;
-        Ok(ContentCompiler::new(kinds, rules_schema())?)
+        let mut kinds = KindRegistry::new().register::<RegionDef>("region")?;
+        let mut rules = rules_schema();
+        if self.scoped {
+            kinds = kinds.register::<LabelDef>("label")?;
+            rules = rules.with_scope("region", "region")?;
+        }
+        Ok(ContentCompiler::new(kinds, rules)?)
     }
 
     fn default_content_layers(&self) -> Vec<ContentLayer> {
@@ -333,6 +380,18 @@ impl Game for TestGame {
                 Access::new(),
                 explode,
             ))?;
+        }
+        if self.undeclared {
+            builder.add_event_handler(EventHandler::new(PING, "ping", Access::new(), ping))?;
+            builder.add_system(SystemSpec::exclusive(
+                "plan",
+                Schedule::daily(),
+                Access::new(),
+                plan_ping,
+            ))?;
+        }
+        if self.broken_cache {
+            builder.add_verifiable(Verifiable::new("test.broken", goes_wrong))?;
         }
         builder.register_command::<Gift>()?;
         Ok(builder.build(world)?)

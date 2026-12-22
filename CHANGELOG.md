@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A save of another game, content or map is now reported as `save.identity_mismatch` (it was `save.invalid`).
 - Trace files are `parva-trace-2`: they hold the root of every column and the leaf of every chunk that changed, besides the world and table hashes. `bisect --trace` refuses a `parva-trace-1` trace (`trace.invalid`): record the reference run again. A replay that starts from a save is checked against the trace's start state.
 - `run` output has a new `start` field (`scenario` or `save`); `scenario` is empty after `--from-save`.
+- `run` and `bake-map` no longer replace an existing output file without `--force` (exit `2`, `io.would_overwrite`).
+- `bench` and `replay` hold the tick ceiling of `run`.
+- `layer.empty` also reports a layer that holds only its `layer.jsonc` manifest.
+- `Game` is now `Send + Sync`.
+- `run` output has new `dry_run`, `planned`, `watch` and `autosave` fields; `bake-map` output has `dry_run` and `would_write`. Replays `run` writes name the build and mode that recorded them.
 
 ### Added (command line)
 
@@ -42,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New error codes: `config.invalid_value`, `config.io_failed`, `config.unknown_key`, `mode.dev_only` (the `parva_host` codes), `query.invalid_expression`, `query.rejected`, `replay.swap_failed`, `save.migration_failed`, `save.missing_content_id`, `save.no_migration_path`, `state.needs_replay` and `state.tick_out_of_range`. A save that needs a migration which is not there, or that refers to content that is gone, is no longer reported as `save.invalid`.
 
 - `run --from-save <FILE>` resumes the world of a save; the run reaches the hash the uninterrupted run reaches, and `--replay-out` embeds the save.
+- `test-rules` runs rule unit tests (conditions, values and effects against a stated world, rules optionally read from content), `capabilities` lists the commands, flags, schemas and codes of a binary, and `schema docs` and `schema rules` print the documentation of the content kinds and commands and the rule dictionary. `bake-map` and `run` take `--dry-run` and `--force`.
+- `run` takes the engine settings (`--mode`, `--data-dir`, `--set KEY=VALUE`), writes the log file, `--autosave`s, and in development mode has `--shuffle-order`, `--verify-caches`, `--watch-content` (with `--ticks-per-second` and `--replay-content`) and `--inject-fault`. A failed run writes a crash bundle.
+- The replay in the crash bundle of an injected fault ends before the faulted tick and verifies cleanly; a real failure is reproduced as before.
+- `validate` checks the translation files of the layers (`l10n.*` diagnostics) and the content's text keys against the base locale (`Game::base_locale`): when the layers hold translations, a text key the base locale does not define is an error.
+- A content text key is the Fluent message with its dots turned into hyphens (`event.harvest_failure.title` is `event-harvest_failure-title`); `parva_l10n::message_id` does this for lookups and checks.
+- New error codes: `io.would_overwrite`, `rules.test_failed`, `rules.test_invalid`, `sim.cache_mismatch`, `sim.undeclared_event_access` and `swap.*`.
 - `schema errors` lists `validate_diagnostics`; a test keeps `docs/error-codes.md` equal to the catalogues in code.
 - Archive of the M1 build: `games/sandbox/tests/fixtures/m1/` holds the save and replay of seed 1 at year 10 written by the M1 binary.
 

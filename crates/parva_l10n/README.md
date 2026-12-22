@@ -22,6 +22,9 @@ Localization: Fluent messages, locale fallback, locale-aware number formatting a
   Turkish `i`/`İ` and `ı`/`I` rules.
 - `markup`: the rich-text tag language (`[b]`, `[i]`, `[c=token]`, `[icon=name]`, `[link=target]`), its parser,
   and `escape`. `format_markup` escapes every text parameter so only a translator's tags are live.
+- `message_id(key)`: the Fluent name of a content text key, the dots turned into hyphens
+  (`event.harvest_failure.title` is the message `event-harvest_failure-title`). Every lookup and `check`
+  apply it; a hyphenated id is unchanged.
 - `check(base, other, used_keys)`: missing and unreachable messages and attributes, content keys the base locale
   lacks, and every FTL syntax and markup error with `path:line:col`.
 

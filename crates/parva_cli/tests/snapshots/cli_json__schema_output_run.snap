@@ -4,6 +4,42 @@ expression: run
 ---
 {
   "$defs": {
+    "AutosaveOut": {
+      "description": "The saves of an `--autosave` run.",
+      "properties": {
+        "directory": {
+          "description": "The autosave directory.",
+          "type": "string"
+        },
+        "exit_save": {
+          "description": "The save of the final state.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failures": {
+          "description": "Saves that could not be written.",
+          "items": {
+            "$ref": "#/$defs/SaveFailureOut"
+          },
+          "type": "array"
+        },
+        "saves": {
+          "description": "The numbered autosaves written while the run went on.",
+          "items": {
+            "$ref": "#/$defs/SavedFileOut"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "directory",
+        "saves",
+        "failures"
+      ],
+      "type": "object"
+    },
     "ChunksOut": {
       "description": "How many chunks of simulation state each tick changed (the dirty chunk count).",
       "properties": {
@@ -109,6 +145,61 @@ expression: run
         "layers",
         "kinds",
         "conflicts"
+      ],
+      "type": "object"
+    },
+    "DiagnosticOut": {
+      "description": "One content diagnostic.",
+      "properties": {
+        "code": {
+          "description": "Stable code (`schema errors` lists them).",
+          "type": "string"
+        },
+        "column": {
+          "description": "1-based column, in characters.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "file": {
+          "description": "`<layer>/<path>` of the file, when the problem has a position.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "help": {
+          "description": "A suggested fix.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "description": "1-based line.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "What is wrong.",
+          "type": "string"
+        },
+        "severity": {
+          "description": "`error` or `warning`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "message"
       ],
       "type": "object"
     },
@@ -254,9 +345,106 @@ expression: run
       ],
       "type": "object"
     },
+    "PlanOut": {
+      "description": "What a `--dry-run` would do.",
+      "properties": {
+        "end_tick": {
+          "description": "Tick it would end at.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "description": "Files it would write.",
+          "items": {
+            "$ref": "#/$defs/PlannedFile"
+          },
+          "type": "array"
+        },
+        "ticks": {
+          "description": "Ticks it would run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ticks",
+        "end_tick",
+        "files"
+      ],
+      "type": "object"
+    },
+    "PlannedFile": {
+      "description": "A file a command would write (`--dry-run`).",
+      "properties": {
+        "exists": {
+          "description": "Whether a file is there already (then `--force` was given).",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "What it would hold: `replay`, `save`, `trace` or `map`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "path",
+        "exists"
+      ],
+      "type": "object"
+    },
+    "ReloadErrorOut": {
+      "description": "A content change that was not swapped in.",
+      "properties": {
+        "code": {
+          "description": "The error code (`swap.*`).",
+          "type": "string"
+        },
+        "diagnostics": {
+          "description": "The content problems, when the content did not build.",
+          "items": {
+            "$ref": "#/$defs/DiagnosticOut"
+          },
+          "type": "array"
+        },
+        "message": {
+          "description": "What was wrong.",
+          "type": "string"
+        },
+        "tick": {
+          "description": "The tick the change was seen before.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tick",
+        "code",
+        "message",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
     "RunResult": {
       "description": "Result of `run`.",
       "properties": {
+        "autosave": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutosaveOut"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The saves written; present only with `--autosave`."
+        },
         "commands": {
           "$ref": "#/$defs/CommandCounts",
           "description": "Commands applied and refused, from the command log."
@@ -264,6 +452,10 @@ expression: run
         "content": {
           "$ref": "#/$defs/ContentInfo",
           "description": "The content the run used."
+        },
+        "dry_run": {
+          "description": "Whether this was a `--dry-run`: no tick ran and nothing was written.",
+          "type": "boolean"
         },
         "end_date": {
           "description": "The game's date at the end, as its calendar prints it.",
@@ -294,6 +486,17 @@ expression: run
           "$ref": "#/$defs/MetricsOut",
           "description": "Counters and timings."
         },
+        "planned": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlanOut"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the run would do; present only with `--dry-run`."
+        },
         "scenario": {
           "description": "Scenario; empty when the run resumed a save.",
           "type": "string"
@@ -319,6 +522,17 @@ expression: run
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "watch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WatchOut"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The content reloads; present only with `--watch-content`."
         }
       },
       "required": [
@@ -334,7 +548,73 @@ expression: run
         "final_hash",
         "commands",
         "metrics",
-        "files"
+        "files",
+        "dry_run"
+      ],
+      "type": "object"
+    },
+    "SaveFailureOut": {
+      "description": "A save that was not written.",
+      "properties": {
+        "message": {
+          "description": "Why not.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where it should have gone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "message"
+      ],
+      "type": "object"
+    },
+    "SavedFileOut": {
+      "description": "An autosave.",
+      "properties": {
+        "bytes": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Where.",
+          "type": "string"
+        },
+        "tick": {
+          "description": "The tick of the state it holds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "tick",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "SwapOut": {
+      "description": "A content swap.",
+      "properties": {
+        "fingerprint": {
+          "description": "Its fingerprint (hex).",
+          "type": "string"
+        },
+        "tick": {
+          "description": "The first tick that ran with the new content.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tick",
+        "fingerprint"
       ],
       "type": "object"
     },
@@ -431,6 +711,30 @@ expression: run
         "p99_ns",
         "max_ns",
         "mean_ns"
+      ],
+      "type": "object"
+    },
+    "WatchOut": {
+      "description": "The content reloads of a watching run.",
+      "properties": {
+        "errors": {
+          "description": "Changes refused; the run kept the content it had.",
+          "items": {
+            "$ref": "#/$defs/ReloadErrorOut"
+          },
+          "type": "array"
+        },
+        "swaps": {
+          "description": "Changes swapped into the running simulation.",
+          "items": {
+            "$ref": "#/$defs/SwapOut"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "swaps",
+        "errors"
       ],
       "type": "object"
     },

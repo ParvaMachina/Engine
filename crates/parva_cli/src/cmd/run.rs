@@ -5,27 +5,40 @@
 //! tick without waiting for any clock, and reports the final hash. The same seed,
 //! content and scenario give the same hash on every machine, and a run resumed
 //! from a save reaches the hash the uninterrupted run reaches. Optionally records
-//! the run as a replay, a save, or a per-tick hash trace.
+//! the run as a replay, a save, or a per-tick hash trace; no existing file is
+//! replaced without `--force`, and `--dry-run` only checks the run.
+//!
+//! The development flags (`--shuffle-order`, `--verify-caches`,
+//! `--watch-content`, `--inject-fault`) work in development mode only, and none
+//! of them changes a world hash. A run that fails leaves a crash bundle in the
+//! data directory.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
-use parva_host::{HeadlessError, HeadlessOptions, MetricsSnapshot, Until, run_headless_with};
+use parva_host::{
+    CrashBundle, HeadlessError, HeadlessOptions, MetricsSnapshot, SaveContext, Until,
+    run_headless_with, write_headless_bundle,
+};
 use parva_save::{
-    Expect, Limits, Replay, ReplayStart, SaveOptions, encode_replay, encode_sim, load_save,
+    Expect, Limits, Replay, ReplayStart, SaveIdentity, SaveOptions, encode_replay, encode_sim,
+    load_save,
 };
 use parva_sim::Stage;
-use parva_sim::{CommandOutcome, Sim, TickReport};
+use parva_sim::{CommandOutcome, CommandSource, Sim, TickError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::columns::{ColumnHashes, TraceColumn};
+use super::hosted::{self, Hosted, Watch};
+use super::outputs::{self, PlannedFile};
+use super::settings::{self, RunSettingsArgs, Settings};
 use super::{
-    ContentArgs, ContentInfo, GameInfo, hash, identity, load_content, path_text, read_file,
-    save_error, write_file,
+    ContentArgs, ContentInfo, DiagnosticOut, GameInfo, LogLevel, hash, identity, load_content,
+    path_text, read_file, save_error, write_file,
 };
-use crate::codes;
+use crate::codes::{self, ErrorCode};
 use crate::game::{DEFAULT_SCENARIO, Game, SimStart};
 use crate::output::{CliError, Done, Render};
 
@@ -87,6 +100,16 @@ pub struct RunArgs {
     /// Time every tick and report the statistics.
     #[arg(long)]
     pub measure: bool,
+    /// Check the run (content, scenario, options, output files) and say what
+    /// it would do, without running a tick or writing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Replace output files that exist.
+    #[arg(long)]
+    pub force: bool,
+    /// The engine settings and the development flags.
+    #[command(flatten)]
+    pub settings: RunSettingsArgs,
 }
 
 /// Counters and timings of a run.
@@ -246,6 +269,89 @@ pub struct RunResult {
     pub metrics: MetricsOut,
     /// Files written.
     pub files: Vec<WrittenFile>,
+    /// Whether this was a `--dry-run`: no tick ran and nothing was written.
+    pub dry_run: bool,
+    /// What the run would do; present only with `--dry-run`.
+    pub planned: Option<PlanOut>,
+    /// The content reloads; present only with `--watch-content`.
+    pub watch: Option<WatchOut>,
+    /// The saves written; present only with `--autosave`.
+    pub autosave: Option<AutosaveOut>,
+}
+
+/// What a `--dry-run` would do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PlanOut {
+    /// Ticks it would run.
+    pub ticks: u64,
+    /// Tick it would end at.
+    pub end_tick: u64,
+    /// Files it would write.
+    pub files: Vec<PlannedFile>,
+}
+
+/// The content reloads of a watching run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WatchOut {
+    /// Changes swapped into the running simulation.
+    pub swaps: Vec<SwapOut>,
+    /// Changes refused; the run kept the content it had.
+    pub errors: Vec<ReloadErrorOut>,
+}
+
+/// A content swap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SwapOut {
+    /// The first tick that ran with the new content.
+    pub tick: u64,
+    /// Its fingerprint (hex).
+    pub fingerprint: String,
+}
+
+/// A content change that was not swapped in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ReloadErrorOut {
+    /// The tick the change was seen before.
+    pub tick: u64,
+    /// The error code (`swap.*`).
+    pub code: String,
+    /// What was wrong.
+    pub message: String,
+    /// The content problems, when the content did not build.
+    pub diagnostics: Vec<DiagnosticOut>,
+}
+
+/// The saves of an `--autosave` run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AutosaveOut {
+    /// The autosave directory.
+    pub directory: String,
+    /// The numbered autosaves written while the run went on.
+    pub saves: Vec<SavedFileOut>,
+    /// Saves that could not be written.
+    pub failures: Vec<SaveFailureOut>,
+    /// The save of the final state.
+    pub exit_save: Option<String>,
+}
+
+/// An autosave.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SavedFileOut {
+    /// Where.
+    pub path: String,
+    /// The tick of the state it holds.
+    pub tick: u64,
+    /// Size in bytes.
+    pub bytes: u64,
+}
+
+/// A save that was not written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SaveFailureOut {
+    /// Where it should have gone.
+    pub path: String,
+    /// Why not.
+    pub message: String,
 }
 
 /// Commands that reached a tick boundary.
@@ -315,6 +421,51 @@ impl Render for RunResult {
                 "\nwrote {} {} ({} bytes)",
                 file.kind, file.path, file.bytes
             ));
+        }
+        if let Some(watch) = &self.watch {
+            for swap in &watch.swaps {
+                text.push_str(&format!(
+                    "\ncontent {} swapped in at tick {}",
+                    swap.fingerprint, swap.tick
+                ));
+            }
+            for error in &watch.errors {
+                text.push_str(&format!(
+                    "\nreload at tick {} refused [{}]: {}",
+                    error.tick, error.code, error.message
+                ));
+                for diagnostic in &error.diagnostics {
+                    text.push_str("\n  ");
+                    text.push_str(&diagnostic.line_text());
+                }
+            }
+        }
+        if let Some(autosave) = &self.autosave {
+            for save in &autosave.saves {
+                text.push_str(&format!("\nautosaved tick {} to {}", save.tick, save.path));
+            }
+            if let Some(path) = &autosave.exit_save {
+                text.push_str(&format!("\nexit save {path}"));
+            }
+            for failure in &autosave.failures {
+                text.push_str(&format!(
+                    "\nsave failed {}: {}",
+                    failure.path, failure.message
+                ));
+            }
+        }
+        if let Some(plan) = &self.planned {
+            text.push_str(&format!(
+                "\ndry run: would run {} tick(s) to tick {}",
+                plan.ticks, plan.end_tick
+            ));
+            for file in &plan.files {
+                let replace = if file.exists { " (replacing it)" } else { "" };
+                text.push_str(&format!(
+                    "\ndry run: would write {} {}{replace}",
+                    file.kind, file.path
+                ));
+            }
         }
         text
     }
@@ -389,12 +540,12 @@ impl TraceRecorder {
         TraceRecorder { trace, previous }
     }
 
-    /// Records the tick `report` describes.
-    pub(crate) fn record(&mut self, sim: &Sim, report: &TickReport) {
+    /// Records that `sim` ran `tick` and has the world hash `world_hash`.
+    pub(crate) fn record(&mut self, sim: &Sim, tick: u64, world_hash: u64) {
         let now = ColumnHashes::capture(sim.world());
         self.trace.ticks.push(TraceTick {
-            tick: report.tick,
-            hash: hash(report.hash),
+            tick,
+            hash: hash(world_hash),
             tables: sim
                 .world()
                 .table_hashes()
@@ -441,20 +592,81 @@ pub(crate) fn length(sim: &Sim, years: Option<u32>, ticks: Option<u64>) -> Resul
     }
 }
 
+/// The catalogue code of a tick that returned an error.
+pub(crate) fn tick_code(error: &TickError) -> ErrorCode {
+    match error {
+        TickError::UndeclaredEventAccess { .. } => codes::SIM_UNDECLARED_EVENT_ACCESS,
+        TickError::CacheMismatch { .. } => codes::SIM_CACHE_MISMATCH,
+        _ => codes::SIM_FAILED,
+    }
+}
+
 pub(crate) fn sim_error(error: &HeadlessError) -> CliError {
     match error {
-        HeadlessError::Tick { tick, .. } => CliError::new(codes::SIM_FAILED, error.to_string())
+        HeadlessError::Tick { tick, source } => CliError::new(tick_code(source), error.to_string())
             .with_details(serde_json::json!({ "tick": tick, "kind": "tick_error" })),
         HeadlessError::Panic { tick, message } => crate::guard::sim_panic(*tick, message),
     }
 }
 
+/// Adds the crash bundle of a failed run, or why there is none, to its error.
+pub(crate) fn attach_bundle(error: &mut CliError, bundle: Result<CrashBundle, String>) {
+    let mut details = error
+        .details
+        .take()
+        .unwrap_or_else(|| serde_json::json!({}));
+    match bundle {
+        Ok(bundle) => {
+            error.message.push_str(&format!(
+                "; a crash bundle is in {}",
+                bundle.directory.display()
+            ));
+            details["crash_bundle"] = serde_json::json!({
+                "directory": path_text(&bundle.directory),
+                "failed_tick": bundle.failed_tick,
+                "recovery_tick": bundle.recovery_tick,
+                "recovery_hash": hash(bundle.recovery_hash),
+            });
+        }
+        Err(problem) => {
+            details["crash_bundle_error"] = serde_json::json!({
+                "code": codes::IO_WRITE.code,
+                "message": problem,
+            });
+        }
+    }
+    error.details = Some(details);
+}
+
 /// Runs `run`.
-pub fn run(game: &dyn Game, args: &RunArgs) -> Done<RunResult> {
-    match execute(game, args) {
+pub fn run(game: &dyn Game, args: &RunArgs, log_level: LogLevel) -> Done<RunResult> {
+    match prepare_and_execute(game, args, log_level) {
         Ok(result) => Done::ok(result),
         Err(error) => Done::failed(error),
     }
+}
+
+/// The checks that come before any work: the settings and the output files.
+fn prepare_and_execute(
+    game: &dyn Game,
+    args: &RunArgs,
+    log_level: LogLevel,
+) -> Result<RunResult, CliError> {
+    let settings = settings::resolve(game, &args.settings)?;
+    let requested: Vec<(&'static str, &Path)> = [
+        ("replay", &args.replay_out),
+        ("save", &args.save_out),
+        ("trace", &args.trace_out),
+    ]
+    .into_iter()
+    .filter_map(|(kind, path)| path.as_deref().map(|path| (kind, path)))
+    .collect();
+    let planned = outputs::check(&requested, args.force)?;
+    if args.dry_run {
+        // No log file either: a dry run writes nothing.
+        return execute(game, args, &settings, Some(planned));
+    }
+    settings.with_log(log_level, || execute(game, args, &settings, None))?
 }
 
 /// Where a run starts and what a replay of it must start from.
@@ -514,7 +726,141 @@ fn start_sim(
     })
 }
 
-fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
+/// A run that reached its last tick.
+pub(super) struct Completed {
+    pub(super) sim: Sim,
+    /// The recording, when one was asked for.
+    pub(super) replay: Option<Replay>,
+    pub(super) metrics: MetricsSnapshot,
+    pub(super) watch: Option<WatchOut>,
+    pub(super) autosave: Option<AutosaveOut>,
+    /// The fingerprint of the content the run ended with, when a swap changed
+    /// it: a save of the final state belongs to that content.
+    pub(super) swapped_content: Option<[u8; 32]>,
+    /// The exit save could not be written: reported once the other files are.
+    pub(super) exit_save_error: Option<CliError>,
+}
+
+/// A run that failed.
+pub(super) struct Failed {
+    pub(super) error: CliError,
+    /// The recording up to the failure: it reproduces it.
+    pub(super) replay: Option<Replay>,
+}
+
+/// Runs the plain headless loop: no autosave, no fault, no content reload.
+#[allow(clippy::too_many_arguments)]
+fn execute_plain(
+    game: &dyn Game,
+    args: &RunArgs,
+    settings: &Settings,
+    identity: SaveIdentity,
+    replay_start: ReplayStart,
+    ticks: u64,
+    mut sim: Sim,
+    recorder: &mut Option<TraceRecorder>,
+) -> Result<Completed, Box<Failed>> {
+    let start_tick = sim.tick();
+    let start_hash = sim.world().hash();
+    let options = HeadlessOptions::new(Until::Ticks(ticks)).measured(args.measure);
+    let outcome = run_headless_with(&mut sim, &options, |sim, report| {
+        if let Some(recorder) = recorder.as_mut() {
+            recorder.record(sim, report.tick, report.hash);
+        }
+    });
+    let record = |sim: &Sim, identity: SaveIdentity, start: ReplayStart| {
+        Replay::record(sim, identity, start, start_tick, args.hash_interval).with_origin(
+            settings.build.to_string(),
+            Some(settings.config.mode.as_str()),
+        )
+    };
+    match outcome {
+        Ok(report) => Ok(Completed {
+            replay: args
+                .replay_out
+                .is_some()
+                .then(|| record(&sim, identity, replay_start)),
+            metrics: report.metrics,
+            watch: None,
+            autosave: None,
+            swapped_content: None,
+            exit_save_error: None,
+            sim,
+        }),
+        Err(failure) => {
+            let mut error = sim_error(&failure);
+            if let Some(dirs) = &settings.dirs
+                && settings.config.recovery.enabled
+                && !args.dry_run
+            {
+                let bundle = game
+                    .table_registry()
+                    .map_err(|problem| format!("save registry: {problem}"))
+                    .and_then(|registry| {
+                        write_headless_bundle(
+                            &settings.config.recovery_config(dirs, &settings.build),
+                            &SaveContext::new(identity.clone(), registry),
+                            &sim,
+                            replay_start.clone(),
+                            start_tick,
+                            start_hash,
+                            &failure,
+                        )
+                        .map_err(|problem| problem.to_string())
+                    });
+                attach_bundle(&mut error, bundle);
+            }
+            Err(Box::new(Failed {
+                error,
+                replay: args
+                    .replay_out
+                    .is_some()
+                    .then(|| record(&sim, identity, replay_start)),
+            }))
+        }
+    }
+}
+
+/// Writes the replay of a failed run and says in the error where it is.
+fn keep_failed_replay(failure: &mut CliError, path: &Path, replay: &Replay) {
+    let written = replay_bytes(replay).and_then(|bytes| write_file(path, &bytes));
+    let mut details = failure
+        .details
+        .take()
+        .unwrap_or_else(|| serde_json::json!({}));
+    match written {
+        Ok(()) => {
+            failure.message.push_str(&format!(
+                "; the replay up to the failure is in {}",
+                path.display()
+            ));
+            details["replay"] = serde_json::json!(path_text(path));
+        }
+        Err(problem) => {
+            details["replay_error"] = serde_json::json!({
+                "code": problem.code.code,
+                "message": problem.message,
+            });
+        }
+    }
+    failure.details = Some(details);
+}
+
+fn replay_bytes(replay: &Replay) -> Result<Vec<u8>, CliError> {
+    encode_replay(replay, &SaveOptions::default()).map_err(|error| {
+        CliError::new(codes::SAVE_INVALID, format!("encoding the replay: {error}"))
+    })
+}
+
+fn execute(
+    game: &dyn Game,
+    args: &RunArgs,
+    settings: &Settings,
+    planned: Option<Vec<PlannedFile>>,
+) -> Result<RunResult, CliError> {
+    // The content files are noted before they are read, so that a change made
+    // while the run starts is not missed.
+    let watch = (settings.watch && planned.is_none()).then(|| Watch::baseline(game, &args.content));
     let loaded = load_content(game, &args.content)?;
     let Started {
         mut sim,
@@ -524,9 +870,24 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
     let seed = sim.config().seed;
     let start_tick = sim.tick();
     let ticks = length(&sim, args.years, args.ticks)?;
+    let end_tick = start_tick.saturating_add(ticks);
+    if let Some(fault) = settings.fault
+        && !(start_tick..end_tick).contains(&fault.tick())
+    {
+        return Err(CliError::new(
+            codes::USAGE_INVALID,
+            format!(
+                "--inject-fault: tick {} is not one this run computes (from tick {start_tick}, {ticks} tick(s))",
+                fault.tick()
+            ),
+        ));
+    }
+    settings.apply_to(&mut sim);
     let identity = identity(game, &loaded.db);
+    let content = ContentInfo::of(&loaded.db);
 
-    let mut recorder = args.trace_out.as_ref().map(|_| {
+    let tracing_ticks = args.trace_out.is_some() && planned.is_none();
+    let mut recorder = tracing_ticks.then(|| {
         TraceRecorder::begin(
             Trace {
                 format: TRACE_FORMAT.to_owned(),
@@ -544,103 +905,109 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
             &sim,
         )
     });
-    let options = HeadlessOptions::new(Until::Ticks(ticks)).measured(args.measure);
-    let outcome = run_headless_with(&mut sim, &options, |sim, report| {
-        if let Some(recorder) = recorder.as_mut() {
-            recorder.record(sim, report);
-        }
-    });
 
-    let mut files = Vec::new();
-    let report = match outcome {
-        Ok(report) => report,
-        Err(error) => {
+    // A dry run computes no tick and makes no host: the plain loop over zero ticks.
+    let outcome = if settings.needs_host() && planned.is_none() {
+        hosted::execute(
+            Hosted {
+                game,
+                settings,
+                identity: identity.clone(),
+                replay_start,
+                ticks,
+                hash_interval: args.hash_interval,
+                record_replay: args.replay_out.is_some(),
+                measure: args.measure,
+            },
+            sim,
+            loaded.db,
+            watch,
+            &mut recorder,
+        )
+    } else {
+        let ticks = if planned.is_some() { 0 } else { ticks };
+        execute_plain(
+            game,
+            args,
+            settings,
+            identity.clone(),
+            replay_start,
+            ticks,
+            sim,
+            &mut recorder,
+        )
+    };
+    let Completed {
+        sim,
+        replay,
+        metrics,
+        watch,
+        autosave,
+        swapped_content,
+        exit_save_error,
+    } = match outcome {
+        Ok(completed) => completed,
+        Err(failed) => {
+            let Failed { mut error, replay } = *failed;
             // The logs of a failed run reproduce the failure: keep them.
-            let mut failure = sim_error(&error);
-            if let Some(path) = &args.replay_out {
-                let replay = Replay::record(
-                    &sim,
-                    identity,
-                    replay_start.clone(),
-                    start_tick,
-                    args.hash_interval,
-                );
-                let written = encode_replay(&replay, &SaveOptions::default())
-                    .map_err(|error| {
-                        CliError::new(codes::SAVE_INVALID, format!("encoding the replay: {error}"))
-                    })
-                    .and_then(|bytes| write_file(path, &bytes));
-                let mut details = failure
-                    .details
-                    .take()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                match written {
-                    Ok(()) => {
-                        failure.message.push_str(&format!(
-                            "; the replay up to the failure is in {}",
-                            path.display()
-                        ));
-                        details["replay"] = serde_json::json!(path_text(path));
-                    }
-                    Err(problem) => {
-                        details["replay_error"] = serde_json::json!({
-                            "code": problem.code.code,
-                            "message": problem.message,
-                        });
-                    }
-                }
-                failure.details = Some(details);
+            if let (Some(path), Some(replay)) = (&args.replay_out, &replay) {
+                keep_failed_replay(&mut error, path, replay);
             }
-            return Err(failure);
+            return Err(error);
         }
     };
 
-    if let Some(path) = &args.replay_out {
-        let replay = Replay::record(
-            &sim,
-            identity.clone(),
-            replay_start,
-            start_tick,
-            args.hash_interval,
-        );
-        let bytes = encode_replay(&replay, &SaveOptions::default()).map_err(|error| {
-            CliError::new(codes::SAVE_INVALID, format!("encoding the replay: {error}"))
-        })?;
-        write_file(path, &bytes)?;
-        files.push(written("replay", path, bytes.len()));
-    }
-    if let Some(path) = &args.save_out {
-        let registry = game
-            .table_registry()
-            .map_err(|error| CliError::new(codes::GAME_SETUP, format!("save registry: {error}")))?;
-        let bytes =
-            encode_sim(&sim, &identity, &registry, &SaveOptions::default()).map_err(|error| {
-                CliError::new(codes::SAVE_INVALID, format!("encoding the save: {error}"))
+    let mut files = Vec::new();
+    if planned.is_none() {
+        if let (Some(path), Some(replay)) = (&args.replay_out, &replay) {
+            let bytes = replay_bytes(replay)?;
+            write_file(path, &bytes)?;
+            files.push(written("replay", path, bytes.len()));
+        }
+        if let Some(path) = &args.save_out {
+            let registry = game.table_registry().map_err(|error| {
+                CliError::new(codes::GAME_SETUP, format!("save registry: {error}"))
             })?;
-        write_file(path, &bytes)?;
-        files.push(written("save", path, bytes.len()));
-    }
-    if let (Some(path), Some(recorder)) = (&args.trace_out, &recorder) {
-        let bytes = serde_json::to_vec(&recorder.trace).map_err(|error| {
-            CliError::new(codes::INTERNAL, format!("encoding the trace: {error}"))
-        })?;
-        write_file(path, &bytes)?;
-        files.push(written("trace", path, bytes.len()));
+            // The replay names the content the run started with and carries the
+            // swaps; a save is one state and names the content it ran with.
+            let mut identity = identity.clone();
+            if let Some(fingerprint) = swapped_content {
+                identity.content_fingerprint = fingerprint;
+            }
+            let bytes = encode_sim(&sim, &identity, &registry, &SaveOptions::default()).map_err(
+                |error| CliError::new(codes::SAVE_INVALID, format!("encoding the save: {error}")),
+            )?;
+            write_file(path, &bytes)?;
+            files.push(written("save", path, bytes.len()));
+        }
+        if let (Some(path), Some(recorder)) = (&args.trace_out, &recorder) {
+            let bytes = serde_json::to_vec(&recorder.trace).map_err(|error| {
+                CliError::new(codes::INTERNAL, format!("encoding the trace: {error}"))
+            })?;
+            write_file(path, &bytes)?;
+            files.push(written("trace", path, bytes.len()));
+        }
     }
 
-    let (applied, rejected) =
-        sim.command_log()
-            .records()
-            .iter()
-            .fold((0u64, 0u64), |(applied, rejected), record| {
-                match record.outcome {
-                    CommandOutcome::Applied => (applied + 1, rejected),
-                    CommandOutcome::Rejected { .. } => (applied, rejected + 1),
-                }
-            });
+    if let Some(error) = exit_save_error {
+        return Err(error);
+    }
+
+    // What the engine did itself (content swaps) is not a command of anyone.
+    let (applied, rejected) = sim
+        .command_log()
+        .sourced()
+        .filter(|(_, source)| *source != CommandSource::Engine)
+        .fold(
+            (0u64, 0u64),
+            |(applied, rejected), (record, _)| match record.outcome {
+                CommandOutcome::Applied => (applied + 1, rejected),
+                CommandOutcome::Rejected { .. } => (applied, rejected + 1),
+            },
+        );
     Ok(RunResult {
         game: GameInfo::of(game),
-        content: ContentInfo::of(&loaded.db),
+        content,
         seed,
         start: if args.from_save.is_some() {
             "save"
@@ -649,16 +1016,24 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
         }
         .to_owned(),
         scenario,
-        start_tick: report.start_tick,
-        end_tick: report.end_tick,
-        ticks_run: report.ticks_run,
+        start_tick,
+        end_tick: sim.tick(),
+        ticks_run: sim.tick() - start_tick,
         end_date: sim
             .date()
             .map_or_else(|error| format!("<{error}>"), |date| date.to_string()),
-        final_hash: hash(report.final_hash),
+        final_hash: hash(sim.world().hash()),
         commands: CommandCounts { applied, rejected },
-        metrics: MetricsOut::of(&report.metrics, args.measure),
+        metrics: MetricsOut::of(&metrics, args.measure),
         files,
+        dry_run: planned.is_some(),
+        planned: planned.map(|files| PlanOut {
+            ticks,
+            end_tick,
+            files,
+        }),
+        watch,
+        autosave,
     })
 }
 

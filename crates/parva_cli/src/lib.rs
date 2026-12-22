@@ -1,4 +1,4 @@
-//! Command line library: `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `schema`, `bench`, `bake-map` and `save-dump` (tool crate, ADR-022).
+//! Command line library: `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map` and `save-dump` (tool crate, ADR-022).
 //!
 //! A game cannot be driven by a game-independent binary: games are Rust code
 //! linked statically (ADR-030). So this crate is a library. A game's binary
@@ -11,12 +11,15 @@
 //! ```
 //!
 //! giving `<game> run --headless`, `validate`, `replay`, `bisect`, `inspect`,
-//! `query`, `diff`, `explain`, `schema`, `bench`. The commands that need no game, `bake-map` and `save-dump`, live in
-//! the `parva` binary of this crate ([`tools_main`]).
+//! `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`.
+//! The commands that need no game, `bake-map` and `save-dump`, live in the
+//! `parva` binary of this crate ([`tools_main`]).
 //!
 //! # For agents and scripts
 //!
-//! Every command takes `--format text|json` and never prompts.
+//! Every command takes `--format text|json` and never prompts: a command that
+//! would replace a file fails unless `--force` says so, and `--dry-run` checks
+//! a command without writing anything.
 //!
 //! - **Output:** with `--format json` exactly one JSON document goes to stdout
 //!   and nothing to stderr, on success and on failure ([`output::Envelope`]).
@@ -38,7 +41,6 @@ pub mod codes;
 pub mod exit;
 pub mod game;
 mod guard;
-mod hooks;
 pub mod output;
 
 pub use cmd::schema::{OutputCommand, output_schema};

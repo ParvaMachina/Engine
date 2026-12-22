@@ -13,6 +13,7 @@ use crate::arg::{Arg, MessageRef};
 use crate::casing;
 use crate::locale::fallback_chain;
 use crate::markup;
+use crate::message_id;
 use crate::numbers::{
     ActiveFormat, DigitOptions, NumberFormat, exact_number, fluent_number_formatter, fx_decimal,
     int_decimal,
@@ -277,12 +278,14 @@ impl Localization {
         self.format_inner(key, Some(attribute), args, true)
     }
 
-    /// Whether some locale in the chain defines a value for `key`.
+    /// Whether some locale in the chain defines a value for `key`, a message id or a
+    /// content text key (see [`message_id`](crate::message_id)).
     pub fn has_message(&self, key: &str) -> bool {
+        let id = message_id(key);
         self.chain.iter().any(|locale| {
             self.locales
                 .get(locale)
-                .and_then(|data| data.keys.get(key))
+                .and_then(|data| data.keys.get(id.as_ref()))
                 .is_some_and(|info| info.has_value)
         })
     }
@@ -423,7 +426,7 @@ impl Localization {
                 continue;
             };
             seen_bundle = true;
-            let message = data.bundle.get_message(key);
+            let message = data.bundle.get_message(&message_id(key));
             let pattern = message.as_ref().and_then(|message| match attribute {
                 None => message.value(),
                 Some(name) => message.get_attribute(name).map(|found| found.value()),

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{L10nDiag, Localization};
+use crate::{L10nDiag, Localization, message_id};
 
 /// What [`check`] found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,7 +39,8 @@ impl Report {
 /// Compares the messages `other` defines (its first requested locale and that locale's parents,
 /// not the base locale it falls back to) with the messages `base` defines in its base locale
 /// (`base`'s requested locales are not read), and checks `used_keys` (the keys the content
-/// refers to, e.g. `ContentDb::text_keys`) against both.
+/// refers to, e.g. `ContentDb::text_keys`) against both; a key is looked up as its
+/// [`message_id`].
 ///
 /// Syntax and markup diagnostics of both localizations are collected into the report.
 pub fn check(base: &Localization, other: &Localization, used_keys: &[&str]) -> Report {
@@ -52,10 +53,12 @@ pub fn check(base: &Localization, other: &Localization, used_keys: &[&str]) -> R
     };
     let used: BTreeSet<&str> = used_keys.iter().copied().collect();
     for key in used {
-        if !base_names.contains(key) {
+        // The report names the key as the content writes it.
+        let id = message_id(key);
+        if !base_names.contains(id.as_ref()) {
             report.used_missing_in_base.push(key.to_owned());
         }
-        if !other_names.contains(key) {
+        if !other_names.contains(id.as_ref()) {
             report.used_missing_in_other.push(key.to_owned());
         }
     }

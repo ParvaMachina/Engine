@@ -38,6 +38,7 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `game.setup_failed` | `1` (failure) | the game could not build its simulation, content compiler or save registry |
 | `internal.error` | `1` (failure) | an internal error; this is a bug in the tool itself (a panic in game code is `game.panicked`) |
 | `io.read_failed` | `3` (input) | a file could not be read |
+| `io.would_overwrite` | `2` (usage) | an output file exists already; pass `--force` to replace it |
 | `io.write_failed` | `3` (input) | a file could not be written |
 | `mode.dev_only` | `2` (usage) | a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev` |
 | `query.invalid_expression` | `2` (usage) | a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where |
@@ -46,14 +47,23 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `replay.diverged` | `6` (diverged) | a tick hash differs from the recording |
 | `replay.start_failed` | `5` (container) | the replay could not be started from its recorded start state |
 | `replay.swap_failed` | `5` (container) | a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it |
+| `rules.test_failed` | `1` (failure) | one or more rule tests did not hold; the result says which and why |
+| `rules.test_invalid` | `3` (input) | a rule test file is not valid, too large, or no rule test was found |
 | `save.identity_mismatch` | `5` (container) | the replay or save was made by another game, content or map than the one running |
 | `save.invalid` | `5` (container) | a save or replay file is corrupt, truncated, above a limit or of an unsupported version |
 | `save.migration_failed` | `5` (container) | a migration step or the remapping of content ids failed, or a content item moved to another table |
 | `save.missing_content_id` | `5` (container) | the save refers to a content id the current content no longer has |
 | `save.no_migration_path` | `5` (container) | the save is older than this build's save schema and no chain of migration steps leads to it |
+| `sim.cache_mismatch` | `1` (failure) | with `--verify-caches`, a cache disagrees with its recomputation; the simulation halted |
 | `sim.failed` | `1` (failure) | a tick returned an error or panicked; the simulation halted |
+| `sim.undeclared_event_access` | `1` (failure) | with `--shuffle-order`, a system schedules, publishes or cancels events without declaring it, so its order cannot be shuffled safely |
 | `state.needs_replay` | `2` (usage) | the option needs a replay to play (a save holds one state and no history) |
 | `state.tick_out_of_range` | `2` (usage) | the requested tick is outside the range the file spans, or too many ticks away for a command to play |
+| `swap.bind_failed` | `4` (content) | the game could not make resources of the changed content |
+| `swap.build_failed` | `4` (content) | changed content did not build, so the run kept the old content |
+| `swap.needs_restart` | `4` (content) | changed content adds, removes or reorders rows, which a running simulation cannot take; restart to use it |
+| `swap.rejected` | `1` (failure) | the simulation refused the content swap |
+| `swap.stale` | `4` (content) | the content changed again while a swap was being prepared |
 | `trace.invalid` | `5` (container) | a trace file is malformed or from another run |
 | `usage.invalid_arguments` | `2` (usage) | the command line is not valid |
 | `usage.requires_game` | `2` (usage) | the command needs a game; run it through the game's binary |
@@ -66,21 +76,32 @@ Notes:
 - `query.invalid_expression` carries `details.rule_code` (a `rules.*` code), `message`, `line` and `column` of the offending part of the expression; `query.rejected` and `state.tick_out_of_range` name what was refused.
 - `state.needs_replay` and `state.tick_out_of_range` come from the commands that read a state (`inspect`, `query`, `diff`, `explain`): a save is one state at one tick, a replay is played to the tick asked for, and never more than `4000000` ticks (the most `run --ticks` accepts; `bisect` holds the same ceiling).
 - `replay.swap_failed` is a replay of a run that swapped content (a development run) whose swap cannot be redone here: the replay was recorded without the content bundle, the bundle does not build, or the game does not bind content (`Game::bind_content`). A panic inside `bind_content` is the game's bug and is `game.panicked`, not this.
-- `config.*` and `mode.dev_only` are the errors of the engine configuration and of the development tools; the command line flags that reach them arrive with the run flags.
-- `game.panicked` is a bug in the game's own code (its simulation builder, content compiler or save registry); `internal.error` is a bug in the tool.
+- `config.*` and `mode.dev_only` are the errors of the engine configuration (the `config/config.jsonc` file, `--set`, `--data-dir`) and of the development tools: `run` refuses `--shuffle-order`, `--verify-caches`, `--watch-content`, `--replay-content`, `--inject-fault` and a `dev.*` setting in release mode.
+- `io.would_overwrite` comes from `run` (`--replay-out`, `--save-out`, `--trace-out`) and `bake-map` (`--out`) when the file exists and `--force` is absent; `details` names the `path` and its `kind`. Nothing was run.
+- A failed `run` writes a crash bundle into the data directory (unless `recovery.enabled` is `false`): `details.crash_bundle` names its `directory`, `failed_tick` and `recovery_tick`, or `details.crash_bundle_error` says why there is none. A fault injected with `--inject-fault` is marked `details.injected`; it is not part of the simulation, so the replay in its bundle ends before that tick and replaying it exits `0`. The bundle of a real failure replays the failing tick and reproduces it.
+- `swap.*` are the reasons a changed content file is not swapped into a `run --watch-content`. They are reported in `result.watch.errors` and do not fail the run, which goes on with the content it had.
+- `rules.test_failed` comes with a `result` listing every test; `rules.test_invalid` names the file, line and column.
+- `game.panicked` is a bug in the game's own code (its simulation builder, content compiler, save registry or `bind_content`); `internal.error` is a bug in the tool.
 
 ## Validate diagnostics
 
-`validate` adds two diagnostics of its own to the content compiler's, in the same `diagnostics` list. They are listed by `schema errors` under `validate_diagnostics`. Warnings fail the command only under `--warnings-as-errors`.
+`validate` adds diagnostics of its own to the content compiler's, in the same `diagnostics` list: the checks of the translation files, of empty layers and of the game's setup. They are listed by `schema errors` under `validate_diagnostics`. Warnings fail the command only under `--warnings-as-errors`.
 
 | Code | Severity | Meaning |
 |---|---|---|
-| `layer.empty` | warning | a content layer holds no `.json` or `.jsonc` file, so it changes nothing |
+| `l10n.markup` | error | a message uses the rich-text tags wrongly (unknown, unbalanced or malformed) |
+| `l10n.syntax` | error | a Fluent file has a syntax error; the broken entry is skipped |
+| `l10n.unknown_message` | warning | a locale has messages the base locale lacks; nothing asks for them |
+| `l10n.unreadable` | error | a translation file or directory cannot be read: a link, a name that is no locale, text that is not UTF-8, or a size or count above the limits |
+| `l10n.untranslated` | warning | a locale lacks messages the base locale has; the base text shows |
+| `layer.empty` | warning | a content layer holds no content file (`.json` or `.jsonc` besides its `layer.jsonc` manifest, or `.ftl` translations), so it changes nothing |
 | `setup.invalid` | error | the content compiled but the game cannot start from it (a name the game's own data lacks, a value the simulation refuses) |
+
+Translations are the Fluent files under `<layer>/l10n/<locale>/` or `<layer>/l10n/<locale>.ftl`. A content text key is the message of the same name with its dots turned into hyphens (`event.harvest_failure.title` is `event-harvest_failure-title`). When the layers hold any translation, a text key that the base locale (the game's `base_locale`) does not define is a `content.missing_text_key` error in `validate`.
 
 ## Content diagnostics
 
-`validate` (and every command that builds content) reports problems as diagnostics inside the result, each with a code, a severity, `file`, `line`, `column` and a `help` text. They are listed by `schema errors` under `content_diagnostics`. `content.cache`, `content.conflict` and `content.missing_text_key` are warnings; the rest are errors. Warnings fail the command only under `validate --warnings-as-errors`.
+`validate` (and every command that builds content) reports problems as diagnostics inside the result, each with a code, a severity, `file`, `line`, `column` and a `help` text. They are listed by `schema errors` under `content_diagnostics`. `content.cache`, `content.conflict` and `content.missing_text_key` are warnings (`validate` raises the last one to an error when the layers hold translations); the rest are errors. Warnings fail the command only under `validate --warnings-as-errors`.
 
 | Code | Meaning |
 |---|---|

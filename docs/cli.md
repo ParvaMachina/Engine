@@ -4,7 +4,7 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 
 | Binary | Commands | Built with |
 |---|---|---|
-| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
+| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
 | `parva` (no game) | `bake-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
 `sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
@@ -13,7 +13,8 @@ In the examples below, `sandbox ...` stands for `cargo run -q -p sandbox --no-de
 
 ## Conventions for agents and scripts
 
-- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts.
+- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts: a command that would replace a file exits `2` with `io.would_overwrite` unless `--force` is given, and `--dry-run` (on `run` and `bake-map`) checks everything without writing anything.
+- `capabilities` lists the commands, their flags, the schemas and the codes of a binary as data.
 - With `--format json`, **exactly one JSON document goes to stdout and nothing to stderr**, on success and on failure. With `--format text`, results go to stdout and errors to stderr as `error[<code>]: <message>`.
 - **Exit code `0` always and only means success.** Any other exit code comes with an error code from the [catalogue](error-codes.md).
 - Nothing in the output depends on the clock except the timing fields, which are fields of their own. `run` with the same game, content, scenario and seed prints the same final hash on every platform.
@@ -68,6 +69,25 @@ Runs the simulation without a window.
 | `--save-out <FILE>` | Write the final state as a save file. |
 | `--trace-out <FILE>` | Write the hash of the world, of every table, and of every column and chunk that changed, for every tick, for `bisect --trace` (format `parva-trace-2`). |
 | `--measure` | Time every tick and report the statistics. |
+| `--dry-run` | Build the content and the simulation, check the flags and the output files and say what the run would do (`result.planned`), without computing a tick or writing anything, not even a log. |
+| `--force` | Replace output files that exist. Without it an existing `--replay-out`, `--save-out` or `--trace-out` file exits `2` with `io.would_overwrite`; two outputs naming one file are a usage error. |
+| `--autosave` | Write numbered autosaves (every `autosave.interval_ticks` ticks) and the exit save into the data directory. `result.autosave.saves` lists the autosaves of the run that are still there after rotation (`autosave.keep`), `failures` the ones that could not be written; an exit save that cannot be written exits `3` with `io.write_failed`, after the other outputs are written. |
+| `--mode <dev\|release>` | Run mode (default: `dev` in a debug build, `release` otherwise; also `mode` in `config.jsonc`). |
+| `--data-dir <DIR>` | Directory of the engine's user files (`config/config.jsonc`, `data/autosaves`, `data/crashes`, `logs`, `cache`). By default the platform's user directories for the game. |
+| `--set <KEY=VALUE>` | Set a configuration value over `config.jsonc`, e.g. `recovery.enabled=false`; repeat for more. An unknown key exits `3` with `config.unknown_key`. |
+
+Development flags work in `dev` mode only; in `release` mode they exit `2` with `mode.dev_only`. None of them changes a world hash.
+
+| Development option | Meaning |
+|---|---|
+| `--shuffle-order <SEED[:entities]>` | Run the systems of each tick in an order drawn from `SEED` (with `:entities`, also the entities inside effects). A system that uses the event queue without declaring it exits `1` with `sim.undeclared_event_access`. |
+| `--verify-caches` | Recompute every derived cache after every tick; a cache that disagrees exits `1` with `sim.cache_mismatch`. |
+| `--watch-content` | Watch the content layers and swap changed content into the running simulation at a tick boundary; `result.watch` lists the swaps and the refused changes (the run keeps its content). The replay records the swaps. |
+| `--ticks-per-second <N>` | With `--watch-content`: run at most `N` ticks per second (1 to 10000), so that content can be edited while the run goes on. |
+| `--replay-content <embed\|fingerprint>` | With `--watch-content`: whether the replay carries the swapped content (default `embed`) or only its fingerprint. |
+| `--inject-fault <panic@TICK\|error@TICK>` | Make tick `TICK` fail on purpose, to test what follows a halt: the run exits `1` with `sim.failed` and writes its replay and crash bundle. The tick must be one the run computes. |
+
+A run that fails writes a crash bundle into the data directory (`details.crash_bundle`), unless `--set recovery.enabled=false`. Its `replay.prvr` reproduces a failure of the simulation; for a fault made by `--inject-fault`, which is no failure of the simulation, it ends before that tick and replays cleanly. With `log.file` (on by default) the run's log is also written below `logs/` in the data directory.
 
 ```console
 $ sandbox run --headless --years 1
@@ -79,7 +99,7 @@ commands: 84 applied, 0 rejected
 
 A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
 
-The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, and the files written.
+The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, and `planned`, `watch` and `autosave` (each `null` unless its flag was given).
 
 ### `sandbox validate`
 
@@ -96,7 +116,11 @@ content is valid: 0 error(s), 0 warning(s)
 layers [base], 19 country, 4 modifier, 8 event; fingerprint cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6
 ```
 
-Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no `.json` or `.jsonc` file is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path. The diagnostics, each with its own `content.*`, `rules.*`, `setup.*` or `layer.*` code, a severity, `file`, `line`, `column` and a `help` text, are in `result.diagnostics` (the error itself says how many errors there are). A layer directory that cannot be opened exits `3` with `content.layer_unreadable`.
+Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no content file (no `.json` or `.jsonc` besides its `layer.jsonc` manifest and no translation) is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path.
+
+The translation files of the layers (`l10n/<locale>/**/*.ftl` or `l10n/<locale>.ftl`) are checked too: syntax and markup errors (`l10n.syntax`, `l10n.markup`), files that cannot be read (`l10n.unreadable`), and against the game's base locale the messages a locale lacks or adds (`l10n.untranslated`, `l10n.unknown_message`, warnings). A content text key is the Fluent message with its dots turned into hyphens: the text of `event.harvest_failure.title` is `event-harvest_failure-title = …`. When the layers hold any translation, a text key that the base locale does not define is a `content.missing_text_key` error; content without translations is not checked for it.
+
+The diagnostics, each with its own `content.*`, `rules.*`, `setup.*`, `layer.*` or `l10n.*` code, a severity, `file`, `line`, `column` and a `help` text, are in `result.diagnostics` (the error itself says how many errors there are). A layer directory that cannot be opened exits `3` with `content.layer_unreadable`.
 
 ### `sandbox replay <FILE>`
 
@@ -113,7 +137,7 @@ $ sandbox replay run.replay
 run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x97e0466ec5081799
 ```
 
-A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
+A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
 
 A replay of a development run that swapped content is played with its swaps: at each recorded boundary the content bundle the replay embeds is compiled and bound by the game (`Game::bind_content`) and put under the simulation before that tick's commands. `content_swaps` in the result counts them. A swap whose content is not in the file, does not build, or that the game cannot bind exits `5` with `replay.swap_failed`, naming the swap and its tick. `bisect`, `inspect`, `query`, `diff` and `explain` play replays the same way.
 
@@ -209,6 +233,42 @@ Explains why a value is what it is. Exactly one of:
 
 The state is chosen as for `inspect`. `--cell` and `--decisions` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
 
+### `sandbox test-rules <PATH>...`
+
+Runs rule unit tests. A `PATH` is a test file or a directory searched for `.json` and `.jsonc` files (links are skipped). A test states a small world, one rule and what it must give; the rule is compiled against the game's rule schema and evaluated against that world only, so no simulation runs.
+
+| Option | Meaning |
+|---|---|
+| `<PATH>...` | Test files or directories. |
+| `--content <DIR>` | Content layers, for rules written as `{"from": ...}`; repeat for more, base first. |
+
+```jsonc
+{
+  "tests": [
+    {
+      "name": "a rich open region qualifies",
+      "world": { "region": { "0": { "wealth": 100, "open": true } } },  // table, row, columns
+      "scopes": { "region": 0 },                                        // scope name, row
+      "condition": "region.open and region.wealth > 50",                // or "value" or "effects"
+      "expect": true
+    },
+    {
+      "name": "the harvest event takes grain",
+      "world": { "region": { "0": { "wealth": 100 } } },
+      "scopes": { "region": 0 },
+      "effects": { "from": { "kind": "event", "id": "base:harvest", "field": "/options/0/effects" } },
+      "expect": { "writes": [ { "target": "region.wealth", "row": 0, "op": "add", "value": -10 } ] }
+    }
+  ]
+}
+```
+
+The names above are examples; `schema rules` lists the tables, columns and scopes of the game. Each test has exactly one of `condition` (a trigger; `expect` is `true` or `false`), `value` (an expression; `expect` is its value) and `effects` (a list of effects; `expect` is `writes` of `{target, row, op, value}` and `events` of `{id, row, delay_days}`, both compared in order). A test may also set `now` (`tick`, `year`, `month`, `day`) and `fired` events (`id`, `table`, `row`, `age_days`). Numbers have at most four decimal places. A test that does not hold, and a rule that does not compile, fail the command with exit `1` (`rules.test_failed`); `result.tests` says which and why. A file that is not a valid test file, or no test at all, exits `3` (`rules.test_invalid`).
+
+### `sandbox capabilities`
+
+Lists what the binary can do, as data: the commands with their flags, the names `schema output` knows, the schema targets, the content kinds, the exit codes and the error codes.
+
 ### `sandbox schema`
 
 Prints a published schema. Subcommands:
@@ -216,10 +276,12 @@ Prints a published schema. Subcommands:
 | Subcommand | Prints |
 |---|---|
 | `schema content` | The JSON Schema of the content files (generated from the game's Rust types). |
-| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `schema`, `bench`, `bake-map`, `save-dump`. |
+| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`. |
 | `schema errors` | The error code catalogue and the exit codes (see [error-codes.md](error-codes.md)). |
+| `schema docs` | The documentation of the content kinds (every field) and of the commands. |
+| `schema rules` | The rule dictionary of the game: scopes, tables, columns, modifier keys, functions, operators and ceilings. |
 
-Schemas are printed as JSON in both formats. Under `--format json` the document is wrapped in the envelope as `result: { "target": ..., "document": ... }`.
+Schemas are printed as JSON in both formats; `docs` and `rules` print Markdown in text format. Under `--format json` the document is wrapped in the envelope as `result: { "target": ..., "document": ... }`.
 
 ### `sandbox bench`
 
@@ -227,7 +289,7 @@ Times the simulation tick by tick.
 
 | Option | Meaning |
 |---|---|
-| `--years <YEARS>` / `--ticks <TICKS>` | How long to time. Exactly one is required. |
+| `--years <YEARS>` / `--ticks <TICKS>` | How long to time. Exactly one is required. Bounded like `run`: at most `10000` years or `4000000` ticks (also for `--warmup-ticks`); above it is a usage error. |
 | `--warmup-ticks <WARMUP_TICKS>` | Ticks to run first, untimed (caches, allocator); default `0`. |
 | `--seed <SEED>` | World seed (default `1`). |
 | `--scenario <SCENARIO>` | Scenario to start from. |
@@ -249,6 +311,8 @@ Bakes a map source directory into a map artifact.
 | `<SOURCE_DIR>` | The map source directory (`provinces.png`, `provinces.jsonc`, optional `adjacency_overrides.jsonc`). |
 | `-o, --out <FILE>` | Where to write the artifact. |
 | `--check` | Check the source and report, but write nothing. |
+| `--dry-run` | Bake and report where the artifact would be written (`result.would_write`), without writing it. |
+| `--force` | Replace the artifact file if it exists; without it an existing file exits `2` with `io.would_overwrite`. |
 
 ```console
 $ parva bake-map games/sandbox/map/source --check
@@ -276,7 +340,7 @@ A file that is corrupt, truncated, above a limit or of an unsupported version ex
 
 ### `parva schema`
 
-`schema output <COMMAND>` and `schema errors` work as in `sandbox`. `schema content` needs a game and exits `2` with `usage.requires_game`; use `sandbox schema content`.
+`schema output <COMMAND>` and `schema errors` work as in `sandbox`. `schema content`, `schema docs` and `schema rules` need a game and exit `2` with `usage.requires_game`; use `sandbox schema ...`.
 
 ## The windowed client
 

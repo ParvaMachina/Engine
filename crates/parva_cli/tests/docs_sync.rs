@@ -153,6 +153,7 @@ fn every_code_the_prose_names_exists() {
             && !word.contains('<')
             && !word.contains('/')
             && !word.ends_with(".md")
+            && !word.ends_with(".jsonc")
             && word.split('.').all(|part| {
                 !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c == '_')
             });
@@ -172,6 +173,8 @@ fn every_code_the_prose_names_exists() {
                 | "internal"
                 | "setup"
                 | "layer"
+                | "l10n"
+                | "swap"
                 | "rules"
                 | "config"
                 | "mode"

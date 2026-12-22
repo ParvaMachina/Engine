@@ -18,6 +18,8 @@
 //! * [`markup`] is the tag language translators use for bold, colour, icons and links; the
 //!   grammar is defined and checked here so that the UI and `validate` agree.
 //! * [`check`] compares a locale with the base locale and validates syntax and markup.
+//! * A content text key is dotted and a Fluent id cannot be: [`message_id`] turns the
+//!   dots into hyphens, and every lookup applies it.
 //!
 //! Dates are not formatted by ICU: the game calendar is its own, so a date is spelled out by
 //! messages (see [`DateParts`]). Unicode isolation marks around parameters are off, which is
@@ -35,9 +37,11 @@ mod localization;
 pub mod markup;
 mod numbers;
 mod scan;
+mod text_key;
 
 pub use arg::{Arg, DateParts, MessageRef};
 pub use check::{Report, check};
 pub use error::{DiagKind, L10nDiag, L10nError};
 pub use locale::Locale;
 pub use localization::{Localization, MissingMode};
+pub use text_key::message_id;

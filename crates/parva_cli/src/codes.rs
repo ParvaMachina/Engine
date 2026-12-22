@@ -7,7 +7,7 @@
 //!
 //! Content problems keep their own catalogue (`content.*` and rule-language
 //! codes of `parva_content`); they appear as diagnostics inside an error's
-//! details, and `schema errors` lists both catalogues. `validate` adds two
+//! details, and `schema errors` lists both catalogues. `validate` adds
 //! diagnostics of its own on top of the content ones ([`DIAGNOSTICS`]).
 
 use crate::exit;
@@ -51,6 +51,12 @@ pub const IO_WRITE: ErrorCode = entry(
     exit::INPUT,
     "a file could not be written",
 );
+/// A command would replace a file and was not told it may.
+pub const IO_OVERWRITE: ErrorCode = entry(
+    "io.would_overwrite",
+    exit::USAGE,
+    "an output file exists already; pass `--force` to replace it",
+);
 /// A content layer directory could not be opened.
 pub const CONTENT_LAYER: ErrorCode = entry(
     "content.layer_unreadable",
@@ -80,6 +86,18 @@ pub const SIM_FAILED: ErrorCode = entry(
     "sim.failed",
     exit::FAILURE,
     "a tick returned an error or panicked; the simulation halted",
+);
+/// A system used the event queue without declaring it, under order shuffling.
+pub const SIM_UNDECLARED_EVENT_ACCESS: ErrorCode = entry(
+    "sim.undeclared_event_access",
+    exit::FAILURE,
+    "with `--shuffle-order`, a system schedules, publishes or cancels events without declaring it, so its order cannot be shuffled safely",
+);
+/// A derived cache disagrees with its recomputation.
+pub const SIM_CACHE_MISMATCH: ErrorCode = entry(
+    "sim.cache_mismatch",
+    exit::FAILURE,
+    "with `--verify-caches`, a cache disagrees with its recomputation; the simulation halted",
 );
 /// A save or replay is not valid.
 pub const SAVE_INVALID: ErrorCode = entry(
@@ -134,6 +152,48 @@ pub const BENCH_BUDGET: ErrorCode = entry(
     "bench.budget_exceeded",
     exit::BUDGET,
     "the 99th percentile tick time is above the budget",
+);
+/// A rule unit test did not hold.
+pub const RULES_TEST_FAILED: ErrorCode = entry(
+    "rules.test_failed",
+    exit::FAILURE,
+    "one or more rule tests did not hold; the result says which and why",
+);
+/// A rule test file cannot be used.
+pub const RULES_TEST_INVALID: ErrorCode = entry(
+    "rules.test_invalid",
+    exit::INPUT,
+    "a rule test file is not valid, too large, or no rule test was found",
+);
+/// A content swap whose content does not build.
+pub const SWAP_BUILD_FAILED: ErrorCode = entry(
+    "swap.build_failed",
+    exit::CONTENT,
+    "changed content did not build, so the run kept the old content",
+);
+/// A content swap that changes which rows exist.
+pub const SWAP_NEEDS_RESTART: ErrorCode = entry(
+    "swap.needs_restart",
+    exit::CONTENT,
+    "changed content adds, removes or reorders rows, which a running simulation cannot take; restart to use it",
+);
+/// A content swap whose content could not be bound or bundled.
+pub const SWAP_BIND_FAILED: ErrorCode = entry(
+    "swap.bind_failed",
+    exit::CONTENT,
+    "the game could not make resources of the changed content",
+);
+/// A content swap prepared against content that is not current any more.
+pub const SWAP_STALE: ErrorCode = entry(
+    "swap.stale",
+    exit::CONTENT,
+    "the content changed again while a swap was being prepared",
+);
+/// A content swap the simulation refused.
+pub const SWAP_REJECTED: ErrorCode = entry(
+    "swap.rejected",
+    exit::FAILURE,
+    "the simulation refused the content swap",
 );
 /// A configuration key that does not exist.
 pub const CONFIG_UNKNOWN_KEY: ErrorCode = entry(
@@ -228,6 +288,7 @@ pub const CATALOGUE: &[ErrorCode] = &[
     GAME_SETUP,
     INTERNAL,
     IO_READ,
+    IO_OVERWRITE,
     IO_WRITE,
     MODE_DEV_ONLY,
     QUERY_EXPRESSION,
@@ -236,14 +297,23 @@ pub const CATALOGUE: &[ErrorCode] = &[
     REPLAY_DIVERGED,
     REPLAY_START,
     REPLAY_SWAP,
+    RULES_TEST_FAILED,
+    RULES_TEST_INVALID,
     IDENTITY_MISMATCH,
     SAVE_INVALID,
     SAVE_MIGRATION_FAILED,
     SAVE_MISSING_CONTENT,
     SAVE_NO_MIGRATION,
+    SIM_CACHE_MISMATCH,
     SIM_FAILED,
+    SIM_UNDECLARED_EVENT_ACCESS,
     STATE_NEEDS_REPLAY,
     STATE_TICK_RANGE,
+    SWAP_BIND_FAILED,
+    SWAP_BUILD_FAILED,
+    SWAP_NEEDS_RESTART,
+    SWAP_REJECTED,
+    SWAP_STALE,
     TRACE_INVALID,
     USAGE_INVALID,
     USAGE_REQUIRES_GAME,
@@ -276,8 +346,46 @@ pub const SETUP_INVALID: DiagnosticCode = DiagnosticCode {
 pub const LAYER_EMPTY: DiagnosticCode = DiagnosticCode {
     code: "layer.empty",
     severity: "warning",
-    summary: "a content layer holds no `.json` or `.jsonc` file, so it changes nothing",
+    summary: "a content layer holds no content file (`.json` or `.jsonc` besides its `layer.jsonc` manifest, or `.ftl` translations), so it changes nothing",
+};
+/// A translation file cannot be read.
+pub const L10N_UNREADABLE: DiagnosticCode = DiagnosticCode {
+    code: "l10n.unreadable",
+    severity: "error",
+    summary: "a translation file or directory cannot be read: a link, a name that is no locale, text that is not UTF-8, or a size or count above the limits",
+};
+/// A translation file does not parse.
+pub const L10N_SYNTAX: DiagnosticCode = DiagnosticCode {
+    code: "l10n.syntax",
+    severity: "error",
+    summary: "a Fluent file has a syntax error; the broken entry is skipped",
+};
+/// A message uses the rich-text tags wrongly.
+pub const L10N_MARKUP: DiagnosticCode = DiagnosticCode {
+    code: "l10n.markup",
+    severity: "error",
+    summary: "a message uses the rich-text tags wrongly (unknown, unbalanced or malformed)",
+};
+/// A translation lacks messages of the base locale.
+pub const L10N_UNTRANSLATED: DiagnosticCode = DiagnosticCode {
+    code: "l10n.untranslated",
+    severity: "warning",
+    summary: "a locale lacks messages the base locale has; the base text shows",
+};
+/// A translation has messages the base locale lacks.
+pub const L10N_UNKNOWN_MESSAGE: DiagnosticCode = DiagnosticCode {
+    code: "l10n.unknown_message",
+    severity: "warning",
+    summary: "a locale has messages the base locale lacks; nothing asks for them",
 };
 
 /// The diagnostics `validate` adds to the content compiler's, sorted by code.
-pub const DIAGNOSTICS: &[DiagnosticCode] = &[LAYER_EMPTY, SETUP_INVALID];
+pub const DIAGNOSTICS: &[DiagnosticCode] = &[
+    L10N_MARKUP,
+    L10N_SYNTAX,
+    L10N_UNKNOWN_MESSAGE,
+    L10N_UNREADABLE,
+    L10N_UNTRANSLATED,
+    LAYER_EMPTY,
+    SETUP_INVALID,
+];

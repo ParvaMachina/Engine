@@ -7,6 +7,7 @@ expression: value
   "error": null,
   "ok": true,
   "result": {
+    "autosave": null,
     "commands": {
       "applied": 0,
       "rejected": 0
@@ -24,6 +25,7 @@ expression: value
         "base"
       ]
     },
+    "dry_run": false,
     "end_date": "0002-01-01",
     "end_tick": 365,
     "files": [],
@@ -42,11 +44,13 @@ expression: value
       "tick_time": null,
       "ticks": 365
     },
+    "planned": null,
     "scenario": "default",
     "seed": 7,
     "start": "scenario",
     "start_tick": 0,
-    "ticks_run": 365
+    "ticks_run": 365,
+    "watch": null
   },
   "schema_version": 1
 }

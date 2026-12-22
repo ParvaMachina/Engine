@@ -18,7 +18,7 @@
 //! | File | What it is |
 //! |---|---|
 //! | `recovery.prvs` | the last published state, as an ordinary save |
-//! | `replay.prvr` | a replay from that save to the failed tick: the commands the simulation ran since, its tick hashes, and the failing tick as the last one to run |
+//! | `replay.prvr` | a replay from that save to the failed tick: the commands the simulation ran since, its tick hashes, and the failing tick as the last one to run (not for an injected fault) |
 //! | `manifest.json` | build id, game, content and map fingerprints, seed, the failure (message, backtrace), the files |
 //! | `metrics.json` | the host's metrics, among them the time of every system stage |
 //! | `log-tail.json` | the last commands and tick hashes the simulation logged |
@@ -26,6 +26,10 @@
 //! Loading `recovery.prvs` into a simulation built from the same game and
 //! content, and verifying `replay.prvr` on it, runs the same ticks and fails the
 //! same way: the replay is the reproduction.
+//!
+//! A fault injected on purpose ([`Host::inject_fault`](crate::Host::inject_fault))
+//! is raised in place of its tick, so there is nothing of the simulation to
+//! reproduce: the replay of its bundle ends before that tick and verifies cleanly.
 //!
 //! The directory name carries no wall time (ADR-010): the sequence is the next
 //! number after the highest one in the directory, `tick` is the tick that
@@ -50,6 +54,7 @@ use parva_save::replay::ReplaySwap;
 use parva_save::{Replay, ReplayStart, SimResume, encode_replay, encode_snapshot, write_atomic};
 use parva_sim::{CommandOutcome, Sim, Snapshot};
 
+use crate::fault::FaultPlan;
 use crate::headless::HeadlessError;
 use crate::json::{self, Object};
 use crate::metrics::{MetricsSnapshot, TimeStats};
@@ -153,6 +158,23 @@ struct Failure<'a> {
 }
 
 impl<'a> Failure<'a> {
+    /// The tick the replay ends at (exclusive). A failing tick is the last to
+    /// run; an injected fault took the place of its tick, which therefore never
+    /// ran and must not run in the replay either (it would derive commands the
+    /// recording does not have).
+    fn replay_end_tick(&self) -> u64 {
+        let plan = if self.kind == "panic" {
+            FaultPlan::panic_at(self.tick)
+        } else {
+            FaultPlan::error_at(self.tick)
+        };
+        if self.message == plan.message() {
+            self.tick
+        } else {
+            self.tick.saturating_add(1)
+        }
+    }
+
     fn of(reason: &'a HaltReason, backtrace: Option<&'a str>) -> Failure<'a> {
         match reason {
             HaltReason::TickFailed { tick, message } => Failure {
@@ -372,7 +394,7 @@ fn write_files(
         write_atomic(&directory.join(file), bytes).map_err(PersistError::from)
     };
 
-    // The replay: from the start to the failing tick, which is the last to run.
+    // The replay: from the start to the failing tick (`Failure::replay_end_tick`).
     let mut replay = Replay::record(
         sim,
         context.identity.clone(),
@@ -386,7 +408,7 @@ fn write_files(
         .retain(|derived| derived.command.tick >= start.tick);
     replay.tick_hashes.retain(|(tick, _)| *tick >= start.tick);
     carry_swaps(&mut replay, start);
-    replay.end_tick = failure.tick.saturating_add(1);
+    replay.end_tick = failure.replay_end_tick();
     let replay_bytes = encode_replay(&replay, &options)?;
 
     if start.write_recovery_file
