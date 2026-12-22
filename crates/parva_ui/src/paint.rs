@@ -271,6 +271,18 @@ impl UiRenderer {
         self.batcher.draw(pass);
     }
 
+    /// Replaces the WGSL of the UI's quad batcher (`name` is `parva_gfx::QUAD_SHADER`) with
+    /// `source`; the next frame draws with it. When the text does not compile or cannot make the
+    /// pipelines, the error comes back and the old shader keeps drawing.
+    ///
+    /// # Errors
+    ///
+    /// The batcher's refusal ([`Batcher2d::reload_shader`]).
+    pub fn reload_shader(&mut self, gpu: &Gpu, name: &str, source: &str) -> Result<(), UiError> {
+        self.batcher.reload_shader(gpu, name, source)?;
+        Ok(())
+    }
+
     /// The batcher (statistics, the draw list of the last frame).
     pub fn batcher(&self) -> &Batcher2d {
         &self.batcher

@@ -23,6 +23,7 @@ use parva_platform::{
 use parva_sim::Sim;
 use parva_ui::UiError;
 
+use crate::dev_reload::ShaderReload;
 use crate::frame::{Core, Engine};
 use crate::{GameModule, HostHandle, Overlay, RunMode};
 
@@ -136,6 +137,7 @@ pub struct App<M: GameModule> {
     sim: Sim,
     module: M,
     overlay: Option<Box<dyn Overlay>>,
+    shader_reload: Option<ShaderReload>,
 }
 
 impl<M: GameModule> App<M> {
@@ -147,6 +149,7 @@ impl<M: GameModule> App<M> {
             sim,
             module,
             overlay: None,
+            shader_reload: None,
         }
     }
 
@@ -154,6 +157,19 @@ impl<M: GameModule> App<M> {
     #[must_use]
     pub fn with_overlay(mut self, overlay: Box<dyn Overlay>) -> App<M> {
         self.overlay = Some(overlay);
+        self
+    }
+
+    /// Reloads the map's shaders while the client runs (development mode; see
+    /// [`ShaderReload`]). The loop hands the file watcher the GPU and the map renderer once per
+    /// frame; a shader that does not compile is logged and the old one keeps drawing. Nothing of
+    /// this reaches the simulation.
+    ///
+    /// The UI's own quad shader ([`ShaderTarget::Quad`](crate::dev_reload::ShaderTarget::Quad))
+    /// is reloaded through `UiRenderer::reload_shader`.
+    #[must_use]
+    pub fn with_shader_reload(mut self, reload: ShaderReload) -> App<M> {
+        self.shader_reload = Some(reload);
         self
     }
 
@@ -170,9 +186,11 @@ impl<M: GameModule> App<M> {
             sim,
             module,
             overlay,
+            shader_reload,
         } = self;
         let host = HostHandle::spawn(sim, config.host.clone())?;
         let runner = Runner {
+            shader_reload,
             setup: Some(Setup {
                 gpu: config.gpu,
                 map,
@@ -225,6 +243,7 @@ impl<M: GameModule> App<M> {
             sim,
             module,
             overlay,
+            mut shader_reload,
         } = self;
         let host = HostHandle::spawn(sim, config.host.clone())?;
         let gpu = Gpu::new(config.gpu)?;
@@ -252,6 +271,13 @@ impl<M: GameModule> App<M> {
                 core.engine.gpu.recover(None)?;
                 target.ensure(&core.engine.gpu);
                 core.device_recovered();
+            }
+            if let Some(reload) = shader_reload.as_mut() {
+                reload.tick(
+                    &core.engine.gpu,
+                    Some(&mut core.engine.ui_renderer),
+                    Some(&mut core.engine.map),
+                );
             }
             core.begin_frame();
             core.prepare((width, height))?;
@@ -296,6 +322,7 @@ struct Setup<M: GameModule> {
 }
 
 struct Runner<M: GameModule> {
+    shader_reload: Option<ShaderReload>,
     setup: Option<Setup<M>>,
     core: Option<Core<M>>,
     surface: Option<WindowSurface>,
@@ -373,6 +400,13 @@ impl<M: GameModule> Runner<M> {
         }
         if core.engine.viewport != size {
             core.resize(size.0, size.1);
+        }
+        if let Some(reload) = self.shader_reload.as_mut() {
+            reload.tick(
+                &core.engine.gpu,
+                Some(&mut core.engine.ui_renderer),
+                Some(&mut core.engine.map),
+            );
         }
         core.begin_frame();
         core.prepare(size)?;
