@@ -203,6 +203,21 @@ expression: value
           "summary": "the 99th percentile tick time is above the budget"
         },
         {
+          "code": "config.invalid_value",
+          "exit_code": 3,
+          "summary": "a configuration value is of the wrong type or outside its range, or the file is not valid or too large"
+        },
+        {
+          "code": "config.io_failed",
+          "exit_code": 3,
+          "summary": "a configuration file or directory could not be read or made"
+        },
+        {
+          "code": "config.unknown_key",
+          "exit_code": 3,
+          "summary": "a configuration key the engine does not have; the message names the nearest known key"
+        },
+        {
           "code": "content.invalid",
           "exit_code": 4,
           "summary": "the content has errors; the diagnostics say where"
@@ -238,6 +253,21 @@ expression: value
           "summary": "a file could not be written"
         },
         {
+          "code": "mode.dev_only",
+          "exit_code": 2,
+          "summary": "a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev`"
+        },
+        {
+          "code": "query.invalid_expression",
+          "exit_code": 2,
+          "summary": "a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where"
+        },
+        {
+          "code": "query.rejected",
+          "exit_code": 2,
+          "summary": "the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range"
+        },
+        {
           "code": "replay.commands_differ",
           "exit_code": 6,
           "summary": "the commands that ran differ from the recorded log"
@@ -253,6 +283,11 @@ expression: value
           "summary": "the replay could not be started from its recorded start state"
         },
         {
+          "code": "replay.swap_failed",
+          "exit_code": 5,
+          "summary": "a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it"
+        },
+        {
           "code": "save.identity_mismatch",
           "exit_code": 5,
           "summary": "the replay or save was made by another game, content or map than the one running"
@@ -263,9 +298,34 @@ expression: value
           "summary": "a save or replay file is corrupt, truncated, above a limit or of an unsupported version"
         },
         {
+          "code": "save.migration_failed",
+          "exit_code": 5,
+          "summary": "a migration step or the remapping of content ids failed, or a content item moved to another table"
+        },
+        {
+          "code": "save.missing_content_id",
+          "exit_code": 5,
+          "summary": "the save refers to a content id the current content no longer has"
+        },
+        {
+          "code": "save.no_migration_path",
+          "exit_code": 5,
+          "summary": "the save is older than this build's save schema and no chain of migration steps leads to it"
+        },
+        {
           "code": "sim.failed",
           "exit_code": 1,
           "summary": "a tick returned an error or panicked; the simulation halted"
+        },
+        {
+          "code": "state.needs_replay",
+          "exit_code": 2,
+          "summary": "the option needs a replay to play (a save holds one state and no history)"
+        },
+        {
+          "code": "state.tick_out_of_range",
+          "exit_code": 2,
+          "summary": "the requested tick is outside the range the file spans, or too many ticks away for a command to play"
         },
         {
           "code": "trace.invalid",

@@ -29,6 +29,9 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `bake.rejected` | `7` (map) | the map source violates the source contract; no artifact was produced |
 | `bake.source_unreadable` | `3` (input) | the map source files could not be read |
 | `bench.budget_exceeded` | `8` (budget) | the 99th percentile tick time is above the budget |
+| `config.invalid_value` | `3` (input) | a configuration value is of the wrong type or outside its range, or the file is not valid or too large |
+| `config.io_failed` | `3` (input) | a configuration file or directory could not be read or made |
+| `config.unknown_key` | `3` (input) | a configuration key the engine does not have; the message names the nearest known key |
 | `content.invalid` | `4` (content) | the content has errors; the diagnostics say where |
 | `content.layer_unreadable` | `3` (input) | a content layer directory could not be opened |
 | `game.panicked` | `1` (failure) | code the game provides (its simulation builder, content compiler, save registry) panicked; this is a bug in the game, not in the tool |
@@ -36,12 +39,21 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `internal.error` | `1` (failure) | an internal error; this is a bug in the tool itself (a panic in game code is `game.panicked`) |
 | `io.read_failed` | `3` (input) | a file could not be read |
 | `io.write_failed` | `3` (input) | a file could not be written |
+| `mode.dev_only` | `2` (usage) | a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev` |
+| `query.invalid_expression` | `2` (usage) | a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where |
+| `query.rejected` | `2` (usage) | the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range |
 | `replay.commands_differ` | `6` (diverged) | the commands that ran differ from the recorded log |
 | `replay.diverged` | `6` (diverged) | a tick hash differs from the recording |
 | `replay.start_failed` | `5` (container) | the replay could not be started from its recorded start state |
+| `replay.swap_failed` | `5` (container) | a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it |
 | `save.identity_mismatch` | `5` (container) | the replay or save was made by another game, content or map than the one running |
 | `save.invalid` | `5` (container) | a save or replay file is corrupt, truncated, above a limit or of an unsupported version |
+| `save.migration_failed` | `5` (container) | a migration step or the remapping of content ids failed, or a content item moved to another table |
+| `save.missing_content_id` | `5` (container) | the save refers to a content id the current content no longer has |
+| `save.no_migration_path` | `5` (container) | the save is older than this build's save schema and no chain of migration steps leads to it |
 | `sim.failed` | `1` (failure) | a tick returned an error or panicked; the simulation halted |
+| `state.needs_replay` | `2` (usage) | the option needs a replay to play (a save holds one state and no history) |
+| `state.tick_out_of_range` | `2` (usage) | the requested tick is outside the range the file spans, or too many ticks away for a command to play |
 | `trace.invalid` | `5` (container) | a trace file is malformed or from another run |
 | `usage.invalid_arguments` | `2` (usage) | the command line is not valid |
 | `usage.requires_game` | `2` (usage) | the command needs a game; run it through the game's binary |
@@ -51,6 +63,10 @@ Notes:
 - `usage.invalid_arguments` is also what a command line that does not parse becomes in JSON mode: the `command` field names the command it was aimed at, or `parse` when none could be told.
 - `bench.budget_exceeded` and `content.invalid` come with a `result` that holds what was measured or found.
 - `replay.diverged` and `replay.commands_differ` mean the replay did not reproduce. `sandbox bisect` is the tool that finds out where; bisect itself exits `0` when it finds a divergence, because that is its result.
+- `query.invalid_expression` carries `details.rule_code` (a `rules.*` code), `message`, `line` and `column` of the offending part of the expression; `query.rejected` and `state.tick_out_of_range` name what was refused.
+- `state.needs_replay` and `state.tick_out_of_range` come from the commands that read a state (`inspect`, `query`, `diff`, `explain`): a save is one state at one tick, a replay is played to the tick asked for, and never more than `4000000` ticks (the most `run --ticks` accepts; `bisect` holds the same ceiling).
+- `replay.swap_failed` is a replay of a run that swapped content (a development run) whose swap cannot be redone here: the replay was recorded without the content bundle, the bundle does not build, or the game does not bind content (`Game::bind_content`). A panic inside `bind_content` is the game's bug and is `game.panicked`, not this.
+- `config.*` and `mode.dev_only` are the errors of the engine configuration and of the development tools; the command line flags that reach them arrive with the run flags.
 - `game.panicked` is a bug in the game's own code (its simulation builder, content compiler or save registry); `internal.error` is a bug in the tool.
 
 ## Validate diagnostics

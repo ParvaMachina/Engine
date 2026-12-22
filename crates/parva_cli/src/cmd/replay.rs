@@ -8,13 +8,13 @@
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use parva_save::{
-    Expect, Limits, Replay, ReplayError, ReplayStart, load_save, read_replay_file, verify_replay,
-};
+use parva_save::replay::{SwapReplayError, verify_replay_with};
+use parva_save::{Expect, Limits, Replay, ReplayError, ReplayStart, load_save, read_replay_file};
 use parva_sim::Sim;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::playback::{GameSwaps, swap_error};
 use super::{ContentArgs, ContentInfo, GameInfo, hash, hex32, load_content, path_text, save_error};
 use crate::codes;
 use crate::game::{Game, SimStart};
@@ -86,6 +86,8 @@ pub struct ReplayResult {
     pub hashes_checked: u64,
     /// Commands replayed.
     pub commands_replayed: u64,
+    /// Content swaps of the recording that were redone.
+    pub content_swaps: u64,
     /// World hash at the end of the replay; absent when it diverged.
     pub final_hash: Option<String>,
     /// Where it diverged, when it did.
@@ -266,11 +268,15 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
         ticks_run: 0,
         hashes_checked: 0,
         commands_replayed: 0,
+        content_swaps: 0,
         final_hash: None,
         divergence: None,
     };
     let replay = &prepared.replay;
-    let verified = match catch_sim(&mut prepared.sim, |sim| verify_replay(sim, replay)) {
+    let mut swaps = GameSwaps::new(game);
+    let verified = match catch_sim(&mut prepared.sim, |sim| {
+        verify_replay_with(sim, replay, &mut swaps)
+    }) {
         Ok(verified) => verified,
         Err(panic) => return Done::failed_with(base, panic),
     };
@@ -280,10 +286,17 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
             ticks_run: report.ticks_run,
             hashes_checked: report.hashes_checked,
             commands_replayed: report.commands_replayed,
+            content_swaps: prepared.replay.swaps.len() as u64,
             final_hash: Some(hash(prepared.sim.world().hash())),
             ..base
         }),
-        Err(error) => {
+        Err(swap @ SwapReplayError::Swap { .. }) => {
+            let failure = swaps
+                .panic_error()
+                .unwrap_or_else(|| swap_error(&args.file, &swap));
+            Done::failed_with(base, failure)
+        }
+        Err(SwapReplayError::Replay(error)) => {
             let divergence = match &error {
                 ReplayError::Diverged {
                     tick,

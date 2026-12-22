@@ -1,0 +1,87 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "inspect",
+  "error": null,
+  "ok": true,
+  "result": {
+    "events_queued": 0,
+    "resources": [],
+    "state": {
+      "date": null,
+      "end_tick": 100,
+      "file": "<tmp>/run.prva",
+      "game_id": "test-game",
+      "hash": "0x4b2ac340d45f626f",
+      "kind": "save",
+      "start_tick": 100,
+      "tick": 100
+    },
+    "systems": null,
+    "tables": [
+      {
+        "columns": [
+          {
+            "canonical": true,
+            "chunk_rows": 1024,
+            "chunks": 1,
+            "derived": false,
+            "history": null,
+            "name": "grants",
+            "relation": null,
+            "ty": "u32"
+          }
+        ],
+        "hash": "0xe08544f233afddb7",
+        "id_type": "LedgerId",
+        "kind": "static",
+        "name": "ledger",
+        "pair": null,
+        "rows": 1
+      },
+      {
+        "columns": [
+          {
+            "canonical": true,
+            "chunk_rows": 1024,
+            "chunks": 1,
+            "derived": false,
+            "history": null,
+            "name": "income",
+            "relation": null,
+            "ty": "Fx"
+          },
+          {
+            "canonical": true,
+            "chunk_rows": 1024,
+            "chunks": 1,
+            "derived": false,
+            "history": null,
+            "name": "wealth",
+            "relation": null,
+            "ty": "Fx"
+          },
+          {
+            "canonical": true,
+            "chunk_rows": 1024,
+            "chunks": 1,
+            "derived": false,
+            "history": null,
+            "name": "open",
+            "relation": null,
+            "ty": "bool"
+          }
+        ],
+        "hash": "0xebfd8908a730d4b8",
+        "id_type": "RegionId",
+        "kind": "static",
+        "name": "region",
+        "pair": null,
+        "rows": 3
+      }
+    ]
+  },
+  "schema_version": 1
+}

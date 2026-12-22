@@ -12,9 +12,9 @@ use parva_content::{ContentCompiler, ContentDb, KindRegistry};
 use parva_rules::Schema;
 use parva_save::TableRegistry;
 use parva_sim::{
-    Access, ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecideCtx, DecodeError,
-    Denial, DenialValue, Effect, EffectSink, Fx, Issuer, Reflect, RowId, Schedule, Sim, Snapshot,
-    SystemError, SystemSpec, Table, World,
+    Access, ApplyCtx, ByteReader, CanonWriter, Command, ContentSwap, DayCalendar, DecideCtx,
+    DecodeError, Denial, DenialValue, Effect, EffectSink, Fx, Issuer, Reflect, Resource, RowId,
+    Schedule, Sim, Snapshot, SystemError, SystemSpec, Table, World,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -45,6 +45,43 @@ pub struct RegionDef {
     pub open: bool,
 }
 
+/// What the content tunes: the income of all regions above what the default
+/// content has, added to every open region's daily earnings. Zero for the
+/// default content, so it changes nothing there; one with `content_alt`.
+pub struct Tuning {
+    pub extra: i64,
+    content: [u8; 32],
+}
+
+impl Resource for Tuning {
+    const NAME: &'static str = "test.tuning";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.content
+    }
+}
+
+/// Total income of the default content.
+const DEFAULT_TOTAL_INCOME: i64 = 10;
+
+impl Tuning {
+    pub fn of(content: &ContentDb) -> Tuning {
+        let total: i64 = content
+            .kind("region")
+            .map(|kind| {
+                kind.iter()
+                    .filter_map(|definition| definition.parse::<RegionDef>().ok())
+                    .map(|def| def.income)
+                    .sum()
+            })
+            .unwrap_or(DEFAULT_TOTAL_INCOME);
+        Tuning {
+            extra: total - DEFAULT_TOTAL_INCOME,
+            content: *content.fingerprint().as_bytes(),
+        }
+    }
+}
+
 pub fn ledger_id() -> LedgerId {
     LedgerId::new(0, 0)
 }
@@ -62,6 +99,8 @@ pub fn fixtures() -> PathBuf {
 pub struct TestGame {
     pub glitch: bool,
     pub panic: bool,
+    /// `bind_content` panics: a game whose content binding is broken.
+    pub bind_panic: bool,
 }
 
 pub struct Gift {
@@ -130,6 +169,7 @@ impl Effect for AddWealth {
 
 fn earn(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     let regions = ctx.table::<RegionTable>()?;
+    let extra = Fx::from_int(ctx.resource::<Tuning>()?.extra);
     for id in regions.ids() {
         if regions.get_open(id) != Some(true) {
             continue;
@@ -140,7 +180,7 @@ fn earn(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
             id.to_raw(),
             AddWealth {
                 region: id,
-                amount: income + luck,
+                amount: income + luck + extra,
             },
         );
     }
@@ -170,6 +210,7 @@ impl TestGame {
         let start_wealth = match scenario {
             "default" => Fx::ZERO,
             "rich" => Fx::from_int(100),
+            "tweaked" => Fx::ZERO,
             "explode" => panic!("the test game cannot build this scenario"),
             other => return Err(format!("unknown scenario `{other}`").into()),
         };
@@ -187,8 +228,10 @@ impl TestGame {
             }
         }
         let mut ledgers = LedgerTable::new();
+        // The scenario `tweaked` differs from `default` in this one cell.
+        let grants = u32::from(scenario == "tweaked");
         ledgers
-            .insert(Ledger { grants: 0 })
+            .insert(Ledger { grants })
             .ok_or("the ledger table is full")?;
         let mut world = World::new();
         world.insert(regions)?;
@@ -251,6 +294,12 @@ impl Game for TestGame {
             .collect()
     }
 
+    fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
+        assert!(!self.bind_panic, "the test game cannot bind this content");
+        Ok(ContentSwap::new(*content.fingerprint().as_bytes())
+            .with_resource(Arc::new(Tuning::of(content))))
+    }
+
     fn build_sim(
         &self,
         content: &ContentDb,
@@ -262,10 +311,11 @@ impl Game for TestGame {
             SimStart::Loaded { world } => world,
         };
         let mut builder = parva_sim::SimBuilder::new(Arc::new(DayCalendar)).seed(seed);
+        builder.resource(Arc::new(Tuning::of(content)))?;
         builder.add_system(SystemSpec::decide(
             "earn",
             Schedule::daily(),
-            Access::new().write::<RegionTable>(),
+            Access::new().write::<RegionTable>().resource::<Tuning>(),
             earn,
         ))?;
         if self.glitch {

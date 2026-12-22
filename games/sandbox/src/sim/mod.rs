@@ -18,7 +18,7 @@ use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::Fx;
 use parva_save::TableRegistry;
-use parva_sim::{Access, Schedule, Sim, SimBuilder, SimConfig, SystemSpec, World};
+use parva_sim::{Access, ContentSwap, Schedule, Sim, SimBuilder, SimConfig, SystemSpec, World};
 use std::sync::Arc;
 
 pub mod ai;
@@ -240,6 +240,14 @@ impl Game for SandboxGame {
 
     fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
         setup::check_content(content)
+    }
+
+    /// The content resource of `content`: what a replay of a run that swapped
+    /// content puts under the simulation at the boundary the run swapped at.
+    /// The map does not depend on content, so only the runtime is replaced.
+    fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
+        let runtime = Runtime::build(content)?;
+        Ok(ContentSwap::new(*content.fingerprint().as_bytes()).with_resource(Arc::new(runtime)))
     }
 
     fn build_sim(

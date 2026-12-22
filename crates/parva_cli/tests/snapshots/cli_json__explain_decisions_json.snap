@@ -1,0 +1,45 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "explain",
+  "error": null,
+  "ok": true,
+  "result": {
+    "explanation": {
+      "decided_tick": 3,
+      "decisions": [
+        {
+          "command": "test.gift",
+          "denial": null,
+          "id": 0,
+          "issuer": 1,
+          "kind": "command",
+          "lane": "external",
+          "outcome": "applied",
+          "rng": {
+            "calls": 0,
+            "salt": "0xd3af614e6e50dac0",
+            "stream": 4294967295
+          },
+          "seq": 4,
+          "tick": 3
+        }
+      ],
+      "dropped": 0,
+      "target": "decisions"
+    },
+    "state": {
+      "date": "0001-01-05",
+      "end_tick": 60,
+      "file": "<tmp>/commands.prvr",
+      "game_id": "test-game",
+      "hash": "0xa57d0c57f65b4f7c",
+      "kind": "replay",
+      "start_tick": 0,
+      "tick": 4
+    }
+  },
+  "schema_version": 1
+}

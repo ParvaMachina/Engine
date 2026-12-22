@@ -1,0 +1,47 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "explain",
+  "error": null,
+  "ok": true,
+  "result": {
+    "explanation": {
+      "attribution_since": 0,
+      "attribution_truncated": false,
+      "column": "wealth",
+      "generation": 0,
+      "row": 1,
+      "table": "region",
+      "target": "cell",
+      "value": {
+        "kind": "fx",
+        "value": "124"
+      },
+      "writer": {
+        "command": null,
+        "event_kind": null,
+        "event_seq": null,
+        "issuer": null,
+        "kind": "effects",
+        "seq": null,
+        "subscriber": null,
+        "system": "earn",
+        "system_id": 0,
+        "tick": 19
+      }
+    },
+    "state": {
+      "date": "0001-01-21",
+      "end_tick": 60,
+      "file": "<tmp>/commands.prvr",
+      "game_id": "test-game",
+      "hash": "0xd0215187a584b104",
+      "kind": "replay",
+      "start_tick": 0,
+      "tick": 20
+    }
+  },
+  "schema_version": 1
+}

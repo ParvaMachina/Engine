@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use super::bake_map::BakeMapResult;
 use super::bench::BenchResult;
 use super::bisect::BisectResult;
+use super::diff::DiffResult;
+use super::explain::ExplainResult;
+use super::inspect::InspectResult;
+use super::query::QueryOut;
 use super::replay::ReplayResult;
 use super::run::RunResult;
 use super::save_dump::SaveDumpResult;
@@ -59,6 +63,14 @@ pub enum OutputCommand {
     Replay,
     /// `bisect`.
     Bisect,
+    /// `inspect`.
+    Inspect,
+    /// `query`.
+    Query,
+    /// `diff`.
+    Diff,
+    /// `explain`.
+    Explain,
     /// `schema`.
     Schema,
     /// `bench`.
@@ -71,11 +83,15 @@ pub enum OutputCommand {
 
 impl OutputCommand {
     /// Every command with a schema.
-    pub const ALL: [OutputCommand; 8] = [
+    pub const ALL: [OutputCommand; 12] = [
         OutputCommand::Run,
         OutputCommand::Validate,
         OutputCommand::Replay,
         OutputCommand::Bisect,
+        OutputCommand::Inspect,
+        OutputCommand::Query,
+        OutputCommand::Diff,
+        OutputCommand::Explain,
         OutputCommand::Schema,
         OutputCommand::Bench,
         OutputCommand::BakeMap,
@@ -89,6 +105,10 @@ impl OutputCommand {
             OutputCommand::Validate => "validate",
             OutputCommand::Replay => "replay",
             OutputCommand::Bisect => "bisect",
+            OutputCommand::Inspect => "inspect",
+            OutputCommand::Query => "query",
+            OutputCommand::Diff => "diff",
+            OutputCommand::Explain => "explain",
             OutputCommand::Schema => "schema",
             OutputCommand::Bench => "bench",
             OutputCommand::BakeMap => "bake-map",
@@ -104,6 +124,10 @@ pub fn output_schema(command: OutputCommand) -> Value {
         OutputCommand::Validate => schemars::schema_for!(Envelope<ValidateResult>),
         OutputCommand::Replay => schemars::schema_for!(Envelope<ReplayResult>),
         OutputCommand::Bisect => schemars::schema_for!(Envelope<BisectResult>),
+        OutputCommand::Inspect => schemars::schema_for!(Envelope<InspectResult>),
+        OutputCommand::Query => schemars::schema_for!(Envelope<QueryOut>),
+        OutputCommand::Diff => schemars::schema_for!(Envelope<DiffResult>),
+        OutputCommand::Explain => schemars::schema_for!(Envelope<ExplainResult>),
         OutputCommand::Schema => schemars::schema_for!(Envelope<SchemaResult>),
         OutputCommand::Bench => schemars::schema_for!(Envelope<BenchResult>),
         OutputCommand::BakeMap => schemars::schema_for!(Envelope<BakeMapResult>),

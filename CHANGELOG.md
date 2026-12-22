@@ -31,9 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `run --ticks` is bounded at `4000000` and `run --years` at `10000`; a larger value is a usage error (exit `2`).
 - `--smoke-offscreen --frames N` needs `N` of at least `60`; a smaller value is a usage error (exit `2`).
 - A save of another game, content or map is now reported as `save.identity_mismatch` (it was `save.invalid`).
+- Trace files are `parva-trace-2`: they hold the root of every column and the leaf of every chunk that changed, besides the world and table hashes. `bisect --trace` refuses a `parva-trace-1` trace (`trace.invalid`): record the reference run again. A replay that starts from a save is checked against the trace's start state.
 - `run` output has a new `start` field (`scenario` or `save`); `scenario` is empty after `--from-save`.
 
 ### Added (command line)
+
+- `inspect`, `query`, `diff` and `explain` (with `--format json`, published output schemas and `insta` snapshots). They read a save, or a replay played to `--tick`: `inspect` describes the tables, columns, resources and systems; `query` reads the rows of a table, filtered with a rule-language condition (`--where`) that is compiled against the world's tables and reports a mistake with its position; `diff` lists what differs between two states cell by cell (an empty list for the same state); `explain` gives the value of every sub-expression of a rule-language expression, what wrote a cell last, or what the commands and events of a tick decided.
+- `bisect --against <replay>` plays two replays side by side and reports the first tick, the tables and the cells that differ with both values; `bisect --trace` now also names the columns whose root differs and, in each, the rows of the chunks whose leaf differs. The result has a `level` (`tick`, `table`, `column`, `chunk` or `cell`).
+- `replay`, `bisect` and the new commands play a replay of a development run that swapped content with its swaps (the content bundle the replay embeds, bound by the game's new `Game::bind_content` hook); `replay` reports `content_swaps`. A swap that cannot be redone is `replay.swap_failed`.
+- New error codes: `config.invalid_value`, `config.io_failed`, `config.unknown_key`, `mode.dev_only` (the `parva_host` codes), `query.invalid_expression`, `query.rejected`, `replay.swap_failed`, `save.migration_failed`, `save.missing_content_id`, `save.no_migration_path`, `state.needs_replay` and `state.tick_out_of_range`. A save that needs a migration which is not there, or that refers to content that is gone, is no longer reported as `save.invalid`.
 
 - `run --from-save <FILE>` resumes the world of a save; the run reaches the hash the uninterrupted run reaches, and `--replay-out` embeds the save.
 - `schema errors` lists `validate_diagnostics`; a test keeps `docs/error-codes.md` equal to the catalogues in code.

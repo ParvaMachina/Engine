@@ -20,6 +20,7 @@ use parva_sim::{CommandOutcome, Sim, TickReport};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::columns::{ColumnHashes, TraceColumn};
 use super::{
     ContentArgs, ContentInfo, GameInfo, hash, identity, load_content, path_text, read_file,
     save_error, write_file,
@@ -28,8 +29,9 @@ use crate::codes;
 use crate::game::{DEFAULT_SCENARIO, Game, SimStart};
 use crate::output::{CliError, Done, Render};
 
-/// Format tag of trace files.
-pub const TRACE_FORMAT: &str = "parva-trace-1";
+/// Format tag of trace files. `parva-trace-2` adds the Merkle levels below the
+/// tables (column roots, chunk leaves) to what `parva-trace-1` held.
+pub const TRACE_FORMAT: &str = "parva-trace-2";
 
 /// The most years `run --years` accepts: far more than any game spans, so a
 /// value above it is a typo and not a request for a run that never ends.
@@ -79,7 +81,7 @@ pub struct RunArgs {
     /// Write the final state as a save file.
     #[arg(long, value_name = "FILE")]
     pub save_out: Option<PathBuf>,
-    /// Write the world hash and every table hash of every tick, for `bisect --trace`.
+    /// Write the world, table, column and chunk hashes of every tick, for `bisect --trace`.
     #[arg(long, value_name = "FILE")]
     pub trace_out: Option<PathBuf>,
     /// Time every tick and report the statistics.
@@ -318,7 +320,14 @@ impl Render for RunResult {
     }
 }
 
-/// A trace: the hash of the world and of every table after every tick.
+/// A trace: the hash of the world, of every table and, below them, of every
+/// column and chunk, after every tick.
+///
+/// The levels below the tables are written as changes: `start` holds every
+/// column with every chunk leaf of the state the run began from, and a tick
+/// holds the columns whose root changed, with the chunks whose leaf changed.
+/// Folding the entries into the start gives the whole tree at any tick without
+/// writing it out for every tick.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace {
     /// [`TRACE_FORMAT`].
@@ -333,8 +342,19 @@ pub struct Trace {
     pub content_fingerprint: String,
     /// The tick the run started at.
     pub start_tick: u64,
+    /// The state the run began from.
+    pub start: TraceStart,
     /// One entry per tick run.
     pub ticks: Vec<TraceTick>,
+}
+
+/// The state a traced run began from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceStart {
+    /// World hash before the first tick (`0x` and 16 hex digits).
+    pub hash: String,
+    /// Every column, with every chunk leaf.
+    pub columns: Vec<TraceColumn>,
 }
 
 /// One tick of a trace.
@@ -346,11 +366,33 @@ pub struct TraceTick {
     pub hash: String,
     /// Hash of every table after it, by table name.
     pub tables: BTreeMap<String, String>,
+    /// The columns whose root changed in this tick, with the chunks whose leaf did.
+    pub columns: Vec<TraceColumn>,
 }
 
-impl TraceTick {
-    pub(crate) fn capture(sim: &Sim, report: &TickReport) -> TraceTick {
-        TraceTick {
+/// Writes a [`Trace`] while a run goes on.
+pub(crate) struct TraceRecorder {
+    /// What has been recorded.
+    pub(crate) trace: Trace,
+    /// The levels after the last recorded tick.
+    previous: ColumnHashes,
+}
+
+impl TraceRecorder {
+    /// Starts a trace of the run `sim` is about to make; `trace.start` is filled in here.
+    pub(crate) fn begin(mut trace: Trace, sim: &Sim) -> TraceRecorder {
+        let previous = ColumnHashes::capture(sim.world());
+        trace.start = TraceStart {
+            hash: hash(sim.world().hash()),
+            columns: previous.full(),
+        };
+        TraceRecorder { trace, previous }
+    }
+
+    /// Records the tick `report` describes.
+    pub(crate) fn record(&mut self, sim: &Sim, report: &TickReport) {
+        let now = ColumnHashes::capture(sim.world());
+        self.trace.ticks.push(TraceTick {
             tick: report.tick,
             hash: hash(report.hash),
             tables: sim
@@ -359,7 +401,9 @@ impl TraceTick {
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), hash(value)))
                 .collect(),
-        }
+            columns: now.changes_since(&self.previous),
+        });
+        self.previous = now;
     }
 }
 
@@ -482,19 +526,28 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
     let ticks = length(&sim, args.years, args.ticks)?;
     let identity = identity(game, &loaded.db);
 
-    let mut trace = args.trace_out.as_ref().map(|_| Trace {
-        format: TRACE_FORMAT.to_owned(),
-        game_id: game.id().to_owned(),
-        seed,
-        scenario: scenario.clone(),
-        content_fingerprint: loaded.db.fingerprint().to_hex(),
-        start_tick,
-        ticks: Vec::new(),
+    let mut recorder = args.trace_out.as_ref().map(|_| {
+        TraceRecorder::begin(
+            Trace {
+                format: TRACE_FORMAT.to_owned(),
+                game_id: game.id().to_owned(),
+                seed,
+                scenario: scenario.clone(),
+                content_fingerprint: loaded.db.fingerprint().to_hex(),
+                start_tick,
+                start: TraceStart {
+                    hash: String::new(),
+                    columns: Vec::new(),
+                },
+                ticks: Vec::new(),
+            },
+            &sim,
+        )
     });
     let options = HeadlessOptions::new(Until::Ticks(ticks)).measured(args.measure);
     let outcome = run_headless_with(&mut sim, &options, |sim, report| {
-        if let Some(trace) = trace.as_mut() {
-            trace.ticks.push(TraceTick::capture(sim, report));
+        if let Some(recorder) = recorder.as_mut() {
+            recorder.record(sim, report);
         }
     });
 
@@ -567,8 +620,8 @@ fn execute(game: &dyn Game, args: &RunArgs) -> Result<RunResult, CliError> {
         write_file(path, &bytes)?;
         files.push(written("save", path, bytes.len()));
     }
-    if let (Some(path), Some(trace)) = (&args.trace_out, &trace) {
-        let bytes = serde_json::to_vec(trace).map_err(|error| {
+    if let (Some(path), Some(recorder)) = (&args.trace_out, &recorder) {
+        let bytes = serde_json::to_vec(&recorder.trace).map_err(|error| {
             CliError::new(codes::INTERNAL, format!("encoding the trace: {error}"))
         })?;
         write_file(path, &bytes)?;

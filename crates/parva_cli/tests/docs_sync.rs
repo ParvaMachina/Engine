@@ -173,6 +173,10 @@ fn every_code_the_prose_names_exists() {
                 | "setup"
                 | "layer"
                 | "rules"
+                | "config"
+                | "mode"
+                | "query"
+                | "state"
         );
         if looks_like_code && owned_area {
             assert!(

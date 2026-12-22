@@ -1465,10 +1465,8 @@ fn save_dump_prints_saves_and_replays_and_rejects_the_rest() {
     assert_failure(&out, &value, "io.read_failed");
 }
 
-#[test]
-fn a_replay_can_start_from_a_save_the_game_wrote() {
-    // `run` writes a save at tick 30; a replay embedding it must resume there.
-    let dir = scratch("replay_from_save");
+/// A replay that starts from a save the game wrote at tick 30 and runs 40 ticks.
+fn replay_from_save(dir: &Path) -> PathBuf {
     let save = dir.join("start.prva");
     let out = game(
         &clean(),
@@ -1530,12 +1528,1258 @@ fn a_replay_can_start_from_a_save_the_game_wrote() {
     );
     let path = dir.join("from-save.prvr");
     write_replay_file(&path, &replay, &SaveOptions::default()).unwrap();
+    path
+}
+
+#[test]
+fn a_replay_can_start_from_a_save_the_game_wrote() {
+    // `run` writes a save at tick 30; a replay embedding it must resume there.
+    let dir = scratch("replay_from_save");
+    let path = replay_from_save(&dir);
 
     let out = game(&clean(), &["replay", p(&path), "--format", "json"]);
     assert_eq!(out.code, 0, "{}", out.stdout);
     let value = envelope(&out, OutputCommand::Replay);
     assert_eq!(value["result"]["start"], "save");
     assert_eq!(value["result"]["ticks_run"], 40);
+}
+
+// --- inspect, query, diff, explain ---------------------------------------------------
+
+/// A run of `ticks` ticks on seed 7 that writes a save, a replay, or both.
+fn run_to(dir: &Path, name: &str, ticks: &str, save: bool, replay: bool) -> (PathBuf, PathBuf) {
+    let (save_path, replay_path) = (
+        dir.join(format!("{name}.prva")),
+        dir.join(format!("{name}.prvr")),
+    );
+    let mut args = vec!["run", "--ticks", ticks, "--seed", SEED, "--format", "json"];
+    if save {
+        args.extend(["--save-out", p(&save_path)]);
+    }
+    if replay {
+        args.extend(["--replay-out", p(&replay_path)]);
+    }
+    let out = game(&clean(), &args);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    (save_path, replay_path)
+}
+
+#[test]
+fn inspect_describes_the_tables_of_a_save_and_the_systems_of_a_replay() {
+    let dir = scratch("inspect");
+    let (save, replay) = run_to(&dir, "run", "100", true, true);
+
+    let out = game(&clean(), &["inspect", p(&save), "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Inspect);
+    let result = &value["result"];
+    assert_eq!(result["state"]["kind"], "save");
+    assert_eq!(result["state"]["tick"], 100);
+    let names: Vec<&str> = result["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|table| table["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["ledger", "region"]);
+    assert!(result["systems"].is_null(), "a save holds no simulation");
+    let region = &result["tables"][1];
+    assert_eq!(region["rows"], 3);
+    assert_eq!(region["columns"][0]["name"], "income");
+    assert_eq!(region["columns"][0]["ty"], "Fx");
+    assert!(region["columns"][0]["chunk_rows"].as_u64().unwrap() > 0);
+    snapshot("inspect_save_json", value, Some(&dir));
+
+    let out = game(
+        &clean(),
+        &["inspect", p(&replay), "--tick", "40", "--format", "json"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Inspect);
+    let result = &value["result"];
+    assert_eq!(result["state"]["kind"], "replay");
+    assert_eq!(result["state"]["tick"], 40, "played to --tick");
+    assert_eq!(result["state"]["end_tick"], 100);
+    assert_eq!(result["systems"][0]["name"], "earn");
+    assert_eq!(result["systems"][0]["phase"], "decide");
+    assert_eq!(result["resources"][0]["name"], "test.tuning");
+    snapshot("inspect_replay_json", value, Some(&dir));
+}
+
+#[test]
+fn inspect_can_look_at_one_table_and_says_which_it_does_not_know() {
+    let dir = scratch("inspect_table");
+    let (save, _) = run_to(&dir, "run", "10", true, false);
+    let out = game(
+        &clean(),
+        &["inspect", p(&save), "--table", "ledger", "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_eq!(value["result"]["tables"].as_array().unwrap().len(), 1);
+
+    let out = game(
+        &clean(),
+        &["inspect", p(&save), "--table", "nope", "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_failure(&out, &value, "query.rejected");
+    assert_eq!(value["error"]["details"]["tables"][1], "region");
+}
+
+#[test]
+fn a_state_must_be_a_file_the_game_wrote_and_a_tick_the_file_spans() {
+    let dir = scratch("state_errors");
+    let (save, replay) = run_to(&dir, "run", "50", true, true);
+
+    // A replay spans start..=end; a save is at one tick.
+    for (file, tick) in [(&replay, "51"), (&save, "49")] {
+        let out = game(
+            &clean(),
+            &["inspect", p(file), "--tick", tick, "--format", "json"],
+        );
+        let value = envelope(&out, OutputCommand::Inspect);
+        assert_failure(&out, &value, "state.tick_out_of_range");
+    }
+    // The tick a save is at is fine.
+    let out = game(
+        &clean(),
+        &["inspect", p(&save), "--tick", "50", "--format", "json"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    let garbage = dir.join("garbage");
+    std::fs::write(&garbage, b"this is neither a save nor a replay").unwrap();
+    let out = game(&clean(), &["inspect", p(&garbage), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_failure(&out, &value, "save.invalid");
+
+    let out = game(
+        &clean(),
+        &["inspect", p(&dir.join("missing")), "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_failure(&out, &value, "io.read_failed");
+
+    // A save of another game is refused by the loader.
+    let strange = dir.join("strange.prva");
+    std::fs::copy(&save, &strange).unwrap();
+    let mut bytes = std::fs::read(&strange).unwrap();
+    // The game id is the first string of the header: change one byte of it.
+    let at = bytes
+        .windows(9)
+        .position(|window| window == b"test-game")
+        .expect("the header names the game");
+    bytes[at] = b'x';
+    std::fs::write(&strange, &bytes).unwrap();
+    let out = game(&clean(), &["inspect", p(&strange), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Inspect);
+    // The header checksum catches the edit before the game id is compared.
+    assert!(
+        matches!(
+            value["error"]["code"].as_str(),
+            Some("save.invalid" | "save.identity_mismatch")
+        ),
+        "{value}"
+    );
+}
+
+#[test]
+fn query_filters_rows_with_a_rule_language_condition() {
+    let dir = scratch("query");
+    let (_, replay) = run_to(&dir, "run", "100", false, true);
+    let query = |extra: &[&str]| {
+        let mut args = vec!["query", p(&replay), "--table", "region", "--format", "json"];
+        args.extend_from_slice(extra);
+        game(&clean(), &args)
+    };
+
+    let out = query(&[]);
+    let value = envelope(&out, OutputCommand::Query);
+    assert_eq!(value["result"]["matched"], 3);
+    assert_eq!(
+        value["result"]["columns"],
+        serde_json::json!(["income", "wealth", "open"])
+    );
+
+    let out = query(&[
+        "--where",
+        "region.income > 2 and region.open",
+        "--select",
+        "income,open",
+    ]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Query);
+    let result = &value["result"];
+    assert_eq!(result["matched"], 2);
+    assert_eq!(result["columns"], serde_json::json!(["income", "open"]));
+    assert_eq!(result["rows"][0]["index"], 0);
+    assert_eq!(
+        result["rows"][0]["cells"][0],
+        serde_json::json!({"kind": "fx", "value": "3"})
+    );
+    assert_eq!(result["rows"][1]["cells"][0]["value"], "5");
+    snapshot("query_where_json", value, Some(&dir));
+
+    // Ordered, limited: `matched` still counts every row.
+    let out = query(&[
+        "--where",
+        "region.income > 2",
+        "--select",
+        "income",
+        "--order-by",
+        "income:desc",
+        "--limit",
+        "1",
+    ]);
+    let value = envelope(&out, OutputCommand::Query);
+    assert_eq!(value["result"]["matched"], 2);
+    assert_eq!(value["result"]["returned"], 1);
+    assert_eq!(value["result"]["rows"][0]["cells"][0]["value"], "5");
+
+    // The same question without a condition is answered by the storage layer.
+    let out = query(&[
+        "--select",
+        "income",
+        "--order-by",
+        "income:desc",
+        "--limit",
+        "2",
+    ]);
+    let value = envelope(&out, OutputCommand::Query);
+    assert_eq!(value["result"]["matched"], 3);
+    assert_eq!(value["result"]["rows"][0]["cells"][0]["value"], "5");
+    assert_eq!(value["result"]["rows"][1]["cells"][0]["value"], "3");
+
+    // A later tick is another state.
+    let out = query(&[
+        "--tick",
+        "10",
+        "--select",
+        "wealth",
+        "--where",
+        "region.open",
+    ]);
+    let value = envelope(&out, OutputCommand::Query);
+    assert_eq!(value["result"]["state"]["tick"], 10);
+}
+
+#[test]
+fn query_names_the_position_of_a_bad_condition_and_what_the_world_lacks() {
+    let dir = scratch("query_errors");
+    let (save, _) = run_to(&dir, "run", "10", true, false);
+    let query = |extra: &[&str]| {
+        let mut args = vec!["query", p(&save), "--format", "json"];
+        args.extend_from_slice(extra);
+        game(&clean(), &args)
+    };
+
+    let out = query(&[
+        "--table",
+        "region",
+        "--where",
+        "region.income > 1 and region.nope",
+    ]);
+    let value = envelope(&out, OutputCommand::Query);
+    assert_failure(&out, &value, "query.invalid_expression");
+    assert_eq!(
+        value["error"]["details"]["rule_code"],
+        "rules.unknown_field"
+    );
+    assert_eq!(value["error"]["details"]["line"], 1);
+    assert_eq!(value["error"]["details"]["column"], 30);
+
+    let out = query(&["--table", "region", "--where", "region.income"]);
+    let value = envelope(&out, OutputCommand::Query);
+    assert_failure(&out, &value, "query.invalid_expression");
+    assert_eq!(
+        value["error"]["details"]["rule_code"],
+        "rules.not_condition"
+    );
+
+    for extra in [
+        &["--table", "nope"][..],
+        &["--table", "region", "--select", "nope"],
+        &[
+            "--table",
+            "region",
+            "--select",
+            "nope",
+            "--where",
+            "region.open",
+        ],
+        &[
+            "--table",
+            "region",
+            "--order-by",
+            "nope",
+            "--where",
+            "region.open",
+        ],
+        &["--table", "region", "--order-by", "nope"],
+    ] {
+        let out = query(extra);
+        let value = envelope(&out, OutputCommand::Query);
+        assert_failure(&out, &value, "query.rejected");
+    }
+
+    // A limit of zero is a usage error, caught before anything runs.
+    let out = query(&["--table", "region", "--limit", "0"]);
+    let value = envelope(&out, OutputCommand::Query);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+}
+
+#[test]
+fn diff_of_a_state_with_itself_is_empty() {
+    let dir = scratch("diff_same");
+    let (save, replay) = run_to(&dir, "run", "60", true, true);
+    for file in [&save, &replay] {
+        let out = game(&clean(), &["diff", p(file), p(file), "--format", "json"]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let value = envelope(&out, OutputCommand::Diff);
+        assert_eq!(value["result"]["identical"], true);
+        assert_eq!(value["result"]["changes"], serde_json::json!([]));
+        assert_eq!(value["result"]["truncated"], false);
+    }
+    // A replay played to its end is the state its save holds.
+    let out = game(
+        &clean(),
+        &["diff", p(&save), p(&replay), "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Diff);
+    assert_eq!(value["result"]["identical"], true, "{value}");
+}
+
+#[test]
+fn diff_lists_the_cells_that_differ() {
+    let dir = scratch("diff_cells");
+    let (early, _) = run_to(&dir, "early", "30", true, false);
+    let (late, _) = run_to(&dir, "late", "60", true, false);
+    let out = game(&clean(), &["diff", p(&early), p(&late), "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Diff);
+    let result = &value["result"];
+    assert_eq!(result["identical"], false);
+    let changes = result["changes"].as_array().unwrap();
+    assert_eq!(
+        changes[0],
+        serde_json::json!({"kind": "tick", "before": 30, "after": 60})
+    );
+    let wealth: Vec<&Value> = changes
+        .iter()
+        .filter(|change| change["kind"] == "cell" && change["column"] == "wealth")
+        .collect();
+    assert_eq!(wealth.len(), 2, "two regions are open: {changes:#?}");
+    assert_eq!(wealth[0]["table"], "region");
+    assert_eq!(wealth[0]["before"]["kind"], "fx");
+    snapshot("diff_json", value, Some(&dir));
+
+    // A limit cuts the list and says so.
+    let out = game(
+        &clean(),
+        &[
+            "diff",
+            p(&early),
+            p(&late),
+            "--limit",
+            "2",
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Diff);
+    assert_eq!(value["result"]["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(value["result"]["truncated"], true);
+}
+
+#[test]
+fn explain_gives_the_value_of_every_subexpression() {
+    let dir = scratch("explain_expr");
+    let (save, _) = run_to(&dir, "run", "10", true, false);
+    let explain = |extra: &[&str]| {
+        let mut args = vec!["explain", p(&save), "--format", "json"];
+        args.extend_from_slice(extra);
+        game(&clean(), &args)
+    };
+
+    let out = explain(&["--expr", "region.income * 2 + 1", "--scope", "region=1"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Explain);
+    let explanation = &value["result"]["explanation"];
+    assert_eq!(explanation["target"], "expr");
+    assert_eq!(explanation["value"], "11");
+    assert_eq!(explanation["value_type"], "number");
+    assert_eq!(explanation["reads"], serde_json::json!(["region.income"]));
+    assert_eq!(explanation["tree"]["value"], "11");
+    assert!(
+        !explanation["tree"]["children"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    snapshot("explain_expr_json", value, Some(&dir));
+
+    let out = explain(&[
+        "--expr",
+        "if(region.open, region.income, 0 - 1)",
+        "--scope",
+        "region=2",
+    ]);
+    let value = envelope(&out, OutputCommand::Explain);
+    // `east` is closed: the branch not taken is shown with its value too.
+    assert_eq!(value["result"]["explanation"]["value"], "-1");
+    let tree = value["result"]["explanation"]["tree"].to_string();
+    assert!(tree.contains("not_taken"), "{tree}");
+}
+
+#[test]
+fn explain_refuses_what_it_cannot_explain() {
+    let dir = scratch("explain_errors");
+    let (save, _) = run_to(&dir, "run", "10", true, false);
+    let explain = |extra: &[&str]| {
+        let mut args = vec!["explain", p(&save), "--format", "json"];
+        args.extend_from_slice(extra);
+        game(&clean(), &args)
+    };
+
+    let out = explain(&["--expr", "region.income +"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "query.invalid_expression");
+
+    let out = explain(&["--expr", "region.income", "--scope", "region=99"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "query.rejected");
+
+    let out = explain(&["--expr", "region.income", "--scope", "country=0"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "query.invalid_expression");
+
+    let out = explain(&["--expr", "region.income", "--scope", "oops"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+
+    // A save has no history to ask about.
+    for extra in [&["--cell", "region:0:wealth"][..], &["--decisions"]] {
+        let out = explain(extra);
+        let value = envelope(&out, OutputCommand::Explain);
+        assert_failure(&out, &value, "state.needs_replay");
+    }
+
+    // Exactly one question.
+    let out = explain(&[]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+    let out = explain(&["--expr", "1", "--decisions"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+}
+
+#[test]
+fn explain_names_what_wrote_a_cell_and_what_a_tick_decided() {
+    let dir = scratch("explain_history");
+    let replay = replay_with_commands(&dir);
+    let explain = |extra: &[&str]| {
+        let mut args = vec!["explain", p(&replay), "--format", "json"];
+        args.extend_from_slice(extra);
+        game(&clean(), &args)
+    };
+
+    // The wealth of an open region is written every day by `earn`.
+    let out = explain(&["--cell", "region:1:wealth", "--tick", "20"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Explain);
+    let cell = &value["result"]["explanation"];
+    assert_eq!(cell["target"], "cell");
+    assert_eq!(cell["writer"]["kind"], "effects");
+    assert_eq!(cell["writer"]["system"], "earn");
+    assert_eq!(cell["writer"]["tick"], 19);
+    assert_eq!(cell["attribution_since"], 0);
+    snapshot("explain_cell_json", value, Some(&dir));
+
+    // The grants counter is only ever written by the `test.gift` command.
+    let out = explain(&["--cell", "ledger:0:grants", "--tick", "20"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    let writer = &value["result"]["explanation"]["writer"];
+    assert_eq!(writer["kind"], "command");
+    assert_eq!(writer["command"], "test.gift");
+    assert_eq!(writer["issuer"], 1);
+
+    // A cell nothing wrote has no writer.
+    let out = explain(&["--cell", "region:2:income", "--tick", "20"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert!(value["result"]["explanation"]["writer"].is_null());
+
+    let out = explain(&["--cell", "region:99:wealth"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "query.rejected");
+    let out = explain(&["--cell", "region:0"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+
+    // The first gift runs at the boundary of tick 3: playing to tick 4 decides it.
+    let out = explain(&["--decisions", "--tick", "4"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Explain);
+    let decisions = &value["result"]["explanation"];
+    assert_eq!(decisions["target"], "decisions");
+    assert_eq!(decisions["decided_tick"], 3);
+    let list = decisions["decisions"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:#?}");
+    assert_eq!(list[0]["kind"], "command");
+    assert_eq!(list[0]["command"], "test.gift");
+    assert_eq!(list[0]["outcome"], "applied");
+    assert_eq!(list[0]["lane"], "external");
+    snapshot("explain_decisions_json", value, Some(&dir));
+
+    // A tick nothing was queued for has no decisions.
+    let out = explain(&["--decisions", "--tick", "8"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_eq!(
+        value["result"]["explanation"]["decisions"],
+        serde_json::json!([])
+    );
+
+    // Nothing has been played at the start.
+    let out = explain(&["--decisions", "--tick", "0"]);
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "state.tick_out_of_range");
+}
+
+#[test]
+fn a_command_plays_only_as_many_ticks_as_a_run_can_ask_for() {
+    // A replay that claims to run for five million ticks: playing it to its end
+    // would take as long as the claim says, so the commands that play a replay
+    // to a state refuse it and name the way out.
+    let dir = scratch("state_ceiling");
+    let (_, replay_path) = run_to(&dir, "run", "50", false, true);
+    let mut replay =
+        parva_save::read_replay_file(&replay_path, &parva_save::Limits::default()).unwrap();
+    replay.end_tick = 5_000_000;
+    let long = dir.join("long.prvr");
+    write_replay_file(&long, &replay, &SaveOptions::default()).unwrap();
+
+    let out = game(&clean(), &["inspect", p(&long), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_failure(&out, &value, "state.tick_out_of_range");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--tick"),
+        "{value}"
+    );
+    // A tick within reach is played as usual.
+    let out = game(
+        &clean(),
+        &["inspect", p(&long), "--tick", "20", "--format", "json"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    // `bisect` plays a replay to its end, so it holds the same ceiling, alone
+    // and next to a second replay; a tick range at the edge of a `u64` too.
+    let out = game(&clean(), &["bisect", p(&long), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "state.tick_out_of_range");
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay_path),
+            "--against",
+            p(&long),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "the shorter replay is played: {}", out.stdout);
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&long),
+            "--against",
+            p(&long),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "state.tick_out_of_range");
+    replay.end_tick = u64::MAX;
+    let huge = dir.join("huge.prvr");
+    write_replay_file(&huge, &replay, &SaveOptions::default()).unwrap();
+    let out = game(&clean(), &["inspect", p(&huge), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_failure(&out, &value, "state.tick_out_of_range");
+}
+
+#[test]
+fn the_new_commands_print_for_people() {
+    let dir = scratch("text");
+    let (save, replay) = run_to(&dir, "run", "30", true, true);
+    let cases: [(&[&str], &str); 5] = [
+        (&["inspect", p(&save)], "table region (static, 3 row(s)"),
+        (
+            &[
+                "query",
+                p(&save),
+                "--table",
+                "region",
+                "--where",
+                "region.open",
+            ],
+            "2 of 2 row(s) of region at tick 30",
+        ),
+        (
+            &["diff", p(&save), p(&replay)],
+            "are the same state at tick 30",
+        ),
+        (
+            &[
+                "explain",
+                p(&save),
+                "--expr",
+                "region.income + 1",
+                "--scope",
+                "region=0",
+            ],
+            "region.income + 1 = 4 (number) at tick 30",
+        ),
+        (
+            &["explain", p(&replay), "--cell", "region:0:wealth"],
+            "written in tick 29 by effects `earn`",
+        ),
+    ];
+    for (args, expected) in cases {
+        let out = game(&clean(), args);
+        assert_eq!(out.code, 0, "{args:?}: {} {}", out.stdout, out.stderr);
+        assert_eq!(out.stderr, "");
+        assert!(out.stdout.contains(expected), "{args:?}: {}", out.stdout);
+    }
+    // And a failure goes to stderr, with its code.
+    let out = game(&clean(), &["query", p(&save), "--table", "nope"]);
+    assert_eq!(out.code, exit::USAGE);
+    assert!(
+        out.stderr.starts_with("error[query.rejected]"),
+        "{}",
+        out.stderr
+    );
+}
+
+// --- bisect below the tick ----------------------------------------------------------
+
+#[test]
+fn bisect_with_a_trace_names_the_column_and_the_rows_of_the_chunk() {
+    let dir = scratch("bisect_chunk");
+    let (replay, trace) = recorded_run(&dir, &[]);
+    let out = game(
+        &glitchy(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&trace),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Bisect);
+    let result = &value["result"];
+    assert_eq!(result["level"], "chunk");
+    assert_eq!(result["tick"], GLITCH_TICK);
+    let columns = result["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 1, "{columns:#?}");
+    assert_eq!(columns[0]["table"], "ledger");
+    assert_eq!(columns[0]["column"], "grants");
+    assert_eq!(columns[0]["chunks_differing"], 1);
+    // The ledger has one row, so its one chunk covers the rows 0..1.
+    assert_eq!(columns[0]["chunks"][0]["chunk"], 0);
+    assert_eq!(columns[0]["chunks"][0]["row_start"], 0);
+    assert_eq!(columns[0]["chunks"][0]["row_end"], 1);
+    assert!(result["changes"].is_null(), "a trace has no cells");
+    snapshot("bisect_chunk_json", value, Some(&dir));
+}
+
+#[test]
+fn bisect_against_a_second_replay_names_the_cell_and_both_values() {
+    let dir = scratch("bisect_cell");
+    let (_, default) = run_to(&dir, "default", "100", false, true);
+    let tweaked = dir.join("tweaked.prvr");
+    let out = game(
+        &clean(),
+        &[
+            "run",
+            "--ticks",
+            "100",
+            "--seed",
+            SEED,
+            "--scenario",
+            "tweaked",
+            "--replay-out",
+            p(&tweaked),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    // The two runs differ in one cell, `ledger.grants` of row 0, from the start.
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&default),
+            "--against",
+            p(&tweaked),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Bisect);
+    let result = &value["result"];
+    assert_eq!(result["compared_against"], "replay");
+    assert_eq!(result["diverged"], true);
+    assert_eq!(result["tick"], 0);
+    assert_eq!(result["exact"], true);
+    assert_eq!(result["level"], "cell");
+    assert_eq!(result["tables"][0]["table"], "ledger");
+    let changes = result["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{changes:#?}");
+    assert_eq!(changes[0]["kind"], "cell");
+    assert_eq!(changes[0]["table"], "ledger");
+    assert_eq!(changes[0]["row"], 0);
+    assert_eq!(changes[0]["column"], "grants");
+    // `before` is the reference (the second replay), `after` the first.
+    assert_eq!(
+        changes[0]["before"],
+        serde_json::json!({"kind": "unsigned", "value": 1})
+    );
+    assert_eq!(
+        changes[0]["after"],
+        serde_json::json!({"kind": "unsigned", "value": 0})
+    );
+    snapshot("bisect_cell_json", value, Some(&dir));
+
+    // A replay against itself reproduces.
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&default),
+            "--against",
+            p(&default),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_eq!(value["result"]["diverged"], false);
+    assert_eq!(value["result"]["hashes_checked"], 100);
+
+    // The other replay may run on other content (`--against-content`).
+    let alt = dir.join("alt.prvr");
+    let alt_content = fixtures().join("content_alt");
+    let out = game(
+        &clean(),
+        &[
+            "run",
+            "--ticks",
+            "100",
+            "--seed",
+            SEED,
+            "--content",
+            p(&alt_content),
+            "--replay-out",
+            p(&alt),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&default),
+            "--against",
+            p(&alt),
+            "--against-content",
+            p(&alt_content),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_eq!(value["result"]["diverged"], true, "{value}");
+    assert_eq!(value["result"]["level"], "cell");
+    // The first difference is in the content the regions were built from.
+    assert_eq!(value["result"]["changes"][0]["table"], "region");
+    assert_eq!(value["result"]["changes"][0]["column"], "income");
+}
+
+#[test]
+fn bisect_against_needs_replays_that_start_together() {
+    let dir = scratch("bisect_against_start");
+    let (_, scenario) = run_to(&dir, "run", "100", false, true);
+    let from_save = replay_from_save(&dir);
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&scenario),
+            "--against",
+            p(&from_save),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+
+    // A trace and a second replay are two answers to one question.
+    let (_, trace) = recorded_run(&dir, &[]);
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&scenario),
+            "--against",
+            p(&scenario),
+            "--trace",
+            p(&trace),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+}
+
+#[test]
+fn bisect_reads_only_a_trace_that_has_every_tick_in_the_current_format() {
+    let dir = scratch("bisect_trace_format");
+    let (replay, trace) = recorded_run(&dir, &[]);
+
+    // The format of the first release of traces has no columns.
+    let old = dir.join("old.json");
+    std::fs::write(&old, br#"{"format": "parva-trace-1"}"#).unwrap();
+    let out = game(
+        &clean(),
+        &["bisect", p(&replay), "--trace", p(&old), "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "trace.invalid");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("parva-trace-2"),
+        "{value}"
+    );
+
+    // A trace with a tick missing cannot be folded into a state.
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+    document["ticks"].as_array_mut().unwrap().remove(5);
+    let gap = dir.join("gap.json");
+    std::fs::write(&gap, serde_json::to_vec(&document).unwrap()).unwrap();
+    let out = game(
+        &clean(),
+        &["bisect", p(&replay), "--trace", p(&gap), "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "trace.invalid");
+
+    // A column that claims more chunks than a trace may have is refused before
+    // anything is sized by it.
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+    document["start"]["columns"][0]["chunk_rows"] = serde_json::json!(1);
+    document["start"]["columns"][0]["len"] = serde_json::json!(1u64 << 40);
+    document["start"]["columns"][0]["chunks"] = serde_json::json!([]);
+    let huge = dir.join("huge.json");
+    std::fs::write(&huge, serde_json::to_vec(&document).unwrap()).unwrap();
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&huge),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "trace.invalid");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ceiling"),
+        "{value}"
+    );
+
+    // The ceiling is on all the columns together, and none of the numbers a
+    // trace gives may wrap it: a later column, a sum of columns that each fit,
+    // a size at the edge of what a `u64` holds, in the start and in a tick.
+    let refused = |name: &str, edit: &dyn Fn(&mut Value)| {
+        let mut document: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+        edit(&mut document);
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let out = game(
+            &clean(),
+            &[
+                "bisect",
+                p(&replay),
+                "--trace",
+                p(&path),
+                "--format",
+                "json",
+            ],
+        );
+        let value = envelope(&out, OutputCommand::Bisect);
+        assert_failure(&out, &value, "trace.invalid");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ceiling"),
+            "{name}: {value}"
+        );
+    };
+    refused("later_max.json", &|document| {
+        let column = &mut document["start"]["columns"][1];
+        column["chunk_rows"] = serde_json::json!(1);
+        column["len"] = serde_json::json!(u64::MAX);
+        column["chunks"] = serde_json::json!([]);
+    });
+    refused("sum.json", &|document| {
+        // Each of two columns fits the ceiling on its own; together they do not.
+        for index in [0, 1] {
+            let column = &mut document["start"]["columns"][index];
+            column["chunk_rows"] = serde_json::json!(1);
+            column["len"] = serde_json::json!(1u64 << 22);
+            column["chunks"] = serde_json::json!([]);
+        }
+    });
+    refused("one_past.json", &|document| {
+        let column = &mut document["start"]["columns"][0];
+        column["chunk_rows"] = serde_json::json!(1);
+        column["len"] = serde_json::json!((1u64 << 22) + 1);
+        column["chunks"] = serde_json::json!([]);
+    });
+    refused("edge_chunk_rows.json", &|document| {
+        // One row per chunk at the largest length, and the other way round.
+        let column = &mut document["start"]["columns"][2];
+        column["chunk_rows"] = serde_json::json!(1);
+        column["len"] = serde_json::json!(u64::MAX - 1);
+        column["chunks"] = serde_json::json!([]);
+    });
+    refused("in_a_tick.json", &|document| {
+        let mut entry = document["start"]["columns"][1].clone();
+        entry["chunk_rows"] = serde_json::json!(1);
+        entry["len"] = serde_json::json!(u64::MAX);
+        entry["chunks"] = serde_json::json!([]);
+        document["ticks"][3]["columns"] = serde_json::json!([entry]);
+    });
+
+    // A column whose chunk size is zero would divide by it.
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+    document["start"]["columns"][0]["chunk_rows"] = serde_json::json!(0);
+    let zero = dir.join("zero.json");
+    std::fs::write(&zero, serde_json::to_vec(&document).unwrap()).unwrap();
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&zero),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "trace.invalid");
+}
+
+#[test]
+fn bisect_checks_that_a_trace_began_where_a_replay_from_a_save_did() {
+    let dir = scratch("bisect_trace_save_start");
+    let replay = replay_from_save(&dir);
+
+    // A trace of a run that started from a scenario is not of this one.
+    let (_, scenario_trace) = recorded_run(&dir, &[]);
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&scenario_trace),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "trace.invalid");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("start")
+    );
+
+    // A trace of a run resumed from the very save the replay holds is.
+    let save = dir.join("start.prva");
+    let trace = dir.join("from-save.json");
+    let out = game(
+        &clean(),
+        &[
+            "run",
+            "--ticks",
+            "40",
+            "--from-save",
+            p(&save),
+            "--trace-out",
+            p(&trace),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&trace),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_eq!(value["result"]["diverged"], false);
+    assert_eq!(value["result"]["hashes_checked"], 40);
+
+    // A trace of another save at the same tick, same seed, is not.
+    let other_save = dir.join("other.prva");
+    let out = game(
+        &clean(),
+        &[
+            "run",
+            "--ticks",
+            "30",
+            "--seed",
+            SEED,
+            "--scenario",
+            "rich",
+            "--save-out",
+            p(&other_save),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0);
+    let other_trace = dir.join("other.json");
+    let out = game(
+        &clean(),
+        &[
+            "run",
+            "--ticks",
+            "40",
+            "--from-save",
+            p(&other_save),
+            "--trace-out",
+            p(&other_trace),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&other_trace),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "trace.invalid");
+}
+
+// --- a run that swapped content -------------------------------------------------------
+
+/// A replay of a run that swapped to `content_alt` at tick 30 and ran to 60;
+/// with `embed` the replay carries the content it swapped to.
+fn swapped_replay(dir: &Path, embed: bool) -> PathBuf {
+    let game_impl = TestGame::default();
+    let compile = |layer: &str| {
+        let mut vfs = Vfs::new();
+        vfs.add_layer("base", DiskSource::new(fixtures().join(layer)).unwrap())
+            .unwrap();
+        let db = game_impl
+            .content_compiler()
+            .unwrap()
+            .build(&vfs)
+            .unwrap()
+            .db;
+        (db, vfs)
+    };
+    let (db, _) = compile("content");
+    let (alt, alt_vfs) = compile("content_alt");
+    let mut sim = game_impl
+        .build_sim(
+            &db,
+            7,
+            SimStart::New {
+                scenario: "default",
+            },
+        )
+        .unwrap();
+    for tick in 0..60u64 {
+        if tick == 30 {
+            sim.apply_content_swap(game_impl.bind_content(&alt).unwrap())
+                .unwrap();
+        }
+        sim.step().unwrap();
+    }
+    let identity = SaveIdentity {
+        game_id: game_impl.id().to_owned(),
+        game_version: game_impl.version().to_owned(),
+        content_fingerprint: *db.fingerprint().as_bytes(),
+        map_fingerprint: game_impl.map_fingerprint(),
+    };
+    let mut replay = Replay::record(
+        &sim,
+        identity,
+        ReplayStart::Scenario {
+            id: "default".to_owned(),
+        },
+        0,
+        1,
+    );
+    assert_eq!(replay.swaps.len(), 1);
+    if embed {
+        let bundle = parva_content::ContentBundle::from_vfs(&alt_vfs)
+            .unwrap()
+            .encode();
+        assert!(replay.embed_content(*alt.fingerprint().as_bytes(), bundle));
+    }
+    let path = dir.join(if embed {
+        "swapped.prvr"
+    } else {
+        "unembedded.prvr"
+    });
+    write_replay_file(&path, &replay, &SaveOptions::default()).unwrap();
+    path
+}
+
+#[test]
+fn a_replay_of_a_run_that_swapped_content_redoes_the_swap() {
+    let dir = scratch("replay_swapped");
+    let replay = swapped_replay(&dir, true);
+
+    let out = game(&clean(), &["replay", p(&replay), "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = envelope(&out, OutputCommand::Replay);
+    assert_eq!(value["result"]["verified"], true);
+    assert_eq!(value["result"]["content_swaps"], 1);
+    assert_eq!(value["result"]["hashes_checked"], 60);
+
+    // Bisect plays it the same way: no divergence, and a build that glitches
+    // after the swap is found after it.
+    let out = game(&clean(), &["bisect", p(&replay), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_eq!(value["result"]["diverged"], false);
+    let out = game(&glitchy(), &["bisect", p(&replay), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_eq!(value["result"]["tick"], GLITCH_TICK);
+
+    // The states the commands look at are played with the swap too: the
+    // content after it earns one more per open region and day.
+    let out = game(
+        &clean(),
+        &["inspect", p(&replay), "--tick", "31", "--format", "json"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let out = game(
+        &clean(),
+        &["diff", p(&replay), p(&replay), "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Diff);
+    assert_eq!(value["result"]["identical"], true);
+}
+
+#[test]
+fn a_game_that_panics_binding_content_is_the_games_fault_not_the_replays() {
+    let dir = scratch("replay_bind_panic");
+    let replay = swapped_replay(&dir, true);
+    let broken = TestGame {
+        bind_panic: true,
+        ..TestGame::default()
+    };
+    for (args, command) in [
+        (["replay", p(&replay)], OutputCommand::Replay),
+        (["bisect", p(&replay)], OutputCommand::Bisect),
+    ] {
+        let mut argv = args.to_vec();
+        argv.extend(["--format", "json"]);
+        let out = game(&broken, &argv);
+        let value = envelope(&out, command);
+        assert_failure(&out, &value, "game.panicked");
+        assert_eq!(value["error"]["details"]["callback"], "bind_content");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot bind this content"),
+            "{value}"
+        );
+    }
+    let out = game(
+        &broken,
+        &["inspect", p(&replay), "--tick", "40", "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_failure(&out, &value, "game.panicked");
+}
+
+#[test]
+fn a_swap_whose_content_is_not_in_the_replay_cannot_be_redone() {
+    let dir = scratch("replay_swap_missing");
+    let replay = swapped_replay(&dir, false);
+    let out = game(&clean(), &["replay", p(&replay), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Replay);
+    assert_failure(&out, &value, "replay.swap_failed");
+    assert_eq!(value["error"]["details"]["tick"], 30);
+
+    let out = game(&clean(), &["bisect", p(&replay), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "replay.swap_failed");
+    assert_eq!(value["error"]["details"]["tick"], 30);
+
+    let out = game(
+        &clean(),
+        &["inspect", p(&replay), "--tick", "40", "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Inspect);
+    assert_failure(&out, &value, "replay.swap_failed");
+    assert_eq!(value["error"]["details"]["swap"], 0);
+
+    // Before the swap, the replay can still be played.
+    let out = game(
+        &clean(),
+        &["inspect", p(&replay), "--tick", "30", "--format", "json"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
 }
 
 // --- usage --------------------------------------------------------------------------
@@ -1593,6 +2837,20 @@ fn help_and_version_exit_zero() {
 }
 
 // --- the catalogue ------------------------------------------------------------------
+
+#[test]
+fn the_codes_of_the_host_are_in_the_catalogue_with_the_exit_codes_it_documents() {
+    // `parva_host` documents the exit code of each of its codes next to the code.
+    for (code, exit_code) in [
+        (parva_host::CODE_UNKNOWN_KEY, exit::INPUT),
+        (parva_host::CODE_INVALID_VALUE, exit::INPUT),
+        (parva_host::CODE_IO_FAILED, exit::INPUT),
+        (parva_host::ModeError::CODE, exit::USAGE),
+    ] {
+        let entry = codes::find(code).unwrap_or_else(|| panic!("`{code}` is not catalogued"));
+        assert_eq!(entry.exit, exit_code, "{code}");
+    }
+}
 
 #[test]
 fn the_catalogue_is_consistent() {

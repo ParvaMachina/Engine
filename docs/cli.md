@@ -4,7 +4,7 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 
 | Binary | Commands | Built with |
 |---|---|---|
-| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
+| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
 | `parva` (no game) | `bake-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
 `sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
@@ -66,15 +66,15 @@ Runs the simulation without a window.
 | `--replay-out <FILE>` | Write the run as a replay file. |
 | `--hash-interval <N>` | Keep every N-th tick hash in the replay (default `1`; the last is always kept). |
 | `--save-out <FILE>` | Write the final state as a save file. |
-| `--trace-out <FILE>` | Write the world hash and every table hash of every tick, for `bisect --trace`. |
+| `--trace-out <FILE>` | Write the hash of the world, of every table, and of every column and chunk that changed, for every tick, for `bisect --trace` (format `parva-trace-2`). |
 | `--measure` | Time every tick and report the statistics. |
 
 ```console
 $ sandbox run --headless --years 1
 sandbox 0.0.0: ran 365 tick(s), tick 0 -> 365 (1401-01-01)
-final hash 0xfd6fa1506fef506e
+final hash 0x1040bf7f8881e75f
 seed 1, scenario default, content cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6
-commands: 0 applied, 0 rejected
+commands: 84 applied, 0 rejected
 ```
 
 A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
@@ -115,25 +115,99 @@ run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x97e046
 
 A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
 
+A replay of a development run that swapped content is played with its swaps: at each recorded boundary the content bundle the replay embeds is compiled and bound by the game (`Game::bind_content`) and put under the simulation before that tick's commands. `content_swaps` in the result counts them. A swap whose content is not in the file, does not build, or that the game cannot bind exits `5` with `replay.swap_failed`, naming the swap and its tick. `bisect`, `inspect`, `query`, `diff` and `explain` play replays the same way.
+
 ### `sandbox bisect <FILE>`
 
-Finds the first tick (and table) where a replay diverges from the current build.
+Finds where a replay diverges from the current build, as narrowly as what it can compare with allows.
 
 | Option | Meaning |
 |---|---|
 | `<FILE>` | The replay file. |
-| `--trace <FILE>` | A trace from the reference build (`run --trace-out`); adds the table level. |
+| `--trace <FILE>` | A trace from the reference build (`run --trace-out`, format `parva-trace-2`); adds the table, column and chunk levels. |
+| `--against <FILE>` | A second replay, played next to the first from the same start tick; adds the cell level. Excludes `--trace`. |
+| `--against-content <DIR>` | Content layers of the second replay (repeat for more; default: the same as the first's). Needs `--against`. |
+| `--limit <N>` | With `--against`: most cell differences to list (default `16`, at most `1000`). |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
-| `--ignore-identity` | Run even when the replay was recorded with other content or another map. |
+| `--ignore-identity` | Run even when a replay was recorded with other content or another map. |
+
+What the answer holds depends on what it was compared with:
+
+| Compared with | The answer |
+|---|---|
+| the replay's own hashes (nothing given) | the first tick whose hash differs; a window when the replay keeps fewer hashes than ticks (`--hash-interval`) |
+| a trace | the tick, the tables whose hash differs, the columns whose root differs, and in each the chunks whose leaf differs with the rows they cover (`row_start..row_end`). A trace holds hashes, not cells, so the rows are a range |
+| a second replay | the tick, the tables, and the cells that differ: table, row, column and the value in each replay (`before` is the second replay, `after` the first) |
 
 ```console
 $ sandbox bisect run.replay --trace run.trace
 run.replay: no divergence (730 hashes compared against trace)
 ```
 
-The JSON `result` has `diverged`, `tick`, `window_start`, `exact`, `expected_hash`, `actual_hash`, `tables` and `hashes_checked`; the fields about the divergence are `null` when there is none. `exact` is `false` when the replay keeps fewer hashes than ticks (see `run --hash-interval`): the answer is then the window `window_start` to `tick`. With a trace the answer names the first tick and the tables whose hash differs. Finding a divergence is the command's result, so it exits `0`; read `diverged`.
+The JSON `result` has `diverged`, `tick`, `window_start`, `exact`, `level` (the finest level reached: `tick`, `table`, `column`, `chunk` or `cell`), `expected_hash`, `actual_hash`, `tables`, `columns` (with a trace), `changes` and `changes_truncated` (with `--against`; the same entries `diff` prints), and `hashes_checked`; the fields about the divergence are `null` when there is none. `exact` is `false` when the replay keeps fewer hashes than ticks: the answer is then the window `window_start` to `tick`. Finding a divergence is the command's result, so it exits `0`; read `diverged`.
 
-A typical hunt for a nondeterminism bug: on the reference build run `run --replay-out a.replay --trace-out a.trace`, copy both files to the suspect build, and run `bisect a.replay --trace a.trace`.
+A trace is `parva-trace-2`: the world hash, every table hash and, below them, the root of every column and the leaf of every chunk, written as what changed since the tick before. A trace of another format (`parva-trace-1`) is refused with `trace.invalid`: record the reference run again. A trace is also refused when it is of another game, seed, scenario, start tick or content, when it lacks an entry for a tick, and, for a replay that starts from a save, when the world it began from is not the save's.
+
+A typical hunt for a nondeterminism bug: on the reference build run `run --replay-out a.replay --trace-out a.trace`, copy both files to the suspect build, and run `bisect a.replay --trace a.trace`. To see which cell an experiment changed, record two replays and run `bisect a.replay --against b.replay`.
+
+### `sandbox inspect <FILE>`
+
+Describes what a world is made of: its tables with their columns (type, relation, history ring, rows per chunk), live rows and hash; the resources it carries; the events waiting; and, for a replay, the systems that run.
+
+| Option | Meaning |
+|---|---|
+| `<FILE>` | A save or a replay (told apart by their magic bytes). |
+| `--tick <TICK>` | For a replay: play it to this tick first (from its start tick to its end tick; default its end). A save is at the one tick it was written at; another tick is `state.tick_out_of_range`. |
+| `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. |
+| `--content <DIR>`, `--ignore-identity` | As for `replay`: a replay is built from content; a save needs none. |
+
+A save is loaded with the game's table registry and checked against the game's id only; a replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
+
+### `sandbox query <FILE> --table <NAME>`
+
+Reads the rows of a table. The state is chosen as for `inspect`.
+
+| Option | Meaning |
+|---|---|
+| `--table <NAME>` | The table to read. |
+| `--where <EXPR>` | A condition a row must satisfy, in the rule language, with the table as its scope: `--where 'country.treasury < 100 and country.capital.development > 3'`. It is compiled against the tables of the world, so a mistake is reported with its position (`query.invalid_expression`: `details.rule_code`, `line`, `column`), and evaluated by the evaluator rules run on. |
+| `--select <COLUMNS>` | The columns to return, comma separated (default: all, in declaration order). |
+| `--order-by <COLUMN[:desc]>` | Sort by a column; equal keys keep slot order. A history ring cannot be sorted. |
+| `--limit <N>` | Most rows to return (default `1000`, at most `1000000`). |
+
+```console
+$ sandbox query run.replay --table country --where 'country.treasury > 100 and country.ai' --select tag,treasury --order-by treasury:desc --limit 3
+run.replay: 3 of 17 row(s) of country at tick 365
+row	tag	treasury
+1:0	6713953	822.6981
+0:0	6911073	662.2342
+2:0	6648688	613.4821
+```
+
+`matched` counts every row that satisfies the condition, `returned` the rows listed. Each cell is `{ "kind": ..., "value": ... }`: `bool`, `unsigned` and `signed` carry JSON values; `fx` is its exact decimal text; `id` is `index:generation` (or `none`); `series` is the samples of a history ring. An unknown table or column is `query.rejected`.
+
+### `sandbox diff <FILE_A> <FILE_B>`
+
+Lists what differs between two states, down to the cell: the tables are compared by hash, then the columns by root, then the chunks by leaf, and only the cells of the chunks that differ are read, so the cost follows what changed. Each file is a save, or a replay played to `--tick` (the same for both).
+
+| Option | Meaning |
+|---|---|
+| `--tick <TICK>`, `--content <DIR>`, `--ignore-identity` | As for `inspect`, applied to both files. |
+| `--limit <N>` | Most differences to list (default `1000`, at most `1000000`). |
+
+Two states with the same hash are `identical: true` with an empty `changes`. Differences are the result, not a failure: the command exits `0`. A change is one of `tick`, `events`, `table_added`, `table_removed`, `table_reshaped`, `rows_added`, `rows_removed`, `chunk_rows`, `scalar` and `cell` (table, row, generation, column, `before`, `after`); `truncated` says the limit cut the list.
+
+### `sandbox explain <FILE>`
+
+Explains why a value is what it is. Exactly one of:
+
+| Option | Meaning |
+|---|---|
+| `--expr <EXPR>` | The value of a rule-language expression with the value of every sub-expression (the branch of an `if` that was not taken is listed as `not_taken`, with its own values). `--scope <NAME=SLOT>` binds a scope, named like its table, to a live row; repeat for more. |
+| `--cell <TABLE:ROW:COLUMN>` | The value of one cell and what wrote it last: a command, the effects of a system, an exclusive system or an event subscriber, and the tick. Needs a replay, which is played with write attribution on; a cell nothing wrote since the start has no writer (`attribution_since` says where the record begins). |
+| `--decisions` | What every command and event subscriber of the last tick played decided: the outcome of each command with the reason a refused one was refused (the key, its parameters and its causes), and the random coordinates of the draws. Needs a replay, which is played with the causality log on. `--tick T` lists the decisions of tick `T-1`. |
+
+The state is chosen as for `inspect`. `--cell` and `--decisions` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
 
 ### `sandbox schema`
 
@@ -142,7 +216,7 @@ Prints a published schema. Subcommands:
 | Subcommand | Prints |
 |---|---|
 | `schema content` | The JSON Schema of the content files (generated from the game's Rust types). |
-| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `schema`, `bench`, `bake-map`, `save-dump`. |
+| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `schema`, `bench`, `bake-map`, `save-dump`. |
 | `schema errors` | The error code catalogue and the exit codes (see [error-codes.md](error-codes.md)). |
 
 Schemas are printed as JSON in both formats. Under `--format json` the document is wrapped in the envelope as `result: { "target": ..., "document": ... }`.

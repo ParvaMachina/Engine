@@ -135,6 +135,78 @@ pub const BENCH_BUDGET: ErrorCode = entry(
     exit::BUDGET,
     "the 99th percentile tick time is above the budget",
 );
+/// A configuration key that does not exist.
+pub const CONFIG_UNKNOWN_KEY: ErrorCode = entry(
+    "config.unknown_key",
+    exit::INPUT,
+    "a configuration key the engine does not have; the message names the nearest known key",
+);
+/// A configuration value that is wrong.
+pub const CONFIG_INVALID_VALUE: ErrorCode = entry(
+    "config.invalid_value",
+    exit::INPUT,
+    "a configuration value is of the wrong type or outside its range, or the file is not valid or too large",
+);
+/// A configuration file or directory that cannot be read or made.
+pub const CONFIG_IO: ErrorCode = entry(
+    "config.io_failed",
+    exit::INPUT,
+    "a configuration file or directory could not be read or made",
+);
+/// A development tool in release mode.
+pub const MODE_DEV_ONLY: ErrorCode = entry(
+    "mode.dev_only",
+    exit::USAGE,
+    "a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev`",
+);
+/// An expression the rule language refuses.
+pub const QUERY_EXPRESSION: ErrorCode = entry(
+    "query.invalid_expression",
+    exit::USAGE,
+    "a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where",
+);
+/// A question the world refuses.
+pub const QUERY_REJECTED: ErrorCode = entry(
+    "query.rejected",
+    exit::USAGE,
+    "the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range",
+);
+/// A content swap of a replay could not be redone.
+pub const REPLAY_SWAP: ErrorCode = entry(
+    "replay.swap_failed",
+    exit::CONTAINER,
+    "a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it",
+);
+/// A save of an older schema with no way to the current one.
+pub const SAVE_NO_MIGRATION: ErrorCode = entry(
+    "save.no_migration_path",
+    exit::CONTAINER,
+    "the save is older than this build's save schema and no chain of migration steps leads to it",
+);
+/// A migration step or the content id remapping failed.
+pub const SAVE_MIGRATION_FAILED: ErrorCode = entry(
+    "save.migration_failed",
+    exit::CONTAINER,
+    "a migration step or the remapping of content ids failed, or a content item moved to another table",
+);
+/// A save refers to content that is gone.
+pub const SAVE_MISSING_CONTENT: ErrorCode = entry(
+    "save.missing_content_id",
+    exit::CONTAINER,
+    "the save refers to a content id the current content no longer has",
+);
+/// An option that needs a replay was given a save.
+pub const STATE_NEEDS_REPLAY: ErrorCode = entry(
+    "state.needs_replay",
+    exit::USAGE,
+    "the option needs a replay to play (a save holds one state and no history)",
+);
+/// A tick the file does not span.
+pub const STATE_TICK_RANGE: ErrorCode = entry(
+    "state.tick_out_of_range",
+    exit::USAGE,
+    "the requested tick is outside the range the file spans, or too many ticks away for a command to play",
+);
 /// A bug in the tool.
 pub const INTERNAL: ErrorCode = entry(
     "internal.error",
@@ -147,6 +219,9 @@ pub const CATALOGUE: &[ErrorCode] = &[
     BAKE_REJECTED,
     BAKE_SOURCE,
     BENCH_BUDGET,
+    CONFIG_INVALID_VALUE,
+    CONFIG_IO,
+    CONFIG_UNKNOWN_KEY,
     CONTENT_INVALID,
     CONTENT_LAYER,
     GAME_PANICKED,
@@ -154,12 +229,21 @@ pub const CATALOGUE: &[ErrorCode] = &[
     INTERNAL,
     IO_READ,
     IO_WRITE,
+    MODE_DEV_ONLY,
+    QUERY_EXPRESSION,
+    QUERY_REJECTED,
     REPLAY_COMMANDS,
     REPLAY_DIVERGED,
     REPLAY_START,
+    REPLAY_SWAP,
     IDENTITY_MISMATCH,
     SAVE_INVALID,
+    SAVE_MIGRATION_FAILED,
+    SAVE_MISSING_CONTENT,
+    SAVE_NO_MIGRATION,
     SIM_FAILED,
+    STATE_NEEDS_REPLAY,
+    STATE_TICK_RANGE,
     TRACE_INVALID,
     USAGE_INVALID,
     USAGE_REQUIRES_GAME,

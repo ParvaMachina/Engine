@@ -26,6 +26,7 @@ expression: value
         "base"
       ]
     },
+    "content_swaps": 0,
     "divergence": {
       "actual_hash": "0x05a4a329f60ec950",
       "expected_hash": "0xce933ae3e9a4f51f",

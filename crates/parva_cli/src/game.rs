@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use parva_content::{ContentCompiler, ContentDb, Location};
 use parva_save::TableRegistry;
-use parva_sim::{Sim, World};
+use parva_sim::{ContentSwap, Sim, World};
 
 /// A boxed error, for the game's own failures.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -119,6 +119,23 @@ pub trait Game {
     fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
         let _ = content;
         Vec::new()
+    }
+
+    /// Turns compiled `content` into the resources the game's systems read, as a
+    /// [`ContentSwap`] whose fingerprint is the content's
+    /// (`ContentSwap::new(*content.fingerprint().as_bytes())`), with a value for
+    /// every resource that depends on content.
+    ///
+    /// `replay` and `bisect` call it to redo a content swap that a recorded run
+    /// made (a development run that picked up changed content): the content comes
+    /// out of the replay, and this is how it reaches the simulation. The same
+    /// binding is what the game gives a running host that swaps content.
+    ///
+    /// The default refuses: a game that never swaps content has nothing to bind,
+    /// and a replay of a swapped run then fails with `replay.swap_failed`.
+    fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
+        let _ = content;
+        Err("this game does not bind content for swaps".into())
     }
 
     /// Builds a simulation: the world from `content` (or the loaded world) with

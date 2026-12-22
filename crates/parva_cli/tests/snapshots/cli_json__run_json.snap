@@ -38,7 +38,7 @@ expression: value
         "path": "<tmp>/run.prva"
       },
       {
-        "bytes": 13522,
+        "bytes": 33198,
         "kind": "trace",
         "path": "<tmp>/run.json"
       }
