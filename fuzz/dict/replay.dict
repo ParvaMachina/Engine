@@ -1,0 +1,12 @@
+# Section names and magics the reader looks for.
+"replay/meta"
+"replay/start"
+"replay/commands"
+"replay/hashes"
+"replay/derived"
+"replay/swaps"
+"replay/content"
+"replay/origin"
+"fuzz.set_gold"
+"PRVA"
+"PRVR"

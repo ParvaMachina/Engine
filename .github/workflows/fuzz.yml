@@ -1,0 +1,111 @@
+# Time boxed fuzzing of the parsers and decoders that read untrusted bytes (fuzz/). The main gate
+# (ci.yml) stays on the stable toolchain and replays the committed corpus there; only this
+# workflow uses a nightly one, pinned to a date. Raise the date on purpose, never by floating.
+name: Fuzz
+
+on:
+  push:
+    branches: [main, 'plan/**']
+  pull_request:
+  # The longer nightly run; GitHub runs schedules on the default branch only.
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The event is part of the group: a push to the default branch must not cancel the nightly run,
+# which has the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FUZZ_TOOLCHAIN: nightly-2026-12-15
+  CARGO_FUZZ_VERSION: 0.13.2
+
+jobs:
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    # The nightly run alone fuzzes for 75 minutes; the rest is tools and the ASan build.
+    timeout-minutes: 150
+    env:
+      SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '900' || '60' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The stable toolchain of rust-toolchain.toml, for the tools. The action's default
+      # `-D warnings` would turn a new nightly lint into a failed fuzz run.
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          rustflags: ""
+          cache-workspaces: "fuzz -> target"
+      - name: Dependency policy of the fuzz tree
+        run: |
+          cargo install cargo-deny --locked --version 0.22.3
+          cargo fetch --locked --manifest-path fuzz/Cargo.toml
+          cargo deny --manifest-path fuzz/Cargo.toml check licenses
+      - name: Install the pinned nightly and cargo-fuzz
+        run: |
+          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      - name: Build the targets
+        run: |
+          cargo "+$FUZZ_TOOLCHAIN" fuzz build
+      # The nightly run goes on from where the last one got: its new inputs are carried over in
+      # the cache. Pushes and pull requests start from the committed corpus alone.
+      - name: Restore the corpus of earlier nightly runs
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      # Every target gets the same time, and a failure does not stop the others. New inputs go to
+      # a scratch corpus, never into the committed one.
+      - name: Fuzz
+        # Below the job's limit, so that running over fails this step and the uploads still run.
+        timeout-minutes: 110
+        run: |
+          status=0
+          for target in $(cargo "+$FUZZ_TOOLCHAIN" fuzz list); do
+            case "$target" in
+              expression) max_len=1100 malloc_mb=256 ;;
+              # A baked map may claim a raster of up to MAX_PIXELS two byte ids.
+              pmap) max_len=8192 malloc_mb=600 ;;
+              *) max_len=16384 malloc_mb=256 ;;
+            esac
+            options=(-max_total_time="$SECONDS_PER_TARGET" -max_len="$max_len" -timeout=25
+              -rss_limit_mb=2048 -malloc_limit_mb="$malloc_mb" -print_final_stats=1)
+            if [ -f "fuzz/dict/$target.dict" ]; then
+              options+=(-dict="fuzz/dict/$target.dict")
+            fi
+            scratch="$RUNNER_TEMP/fuzz-corpus/$target"
+            mkdir -p "$scratch"
+            echo "::group::$target"
+            if ! cargo "+$FUZZ_TOOLCHAIN" fuzz run "$target" "$scratch" "fuzz/corpus/$target" -- "${options[@]}"; then
+              echo "::error::fuzz target $target failed"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+      - name: Save the corpus for the next nightly run
+        if: ${{ always() && github.event_name == 'schedule' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+      # Not `failure()`: a run that is cancelled or times out has its failing inputs too.
+      - name: Upload the failing inputs
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

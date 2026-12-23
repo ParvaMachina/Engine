@@ -1,0 +1,1 @@
+if(province.level > 2, min(sqrt(province.population), 10), max(abs(floor(1.5)), ceil(round(province.supply))))

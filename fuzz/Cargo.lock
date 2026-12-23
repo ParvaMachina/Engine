@@ -445,6 +445,7 @@ version = "0.0.0"
 name = "parva_fuzz"
 version = "0.0.0"
 dependencies = [
+ "crc32fast",
  "libfuzzer-sys",
  "parva_content",
  "parva_det",
@@ -452,6 +453,9 @@ dependencies = [
  "parva_rules",
  "parva_save",
  "parva_sim",
+ "postcard",
+ "schemars",
+ "serde",
 ]
 
 [[package]]
