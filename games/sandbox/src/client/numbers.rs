@@ -1,22 +1,11 @@
-//! Text for people: names and numbers as the panels show them.
-//!
-//! The simulation only knows tags, keys and fixed-point numbers; localisation is a later layer
-//! (ADR-015), so the client derives readable English from what the content gives it.
+//! Numbers and identifiers as text, without a locale: what the developer console parses and the
+//! names the client falls back to when content carries none.
 
-use parva_content::ContentDb;
 use parva_det::Fx;
-use parva_rules::ModifierSource;
-
-use crate::sim::content::{KIND_MODIFIER, SOURCE_CONTENT_MODIFIER};
-use crate::sim::setup::unpack_tag;
-
-/// The short name of a country: its tag in capitals (`ita` is `ITA`).
-pub fn country_name(tag: u32) -> String {
-    unpack_tag(tag).to_ascii_uppercase()
-}
 
 /// `Roma (ITA)` for the province key `ita_roma`; a key without a country prefix is only
-/// capitalised.
+/// capitalised. Province names are proper names, so a translation is optional: a
+/// `province-<key>` message wins over this.
 pub fn province_title(key: &str) -> String {
     match key.split_once('_') {
         Some((prefix, rest)) if !rest.is_empty() => {
@@ -34,20 +23,6 @@ pub fn sentence(id: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
-}
-
-/// The name of whatever contributed to a modifier breakdown: the content modifier's id as a
-/// sentence, or the raw source for anything else.
-pub fn modifier_title(db: &ContentDb, source: ModifierSource) -> String {
-    if source.kind == SOURCE_CONTENT_MODIFIER
-        && let Some(kind) = db.kind(KIND_MODIFIER)
-        && let Some(definition) = kind
-            .iter()
-            .nth(usize::try_from(source.id).unwrap_or(usize::MAX))
-    {
-        return sentence(definition.id());
-    }
-    format!("Source {}:{}", source.kind, source.id)
 }
 
 /// `value` with `decimals` digits after the point, truncated toward zero (`Fx` has four).
@@ -70,21 +45,6 @@ pub fn fx_fixed(value: Fx, decimals: u32) -> String {
             "{sign}{whole}.{fraction:0width$}",
             width = decimals as usize
         )
-    }
-}
-
-/// A share as a percentage with one decimal: `0.2` as `20.0%`.
-pub fn percent(share: Fx) -> String {
-    format!("{}%", fx_fixed(share.saturating_mul_int(100), 1))
-}
-
-/// A signed percentage: `+10.0%`, `-15.0%`.
-pub fn signed_percent(share: Fx) -> String {
-    let text = percent(share);
-    if share >= Fx::ZERO {
-        format!("+{text}")
-    } else {
-        text
     }
 }
 
@@ -146,14 +106,6 @@ mod tests {
         assert_eq!(fx_fixed(Fx::from_ratio(-5, 2), 1), "-2.5");
         // A negative that truncates to zero has no sign.
         assert_eq!(fx_fixed(Fx::from_raw(-3), 1), "0.0");
-    }
-
-    #[test]
-    fn shares_read_as_percentages() {
-        assert_eq!(percent(Fx::from_ratio(2, 10)), "20.0%");
-        assert_eq!(signed_percent(Fx::from_ratio(1, 10)), "+10.0%");
-        assert_eq!(signed_percent(Fx::from_ratio(-15, 100)), "-15.0%");
-        assert_eq!(signed_percent(Fx::ZERO), "+0.0%");
     }
 
     #[test]

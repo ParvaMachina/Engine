@@ -29,12 +29,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `validate` now also asks the game whether the content can start a game (`Game::check_setup`): a capital that is not a land province of the map, a capital that another country owns, a bad country tag, or an event that writes a column content may not write is a `setup.invalid` error with the position of the definition, and exits `4`. The same capital checks stop `run` as well.
 - `validate` warns (`layer.empty`) about a content layer that holds no `.json` or `.jsonc` file.
 - `run --ticks` is bounded at `4000000` and `run --years` at `10000`; a larger value is a usage error (exit `2`).
-- `--smoke-offscreen --frames N` needs `N` of at least `60`; a smaller value is a usage error (exit `2`).
+- `--smoke-offscreen --frames N` needs `N` of at least `180` (default `240`); a smaller value is a usage error (exit `2`).
+- The sandbox client's panels are content (`games/sandbox/content/ui`) with English and Turkish texts, event windows, notifications, a debug map mode, hot reload in debug builds, and the new `--ui-layer` and `--locale` flags; they are set in DejaVu Sans, which is shipped with the game.
+- The content loader skips the `ui/` directory at the root of a layer, so a layer can carry content and interface; it changes neither the content nor its fingerprint (it was read as content and refused). The sandbox client reads the `ui/` of its content layers.
+- The texts of the sandbox's content are in `games/sandbox/content/base/l10n`, under the keys the definitions declare, which is also what the client looks up: a namespaced mod translates its definitions. Since the base content is translated, `validate` requires every text key of an added layer in the base locale (`content.missing_text_key`).
 - A save of another game, content or map is now reported as `save.identity_mismatch` (it was `save.invalid`).
 - Trace files are `parva-trace-2`: they hold the root of every column and the leaf of every chunk that changed, besides the world and table hashes. `bisect --trace` refuses a `parva-trace-1` trace (`trace.invalid`): record the reference run again. A replay that starts from a save is checked against the trace's start state.
 - `run` output has a new `start` field (`scenario` or `save`); `scenario` is empty after `--from-save`.
 - `run` and `bake-map` no longer replace an existing output file without `--force` (exit `2`, `io.would_overwrite`).
 - `bench` and `replay` hold the tick ceiling of `run`.
+- `--bench` draws 1920 by 1080 physical pixels at interface scale 1 on every display (on a HiDPI display it drew at the display's resolution), and its verdict is `INVALID` for any other surface. `--bench-native-scale` draws at the display's own resolution and scale, for information only (`INVALID`). The `window:` line says what was drawn and, separately, the display's scale and the window's size, and marks a change of either during the run. A `--bench` run with `--content` or `--ui-layer`, or whose scenario did not find the country table or the nested tooltip on screen, is `INVALID`.
+- `AppConfig::surface_size` draws a windowed run into a fixed number of pixels at interface scale 1; `FrameCx::window` says what window and display the frames are on; `WindowConfig::physical_size` asks for a window in physical pixels.
 - `layer.empty` also reports a layer that holds only its `layer.jsonc` manifest.
 - `Game` is now `Send + Sync`.
 - `run` output has new `dry_run`, `planned`, `watch` and `autosave` fields; `bake-map` output has `dry_run` and `would_write`. Replays `run` writes name the build and mode that recorded them.
@@ -50,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `test-rules` runs rule unit tests (conditions, values and effects against a stated world, rules optionally read from content), `capabilities` lists the commands, flags, schemas and codes of a binary, and `schema docs` and `schema rules` print the documentation of the content kinds and commands and the rule dictionary. `bake-map` and `run` take `--dry-run` and `--force`.
 - `run` takes the engine settings (`--mode`, `--data-dir`, `--set KEY=VALUE`), writes the log file, `--autosave`s, and in development mode has `--shuffle-order`, `--verify-caches`, `--watch-content` (with `--ticks-per-second` and `--replay-content`) and `--inject-fault`. A failed run writes a crash bundle.
 - The replay in the crash bundle of an injected fault ends before the faulted tick and verifies cleanly; a real failure is reproduced as before.
+- `AppConfig::ui_font_family` and `TextSystem::set_ui_family`: a game sets the interface in a font family of its own; the system UI font stays the default and the fallback for a name no font has.
 - `validate` checks the translation files of the layers (`l10n.*` diagnostics) and the content's text keys against the base locale (`Game::base_locale`): when the layers hold translations, a text key the base locale does not define is an error.
 - A content text key is the Fluent message with its dots turned into hyphens (`event.harvest_failure.title` is `event-harvest_failure-title`); `parva_l10n::message_id` does this for lookups and checks.
 - New error codes: `io.would_overwrite`, `rules.test_failed`, `rules.test_invalid`, `sim.cache_mismatch`, `sim.undeclared_event_access` and `swap.*`.

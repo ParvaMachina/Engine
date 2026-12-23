@@ -23,6 +23,7 @@ use parva_sim::{
     ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecodeError, Denial, Issuer, Sim,
     SimBuilder, Snapshot, World,
 };
+use parva_text::FamilyChoice;
 use parva_ui::UiEvent;
 
 fn env_is_one(name: &str) -> bool {
@@ -138,6 +139,9 @@ struct Recorder {
     gpu_times: Vec<parva_gfx::GpuFrameTime>,
     /// Whether the session the loop started records a timeline.
     has_timeline: Option<bool>,
+    /// The family of the interface text during the last frame, and whether the machine has the
+    /// family the font test configures.
+    ui_family: Option<(FamilyChoice, bool)>,
 }
 
 impl GameModule for Recorder {
@@ -150,6 +154,8 @@ impl GameModule for Recorder {
     fn update(&mut self, cx: &mut FrameCx<'_>) {
         self.updates += 1;
         self.overlay_failure = cx.overlay_failure.map(str::to_owned);
+        let family = cx.text.ui_family().clone();
+        self.ui_family = Some((family, cx.text.fonts.has_family(CONFIGURED_FAMILY)));
         *cx.split_passes = self.split_passes;
         if Some(cx.frame) == self.exit_at {
             cx.request_exit();
@@ -206,6 +212,45 @@ fn run_with(
         }
         Err(other) => panic!("the offscreen run failed: {other}"),
     }
+}
+
+/// A family of the development container that is not its system UI font.
+const CONFIGURED_FAMILY: &str = "DejaVu Sans Mono";
+
+#[test]
+fn the_interface_is_set_in_the_configured_font_family() {
+    let family_of = |name: Option<&str>| {
+        let config = AppConfig {
+            ui_font_family: name.map(str::to_owned),
+            ..AppConfig::default()
+        };
+        run_with(config, Recorder::default(), None, 1)
+            .map(|outcome| outcome.module.ui_family.expect("a frame ran"))
+    };
+    let Some((family, installed)) = family_of(None) else {
+        return;
+    };
+    assert_eq!(family, FamilyChoice::SystemUi, "the default");
+    let Some((family, _)) = family_of(Some("No Such Family")) else {
+        return;
+    };
+    assert_eq!(
+        family,
+        FamilyChoice::SystemUi,
+        "a name no font has falls back"
+    );
+    if !installed {
+        assert!(
+            !env_is_one("PARVA_REQUIRE_FONTS"),
+            "PARVA_REQUIRE_FONTS=1 but {CONFIGURED_FAMILY} is not installed"
+        );
+        eprintln!("SKIP: {CONFIGURED_FAMILY} is not installed");
+        return;
+    }
+    let Some((family, _)) = family_of(Some(CONFIGURED_FAMILY)) else {
+        return;
+    };
+    assert_eq!(family, FamilyChoice::Named(CONFIGURED_FAMILY.to_owned()));
 }
 
 #[test]
@@ -307,6 +352,31 @@ fn a_module_can_end_the_run_early() {
     };
     assert_eq!(outcome.frames, 5, "frames 0 to 4 were drawn");
     assert_eq!(outcome.module.updates, 5);
+}
+
+#[test]
+fn a_fixed_surface_without_area_or_with_an_overlay_is_refused() {
+    let overlay = || Box::new(Panicky { frames: 0 }) as Box<dyn Overlay>;
+    for (size, overlay, why) in [
+        ((1920, 1080), Some(overlay()), "overlay"),
+        ((0, 0), None, "at least 1 pixel"),
+        ((1920, 0), None, "at least 1 pixel"),
+    ] {
+        let config = AppConfig {
+            surface_size: Some(size),
+            ..AppConfig::default()
+        };
+        let mut app = App::new(config, tiny_map(), empty_sim(), Recorder::default());
+        if let Some(overlay) = overlay {
+            app = app.with_overlay(overlay);
+        }
+        // Refused before a window is opened, so this needs no display.
+        match app.run() {
+            Err(AppError::Module(message)) => assert!(message.contains(why), "{message}"),
+            Err(other) => panic!("{size:?}: {other}"),
+            Ok(_) => panic!("{size:?} started"),
+        }
+    }
 }
 
 /// An overlay that panics on its third frame.

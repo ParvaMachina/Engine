@@ -18,7 +18,8 @@ use parva_map::BakedMap;
 use parva_map_render::{MapRenderError, MapTheme};
 use parva_platform::winit::event::WindowEvent;
 use parva_platform::{
-    Context, Handler, InputEvent, PlatformError, Window, WindowConfig, run as run_window,
+    Context, Handler, InputEvent, PlatformError, ScrollDelta, Window, WindowConfig,
+    run as run_window,
 };
 use parva_sim::Sim;
 use parva_ui::UiError;
@@ -66,6 +67,26 @@ pub struct AppConfig {
     pub theme: MapTheme,
     /// Adapter selection and device features.
     pub gpu: GpuConfig,
+    /// The font family of the interface, by name: an installed one, or one the module registers
+    /// with [`FontSystem::register_font`] in its `build`. `None`, the default, is the system UI
+    /// font; so is a name no font has, with a warning in the log. The developer tools keep their
+    /// own font.
+    ///
+    /// [`FontSystem::register_font`]: parva_text::FontSystem::register_font
+    pub ui_font_family: Option<String>,
+    /// Draw a windowed run into a surface of exactly this many pixels, at an interface scale of
+    /// `1`, whatever the display's scale: for a measurement that must not depend on the display.
+    /// `None`, the default, follows the window's size and the display's scale. An offscreen run
+    /// has its own [`OffscreenOptions`] and ignores this.
+    ///
+    /// On macOS the window keeps its logical size and Core Animation stretches the surface over
+    /// it (pointer positions are mapped into the surface). Elsewhere a swap chain has to be the
+    /// window's size, so the window is created with this many pixels and the surface follows
+    /// what the window system gives it. [`FrameCx::viewport`](crate::FrameCx) says what is drawn.
+    ///
+    /// [`App::run`] refuses a size without area, and the combination with an overlay, which
+    /// reads input in the window's coordinates.
+    pub surface_size: Option<(u32, u32)>,
 }
 
 /// How an offscreen run is set up.
@@ -183,7 +204,8 @@ impl<M: GameModule> App<M> {
     /// # Errors
     ///
     /// Fails when the window, the GPU or the simulation session cannot start, or the module's
-    /// `build` fails.
+    /// `build` fails. An [`AppConfig::surface_size`] without area or with an overlay is refused
+    /// before any of that.
     pub fn run(self) -> Result<AppOutcome<M>, AppError> {
         let App {
             config,
@@ -193,10 +215,28 @@ impl<M: GameModule> App<M> {
             overlay,
             shader_reload,
         } = self;
+        let mut window = config.window;
+        if let Some(size) = config.surface_size {
+            if size.0 == 0 || size.1 == 0 {
+                return Err(AppError::Module(
+                    "a fixed surface needs a width and a height of at least 1 pixel".to_owned(),
+                ));
+            }
+            if overlay.is_some() {
+                return Err(AppError::Module(
+                    "an overlay cannot be used with a fixed surface size".to_owned(),
+                ));
+            }
+            if !STRETCHES_SURFACE {
+                window.physical_size = Some(size);
+            }
+        }
         let host = HostHandle::spawn_with_timeline(sim, config.host.clone(), config.timeline)?;
         let runner = Runner {
+            surface_size: config.surface_size,
             shader_reload,
             setup: Some(Setup {
+                ui_font_family: config.ui_font_family,
                 gpu: config.gpu,
                 map,
                 theme: config.theme,
@@ -211,7 +251,7 @@ impl<M: GameModule> App<M> {
             gpu_tail: Vec::new(),
             stamps: None,
         };
-        let runner = run_window(config.window, runner)?;
+        let runner = run_window(window, runner)?;
         if let Some(error) = runner.error {
             return Err(error);
         }
@@ -265,6 +305,7 @@ impl<M: GameModule> App<M> {
             config.theme,
         )?;
         let mut core = Core::new(module, engine, host, overlay, RunMode::Offscreen, None);
+        core.ui_font_family = config.ui_font_family;
         core.build()?;
 
         let mut target = target;
@@ -318,6 +359,7 @@ impl<M: GameModule> App<M> {
 
 /// What the window handler needs to create the GPU state once the window exists.
 struct Setup<M: GameModule> {
+    ui_font_family: Option<String>,
     gpu: GpuConfig,
     map: Arc<BakedMap>,
     theme: MapTheme,
@@ -326,7 +368,68 @@ struct Setup<M: GameModule> {
     overlay: Option<Box<dyn Overlay>>,
 }
 
+/// Whether the windowing system stretches a surface of another size over the window: Core
+/// Animation does, a Vulkan or Direct3D swap chain has to be the window's size.
+const STRETCHES_SURFACE: bool = cfg!(target_os = "macos");
+
+/// `event` as a client with a fixed surface ([`AppConfig::surface_size`]) takes it, or `None`
+/// for one that does not reach it. The display's scale never does. `stretch` is the window's
+/// size and the surface's when the surface is shown stretched: then the window's size changes are
+/// not the surface's, and positions and distances in the window are mapped into the surface.
+fn fixed_surface_event(
+    event: InputEvent,
+    stretch: Option<((u32, u32), (u32, u32))>,
+) -> Option<InputEvent> {
+    if matches!(event, InputEvent::ScaleFactorChanged { .. }) {
+        return None;
+    }
+    let Some((window, surface)) = stretch else {
+        return Some(event);
+    };
+    let ratio = |window: u32, surface: u32| surface.max(1) as f32 / window.max(1) as f32;
+    let (across, down) = (ratio(window.0, surface.0), ratio(window.1, surface.1));
+    Some(match event {
+        InputEvent::Resized { .. } => return None,
+        InputEvent::PointerMoved { x, y } => InputEvent::PointerMoved {
+            x: x * across,
+            y: y * down,
+        },
+        InputEvent::PointerButton {
+            button,
+            pressed,
+            x,
+            y,
+            modifiers,
+        } => InputEvent::PointerButton {
+            button,
+            pressed,
+            x: x * across,
+            y: y * down,
+            modifiers,
+        },
+        InputEvent::Scroll {
+            delta,
+            x,
+            y,
+            modifiers,
+        } => InputEvent::Scroll {
+            delta: match delta {
+                ScrollDelta::Pixels { x, y } => ScrollDelta::Pixels {
+                    x: x * across,
+                    y: y * down,
+                },
+                lines @ ScrollDelta::Lines { .. } => lines,
+            },
+            x: x * across,
+            y: y * down,
+            modifiers,
+        },
+        other => other,
+    })
+}
+
 struct Runner<M: GameModule> {
+    surface_size: Option<(u32, u32)>,
     shader_reload: Option<ShaderReload>,
     setup: Option<Setup<M>>,
     core: Option<Core<M>>,
@@ -350,7 +453,10 @@ impl<M: GameModule> Runner<M> {
         let Some(setup) = self.setup.take() else {
             return Ok(());
         };
-        let size = window.size();
+        let size = match self.surface_size {
+            Some(fixed) if STRETCHES_SURFACE => fixed,
+            _ => window.size(),
+        };
         let (gpu, surface) = open_window(
             setup.gpu,
             window.clone(),
@@ -361,7 +467,11 @@ impl<M: GameModule> Runner<M> {
             },
         )?;
         self.adapter = Some(gpu.summary().clone());
-        let scale = window.scale_factor() as f32;
+        let scale = if self.surface_size.is_some() {
+            1.0
+        } else {
+            window.scale_factor() as f32
+        };
         let engine = Engine::new(
             gpu,
             surface.format(),
@@ -378,6 +488,7 @@ impl<M: GameModule> Runner<M> {
             RunMode::Windowed,
             Some(window.clone()),
         );
+        core.ui_font_family = setup.ui_font_family;
         core.build()?;
         window.set_title(&core.module.title());
         self.core = Some(core);
@@ -463,6 +574,30 @@ impl<M: GameModule> Handler for Runner<M> {
             ctx.exit();
             return;
         }
+        let event = if self.surface_size.is_some() {
+            let stretch = self
+                .surface
+                .as_ref()
+                .filter(|_| STRETCHES_SURFACE)
+                .map(|surface| (ctx.window().size(), surface.size()));
+            // A change of the window or of its display may resize what Core Animation gave the
+            // surface: configure it at its own size again.
+            if stretch.is_some()
+                && matches!(
+                    event,
+                    InputEvent::Resized { .. } | InputEvent::ScaleFactorChanged { .. }
+                )
+                && let Some(surface) = self.surface.as_mut()
+            {
+                surface.reconfigure();
+            }
+            match fixed_surface_event(event, stretch) {
+                Some(event) => event,
+                None => return,
+            }
+        } else {
+            event
+        };
         if let (InputEvent::Resized { width, height }, Some(surface)) =
             (&event, self.surface.as_mut())
         {
@@ -491,5 +626,80 @@ impl<M: GameModule> Handler for Runner<M> {
             self.gpu_tail = core.drain_gpu();
             self.stamps = core.engine.timer.as_ref().map(|timer| timer.tally());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use parva_platform::{Modifiers, PointerButton};
+
+    use super::*;
+
+    const RETINA: Option<((u32, u32), (u32, u32))> = Some(((3840, 2160), (1920, 1080)));
+
+    #[test]
+    fn a_stretched_surface_takes_positions_in_its_own_pixels() {
+        let moved = InputEvent::PointerMoved {
+            x: 3840.0,
+            y: 540.0,
+        };
+        assert_eq!(
+            fixed_surface_event(moved, RETINA),
+            Some(InputEvent::PointerMoved {
+                x: 1920.0,
+                y: 270.0
+            })
+        );
+        let button = InputEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+            x: 100.0,
+            y: 200.0,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(
+            fixed_surface_event(button, RETINA),
+            Some(InputEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed: true,
+                x: 50.0,
+                y: 100.0,
+                modifiers: Modifiers::default(),
+            })
+        );
+        let scroll = |delta, x, y| InputEvent::Scroll {
+            delta,
+            x,
+            y,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(
+            fixed_surface_event(
+                scroll(ScrollDelta::Pixels { x: 8.0, y: -4.0 }, 10.0, 20.0),
+                RETINA
+            ),
+            Some(scroll(ScrollDelta::Pixels { x: 4.0, y: -2.0 }, 5.0, 10.0))
+        );
+        let lines = ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        assert_eq!(
+            fixed_surface_event(scroll(lines, 10.0, 20.0), RETINA),
+            Some(scroll(lines, 5.0, 10.0))
+        );
+    }
+
+    #[test]
+    fn the_display_and_a_stretched_window_do_not_resize_a_fixed_surface() {
+        let scale = InputEvent::ScaleFactorChanged { scale_factor: 2.0 };
+        let resized = InputEvent::Resized {
+            width: 3000,
+            height: 2000,
+        };
+        assert_eq!(fixed_surface_event(scale.clone(), RETINA), None);
+        assert_eq!(fixed_surface_event(resized.clone(), RETINA), None);
+        // Where the surface follows the window, only the display's scale is kept out.
+        assert_eq!(fixed_surface_event(scale, None), None);
+        assert_eq!(fixed_surface_event(resized.clone(), None), Some(resized));
+        let focus = InputEvent::Focus(true);
+        assert_eq!(fixed_surface_event(focus.clone(), RETINA), Some(focus));
     }
 }

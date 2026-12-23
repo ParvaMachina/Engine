@@ -94,4 +94,4 @@ pub use types::{
     AcyclicRef, AnyExpr, ConditionExpr, EffectDef, EffectList, KindName, NumberExpr, Ref, RefTo,
     TextKey,
 };
-pub use vfs::{DiskSource, FileSource, MemorySource, VPath, Vfs, VfsError};
+pub use vfs::{DiskSource, FileSource, MemorySource, UI_DIR, VPath, Vfs, VfsError};

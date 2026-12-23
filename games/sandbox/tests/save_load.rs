@@ -259,6 +259,10 @@ fn changed_content(dir: &Path, file: &str, change: impl FnOnce(String) -> String
     fs::create_dir_all(&layer).expect("the layer directory");
     for entry in fs::read_dir(base_layer()).expect("the base layer") {
         let path = entry.expect("an entry").path();
+        // The content files are at the top; `l10n/` holds no content.
+        if path.is_dir() {
+            continue;
+        }
         let name = path.file_name().expect("a file name");
         fs::copy(&path, layer.join(name)).expect("the file is copied");
     }

@@ -2,34 +2,62 @@
 //!
 //! The smoke run drives the whole frame loop offscreen (lavapipe in the container). Without a
 //! usable adapter it skips with a message; `PARVA_REQUIRE_GPU=1` turns a missing adapter into a
-//! failure. The other tests need no GPU: the inspector's reflection, the tax edit as a command,
-//! the "why not" of a refused order, save and load with the HUD's hash, the explanation tooltip.
+//! failure. The same goes for the frames of the panels in both languages and of a mod's UI layer
+//! (`PARVA_DUMP_DIR` keeps them as PNG files). The other tests need no GPU: the translations of
+//! the content, the inspector's reflection, the tax edit as a command, the "why not" of a refused
+//! order, save and load with the HUD's hash, the explanation tooltip, and that the province panel and the
+//! country table change only when what they show does.
 
 #![cfg(feature = "client")]
+#![allow(
+    clippy::disallowed_types,
+    reason = "these tests drive presentation code: floats are legitimate here and never reach the simulation"
+)]
 
 mod common;
 
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::{SEED, base_db, country, new_sim};
-use parva_app::HostHandle;
+use parva_app::{App, AppError, FrameCx, HostHandle, OffscreenOptions};
+use parva_content::ContentDb;
 use parva_det::Fx;
 use parva_devtools::{CellEdit, EditHandler, TableSource, decode_table, format_cell};
-use parva_host::{Host, HostConfig, Speed};
-use parva_sim::Sim;
-use sandbox::client::commands::{CommandPort, TaxGate, stepped_rate};
-use sandbox::client::devtools::{SandboxEdits, SandboxTables};
-use sandbox::client::province_panel::ProvincePanel;
-use sandbox::client::smoke::{self, SmokeError};
-use sandbox::client::world::SimView;
-use sandbox::client::{
-    ClientMode, ClientOptions, MIN_SMOKE_FRAMES, ProvinceInputs, explain, parse_args,
-    province_view, save, wants_client,
+use parva_gfx::GfxError;
+use parva_host::{Host, HostConfig, Mode, Speed};
+use parva_platform::InputEvent;
+use parva_rules::ModifierSource;
+use parva_rules::event::EventRuntime;
+use parva_sim::{EventHistoryTable, PendingChoiceTable, Sim, Snapshot};
+use parva_text::{FamilyChoice, TextSystem};
+use parva_ui::taffy::NodeId;
+use parva_ui::{RowSource, Ui};
+use sandbox::client::bench::{BenchScript, BenchSwitches, scene_problem};
+use sandbox::client::commands::{
+    CommandPort, DenialText, TaxGate, stepped_rate, submit_controller,
 };
+use sandbox::client::devtools::{SandboxEdits, SandboxTables, ToolContent};
+use sandbox::client::map_modes::ModeKind;
+use sandbox::client::notices::{NoticeKind, NoticeLog};
+use sandbox::client::panels::{Frame, Panels, texts_under};
+use sandbox::client::reload::{ContentReload, ContentReloaded};
+use sandbox::client::smoke::{self, SmokeError, save_frame};
+use sandbox::client::sources::{CountryRows, SpeedRow};
+use sandbox::client::strings::EventText;
+use sandbox::client::{
+    ClientMode, ClientOptions, MIN_SMOKE_FRAMES, SandboxClient, Script, UI_FONT_FAMILY, UI_FONTS,
+    app_config, content_layers, explain, new_game, new_panels, parse_args, save, strings,
+    wants_client,
+};
+use sandbox::sim::commands::{id_from_raw, issuer_of};
 use sandbox::sim::map::{baked_map, graph};
-use sandbox::sim::tables::{CountryTable, ProvinceTable};
+use sandbox::sim::tables::{CountryId, CountryTable, ProvinceTable};
 
 fn env_is_one(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| value == "1")
@@ -37,6 +65,14 @@ fn env_is_one(name: &str) -> bool {
 
 fn args(list: &[&str]) -> Vec<OsString> {
     list.iter().map(OsString::from).collect()
+}
+
+/// The directories of the base content, whose translations name its definitions.
+fn base_layers() -> Vec<PathBuf> {
+    content_layers(&[])
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect()
 }
 
 fn paused_config() -> HostConfig {
@@ -57,27 +93,33 @@ fn wait_for_tick_after(host: &HostHandle, tick: u64) {
     panic!("no snapshot after tick {tick}");
 }
 
+/// The script passes in every language of the game: what it expects of the panels is asked of
+/// their messages.
 #[test]
 fn the_smoke_run_draws_the_map_and_the_ui_and_passes_its_script() {
-    let options = ClientOptions {
-        mode: ClientMode::SmokeOffscreen,
-        frames: Some(smoke::DEFAULT_FRAMES),
-        ..ClientOptions::default()
-    };
-    match smoke::run(&options) {
-        Ok(report) => {
-            eprintln!("{}", report.render());
-            assert!(report.passed(), "{}", report.render());
-            assert!(report.frames >= 100, "{} frames", report.frames);
+    for locale in 0..strings::LOCALES.len() {
+        let options = ClientOptions {
+            mode: ClientMode::SmokeOffscreen,
+            frames: Some(smoke::DEFAULT_FRAMES),
+            locale,
+            ..ClientOptions::default()
+        };
+        match smoke::run(&options) {
+            Ok(report) => {
+                eprintln!("{}", report.render());
+                assert!(report.passed(), "{}", report.render());
+                assert!(report.frames >= 100, "{} frames", report.frames);
+            }
+            Err(SmokeError::NoAdapter(why)) => {
+                assert!(
+                    !env_is_one("PARVA_REQUIRE_GPU"),
+                    "PARVA_REQUIRE_GPU=1 but no adapter is available: {why}"
+                );
+                eprintln!("SKIP the smoke run: no GPU adapter ({why})");
+                return;
+            }
+            Err(error) => panic!("the smoke run failed: {error}"),
         }
-        Err(SmokeError::NoAdapter(why)) => {
-            assert!(
-                !env_is_one("PARVA_REQUIRE_GPU"),
-                "PARVA_REQUIRE_GPU=1 but no adapter is available: {why}"
-            );
-            eprintln!("SKIP the smoke run: no GPU adapter ({why})");
-        }
-        Err(error) => panic!("the smoke run failed: {error}"),
     }
 }
 
@@ -88,7 +130,7 @@ fn the_command_line_tells_the_client_from_the_commands() {
     assert!(wants_client(&args(&[
         "--smoke-offscreen",
         "--frames",
-        "120"
+        "240"
     ])));
     assert!(!wants_client(&args(&["run", "--headless", "--years", "1"])));
     assert!(!wants_client(&args(&["schema", "errors"])));
@@ -96,14 +138,27 @@ fn the_command_line_tells_the_client_from_the_commands() {
     let options = parse_args(&args(&[
         "--smoke-offscreen",
         "--frames",
-        "120",
+        "240",
         "--seed",
         "7",
         "--no-devtools",
+        "--locale",
+        "tr",
+        "--ui-layer",
+        "mods/a",
+        "--ui-layer",
+        "mods/b",
     ]))
     .expect("valid flags");
     assert_eq!(options.mode, ClientMode::SmokeOffscreen);
-    assert_eq!(options.frames, Some(120));
+    assert_eq!(options.frames, Some(240));
+    assert_eq!(options.locale, 1);
+    assert_eq!(
+        options.ui_layers,
+        [PathBuf::from("mods/a"), PathBuf::from("mods/b")]
+    );
+    assert!(parse_args(&args(&["--locale", "de"])).is_err());
+    assert!(parse_args(&args(&["--ui-layer"])).is_err());
     assert_eq!(options.seed, 7);
     assert!(!options.devtools);
     assert!(parse_args(&args(&["--frames"])).is_err());
@@ -112,14 +167,14 @@ fn the_command_line_tells_the_client_from_the_commands() {
 
     // A smoke run needs a minimum number of frames; below it is a command line error, in
     // either order of the flags, and the message names the minimum.
-    assert_eq!(MIN_SMOKE_FRAMES, 60);
+    assert_eq!(MIN_SMOKE_FRAMES, 180);
     let below = (MIN_SMOKE_FRAMES - 1).to_string();
     for list in [
         ["--smoke-offscreen", "--frames", below.as_str()],
         ["--frames", below.as_str(), "--smoke-offscreen"],
     ] {
         let message = parse_args(&args(&list)).expect_err("too few frames for a smoke run");
-        assert!(message.contains("--frames needs at least 60"), "{message}");
+        assert!(message.contains("--frames needs at least 180"), "{message}");
     }
     assert!(parse_args(&args(&["--smoke-offscreen", "--frames", "0"])).is_err());
     let at_minimum = MIN_SMOKE_FRAMES.to_string();
@@ -162,6 +217,8 @@ fn the_command_line_tells_the_client_from_the_commands() {
             .bench
             .is_ablation()
     );
+    let native = parse_args(&args(&["--bench", "--bench-native-scale"])).expect("bench");
+    assert!(native.bench.native_scale && native.bench.is_ablation());
     assert!(parse_args(&args(&["--bench-gpu-filler", "0"])).is_err());
     assert!(parse_args(&args(&["--bench-gpu-filler", "lots"])).is_err());
 }
@@ -235,7 +292,8 @@ fn an_inspector_edit_is_a_command_that_goes_through_the_queue() {
     let ita = country(&published.snapshot, "ita");
 
     let port = CommandPort::new();
-    let mut edits = SandboxEdits::new(Arc::clone(&port));
+    let content = ToolContent::new(base_db(), base_layers());
+    let mut edits = SandboxEdits::new(Arc::clone(&port), content);
     let edit = |text| CellEdit {
         table: "country",
         row: ita.index(),
@@ -264,7 +322,7 @@ fn an_inspector_edit_is_a_command_that_goes_through_the_queue() {
     let done = edits
         .edit(&view, &published, &edit("0.25"))
         .expect("a rate in range");
-    assert!(done.contains("25.0%"), "{done}");
+    assert!(done.contains("25%"), "{done}");
     host.step(1);
     host.frame(Duration::ZERO);
     let after = view.latest();
@@ -298,6 +356,21 @@ fn a_refused_order_says_why_and_the_button_would_be_disabled() {
     let why = foreign.why_not.expect("a reason");
     assert_eq!(why.key, "command.not_your_country");
 
+    // The refusal reads in both languages.
+    for locale in 0..strings::LOCALES.len() {
+        let panels = Panels::new(locale, &base_layers()).expect("the panels");
+        let text = why.to_tooltip(
+            "title",
+            &DenialText {
+                l10n: panels.l10n(),
+                db: &db,
+                snapshot: &snapshot,
+            },
+        );
+        let reason = text.body.clone().unwrap_or_default();
+        assert!(!reason.is_empty() && !reason.contains('⟦'), "{reason:?}");
+    }
+
     // At the ceiling the step changes nothing, and the button says so.
     let at_ceiling = TaxGate::check(&view, ita, ita, sandbox::sim::MAX_TAX_RATE, true);
     assert!(!at_ceiling.allowed);
@@ -314,8 +387,9 @@ fn the_tax_explanation_lists_every_modifier_with_its_source() {
     let snapshot = sim.snapshot();
     let ita = country(&snapshot, "ita");
 
+    let panels = Panels::new(0, &base_layers()).expect("the panels");
     let (breakdown, tooltip) =
-        explain::tax_efficiency_tooltip(&snapshot, &db, ita).expect("a breakdown");
+        explain::tax_efficiency_tooltip(panels.l10n(), &snapshot, &db, ita).expect("a breakdown");
     assert!(breakdown.is_consistent());
     assert_eq!(tooltip.title, "Tax efficiency");
     // Every modifier of the tax efficiency; those of the construction speed are
@@ -327,7 +401,19 @@ fn the_tax_explanation_lists_every_modifier_with_its_source() {
         .filter(|definition| definition.data()["key"] != "construction_speed")
         .count();
     assert_eq!(breakdown.items.len(), modifiers);
-    assert_eq!(tooltip.lines.len(), modifiers);
+    // One line per source, then one per stacking stage that changes the number.
+    let stages = explain::stage_lines(panels.l10n(), &breakdown);
+    assert_eq!(tooltip.lines.len(), modifiers + stages.len(), "{stages:?}");
+    // The layer of a source that does not simply add to the base is named.
+    assert!(
+        tooltip
+            .lines
+            .iter()
+            .any(|line| line.text.starts_with("Administrative reform")
+                && line.text.contains("increase")),
+        "{:?}",
+        tooltip.lines
+    );
     let text: Vec<&str> = tooltip
         .lines
         .iter()
@@ -413,7 +499,8 @@ fn a_saved_game_loads_with_the_hash_the_hud_showed() {
     assert_ne!(host.latest().hash, saved.hash);
 
     let loaded = save::load_game(&mut host, &db, &port, &file).expect("the game loads");
-    assert_eq!(loaded.hash, saved.hash);
+    assert_eq!(loaded.report.hash, saved.hash);
+    assert!(loaded.changes.is_none(), "the same content: {loaded:?}");
     assert_eq!(
         host.latest().hash,
         saved.hash,
@@ -498,8 +585,21 @@ fn a_session_started_again_keeps_the_simulation_it_was_given() {
     assert_eq!(host.generation(), 1);
 }
 
+/// What the player sees of the province panel: its texts, and the tooltips of its tax buttons
+/// and its efficiency line.
+fn province_panel_state(ui: &Ui) -> (String, Vec<Option<parva_ui::TooltipContent>>) {
+    let tooltips = ["tax_down", "tax_up", "efficiency"]
+        .iter()
+        .map(|id| {
+            let node = ui.node_by_id(id)?;
+            ui.tree().data(node)?.interact.tooltip.as_deref().cloned()
+        })
+        .collect();
+    (texts_under(ui, "province"), tooltips)
+}
+
 #[test]
-fn the_province_panel_is_rebuilt_only_when_its_answer_changes() {
+fn the_province_panel_changes_only_when_what_it_shows_does() {
     let db = base_db();
     let sim = new_sim(&db, SEED);
     let mut host = Host::new(sim, paused_config()).expect("the host starts");
@@ -507,7 +607,6 @@ fn the_province_panel_is_rebuilt_only_when_its_answer_changes() {
     let map = baked_map().expect("the map");
     let snapshot = view.latest().snapshot.clone();
 
-    // A country whose own monthly turn comes late in the month, so the first ticks leave it alone.
     let hrv = country(&snapshot, "hrv");
     let capital = snapshot
         .table::<CountryTable>()
@@ -515,52 +614,851 @@ fn the_province_panel_is_rebuilt_only_when_its_answer_changes() {
         .expect("a capital");
     let province = map.graph().provinces()[capital.index() as usize].id;
 
-    let mut ui = parva_ui::Ui::new(1280.0, 800.0, 1.0);
-    let root = ui.root();
-    let mut panel = ProvincePanel::build(&mut ui, root);
-    let mut query_runs = 0;
-    let mut update =
-        |panel: &mut ProvincePanel, ui: &mut parva_ui::Ui, snapshot: &parva_sim::Snapshot| {
-            let sim_view = SimView::new(snapshot, 1, 0);
-            panel.update(ui, &sim_view, |_| {
-                query_runs += 1;
-                province_view(&ProvinceInputs {
-                    selected: Some(province),
-                    player: None,
-                    db: &db,
-                    host: &view,
-                    map,
-                    snapshot,
-                })
-            })
+    let mut panels = Panels::new(0, &base_layers()).expect("the panels");
+    let mut ui = Ui::new(1280.0, 800.0, 1.0);
+    panels.build(&mut ui).expect("the definition builds");
+    assert!(panels.missing_text_keys().is_empty());
+
+    let notices = NoticeLog::default();
+    let answered = BTreeSet::new();
+    let update = |panels: &mut Panels, ui: &mut Ui| {
+        let frame = Frame {
+            db: &db,
+            host: &view,
+            map,
+            published: view.latest(),
+            player: Some(hrv),
+            selected: Some(province),
+            mode: ModeKind::Political,
+            debug_column: 0,
+            speed: SpeedRow {
+                paused: true,
+                level: 2,
+            },
+            status: None,
+            notices: &notices,
+            answered: &answered,
         };
+        panels.update(ui, &frame);
+        ui.layout(&mut Fixed);
+        province_panel_state(ui)
+    };
 
-    assert!(
-        update(&mut panel, &mut ui, &snapshot),
-        "the first answer is shown"
+    let mut shown = update(&mut panels, &mut ui);
+    assert!(shown.0.contains("Owner: Croatia"), "{}", shown.0);
+    assert!(shown.0.contains("Tax rate"), "{}", shown.0);
+    assert_eq!(update(&mut panels, &mut ui), shown, "nothing changed");
+    assert_eq!(panels.rebuilds(), 1, "an unchanged world shows nothing new");
+
+    // Day by day other countries take their monthly turn, so columns the panel reads change on
+    // most days; the panel changes only on the days its own province or owner reads differently.
+    let treasuries = || {
+        view.latest()
+            .snapshot
+            .table::<CountryTable>()
+            .map(|countries| parva_sim::AnyColumn::root_hash(countries.treasury_column()))
+    };
+    let (mut quiet_days, mut new_days) = (0, 0);
+    for day in 1..=90 {
+        let before = (panels.rebuilds(), treasuries());
+        host.step(1);
+        host.frame(Duration::ZERO);
+        assert_eq!(view.latest().tick, day);
+        let now = update(&mut panels, &mut ui);
+        let changed = now != shown;
+        assert_eq!(
+            panels.rebuilds() - before.0,
+            u64::from(changed),
+            "day {day}: {now:?}"
+        );
+        quiet_days += u32::from(!changed && treasuries() != before.1);
+        new_days += u32::from(changed);
+        shown = now;
+    }
+    assert!(quiet_days > 30, "{quiet_days} quiet days");
+    assert!(new_days > 0, "the owner's own monthly turn shows");
+}
+
+#[test]
+fn the_country_table_reads_as_new_only_when_a_row_does() {
+    let db = base_db();
+    let sim = new_sim(&db, SEED);
+    let host = Host::new(sim, paused_config()).expect("the host starts");
+    let snapshot = host.view().latest().snapshot.clone();
+    let panels = Panels::new(0, &base_layers()).expect("the panels");
+
+    let mut rows = CountryRows::default();
+    rows.refresh(&snapshot, panels.l10n(), &db, 1, 1);
+    let first = rows.version();
+    assert!(rows.len() > 1);
+    // A column changed somewhere, but no row reads differently.
+    rows.refresh(&snapshot, panels.l10n(), &db, 1, 2);
+    assert_eq!(rows.version(), first);
+    // Another language: every row is written again.
+    rows.refresh(&snapshot, panels.l10n(), &db, 2, 2);
+    assert_ne!(rows.version(), first);
+}
+
+/// Watched day by day for three years, the log tells each event of the player's country without
+/// a choice once, and each choice twice: when it starts to wait and when it is made.
+#[test]
+fn the_notifications_tell_every_event_and_choice_of_the_player_once() {
+    let db = base_db();
+    let sim = new_sim(&db, SEED);
+    let mut host = Host::new(sim, paused_config()).expect("the host starts");
+    let view = host.view();
+    let ita = country(&view.latest().snapshot, "ita");
+    let port = CommandPort::new();
+    assert!(submit_controller(&view, &port, ita, false).is_ok());
+
+    let mut log = NoticeLog::default();
+    let (mut told, mut history_seq) = (0, None);
+    let (mut fired, mut waiting, mut resolved, mut unchosen) = (0, 0, 0, 0);
+    for _ in 0..3 * 360 {
+        host.step(1);
+        host.frame(Duration::ZERO);
+        let published = view.latest();
+        let snapshot = &published.snapshot;
+        let events = snapshot.resource::<EventRuntime>().expect("events").set();
+        log.observe(&published, ita, events);
+        let before = told;
+        for notice in log.notices().filter(|notice| notice.id > before) {
+            told = notice.id;
+            match notice.kind {
+                NoticeKind::Fired { .. } => fired += 1,
+                NoticeKind::Waiting { .. } => waiting += 1,
+                NoticeKind::Resolved { .. } => resolved += 1,
+                NoticeKind::Dropped { .. } | NoticeKind::Client(_) => {}
+            }
+        }
+        // What the log has to tell, from the whole history: the first look is not news.
+        let history = snapshot.table::<EventHistoryTable>().expect("history");
+        let rows: Vec<_> = history.ids().filter_map(|id| history.get(id)).collect();
+        if let Some(seen) = history_seq {
+            unchosen += rows
+                .iter()
+                .filter(|row| row.seq > seen)
+                .filter(|row| {
+                    events.get(row.def).is_some_and(|def| {
+                        def.options().is_empty()
+                            && of_country(snapshot, def.table(), row.scope, ita)
+                    })
+                })
+                .count();
+        }
+        history_seq = Some(rows.iter().map(|row| row.seq).max().unwrap_or(0));
+    }
+    let pending = view
+        .latest()
+        .snapshot
+        .table::<PendingChoiceTable>()
+        .map_or(0, |choices| {
+            choices
+                .ids()
+                .filter_map(|id| choices.get(id))
+                .filter(|choice| choice.owner == issuer_of(ita).0)
+                .count()
+        });
+    eprintln!("fired {fired}, choices {waiting}, made {resolved}, pending {pending}");
+    assert_eq!(fired, unchosen);
+    assert!(waiting > 0, "a choice came up in three years");
+    assert_eq!(resolved + pending, waiting);
+}
+
+/// Whether the row `scope` of `table` is `player`'s: the country itself or a province it owns.
+fn of_country(snapshot: &Snapshot, table: &str, scope: u64, player: CountryId) -> bool {
+    match table {
+        "country" => id_from_raw::<CountryId>(scope) == player,
+        "province" => {
+            snapshot
+                .table::<ProvinceTable>()
+                .and_then(|provinces| provinces.get_owner(id_from_raw(scope)))
+                == Some(player)
+        }
+        _ => false,
+    }
+}
+
+/// Text measurement for tests without a font: every character is half as wide as it is tall.
+struct Fixed;
+
+impl parva_ui::TextMeasure for Fixed {
+    fn measure_text(&mut self, spec: &parva_ui::TextSpec) -> (f32, f32) {
+        (
+            spec.text.chars().count() as f32 * spec.size * 0.5,
+            spec.size * 1.2,
+        )
+    }
+}
+
+/// The ids of the messages of the translation file `name` of `locale` in the layer `layer`.
+fn message_ids(layer: &Path, locale: &str, name: &str) -> BTreeSet<String> {
+    let path = layer.join("l10n").join(locale).join(name);
+    std::fs::read_to_string(&path)
+        .expect("the translation file")
+        .lines()
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_alphabetic()))
+        .filter_map(|line| line.split_once('='))
+        .map(|(id, _)| id.trim().to_owned())
+        .collect()
+}
+
+/// The keys the content asks for: the ones its definitions declare, and the body of every event
+/// under its conventional key.
+fn content_keys(db: &ContentDb) -> Vec<String> {
+    let mut keys: Vec<String> = db.text_key_names().into_iter().map(str::to_owned).collect();
+    for definition in db.kind("event").expect("events").iter() {
+        keys.push(format!("event.{}.body", definition.id()));
+    }
+    keys
+}
+
+#[test]
+fn every_text_of_the_content_and_the_client_is_translated() {
+    for (layer, name) in [
+        (strings::builtin_layer(), "ui.ftl"),
+        (common::base_layer(), "content.ftl"),
+    ] {
+        let english = message_ids(&layer, "en", name);
+        let turkish = message_ids(&layer, "tr", name);
+        assert_eq!(english, turkish, "{name}: the two languages differ");
+    }
+
+    let db = base_db();
+    let mut keys = content_keys(&db);
+
+    // The message keys the client's own code names.
+    let source = [
+        include_str!("../src/client/commands.rs"),
+        include_str!("../src/client/explain.rs"),
+        include_str!("../src/client/mod.rs"),
+        include_str!("../src/client/notices.rs"),
+        include_str!("../src/client/panels.rs"),
+        include_str!("../src/client/save.rs"),
+    ]
+    .concat();
+    for quoted in source.split('"').skip(1).step_by(2) {
+        let is_key = [
+            "notice-", "status-", "event-", "tooltip-", "why-", "save-", "failure-", "nobody",
+        ]
+        .iter()
+        .any(|prefix| quoted.starts_with(prefix))
+            && !quoted.ends_with('-')
+            && quoted
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-' || c == '_');
+        if is_key {
+            keys.push(quoted.to_owned());
+        }
+    }
+    assert!(keys.len() > 60, "{} keys", keys.len());
+
+    for (index, locale) in strings::LOCALES.iter().enumerate() {
+        let mut panels = Panels::new(index, &base_layers()).expect("the panels");
+        let mut ui = Ui::new(1280.0, 800.0, 1.0);
+        panels.build(&mut ui).expect("the definition builds");
+        assert_eq!(panels.missing_text_keys(), Vec::<String>::new(), "{locale}");
+        let missing: Vec<&String> = keys
+            .iter()
+            .filter(|key| !panels.l10n().has_message(key))
+            .collect();
+        assert!(missing.is_empty(), "{locale}: {missing:?}");
+    }
+}
+
+/// A mod layer in a directory of its own: a namespace, a modifier and an event, and the texts of
+/// both in each language under the keys its definitions name.
+fn translated_mod(name: &str) -> PathBuf {
+    let dir = common::scratch(name);
+    let write = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("created");
+        std::fs::write(path, text).expect("written");
+    };
+    write("layer.jsonc", r#"{ "namespace": "harbours" }"#);
+    write(
+        "harbours.jsonc",
+        r#"{ "definitions": [
+  { "kind": "modifier", "id": "harbour",
+    "data": { "name": "modifier.harbour.name", "amount": "0.05" } },
+  { "kind": "event", "id": "regatta",
+    "data": { "title": "event.regatta.title", "description": "event.regatta.story",
+      "scope": "actor", "chance": "0.01",
+      "options": [ { "id": "watch", "label": "event.regatta.watch" } ] } }
+] }"#,
     );
+    write(
+        "l10n/en/harbours.ftl",
+        "modifier-harbour-name = Busy harbour\nevent-regatta-title = Regatta\n\
+         event-regatta-story = Sails fill the bay.\nevent-regatta-watch = Watch the race\n",
+    );
+    write(
+        "l10n/tr/harbours.ftl",
+        "modifier-harbour-name = İşlek liman\nevent-regatta-title = Yelken yarışı\n\
+         event-regatta-story = Koy yelkenle doldu.\nevent-regatta-watch = Yarışı izle\n",
+    );
+    dir
+}
+
+#[test]
+fn the_texts_of_a_namespaced_mod_are_the_ones_its_definitions_name() {
+    let options = ClientOptions {
+        content: vec![
+            common::base_layer(),
+            common::test_mod_layer(),
+            translated_mod("client_mod_texts"),
+        ],
+        ..ClientOptions::default()
+    };
+    let db = new_game(&options).expect("the game").db;
+    let panels = new_panels(&options).expect("the panels");
+    let l10n = panels.l10n();
+    let missing: Vec<String> = content_keys(&db)
+        .into_iter()
+        // The test mod and the base declare no body: the conventional keys of the base only.
+        .filter(|key| !key.starts_with("event.harbours:"))
+        .filter(|key| !l10n.has_message(key))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+
+    // A modifier by its dense index, as a breakdown names it.
+    let name = |id: &str| {
+        let index = db
+            .kind(sandbox::sim::content::KIND_MODIFIER)
+            .expect("modifiers")
+            .iter()
+            .position(|definition| definition.id() == id)
+            .expect("the modifier");
+        strings::modifier_name(
+            l10n,
+            &db,
+            ModifierSource {
+                kind: sandbox::sim::content::SOURCE_CONTENT_MODIFIER,
+                id: u32::try_from(index).expect("a small index"),
+            },
+        )
+    };
+    assert_eq!(name("harbours:harbour"), "Busy harbour");
+    assert_eq!(name("test_mod:golden_age"), "Golden age");
+    let text = |part| strings::event_text(l10n, &db, "harbours:regatta", part, &[]);
+    assert_eq!(text(EventText::Title), "Regatta");
+    assert_eq!(text(EventText::Body), "Sails fill the bay.");
+    assert_eq!(text(EventText::Option("watch")), "Watch the race");
+}
+
+/// Every visible text of the panels.
+fn all_texts(ui: &Ui) -> String {
+    fn walk(ui: &Ui, node: NodeId, out: &mut Vec<String>) {
+        let rect = ui.rect(node);
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        if let Some(text) = ui.tree().text(node) {
+            out.push(text.to_owned());
+        }
+        for index in 0..ui.tree().child_count(node) {
+            if let Some(child) = ui.tree().child_at(node, index) {
+                walk(ui, child, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(ui, ui.root(), &mut out);
+    let tooltips = ui.tooltips();
+    for level in 1..=tooltips.depth() {
+        if let Some(content) = tooltips.content(level) {
+            out.push(content.title.clone());
+            out.extend(content.lines.iter().map(|line| line.text.clone()));
+        }
+    }
+    out.join("\n")
+}
+
+/// What a scripted frame showed.
+#[derive(Default)]
+struct Shown {
+    texts: String,
+    node_of_mod: Option<parva_gfx::Rect>,
+    tooltip_depth: usize,
+    /// The rectangles of the panels that are always on the screen.
+    panels: Vec<(&'static str, parva_gfx::Rect)>,
+}
+
+/// One step of a scripted run: what to do, and how many frames to wait after it.
+type Step = Box<dyn FnMut(&mut SandboxClient, &mut FrameCx<'_>) -> bool>;
+
+const SIZE: (u32, u32) = (1280, 800);
+/// The smallest window the client allows.
+const SMALLEST: (u32, u32) = (800, 520);
+
+/// Runs the client offscreen over `options`, taking the steps in order (a step that returns
+/// `false` is taken again on the next frame), and returns what the last frame showed and its
+/// pixels. `None` without an adapter.
+fn run_steps(
+    options: &ClientOptions,
+    size: (u32, u32),
+    steps: Vec<Step>,
+    name: &str,
+) -> Option<(Shown, Vec<u8>)> {
+    let game = new_game(options).expect("the game");
+    let panels = new_panels(options).expect("the panels");
+    let shown = Rc::new(RefCell::new(Shown::default()));
+    let remaining = Rc::new(RefCell::new(steps.len()));
+    let driver = {
+        let shown = Rc::clone(&shown);
+        let remaining = Rc::clone(&remaining);
+        let mut steps: VecDeque<Step> = steps.into();
+        let mut settle = 3;
+        Box::new(move |client: &mut SandboxClient, cx: &mut FrameCx<'_>| {
+            if settle > 0 {
+                settle -= 1;
+            } else if let Some(step) = steps.front_mut()
+                && step(client, cx)
+            {
+                steps.pop_front();
+                *remaining.borrow_mut() = steps.len();
+                settle = 3;
+            }
+            let mut shown = shown.borrow_mut();
+            shown.texts = all_texts(cx.ui);
+            shown.panels = ["hud", "province", "country_panel", "countries"]
+                .into_iter()
+                .filter_map(|id| cx.ui.node_by_id(id).map(|node| (id, cx.ui.rect(node))))
+                .collect();
+            shown.tooltip_depth = cx.ui.tooltips().depth();
+            shown.node_of_mod =
+                sandbox::client::panels::find_text(cx.ui, "mod_note", "Added by a mod layer")
+                    .map(|node| cx.ui.rect(node));
+        })
+    };
+    let client = SandboxClient::new(
+        Arc::clone(&game.db),
+        CommandPort::new(),
+        common::scratch(name).join("frame.prvs"),
+        panels,
+        Some(Script::Custom(driver)),
+    );
+    let app = App::new(
+        app_config("sandbox frames", (f64::from(size.0), f64::from(size.1))),
+        game.map,
+        game.sim,
+        client,
+    );
+    let outcome = match app.run_offscreen(&OffscreenOptions {
+        size,
+        scale: 1.0,
+        frames: 150,
+        frame_interval: Duration::from_millis(5),
+        capture: true,
+    }) {
+        Ok(outcome) => outcome,
+        Err(AppError::Gfx(GfxError::NoAdapter(why))) => {
+            assert!(
+                !env_is_one("PARVA_REQUIRE_GPU"),
+                "PARVA_REQUIRE_GPU=1 but no adapter is available: {why}"
+            );
+            eprintln!("SKIP {name}: no GPU adapter ({why})");
+            return None;
+        }
+        Err(error) => panic!("{name}: {error}"),
+    };
+    assert_eq!(outcome.gpu_errors.0, 0, "{:?}", outcome.gpu_errors.1);
+    assert_eq!(*remaining.borrow(), 0, "{name}: the steps did not finish");
+    let pixels = outcome.pixels.expect("the last frame");
+    if let Some(dir) = std::env::var_os("PARVA_DUMP_DIR") {
+        let path = Path::new(&dir).join(format!("{name}.png"));
+        save_frame(&path, outcome.size, &pixels).expect("the frame is written");
+    }
+    drop(outcome.module);
+    let shown = Rc::try_unwrap(shown)
+        .unwrap_or_else(|_| panic!("the driver is gone"))
+        .into_inner();
+    Some((shown, pixels))
+}
+
+fn hover(cx: &mut FrameCx<'_>, node: NodeId) {
+    let rect = cx.ui.rect(node);
+    let _ = cx.ui.handle(&InputEvent::PointerMoved {
+        x: rect.x + rect.w / 2.0,
+        y: rect.y + rect.h / 2.0,
+    });
+}
+
+/// Selects the capital of the country tagged `tag`.
+fn select_capital(tag: &'static str) -> Step {
+    Box::new(move |client, cx| {
+        let published = cx.host.latest();
+        let country = country(&published.snapshot, tag);
+        let capital = published
+            .snapshot
+            .table::<CountryTable>()
+            .and_then(|countries| countries.get_capital(country))
+            .expect("a capital");
+        let province = cx.map.map().graph().provinces()[capital.index() as usize].id;
+        client.select(cx, Some(province));
+        true
+    })
+}
+
+fn hover_node(id: &'static str) -> Step {
+    Box::new(move |_, cx| {
+        let node = cx.ui.node_by_id(id).expect("the node");
+        hover(cx, node);
+        true
+    })
+}
+
+/// A content layer in which a harvest failure is certain and leads to the peasants' demands.
+fn chain_layer(name: &str) -> PathBuf {
+    let dir = common::scratch(name);
+    std::fs::write(dir.join("layer.jsonc"), r#"{ "namespace": "chain" }"#).expect("written");
+    std::fs::write(
+        dir.join("chain.jsonc"),
+        r#"{ "definitions": [
+  { "op": "patch", "kind": "event", "id": "harvest_failure",
+    "patch": { "chance": "1", "trigger": "actor.treasury > -1000000",
+      "immediate": [ { "op": "trigger_event", "id": "bread_riots", "delay_days": 1 } ] } },
+  { "op": "patch", "kind": "event", "id": "bread_riots",
+    "patch": { "immediate": [ { "op": "trigger_event", "id": "peasant_demands", "delay_days": 1 } ] } }
+] }"#,
+    )
+    .expect("written");
+    dir
+}
+
+/// Runs the game until the player is asked.
+fn run_until_asked() -> Step {
+    let mut target = 0;
+    Box::new(move |client, cx| {
+        if !client.panels().pending_events().is_empty() {
+            return true;
+        }
+        let tick = cx.host.latest().tick;
+        if tick >= target && cx.host.step(5).is_ok() {
+            target = tick + 5;
+        }
+        false
+    })
+}
+
+#[test]
+fn the_panels_read_in_both_languages() {
+    for (index, locale) in strings::LOCALES.iter().enumerate() {
+        let options = ClientOptions {
+            locale: index,
+            devtools: false,
+            ..ClientOptions::default()
+        };
+        let turkish = *locale == "tr";
+
+        // The player's own capital with the explanation of the tax efficiency open.
+        let name = format!("panel-{locale}");
+        let Some((shown, _)) = run_steps(
+            &options,
+            SIZE,
+            vec![select_capital("ita"), hover_node("efficiency")],
+            &name,
+        ) else {
+            return;
+        };
+        assert!(!shown.texts.contains('⟦'), "{}", shown.texts);
+        assert!(shown.tooltip_depth >= 1, "{}", shown.texts);
+        let wanted = if turkish { "Vergi oranı" } else { "Tax rate" };
+        assert!(shown.texts.contains(wanted), "{}", shown.texts);
+
+        // The smallest window: the panels stay inside it.
+        let (shown, _) = run_steps(
+            &options,
+            SMALLEST,
+            vec![select_capital("ita")],
+            &format!("smallest-{locale}"),
+        )
+        .expect("an adapter");
+        assert!(shown.texts.contains(wanted), "{}", shown.texts);
+        assert_eq!(shown.panels.len(), 4, "{:?}", shown.panels);
+        for (id, rect) in &shown.panels {
+            assert!(
+                rect.x >= 0.0
+                    && rect.y >= 0.0
+                    && rect.w > 0.0
+                    && rect.h > 0.0
+                    && rect.x + rect.w <= SMALLEST.0 as f32
+                    && rect.y + rect.h <= SMALLEST.1 as f32,
+                "{locale}: {id} leaves the window: {rect:?}"
+            );
+        }
+
+        // Another country's province: the tax buttons are disabled and say why.
+        let (shown, _) = run_steps(
+            &options,
+            SIZE,
+            vec![select_capital("fra"), hover_node("tax_up")],
+            &format!("refused-{locale}"),
+        )
+        .expect("an adapter");
+        assert!(!shown.texts.contains('⟦'), "{}", shown.texts);
+        assert!(shown.tooltip_depth >= 1, "{}", shown.texts);
+
+        // The debug map.
+        let (shown, _) = run_steps(
+            &options,
+            SIZE,
+            vec![
+                select_capital("deu"),
+                Box::new(|client, cx| {
+                    client.set_mode(cx, ModeKind::Debug);
+                    true
+                }),
+            ],
+            &format!("debug-{locale}"),
+        )
+        .expect("an adapter");
+        assert!(!shown.texts.contains('⟦'), "{}", shown.texts);
+
+        // An event that waits for the player.
+        let mut content: Vec<PathBuf> = content_layers(&[])
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        content.push(chain_layer(&format!("frames_chain_{locale}")));
+        let options = ClientOptions { content, ..options };
+        let (shown, _) = run_steps(
+            &options,
+            SIZE,
+            vec![run_until_asked()],
+            &format!("event-{locale}"),
+        )
+        .expect("an adapter");
+        assert!(!shown.texts.contains('⟦'), "{}", shown.texts);
+        let title = if turkish {
+            "Köylü talepleri"
+        } else {
+            "Peasant demands"
+        };
+        assert!(shown.texts.contains(title), "{}", shown.texts);
+    }
+}
+
+/// A mod layer that adds a note to the main screen, with its text.
+fn noting_mod(name: &str) -> PathBuf {
+    let dir = common::scratch(name);
+    let ui = dir.join("ui");
+    let l10n = dir.join("l10n").join("en");
+    std::fs::create_dir_all(&ui).expect("created");
+    std::fs::create_dir_all(&l10n).expect("created");
+    std::fs::write(ui.join("layer.jsonc"), r#"{ "namespace": "my_mod" }"#).expect("written");
+    std::fs::write(
+        ui.join("patch.jsonc"),
+        r#"{ "definitions": [
+  { "op": "patch", "kind": "ui_screen", "id": "main",
+    "patch": { "children": { "$append": [
+      { "kind": "panel", "id": "mod_note", "class": "stack",
+        "style": { "position": "absolute", "left": 320, "top": 150, "width": 260 },
+        "children": [ { "kind": "label", "text": { "key": "mod-note" } } ] } ] } } }
+] }"#,
+    )
+    .expect("written");
+    std::fs::write(l10n.join("mod.ftl"), "mod-note = Added by a mod layer\n").expect("written");
+    dir
+}
+
+/// Runs the client over `options` and checks that the note of [`noting_mod`] is on the screen.
+fn assert_note_shown(options: &ClientOptions, name: &str) {
+    let Some((shown, pixels)) = run_steps(options, SIZE, Vec::new(), name) else {
+        return;
+    };
     assert!(
-        panel.text(&ui).contains("Owner: HRV"),
+        shown.texts.contains("Added by a mod layer"),
         "{}",
-        panel.text(&ui)
+        shown.texts
     );
-    assert!(!update(&mut panel, &mut ui, &snapshot), "nothing changed");
+    let rect = shown.node_of_mod.expect("the node of the mod");
+    assert!(rect.w > 20.0 && rect.h > 8.0, "{rect:?}");
+    assert!(rect.x + rect.w <= SIZE.0 as f32 && rect.y + rect.h <= SIZE.1 as f32);
+    // The text is drawn: the pixels of its box are not all the panel behind it.
+    let mut colours = BTreeSet::new();
+    for y in (rect.y as u32)..((rect.y + rect.h) as u32) {
+        for x in (rect.x as u32)..((rect.x + rect.w) as u32) {
+            let at = ((y * SIZE.0 + x) * 4) as usize;
+            colours.insert([pixels[at], pixels[at + 1], pixels[at + 2]]);
+        }
+    }
+    assert!(colours.len() > 3, "{} colour(s) in {rect:?}", colours.len());
+}
 
-    // Two ticks: other countries take their monthly turn, so columns the panel reads change and
-    // the query runs again, but the answer for this province is the same: no rebuild, and a
-    // tooltip the player is reading stays open.
-    host.step(2);
-    host.frame(Duration::ZERO);
-    let later = view.latest();
-    assert_eq!(later.tick, 2);
+#[test]
+fn a_mod_layer_patches_a_panel_and_the_frame_shows_it() {
+    let options = ClientOptions {
+        ui_layers: vec![noting_mod("client_mod_ui")],
+        devtools: false,
+        ..ClientOptions::default()
+    };
+    assert_note_shown(&options, "mod-layer");
+}
+
+/// The bench's scenario finds what it works with on the shipped panels, and says so when a
+/// layer took them away.
+#[test]
+fn the_bench_scenario_says_when_it_did_not_play_out() {
+    let bare = common::scratch("client_bench_bare_ui");
+    let ui = bare.join("ui");
+    std::fs::create_dir_all(&ui).expect("created");
+    std::fs::write(ui.join("layer.jsonc"), r#"{ "namespace": "bare" }"#).expect("written");
+    std::fs::write(
+        ui.join("patch.jsonc"),
+        r#"{ "definitions": [
+  { "op": "patch", "kind": "ui_screen", "id": "main",
+    "patch": { "children": { "$remove_where": { "class": "body" } } } }
+] }"#,
+    )
+    .expect("written");
+
+    for (ui_layers, plays_out) in [(Vec::new(), true), (vec![bare], false)] {
+        let options = ClientOptions {
+            ui_layers,
+            ..ClientOptions::default()
+        };
+        let game = new_game(&options).expect("the game");
+        let script = BenchScript::new(120, BenchSwitches::default());
+        let client = SandboxClient::new(
+            game.db,
+            CommandPort::new(),
+            common::scratch("client_bench").join("bench.prvs"),
+            new_panels(&options).expect("the panels"),
+            Some(Script::Bench(Box::new(script))),
+        );
+        let app = App::new(
+            app_config("bench", (1920.0, 1080.0)),
+            game.map,
+            game.sim,
+            client,
+        );
+        let offscreen = OffscreenOptions {
+            size: (1920, 1080),
+            scale: 1.0,
+            frames: 240,
+            frame_interval: Duration::ZERO,
+            capture: false,
+        };
+        let outcome = match app.run_offscreen(&offscreen) {
+            Ok(outcome) => outcome,
+            Err(AppError::Gfx(GfxError::NoAdapter(why))) => {
+                assert!(
+                    !env_is_one("PARVA_REQUIRE_GPU"),
+                    "PARVA_REQUIRE_GPU=1 but no adapter is available: {why}"
+                );
+                eprintln!("SKIP the bench scenario: no GPU adapter ({why})");
+                return;
+            }
+            Err(error) => panic!("the offscreen run failed: {error}"),
+        };
+        let Some(Script::Bench(script)) = outcome.module.into_script() else {
+            panic!("the script was lost");
+        };
+        assert_eq!(script.notes().len(), 240);
+        let problem = scene_problem(script.notes());
+        assert_eq!(problem.is_none(), plays_out, "{problem:?}");
+    }
+}
+
+/// The same files as a content layer: the content loader leaves its `ui/` alone and the client
+/// reads it as a UI layer, without `--ui-layer`.
+#[test]
+fn the_ui_of_a_content_layer_patches_a_panel() {
+    let options = ClientOptions {
+        content: vec![common::base_layer(), noting_mod("client_mod_content_ui")],
+        devtools: false,
+        ..ClientOptions::default()
+    };
+    assert_note_shown(&options, "mod-content-layer");
+}
+
+/// The interface files of a content layer are not content: changing them swaps nothing. A change
+/// that does reach the content swaps it, asks for a restart or says what is wrong with it.
+#[test]
+fn a_change_of_the_interface_of_a_content_layer_swaps_nothing() {
+    let dir = common::scratch("client_reload");
+    let write = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("created");
+        std::fs::write(path, text).expect("written");
+    };
+    let patch = |amount: &str| {
+        format!(
+            r#"{{ "definitions": [ {{ "op": "patch", "kind": "modifier", "id": "orderly_realm",
+                "patch": {{ "amount": "{amount}" }} }} ] }}"#
+        )
+    };
+    write("patch.jsonc", &patch("0.10"));
+    write("ui/patch.jsonc", r#"{ "definitions": [] }"#);
+
+    let layers = vec![
+        ("base".to_owned(), common::base_layer()),
+        ("mod".to_owned(), dir.clone()),
+    ];
+    let db = common::build_db(&[common::base_layer(), dir.clone()]);
+    let mut host = HostHandle::spawn(new_sim(&db, SEED), paused_config()).expect("the host starts");
+    let mut reload = ContentReload::new(&db, layers, Mode::Dev, None)
+        .expect("the watcher")
+        .expect("something to watch");
+    // The watcher reports a file one look after it came to rest, so two looks see a change.
+    let mut look =
+        |reload: &mut ContentReload| reload.poll(&mut host).or_else(|| reload.poll(&mut host));
+    // The first look records the files as they are.
+    assert!(look(&mut reload).is_none());
+
+    // Interface files, even broken ones: nothing to do with the content.
+    write("ui/patch.jsonc", "{ not a definition");
+    write("ui/screens/extra.jsonc", "[");
+    write("l10n/en/mod.ftl", "mod-note = A note\n");
+    assert!(look(&mut reload).is_none());
+
+    write("patch.jsonc", &patch("0.125"));
+    let swapped = look(&mut reload);
     assert!(
-        !update(&mut panel, &mut ui, &later.snapshot),
-        "the answer did not change"
+        matches!(swapped, Some(ContentReloaded::Swapped(_))),
+        "{swapped:?}"
     );
-    assert_eq!(panel.rebuilds(), 1);
-    drop(update);
+
+    write(
+        "more.jsonc",
+        r#"{ "definitions": [ { "kind": "modifier", "id": "new_one",
+            "data": { "name": "modifier.new_one.name", "amount": "0.05" } } ] }"#,
+    );
+    match look(&mut reload) {
+        Some(ContentReloaded::NeedsRestart(kinds)) => assert_eq!(kinds, ["modifier"]),
+        other => panic!("{other:?}"),
+    }
+
+    write("more.jsonc", "{ first mistake");
+    write("other.jsonc", "{ second mistake");
+    match look(&mut reload) {
+        Some(ContentReloaded::Failed(why)) => {
+            assert!(why.more >= 1, "{why:?}");
+            assert!(why.first.contains("more.jsonc"), "{why:?}");
+            assert!(!why.first.contains('\n'), "{why:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The files the game ships hold the family the client's configuration names: on a machine with
+/// no font at all the panels are still set in it.
+#[test]
+fn the_shipped_fonts_provide_the_family_the_client_configures() {
+    let config = app_config("fonts", (1280.0, 800.0));
+    let family = config.ui_font_family.expect("the client names a family");
+    let mut text = TextSystem::without_system_fonts();
+    for font in UI_FONTS {
+        text.fonts.register_font(font.to_vec()).expect("a font");
+    }
+    assert!(
+        text.set_ui_family(&family),
+        "{:?}",
+        text.fonts.family_names()
+    );
     assert_eq!(
-        query_runs, 2,
-        "the query ran when the columns changed, not otherwise"
+        text.ui_family(),
+        &FamilyChoice::Named(UI_FONT_FAMILY.to_owned())
     );
 }

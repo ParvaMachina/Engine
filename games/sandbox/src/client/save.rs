@@ -15,9 +15,10 @@ use std::path::Path;
 use parva_app::HostHandle;
 use parva_cli::{Game, SimStart};
 use parva_content::ContentDb;
+use parva_l10n::{Arg, MessageRef};
 use parva_save::{
-    Expect, Limits, SaveIdentity, SaveOptions, SimResume, encode_sim, load_save_file,
-    write_save_file,
+    Expect, Limits, ManifestEntry, SaveIdentity, SaveOptions, SimResume, encode_sim,
+    load_save_file, write_save_file,
 };
 use parva_sim::Sim;
 
@@ -38,6 +39,25 @@ pub struct SaveReport {
     pub flushed_ticks: u32,
 }
 
+/// What a load changed to bring a save made with other content up to date.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentChanges {
+    /// How many changes were made.
+    pub changes: usize,
+    /// The options that no longer exist and were forgotten from past events, as
+    /// `definition/option`.
+    pub forgotten: Vec<String>,
+}
+
+/// What a load did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadOutcome {
+    /// The loaded state.
+    pub report: SaveReport,
+    /// What was changed, when the save was not made with this content.
+    pub changes: Option<ContentChanges>,
+}
+
 fn identity(db: &ContentDb) -> SaveIdentity {
     SaveIdentity {
         game_id: SandboxGame.id().to_owned(),
@@ -55,22 +75,61 @@ fn expectation(db: &ContentDb) -> Expect {
     }
 }
 
-fn write_save(sim: &mut Sim, db: &ContentDb, path: &Path) -> Result<SaveReport, String> {
+/// Why a game was not saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    /// Orders were still waiting after every tick the save may take.
+    Busy,
+    /// The simulation failed while applying the waiting orders.
+    Orders(String),
+    /// What the engine or the file system said.
+    Other(String),
+}
+
+impl SaveError {
+    /// The reason as a message argument, in the player's language where the client words it.
+    pub fn reason(&self) -> Arg {
+        match self {
+            SaveError::Busy => Arg::Key(MessageRef::new("save-failed-busy")),
+            SaveError::Orders(error) => Arg::Key(
+                MessageRef::new("save-failed-orders").with("error", Arg::Text(error.clone())),
+            ),
+            SaveError::Other(why) => Arg::Text(why.clone()),
+        }
+    }
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::Busy => f.write_str("commands are still waiting"),
+            SaveError::Orders(error) => {
+                write!(f, "the simulation failed while applying orders: {error}")
+            }
+            SaveError::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+fn write_save(sim: &mut Sim, db: &ContentDb, path: &Path) -> Result<SaveReport, SaveError> {
     let mut flushed = 0;
     while sim.pending_commands() > 0 {
         if flushed == MAX_FLUSH_TICKS {
-            return Err("commands are still waiting; try again in a moment".to_owned());
+            return Err(SaveError::Busy);
         }
         sim.step()
-            .map_err(|error| format!("the simulation failed while applying orders: {error}"))?;
+            .map_err(|error| SaveError::Orders(error.to_string()))?;
         flushed += 1;
     }
     let registry = SandboxGame
         .content_registry(db)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| SaveError::Other(error.to_string()))?;
     let bytes = encode_sim(sim, &identity(db), &registry, &SaveOptions::default())
-        .map_err(|error| error.to_string())?;
-    write_save_file(path, &bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        .map_err(|error| SaveError::Other(error.to_string()))?;
+    write_save_file(path, &bytes)
+        .map_err(|error| SaveError::Other(format!("{}: {error}", path.display())))?;
     Ok(SaveReport {
         tick: sim.tick(),
         hash: sim.world().hash(),
@@ -82,11 +141,15 @@ fn write_save(sim: &mut Sim, db: &ContentDb, path: &Path) -> Result<SaveReport, 
 ///
 /// # Errors
 ///
-/// The reason in words: the session could not be stopped or restarted, an order would not apply,
-/// or the file could not be written. A failure after the session stopped still restarts it.
-pub fn save_game(host: &mut HostHandle, db: &ContentDb, path: &Path) -> Result<SaveReport, String> {
+/// The session could not be stopped or restarted, an order would not apply, or the file could
+/// not be written. A failure after the session stopped still restarts it.
+pub fn save_game(
+    host: &mut HostHandle,
+    db: &ContentDb,
+    path: &Path,
+) -> Result<SaveReport, SaveError> {
     host.swap(|sim| write_save(sim, db, path))
-        .map_err(|error| error.to_string())?
+        .map_err(|error| SaveError::Other(error.to_string()))?
 }
 
 /// Loads the game saved at `path` and starts it in place of the running one.
@@ -101,13 +164,25 @@ pub fn load_game(
     db: &ContentDb,
     port: &CommandPort,
     path: &Path,
-) -> Result<SaveReport, String> {
+) -> Result<LoadOutcome, String> {
     let registry = SandboxGame
         .content_registry(db)
         .map_err(|error| error.to_string())?;
     let loaded = load_save_file(path, &registry, &expectation(db), &Limits::default())
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let resume: SimResume = loaded.resume.clone();
+    let changes = loaded.migration.as_ref().map(|migration| ContentChanges {
+        changes: migration.manifest.len(),
+        forgotten: migration
+            .manifest
+            .iter()
+            .filter_map(|entry| match entry {
+                ManifestEntry::OptionsForgotten { options, .. } => Some(options.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect(),
+    });
     let mut sim = SandboxGame
         .build_sim(
             db,
@@ -127,5 +202,5 @@ pub fn load_game(
         port.raise_above(*seq);
     }
     host.replace(sim).map_err(|error| error.to_string())?;
-    Ok(report)
+    Ok(LoadOutcome { report, changes })
 }

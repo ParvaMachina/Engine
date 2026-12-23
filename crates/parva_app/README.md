@@ -10,6 +10,8 @@ The client application loop: the `App` builder and the `GameModule` trait that t
 - `App` runs the loop in a window (`App::run`) or offscreen (`App::run_offscreen`), the latter for smoke runs and tests on machines without a display.
 - A game is a `GameModule`: it builds its panels, feeds them from the newest published snapshot and turns clicks into commands.
 - The simulation is reached only through `HostHandle`: snapshots to read and `submit` to change. Nothing here can write the world.
+- `AppConfig::surface_size` draws a windowed run into a fixed number of pixels at interface scale 1, whatever the display, for measurements; macOS stretches that surface over the window and pointer positions are mapped into it, elsewhere the window is created at that size in physical pixels. `FrameCx::window` says what window and display the frames are on.
+- `AppConfig::ui_font_family` sets the interface in a font family of the game (installed, or registered by the module in `build`); without it, or when no font has the name, the system UI font is used. The developer tools keep their own font.
 - Each frame is one render pass: the map, then the UI and an optional `Overlay`. GPU timestamps give the frame's GPU time; `FrameTimes` splits the CPU time into work and the `acquire` wait.
 - An overlay is its own failure domain: a panic or error in it switches it off and the game goes on.
 
@@ -26,7 +28,7 @@ UI definitions are content: they layer, patch, take namespaces and extend templa
 | `l10n` | `FtlLayers` reads FTL files in layer order into `parva_l10n::Localization`, within ceilings |
 | `dev_reload` | `DevWatch` and `ShaderReload` over `parva_watch`; development mode only |
 
-Content kinds: `ui_screen` (a `parva_ui` `NodeDef`; the id is the screen name), `ui_style` (a style class), `ui_theme` (colour tokens; all merge) and `ui_binding` (`{"expr": "province.development > 10"}`). A layer's `layer.jsonc` manifest (`{"namespace": "m"}`) sits at the root of its UI directory. The schemas come from `parva_ui`'s own types, so a content file and the runtime definition cannot drift; `UiContentCompiler::schema_json` exports them for editors.
+Content kinds: `ui_screen` (a `parva_ui` `NodeDef`; the id is the screen name), `ui_style` (a style class), `ui_theme` (colour tokens; all merge) and `ui_binding` (`{"expr": "province.development > 10"}`). A layer's `layer.jsonc` manifest (`{"namespace": "m"}`) sits at the root of its UI directory. A content layer may carry its interface in `ui/`: the content loader skips that directory. The schemas come from `parva_ui`'s own types, so a content file and the runtime definition cannot drift; `UiContentCompiler::schema_json` exports them for editors.
 
 Translations: `<layer>/l10n/<locale>/**/*.ftl` or `<layer>/l10n/<locale>.ftl`, base layer first.
 

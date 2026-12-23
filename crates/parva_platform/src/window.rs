@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalSize, Size};
 use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
@@ -15,6 +15,9 @@ pub struct WindowConfig {
     pub title: String,
     /// Initial content size in logical points.
     pub logical_size: (f64, f64),
+    /// Initial content size in physical pixels, whatever the display's scale; with `Some` it
+    /// replaces [`WindowConfig::logical_size`].
+    pub physical_size: Option<(u32, u32)>,
     /// Smallest content size the user can resize to, in logical points.
     pub min_logical_size: Option<(f64, f64)>,
     /// Whether the user can resize the window.
@@ -31,6 +34,7 @@ impl Default for WindowConfig {
         Self {
             title: "ParvaMachina".to_owned(),
             logical_size: (1280.0, 720.0),
+            physical_size: None,
             min_logical_size: None,
             resizable: true,
             decorations: true,
@@ -41,9 +45,13 @@ impl Default for WindowConfig {
 
 impl WindowConfig {
     pub(crate) fn attributes(&self) -> WindowAttributes {
+        let size: Size = match self.physical_size {
+            Some((width, height)) => PhysicalSize::new(width, height).into(),
+            None => LogicalSize::new(self.logical_size.0, self.logical_size.1).into(),
+        };
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(self.logical_size.0, self.logical_size.1))
+            .with_inner_size(size)
             .with_resizable(self.resizable)
             .with_decorations(self.decorations);
         if let Some((w, h)) = self.min_logical_size {

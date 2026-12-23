@@ -50,32 +50,32 @@ Every command takes `--format json`. See [docs/cli.md](../../docs/cli.md) for al
 cargo run --release -p sandbox -- --play
 ```
 
-(with no arguments, the client starts too). You play Italy by default. Click a province to see its panel and the tax commands of its owner; the country table lists every country; hover the tax efficiency to open nested tooltips that explain it down to its sources. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches between the political and the development map mode. The HUD has Save and Load buttons; the file is `sandbox.prvs` unless you pass `--save <FILE>`.
+(with no arguments, the client starts too). You play Italy by default. Click a province to see its panel and the tax commands of its owner; the country table lists every country; hover the tax efficiency to open nested tooltips that explain it down to its sources. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches between the political and the development map mode. The HUD has Save and Load buttons; the file is `sandbox.prvs` unless you pass `--save <FILE>`. The language button (or `--locale tr`) switches between English and Turkish. Events that wait for a choice open a window. The panels are content (`content/ui`, the client's texts in `content/l10n`, the texts of the base content in `content/base/l10n`); see [the command line reference](../../docs/cli.md#the-windowed-client).
 
 Client flags such as `--save`, `--seed`, `--content`, `--screenshot` and `--no-devtools` do not start the client by themselves; give them together with a mode flag: `sandbox --play --save my.prvs`.
 
 ### Without a display
 
 ```bash
-cargo run --release -p sandbox -- --smoke-offscreen --frames 120
+cargo run --release -p sandbox -- --smoke-offscreen --frames 240
 ```
 
 draws the whole frame loop offscreen on a software rasteriser and drives it with a script: select a province, send a tax command, read the explanation tooltip, save and load. It needs a Vulkan adapter (on Linux, `mesa-vulkan-drivers` and `fonts-dejavu-core`). It exits `3` and prints `SKIPPED` when there is none, unless `PARVA_REQUIRE_GPU=1` is set, which makes a missing adapter an error. The development container in `tools/dev/` has one:
 
 ```bash
-tools/dev/run.sh sh -c 'PARVA_REQUIRE_GPU=1 cargo run --release -p sandbox -- --smoke-offscreen --frames 120'
+tools/dev/run.sh sh -c 'PARVA_REQUIRE_GPU=1 cargo run --release -p sandbox -- --smoke-offscreen --frames 240'
 ```
 
-`sandbox --bench` measures frame times in a real window; it is meant for a developer's own machine.
+`sandbox --bench` measures frame times in a real window, drawing 1920 by 1080 physical pixels at interface scale 1 on every display (`--bench-native-scale` draws at the display's own resolution instead, for information only); it is meant for a developer's own machine.
 
 ## What is where
 
 | Path | Contents |
 |---|---|
 | `src/sim/` | The simulation: `tables.rs` (province, country, army, opinion), `systems.rs` (march, combat, siege, economy), `construction.rs`, `diplomacy.rs`, `commands.rs` (set tax rate, move army, declare war, build, set controller), `events.rs` (peace, and how the engine's content events read the sandbox), `ai.rs`, `content.rs` (the content kinds, the writable columns, the modifier keys and the compiled runtime), `migration.rs` (M1 saves), `calendar.rs`, `map.rs`, `setup.rs`, `view.rs`. `SandboxGame` in `mod.rs` implements the engine's `Game` trait. |
-| `src/client/` | The windowed client, a `GameModule` of `parva_app`: HUD, province panel, country table, map modes, explanations, save and load, the offscreen smoke script and the frame-time benchmark. Behind the `client` feature. |
-| `content/base/` | The base content layer: `countries.jsonc` (with templates), `modifiers.jsonc`, `events.jsonc`, `recurring.jsonc`. |
-| `content/mods/test_mod/` | A test mod with the namespace `test_mod`: two `patch` operations and a modifier of its own. |
+| `src/client/` | The windowed client, a `GameModule` of `parva_app`: the data-driven panels, events and notifications, map modes, explanations, save and load, hot reload in debug builds, the offscreen smoke script and the frame-time benchmark. Behind the `client` feature. |
+| `content/base/` | The base content layer: `countries.jsonc` (with templates), `modifiers.jsonc`, `events.jsonc`, `recurring.jsonc`, and their texts in `l10n/<locale>/`. |
+| `content/mods/test_mod/` | A test mod with the namespace `test_mod`: two `patch` operations and a modifier of its own, with its texts in `l10n/`. |
 | `content/rule_tests/` | Rule tests for `sandbox test-rules`. |
 | `map/` | The map: `source/` (province raster and definitions), `baked/sandbox.pmap` (the artifact), `ATTRIBUTION.md`. |
 | `tools/mapsrc/` | The map curation tool, a standalone package outside the workspace. See its README. |

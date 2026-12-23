@@ -43,7 +43,8 @@ pub use dev_reload::{DevWatch, DevWatchError, ShaderOutcome, ShaderReload, Shade
 pub use host::HostHandle;
 pub use l10n::{FtlIssue, FtlLayer, FtlLayers, FtlLoad};
 pub use module::{
-    CpuPhases, FrameCx, FrameProfile, FrameTimes, GameModule, KeyPress, Overlay, OverlayCx, RunMode,
+    CpuPhases, FrameCx, FrameProfile, FrameTimes, GameModule, KeyPress, Overlay, OverlayCx,
+    RunMode, WindowFacts,
 };
 pub use ui_bind::{
     BindError, BindingSet, ColumnMap, ExprResolver, SourceProvider, UI_TABLE, UiSnapshot, UiState,

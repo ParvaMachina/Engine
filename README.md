@@ -59,7 +59,7 @@ Run the tests:
 cargo test --all-targets
 ```
 
-No GPU or display? `cargo run --release -p sandbox -- --smoke-offscreen --frames 120` draws the whole client offscreen on a software Vulkan driver (see [CONTRIBUTING.md](CONTRIBUTING.md) for the packages).
+No GPU or display? `cargo run --release -p sandbox -- --smoke-offscreen --frames 240` draws the whole client offscreen on a software Vulkan driver (see [CONTRIBUTING.md](CONTRIBUTING.md) for the packages).
 
 Prefer not to install Rust? The container in `tools/dev/` builds and tests with the network off: run `tools/dev/run.sh fetch` once, then prefix a command with `tools/dev/run.sh`. The container mounts the repository read-only and every `run.sh` call starts a fresh container, so a command that writes a file must write under `/tmp`, and the commands that share the file must run in one `sh -c`. The record-and-replay example becomes:
 

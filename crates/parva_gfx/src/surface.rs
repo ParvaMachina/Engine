@@ -200,6 +200,12 @@ impl WindowSurface {
         self.needs_configure = true;
     }
 
+    /// Configures the surface again at the next acquire, at the size it has. For a surface
+    /// whose size is not the window's: the windowing system may have resized what is behind it.
+    pub fn reconfigure(&mut self) {
+        self.needs_configure = true;
+    }
+
     /// Acquires the next swap-chain image. Outdated or suboptimal surfaces are reconfigured here.
     pub fn acquire(&mut self, gpu: &Gpu) -> Result<Acquire, GfxError> {
         gpu.ensure_alive()?;

@@ -108,8 +108,10 @@ const SCAN_DEPTH: usize = 32;
 const SCAN_ENTRIES: usize = 10_000;
 
 /// Whether `dir` or a directory below it holds a file that changes something: a
-/// `.json` or `.jsonc` file the content loader reads (the root `layer.jsonc` is
-/// only the manifest), or a translation below `l10n`. A directory it cannot
+/// `.json` or `.jsonc` file (the root `layer.jsonc` is only the manifest), or a
+/// translation below `l10n`. The files below the root `ui/` count too, although
+/// the content loader skips them: they are the interface of the layer, which a
+/// client reads and `validate` does not check. A directory it cannot
 /// read, or a layer too big to look through, counts as holding one: the build
 /// reports such a layer itself.
 fn holds_content_file(source: &DiskSource, dir: &VPath, depth: usize, budget: &mut usize) -> bool {

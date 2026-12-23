@@ -1,10 +1,13 @@
 //! The windowed client of the Sandbox Realm (the `client` feature).
 //!
 //! `parva_app` owns the window, the GPU, the map renderer, the UI and the simulation session;
-//! this module is the game on top of it ([`SandboxClient`], a `GameModule`): a political and a
-//! development map mode, a province panel with the owner's tax commands, a country table, the
-//! explanation of the tax efficiency as nested tooltips, the speed control, save and load, and
-//! the world hash on screen.
+//! this module is the game on top of it ([`SandboxClient`], a `GameModule`): political,
+//! development and debug map modes, the data-driven panels of `content/ui` ([`panels`]) with the
+//! province panel and the owner's tax commands, a country table, the explanation of the tax
+//! efficiency as nested tooltips, the events that wait for a choice and the notifications, the
+//! speed control, English and Turkish, save and load, the world hash on screen, and in
+//! development builds hot reload of the content, the UI definition, the translations and the
+//! shaders ([`reload`]).
 //!
 //! The client never writes the world. It reads published snapshots and sends commands
 //! (`HostView::submit`), which the host validates against the newest snapshot and the simulation
@@ -14,8 +17,9 @@
 //!
 //! - no arguments (or `--play`): the game in a window;
 //! - `--smoke-offscreen [--frames N]`: the same frame loop without a window, driven by a script
-//!   that selects a province, sends a tax command, reads the explanation, saves and loads, and
-//!   checks that the map and the UI were drawn ([`smoke`]);
+//!   that selects a province, sends a tax command, reads the explanation, saves and loads, swaps
+//!   the content, follows an event chain to the player's choice and checks that the map and the
+//!   UI were drawn ([`smoke`]);
 //! - `--bench`: the frame-time measurement of ADR-023 in a window ([`mod@bench`]).
 
 #![allow(
@@ -25,18 +29,21 @@
 
 pub mod bench;
 pub mod commands;
-pub mod country_table;
 pub mod devtools;
 pub mod explain;
-pub mod hud;
 pub mod map_modes;
-pub mod names;
-pub mod png;
-pub mod province_panel;
+pub mod notices;
+pub mod numbers;
+pub mod panels;
+pub mod reload;
 pub mod save;
 pub mod smoke;
-pub mod world;
+pub mod sources;
+pub mod strings;
+pub mod view;
+pub mod widgets;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -47,33 +54,31 @@ use parva_app::{
 };
 use parva_cli::{DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::{ContentDb, DiskSource, Vfs};
-use parva_devtools::InspectorStats;
-use parva_host::{HostConfig, HostView, Speed};
+use parva_devtools::{Inspector, InspectorConfig, InspectorStats};
+use parva_host::{HostConfig, Mode, Published, Speed, TimelineConfig};
+use parva_l10n::{Arg, MessageRef};
 use parva_map::{BakedMap, ProvinceId};
 use parva_platform::{Key, WindowConfig};
-use parva_sim::{Day, Sim, Snapshot};
-use parva_ui::style::{Visual, flex_column, flex_row, gap, lpa, px};
-use parva_ui::taffy::{AlignItems, Position, Rect, Style};
-use parva_ui::{SpeedRequest, SpeedState, TableId, UiEvent};
+use parva_rules::event::EventRuntime;
+use parva_sim::{Sim, Snapshot};
+use parva_ui::{ActionId, DefEvent, SpeedRequest, SpeedState, UiEvent};
 
-use self::commands::{Attempt, CommandPort, SandboxLocalizer, TaxGate, submit_tax};
-use self::country_table::CountryRows;
-use self::hud::{
-    ACTION_LOAD, ACTION_MODE_DEVELOPMENT, ACTION_MODE_POLITICAL, ACTION_SAVE, Hud, HudInfo,
-    SPEED_LEVELS,
+use self::commands::{
+    Attempt, CommandPort, Status, failure_status, submit_choice, submit_controller, submit_tax,
 };
-use self::map_modes::{FactsCache, ModeKind};
-use self::names::{country_name, province_title};
-use self::province_panel::{
-    ACTION_PLAY_AS, ACTION_TAX_DOWN, ACTION_TAX_UP, OwnerView, ProvinceDetails, ProvincePanel,
-    ProvinceView,
+use self::map_modes::{DEBUG_COLUMNS, FactsCache, ModeKind};
+use self::notices::{NoticeKind, NoticeLog, Tone};
+use self::panels::{
+    ACTION_LANGUAGE, ACTION_LOAD, ACTION_MAP_MODE, ACTION_PLAY_AS, ACTION_SAVE, ACTION_SET_TAX,
+    Frame, Panels,
 };
-use self::world::SimView;
+use self::reload::{ContentReload, ContentReloaded};
+use self::sources::SpeedRow;
+use self::widgets::{ACTION_SPEED, SPEED_LEVELS};
 use crate::SandboxGame;
-use crate::sim::calendar::{calendar, start_day};
 use crate::sim::map::baked_map;
+use crate::sim::setup::pack_tag;
 use crate::sim::tables::{CountryId, CountryTable, ProvinceId as ProvinceRow, ProvinceTable};
-use crate::sim::{KIND_IMPASSABLE, KIND_LAND, KIND_WATER};
 
 /// Ticks per second at each level of the speed control (a tick is a day).
 pub const SPEEDS: [u32; SPEED_LEVELS as usize] = [2, 8, 30, 120, 480];
@@ -83,6 +88,17 @@ pub const DEFAULT_SAVE_FILE: &str = "sandbox.prvs";
 
 /// The country the player starts as.
 const DEFAULT_PLAYER: &str = "ita";
+
+/// The family of the panels' text: the fonts of [`UI_FONTS`], so that the panels look the same
+/// on every machine.
+pub const UI_FONT_FAMILY: &str = "DejaVu Sans";
+
+/// The fonts the client registers: DejaVu Sans (regular and bold), shipped with the game under
+/// its licence (`assets/fonts`).
+pub const UI_FONTS: [&[u8]; 2] = [
+    include_bytes!("../../assets/fonts/DejaVuSans.ttf"),
+    include_bytes!("../../assets/fonts/DejaVuSans-Bold.ttf"),
+];
 
 /// How the client was asked to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,11 +111,11 @@ pub enum ClientMode {
     Bench,
 }
 
-/// The fewest frames `--smoke-offscreen --frames` accepts. The smoke script needs about 25 frames
+/// The fewest frames `--smoke-offscreen --frames` accepts. The smoke script needs about 110 frames
 /// on a software adapter (it waits for the simulation thread, so the exact number depends on the
 /// machine); this leaves room, and a value below it is a command line error (exit 2) instead of a
 /// run that fails its own script.
-pub const MIN_SMOKE_FRAMES: u64 = 60;
+pub const MIN_SMOKE_FRAMES: u64 = 180;
 
 const _: () = assert!(smoke::DEFAULT_FRAMES >= MIN_SMOKE_FRAMES);
 
@@ -117,6 +133,10 @@ pub struct ClientOptions {
     pub save_path: Option<PathBuf>,
     /// Content layers, base first (`None`: the game's own).
     pub content: Vec<PathBuf>,
+    /// UI layers over the built-in one: directories with `ui/` and `l10n/`.
+    pub ui_layers: Vec<PathBuf>,
+    /// The language, an index into [`strings::LOCALES`].
+    pub locale: usize,
     /// Whether to attach the developer tools.
     pub devtools: bool,
     /// The diagnostic switches of a bench run (all off by default; any of them makes the
@@ -137,6 +157,8 @@ impl Default for ClientOptions {
             frames: None,
             save_path: None,
             content: Vec::new(),
+            ui_layers: Vec::new(),
+            locale: 0,
             devtools: true,
             bench: bench::BenchSwitches::default(),
             bench_dump: None,
@@ -150,15 +172,18 @@ pub const USAGE: &str = "\
 sandbox client:
   sandbox [--play]                 play in a window
   sandbox --smoke-offscreen        draw frames without a window and check them
-  sandbox --bench                  measure the frame work time (ADR-023)
+  sandbox --bench                  measure the frame work time at 1920x1080 pixels (ADR-023)
 options:
-  --frames N        frames of a smoke or bench run (a smoke run needs at least 60; default 120)
+  --frames N        frames of a smoke or bench run (a smoke run needs at least 180; default 240)
   --seed N          world seed of a new game (default 1)
   --save FILE       the file Save writes and Load reads (default sandbox.prvs)
   --content DIR     a content layer, base first; repeat for more
+  --ui-layer DIR    a layer of panels and texts (DIR/ui, DIR/l10n) over the built-in one
+  --locale en|tr    the language of the game (default en)
   --screenshot FILE write the last frame of a smoke run as a PNG
   --bench-dump FILE with --bench: write one CSV row per measured frame (the verdict stands)
 diagnostic switches of --bench (each makes the verdict INVALID):
+  --bench-native-scale  draw at the display's own resolution and scale
   --bench-no-lod    draw the baked border geometry at every zoom
   --bench-no-borders  do not draw the border pass
   --bench-split-passes  draw the map and the UI in two passes and time each
@@ -201,6 +226,7 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
             "--smoke-offscreen" => options.mode = ClientMode::SmokeOffscreen,
             "--bench" => options.mode = ClientMode::Bench,
             "--no-devtools" => options.devtools = false,
+            "--bench-native-scale" => options.bench.native_scale = true,
             "--bench-no-borders" => options.bench.no_borders = true,
             "--bench-no-lod" => options.bench.no_lod = true,
             "--bench-split-passes" => options.bench.split_passes = true,
@@ -229,6 +255,16 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
             }
             "--save" => options.save_path = Some(PathBuf::from(value("--save")?)),
             "--content" => options.content.push(PathBuf::from(value("--content")?)),
+            "--ui-layer" => options.ui_layers.push(PathBuf::from(value("--ui-layer")?)),
+            "--locale" => {
+                let name = value("--locale")?;
+                options.locale = strings::locale_index(&name).ok_or_else(|| {
+                    format!(
+                        "--locale is one of {}, not `{name}`",
+                        strings::LOCALES.join(", ")
+                    )
+                })?;
+            }
             "--screenshot" => options.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -245,16 +281,10 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
     Ok(options)
 }
 
-/// Compiles the content a run starts from.
-///
-/// # Errors
-///
-/// A layer that cannot be read or content that does not compile.
-pub fn compile_content(layers: &[PathBuf]) -> Result<ContentDb, String> {
-    let compiler = SandboxGame
-        .content_compiler()
-        .map_err(|error| error.to_string())?;
-    let layers: Vec<(String, PathBuf)> = if layers.is_empty() {
+/// The content layers of a run, by name and directory: `layers` when the command line named some,
+/// the game's own otherwise.
+pub fn content_layers(layers: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    if layers.is_empty() {
         SandboxGame
             .default_content_layers()
             .into_iter()
@@ -266,9 +296,20 @@ pub fn compile_content(layers: &[PathBuf]) -> Result<ContentDb, String> {
             .enumerate()
             .map(|(index, path)| (format!("layer-{index}"), path.clone()))
             .collect()
-    };
+    }
+}
+
+/// Compiles the content a run starts from.
+///
+/// # Errors
+///
+/// A layer that cannot be read or content that does not compile.
+pub fn compile_content(layers: &[PathBuf]) -> Result<ContentDb, String> {
+    let compiler = SandboxGame
+        .content_compiler()
+        .map_err(|error| error.to_string())?;
     let mut vfs = Vfs::new();
-    for (name, path) in layers {
+    for (name, path) in content_layers(layers) {
         let source = DiskSource::new(&path)
             .map_err(|error| format!("content layer {}: {error}", path.display()))?;
         vfs.add_layer(name, source)
@@ -290,6 +331,21 @@ pub struct NewGame {
     pub sim: Sim,
     /// The map the renderer draws.
     pub map: Arc<BakedMap>,
+}
+
+impl NewGame {
+    /// The tags of the countries, in row order.
+    pub fn country_tags(&self) -> Vec<u32> {
+        self.sim
+            .world()
+            .table::<CountryTable>()
+            .map_or_else(Vec::new, |countries| {
+                countries
+                    .ids()
+                    .filter_map(|id| countries.get_tag(id))
+                    .collect()
+            })
+    }
 }
 
 /// Builds the content, a new simulation and the map.
@@ -316,6 +372,26 @@ pub fn new_game(options: &ClientOptions) -> Result<NewGame, String> {
     })
 }
 
+/// The panels of a run: the language of the command line, and the content layers (their
+/// translations and any `ui/`) and UI layers over the built-in one.
+///
+/// # Errors
+///
+/// The reason in words.
+pub fn new_panels(options: &ClientOptions) -> Result<Panels, String> {
+    Panels::new(options.locale, &text_layers(options))
+}
+
+/// The directories whose translations (and `ui/`) the client reads over its built-in UI layer:
+/// the content layers, base first, then the UI layers of the command line.
+pub fn text_layers(options: &ClientOptions) -> Vec<PathBuf> {
+    content_layers(&options.content)
+        .into_iter()
+        .map(|(_, path)| path)
+        .chain(options.ui_layers.iter().cloned())
+        .collect()
+}
+
 /// The configuration shared by every mode.
 pub fn app_config(title: &str, logical_size: (f64, f64)) -> AppConfig {
     AppConfig {
@@ -329,22 +405,48 @@ pub fn app_config(title: &str, logical_size: (f64, f64)) -> AppConfig {
             speed: Speed::Paused,
             ..HostConfig::default()
         },
+        ui_font_family: Some(UI_FONT_FAMILY.to_owned()),
         ..AppConfig::default()
     }
 }
 
-/// The developer tools for the sandbox and a handle on what they did, or why they are off.
+/// The developer tools, a handle on what they did and the place the client writes the
+/// localisation problems the tools show.
+pub type DeveloperTools = (
+    Box<dyn Overlay>,
+    Arc<InspectorStats>,
+    devtools::SharedStrings,
+);
+
+/// The developer tools for the sandbox; or why they are off.
+///
+/// # Errors
+///
+/// The reason in words (no font on the machine, a table the names cannot read).
 pub fn developer_tools(
     port: Arc<CommandPort>,
-) -> Result<(Box<dyn Overlay>, Arc<InspectorStats>), String> {
-    let inspector = parva_devtools::Inspector::new(
-        &parva_devtools::InspectorConfig::default(),
+    db: &ContentDb,
+    layers: Vec<PathBuf>,
+    countries: &[u32],
+) -> Result<DeveloperTools, String> {
+    let strings = devtools::SharedStrings::default();
+    let content = devtools::ToolContent::new(db.clone(), layers);
+    let names = devtools::SandboxNames::new(&content, countries)?;
+    let inspector = Inspector::new(
+        &InspectorConfig::default(),
         Box::new(devtools::SandboxTables),
-        Box::new(devtools::SandboxEdits::new(port)),
+        Box::new(devtools::SandboxEdits::new(
+            Arc::clone(&port),
+            Arc::clone(&content),
+        )),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .with_names(Box::new(names))
+    .with_console(Box::new(devtools::SandboxConsole::new(port, content)))
+    .with_rules(Box::new(devtools::SandboxRules))
+    .with_strings(Box::new(strings.clone()));
     let stats = inspector.stats();
-    Ok((Box::new(inspector), stats))
+    Ok((Box::new(inspector), stats, strings))
 }
 
 /// The entry point of the `sandbox` binary when it runs the client.
@@ -378,27 +480,56 @@ fn play(options: &ClientOptions) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let panels = match new_panels(options) {
+        Ok(panels) => panels,
+        Err(message) => {
+            eprintln!("sandbox: {message}");
+            return ExitCode::from(1);
+        }
+    };
     let port = CommandPort::new();
-    let client = SandboxClient::new(
+    let mut client = SandboxClient::new(
         Arc::clone(&game.db),
         Arc::clone(&port),
         options
             .save_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_SAVE_FILE)),
+        panels,
         None,
     );
-    let mut app = App::new(
-        app_config("ParvaMachina - Sandbox Realm", (1280.0, 800.0)),
-        game.map,
-        game.sim,
-        client,
-    );
+    let mode = Mode::for_build();
+    let mut config = app_config("ParvaMachina - Sandbox Realm", (1280.0, 800.0));
+    let mut overlay = None;
     if options.devtools {
-        match developer_tools(port) {
-            Ok((overlay, _)) => app = app.with_overlay(overlay),
+        match developer_tools(
+            Arc::clone(&port),
+            &game.db,
+            text_layers(options),
+            &game.country_tags(),
+        ) {
+            Ok((tools, _, strings)) => {
+                client.share_strings(strings);
+                overlay = Some(tools);
+                // The timeline records keyframes, which only development builds may do.
+                if mode == Mode::Dev {
+                    config.timeline = Some(TimelineConfig::default());
+                }
+            }
             Err(message) => eprintln!("sandbox: the developer tools are off: {message}"),
         }
+    }
+    if let Err(message) = client.watch(mode, &options.content, Some(reload::INTERVAL)) {
+        eprintln!("sandbox: hot reload is off: {message}");
+    }
+    let mut app = App::new(config, game.map, game.sim, client);
+    if let Some(overlay) = overlay {
+        app = app.with_overlay(overlay);
+    }
+    match reload::shader_reload(mode) {
+        Ok(Some(shaders)) => app = app.with_shader_reload(shaders),
+        Ok(None) => {}
+        Err(message) => eprintln!("sandbox: shader reload is off: {message}"),
     }
     match app.run() {
         Ok(outcome) => {
@@ -414,12 +545,17 @@ fn play(options: &ClientOptions) -> ExitCode {
     }
 }
 
+/// A driver of the caller ([`Script::Custom`]).
+pub type Driver = Box<dyn FnMut(&mut SandboxClient, &mut FrameCx<'_>)>;
+
 /// What a script can be.
 pub enum Script {
     /// The smoke script of `--smoke-offscreen`.
-    Smoke(smoke::SmokeScript),
+    Smoke(Box<smoke::SmokeScript>),
     /// The measurement script of `--bench`.
     Bench(Box<bench::BenchScript>),
+    /// A driver of the caller, run after every frame's update (tests).
+    Custom(Driver),
 }
 
 impl Script {
@@ -427,15 +563,9 @@ impl Script {
         match self {
             Script::Smoke(script) => script.step(client, cx),
             Script::Bench(script) => script.step(client, cx),
+            Script::Custom(driver) => driver(client, cx),
         }
     }
-}
-
-/// The panels, built once the UI exists.
-struct Panels {
-    hud: Hud,
-    province: ProvincePanel,
-    table: TableId,
 }
 
 /// The game module of the sandbox.
@@ -443,45 +573,86 @@ pub struct SandboxClient {
     db: Arc<ContentDb>,
     port: Arc<CommandPort>,
     save_path: PathBuf,
-    panels: Option<Panels>,
+    panels: Panels,
     facts: Option<FactsCache>,
-    countries: CountryRows,
     player: Option<CountryId>,
-    player_version: u64,
     selected: Option<ProvinceId>,
-    selection_version: u64,
     mode: ModeKind,
+    debug_column: usize,
     level: u8,
-    notice: String,
+    status: Option<Status>,
+    notices: NoticeLog,
+    /// Choices the player answered that the simulation has not taken yet.
+    answered: BTreeSet<u64>,
     seen_generation: u64,
+    reload: Option<ContentReload>,
+    strings: Option<devtools::SharedStrings>,
+    fonts_registered: bool,
+    frames: u64,
     script: Option<Script>,
 }
 
 impl SandboxClient {
-    /// A client over `db`. `script`, when given, drives it (smoke and bench runs).
+    /// A client over `db`, showing `panels`. `script`, when given, drives it (smoke and bench
+    /// runs).
     pub fn new(
         db: Arc<ContentDb>,
         port: Arc<CommandPort>,
         save_path: PathBuf,
+        panels: Panels,
         script: Option<Script>,
     ) -> SandboxClient {
         SandboxClient {
             db,
             port,
             save_path,
-            panels: None,
+            panels,
             facts: None,
-            countries: CountryRows::new(),
             player: None,
-            player_version: 0,
             selected: None,
-            selection_version: 0,
             mode: ModeKind::Political,
+            debug_column: 0,
             level: 2,
-            notice: String::new(),
+            status: None,
+            notices: NoticeLog::default(),
+            answered: BTreeSet::new(),
             seen_generation: 0,
+            reload: None,
+            strings: None,
+            fonts_registered: false,
+            frames: 0,
             script,
         }
+    }
+
+    /// Records the localisation problems for the developer tools.
+    pub fn share_strings(&mut self, strings: devtools::SharedStrings) {
+        self.strings = Some(strings);
+    }
+
+    /// Watches the content layers, the panels and the translations for changes, in development
+    /// builds. `interval` of `None` is for a caller that drives the watchers itself.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a watcher cannot start.
+    pub fn watch(
+        &mut self,
+        mode: Mode,
+        content: &[PathBuf],
+        interval: Option<std::time::Duration>,
+    ) -> Result<(), String> {
+        if mode != Mode::Dev {
+            return Ok(());
+        }
+        self.reload = ContentReload::new(&self.db, content_layers(content), mode, interval)?;
+        let pipeline = self.panels.pipeline();
+        match interval {
+            Some(interval) => pipeline.start_watching(mode, true, interval),
+            None => pipeline.watch_manually(mode, true),
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     /// The script, once the run is over.
@@ -489,26 +660,29 @@ impl SandboxClient {
         self.script
     }
 
-    /// Every text of the province panel (what a check reads).
-    fn province_text(&self, cx: &FrameCx<'_>) -> String {
-        self.panels
-            .as_ref()
-            .map(|panels| panels.province.text(cx.ui))
-            .unwrap_or_default()
+    /// The panels.
+    pub fn panels(&self) -> &Panels {
+        &self.panels
     }
 
-    /// The text of the HUD's hash label.
-    fn hud_hash_text(&self, cx: &FrameCx<'_>) -> String {
-        self.panels
-            .as_ref()
-            .and_then(|panels| cx.ui.tree().text(panels.hud.hash_node()))
-            .unwrap_or_default()
-            .to_owned()
+    /// The content in use (it changes with a content reload).
+    pub fn db(&self) -> &Arc<ContentDb> {
+        &self.db
     }
 
-    fn select(&mut self, cx: &mut FrameCx<'_>, province: Option<ProvinceId>) {
+    /// The country the player plays.
+    pub fn player(&self) -> Option<CountryId> {
+        self.player
+    }
+
+    /// The notifications of the player.
+    pub fn notices(&self) -> &NoticeLog {
+        &self.notices
+    }
+
+    /// Selects `province` (`None`: nothing).
+    pub fn select(&mut self, cx: &mut FrameCx<'_>, province: Option<ProvinceId>) {
         self.selected = province;
-        self.selection_version += 1;
         cx.map.select(province);
     }
 
@@ -542,41 +716,44 @@ impl SandboxClient {
         cx.camera.look_at(x, y, viewport);
     }
 
-    fn set_player(&mut self, id: CountryId) {
-        if self.player != Some(id) {
-            self.player = Some(id);
-            self.player_version += 1;
+    /// Plays `id`: the simulation is told that the player orders it and answers its choices, and
+    /// that the AI takes the country the player played before.
+    pub fn set_player(&mut self, cx: &mut FrameCx<'_>, id: CountryId) {
+        if self.player == Some(id) {
+            return;
+        }
+        let previous = self.player.replace(id);
+        if let Some(previous) = previous {
+            self.order_controller(cx, previous, true);
+        }
+        let published = cx.host.latest();
+        let by_ai = published
+            .snapshot
+            .table::<CountryTable>()
+            .and_then(|countries| countries.get_ai(id))
+            .unwrap_or(false);
+        // The order to the previous country may still wait, so this one may still read as the
+        // player's when it was the player's a moment ago.
+        if by_ai || previous.is_some() {
+            self.order_controller(cx, id, false);
         }
     }
 
-    fn player_label(&self, snapshot: &Snapshot) -> String {
-        let tag = self.player.and_then(|id| {
-            snapshot
-                .table::<CountryTable>()
-                .and_then(|countries| countries.get_tag(id))
-        });
-        tag.map_or_else(|| "nobody".to_owned(), country_name)
+    fn order_controller(&mut self, cx: &mut FrameCx<'_>, country: CountryId, ai: bool) {
+        if let Err(attempt) = submit_controller(cx.host.view(), &self.port, country, ai) {
+            self.status = Some(attempt.status().clone());
+        }
     }
 
-    fn default_player(snapshot: &Snapshot) -> Option<CountryId> {
+    /// The country a world is played as: the one it says a player orders, or the default one.
+    fn world_player(snapshot: &Snapshot) -> Option<CountryId> {
         let countries = snapshot.table::<CountryTable>()?;
-        let wanted = crate::sim::setup::pack_tag(DEFAULT_PLAYER);
+        let wanted = pack_tag(DEFAULT_PLAYER);
         countries
             .ids()
-            .find(|id| countries.get_tag(*id) == wanted)
+            .find(|id| countries.get_ai(*id) == Some(false))
+            .or_else(|| countries.ids().find(|id| countries.get_tag(*id) == wanted))
             .or_else(|| countries.ids().next())
-    }
-
-    /// The date of a tick, as text.
-    fn date_text(tick: u64) -> String {
-        let day = i64::try_from(tick)
-            .ok()
-            .and_then(|ticks| start_day().0.checked_add(ticks))
-            .map(Day);
-        match day.map(|day| calendar().date_of(day)) {
-            Some(Ok(date)) => date.to_string(),
-            _ => "unknown".to_owned(),
-        }
     }
 
     /// The owner of the selected province and its tax rate, from the newest snapshot.
@@ -601,51 +778,52 @@ impl SandboxClient {
     /// Sends the command that moves the tax of the selected province's owner one step.
     pub fn issue_tax(&mut self, cx: &mut FrameCx<'_>, up: bool) -> Attempt {
         let attempt = self.try_tax(cx, up);
-        self.notice = match &attempt {
-            Attempt::Queued(text) | Attempt::Refused(text) => text.clone(),
-        };
+        self.status = Some(attempt.status().clone());
         attempt
     }
 
     fn try_tax(&mut self, cx: &mut FrameCx<'_>, up: bool) -> Attempt {
         let Some(player) = self.player else {
-            return Attempt::Refused("There is no country to act for".to_owned());
+            return Attempt::Refused(Status::plain("status-no-player"));
         };
         let Some((owner, rate)) = self.selected_owner(cx) else {
-            return Attempt::Refused("Select a province that has an owner first".to_owned());
+            return Attempt::Refused(Status::plain("status-select-owner"));
         };
-        let gate = TaxGate::check(cx.host.view(), player, owner, rate, up);
+        let gate = commands::TaxGate::check(cx.host.view(), player, owner, rate, up);
         if !gate.allowed {
-            let reason = gate.why_not.map_or_else(
-                || "refused".to_owned(),
-                |why| why.message(&SandboxLocalizer),
+            return Attempt::Refused(
+                gate.why_not
+                    .map_or_else(|| Status::plain("status-queue-full"), Status::Refused),
             );
-            return Attempt::Refused(reason);
         }
-        let label = {
-            let published = cx.host.latest();
-            published
-                .snapshot
-                .table::<CountryTable>()
-                .and_then(|countries| countries.get_tag(owner))
-                .map_or_else(|| "the country".to_owned(), country_name)
-        };
-        submit_tax(
-            cx.host.view(),
-            &self.port,
-            player,
-            owner,
-            gate.target,
-            &label,
-        )
+        let tag = cx
+            .host
+            .latest()
+            .snapshot
+            .table::<CountryTable>()
+            .and_then(|countries| countries.get_tag(owner))
+            .unwrap_or_default();
+        let name = MessageRef::new(strings::country_key(&self.db, tag));
+        submit_tax(cx.host.view(), &self.port, player, owner, gate.target, name)
     }
 
-    fn set_mode(&mut self, cx: &mut FrameCx<'_>, mode: ModeKind) {
+    /// Shows the map in `mode`; choosing the debug mode again moves to the next column.
+    pub fn set_mode(&mut self, cx: &mut FrameCx<'_>, mode: ModeKind) {
+        if mode == ModeKind::Debug && self.mode == ModeKind::Debug {
+            self.debug_column = (self.debug_column + 1) % DEBUG_COLUMNS.len();
+        }
+        if self.mode != mode
+            && let Some(facts) = &mut self.facts
+        {
+            facts.invalidate();
+        }
         self.mode = mode;
         cx.map.set_mode(mode.map_mode());
-        if let Some(panels) = &mut self.panels {
-            panels.hud.show_mode(cx.ui, mode);
-        }
+    }
+
+    /// Shows the panels in the next language.
+    pub fn switch_language(&mut self) {
+        self.panels.switch_language();
     }
 
     fn apply_speed(&mut self, cx: &mut FrameCx<'_>, request: SpeedRequest) {
@@ -663,212 +841,262 @@ impl SandboxClient {
             }
         };
         if let Err(error) = cx.host.set_speed(speed) {
-            self.notice = format!("The speed could not be changed: {error}");
+            self.status = Some(Status::message(
+                "status-speed-failed",
+                vec![("reason", Arg::Text(error.to_string()))],
+            ));
         }
     }
 
-    /// Saves the game to the save file.
-    pub fn save(&mut self, cx: &mut FrameCx<'_>) -> Result<save::SaveReport, String> {
-        let result = save::save_game(cx.host, &self.db, &self.save_path);
-        self.notice = match &result {
-            Ok(report) => format!(
-                "Saved tick {} (hash {:#018x}) to {}",
-                report.tick,
-                report.hash,
-                self.save_path.display()
+    /// Adds a notification and shows it in the status line.
+    fn tell(&mut self, tone: Tone, status: Status) {
+        self.notices.push(tone, NoticeKind::Client(status.clone()));
+        self.status = Some(status);
+    }
+
+    fn file_args(&self, report: &save::SaveReport) -> Vec<(&'static str, Arg)> {
+        vec![
+            (
+                "tick",
+                Arg::Int(i64::try_from(report.tick).unwrap_or(i64::MAX)),
             ),
-            Err(why) => format!("Save failed: {why}"),
-        };
+            ("hash", Arg::Text(format!("{:#018x}", report.hash))),
+            ("path", Arg::Text(self.save_path.display().to_string())),
+        ]
+    }
+
+    /// Saves the game to the save file.
+    pub fn save(&mut self, cx: &mut FrameCx<'_>) -> Result<save::SaveReport, save::SaveError> {
+        let result = save::save_game(cx.host, &self.db, &self.save_path);
+        match &result {
+            Ok(report) => {
+                let status = Status::message("notice-saved", self.file_args(report));
+                self.tell(Tone::Good, status);
+            }
+            Err(why) => {
+                tracing::warn!(%why, "the game was not saved");
+                let status = Status::message("notice-save-failed", vec![("reason", why.reason())]);
+                self.tell(Tone::Urgent, status);
+            }
+        }
         result
     }
 
     /// Loads the game from the save file.
-    pub fn load(&mut self, cx: &mut FrameCx<'_>) -> Result<save::SaveReport, String> {
+    pub fn load(&mut self, cx: &mut FrameCx<'_>) -> Result<save::LoadOutcome, String> {
         let result = save::load_game(cx.host, &self.db, &self.port, &self.save_path);
-        self.notice = match &result {
-            Ok(report) => format!(
-                "Loaded tick {} (hash {:#018x}) from {}",
-                report.tick,
-                report.hash,
-                self.save_path.display()
+        match &result {
+            Ok(outcome) => {
+                // The loaded world says who plays; what was pending before is gone.
+                self.player = None;
+                self.answered.clear();
+                self.notices.world_replaced();
+                // The load first, so that what it has to warn about is the newest.
+                let status = Status::message("notice-loaded", self.file_args(&outcome.report));
+                self.tell(Tone::Good, status);
+                if let Some(changes) = &outcome.changes {
+                    let count = i64::try_from(changes.changes).unwrap_or(i64::MAX);
+                    self.tell(
+                        Tone::Urgent,
+                        Status::message("notice-content-changed", vec![("count", Arg::Int(count))]),
+                    );
+                    if !changes.forgotten.is_empty() {
+                        let options = changes.forgotten.join(", ");
+                        self.tell(
+                            Tone::Urgent,
+                            Status::message(
+                                "notice-options-forgotten",
+                                vec![("options", Arg::Text(options))],
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(why) => self.tell(
+                Tone::Urgent,
+                Status::message(
+                    "notice-load-failed",
+                    vec![("reason", Arg::Text(why.clone()))],
+                ),
             ),
-            Err(why) => format!("Load failed: {why}"),
-        };
+        }
         result
     }
 
-    fn handle_action(&mut self, cx: &mut FrameCx<'_>, action: parva_ui::ActionId) {
-        if let Some(request) = self
-            .panels
-            .as_ref()
-            .and_then(|panels| panels.hud.speed.decode(action))
-        {
-            self.apply_speed(cx, request);
+    /// Answers the pending choice `instance` with option `option`.
+    pub fn choose(&mut self, cx: &mut FrameCx<'_>, instance: u64, option: u32) {
+        let Some(player) = self.player else {
             return;
-        }
-        match action {
-            ACTION_MODE_POLITICAL => self.set_mode(cx, ModeKind::Political),
-            ACTION_MODE_DEVELOPMENT => self.set_mode(cx, ModeKind::Development),
-            ACTION_SAVE => {
-                let _ = self.save(cx);
+        };
+        let option = u16::try_from(option).unwrap_or(u16::MAX);
+        match submit_choice(cx.host.view(), &self.port, player, instance, option) {
+            Ok(()) => {
+                self.answered.insert(instance);
             }
-            ACTION_LOAD => {
-                let _ = self.load(cx);
+            Err(attempt) => {
+                let published = cx.host.latest();
+                let reason =
+                    attempt
+                        .status()
+                        .render(self.panels.l10n(), &self.db, &published.snapshot);
+                self.tell(
+                    Tone::Urgent,
+                    Status::message("notice-choice-failed", vec![("reason", Arg::Text(reason))]),
+                );
             }
-            ACTION_TAX_DOWN => {
-                let _ = self.issue_tax(cx, false);
-            }
-            ACTION_TAX_UP => {
-                let _ = self.issue_tax(cx, true);
-            }
-            ACTION_PLAY_AS => {
-                if let Some((owner, _)) = self.selected_owner(cx) {
-                    self.set_player(owner);
-                }
-            }
-            _ => {}
         }
     }
 
-    fn build_panels(&mut self, cx: &mut FrameCx<'_>) {
-        let scale = cx.ui.scale();
-        let root = cx.ui.root();
-        let margin = lpa(8.0 * scale);
-        let layer = cx.ui.tree_mut().add_box(
-            root,
-            Style {
-                position: Position::Absolute,
-                inset: Rect {
-                    left: margin,
-                    right: margin,
-                    top: margin,
-                    bottom: margin,
-                },
-                gap: gap(0.0, 8.0 * scale),
-                ..flex_column()
-            },
-            Visual::default(),
-        );
-        let hud = Hud::build(cx.ui, layer);
-        let middle = cx.ui.tree_mut().add_box(
-            layer,
-            Style {
-                flex_grow: 1.0,
-                gap: gap(8.0 * scale, 0.0),
-                min_size: parva_ui::taffy::Size {
-                    width: lpa(0.0),
-                    height: lpa(0.0),
-                },
-                align_items: AlignItems::STRETCH,
-                ..flex_row()
-            },
-            Visual::default(),
-        );
-        let province = ProvincePanel::build(cx.ui, middle);
-        cx.ui.tree_mut().add_box(
-            middle,
-            Style {
-                flex_grow: 1.0,
-                ..Style::default()
-            },
-            Visual::default(),
-        );
-        let table = cx.ui.add_table(
-            middle,
-            Style {
-                size: parva_ui::taffy::Size {
-                    width: px(460.0 * scale),
-                    height: parva_ui::taffy::style_helpers::auto(),
-                },
-                flex_shrink: 0.0,
-                ..Style::default()
-            },
-            &country_table::spec(),
-        );
-        self.panels = Some(Panels {
-            hud,
-            province,
-            table,
-        });
-    }
-}
-
-/// What the province panel's query reads besides the snapshot.
-pub struct ProvinceInputs<'a> {
-    /// The province selected on the map.
-    pub selected: Option<ProvinceId>,
-    /// The country the player plays.
-    pub player: Option<CountryId>,
-    /// The content (the names of the modifiers).
-    pub db: &'a ContentDb,
-    /// The host, for the pre-validation of the tax commands.
-    pub host: &'a HostView,
-    /// The map.
-    pub map: &'a BakedMap,
-    /// The world.
-    pub snapshot: &'a Snapshot,
-}
-
-/// The province panel's query: the selected province, its owner, the owner's tax commands as the
-/// rules would take them now, and the explanation of the tax efficiency. It runs only when a
-/// column the panel reads changed.
-pub fn province_view(inputs: &ProvinceInputs<'_>) -> ProvinceView {
-    let selected = inputs.selected.and_then(|id| {
-        let row = inputs.map.graph().index_of(id)?;
-        let info = inputs.map.graph().provinces().get(row)?;
-        let provinces = inputs.snapshot.table::<ProvinceTable>()?;
-        let countries = inputs.snapshot.table::<CountryTable>()?;
-        let province = provinces.get(ProvinceRow::new(u32::try_from(row).ok()?, 0))?;
-        let owner = (!province.owner.is_none())
-            .then(|| {
-                countries
-                    .get(province.owner)
-                    .map(|country| (province.owner, country))
-            })
-            .flatten()
-            .map(|(id, country)| {
-                let gate = |up: bool| match inputs.player {
-                    Some(player) => TaxGate::check(inputs.host, player, id, country.tax_rate, up),
-                    None => TaxGate {
-                        target: country.tax_rate,
-                        allowed: false,
-                        why_not: None,
-                    },
+    fn handle_def_event(&mut self, cx: &mut FrameCx<'_>, event: DefEvent) {
+        match event {
+            DefEvent::Action { action, args } => {
+                let arg = |name: &str| {
+                    args.iter()
+                        .find(|(candidate, _)| candidate == name)
+                        .map_or(0, |(_, value)| *value)
                 };
-                OwnerView {
-                    name: country_name(country.tag),
-                    treasury: country.treasury,
-                    tax_rate: country.tax_rate,
-                    stability: country.stability,
-                    at_war: country.at_war,
-                    is_player: inputs.player == Some(id),
-                    down: gate(false),
-                    up: gate(true),
-                    efficiency: explain::tax_efficiency_tooltip(inputs.snapshot, inputs.db, id)
-                        .map(|(breakdown, tooltip)| (breakdown.total, tooltip)),
+                match action {
+                    ACTION_MAP_MODE => {
+                        let mode = match arg("mode") {
+                            1 => ModeKind::Development,
+                            2 => ModeKind::Debug,
+                            _ => ModeKind::Political,
+                        };
+                        self.set_mode(cx, mode);
+                    }
+                    ACTION_SET_TAX => {
+                        let _ = self.issue_tax(cx, arg("up") != 0);
+                    }
+                    ACTION_PLAY_AS => {
+                        if let Some((owner, _)) = self.selected_owner(cx) {
+                            self.set_player(cx, owner);
+                        }
+                    }
+                    ACTION_SAVE => {
+                        let _ = self.save(cx);
+                    }
+                    ACTION_LOAD => {
+                        let _ = self.load(cx);
+                    }
+                    ACTION_LANGUAGE => self.switch_language(),
+                    _ => {}
                 }
+            }
+            DefEvent::EventChoice { instance, option } => self.choose(cx, instance, option),
+            DefEvent::NotificationActivated { .. } => {
+                let capital = self.player.and_then(|player| {
+                    cx.host
+                        .latest()
+                        .snapshot
+                        .table::<CountryTable>()?
+                        .get_capital(player)
+                });
+                if let Some(province) =
+                    capital.and_then(|capital| Self::province_at_row(cx, capital.index()))
+                {
+                    self.select_and_show(cx, province);
+                }
+            }
+            DefEvent::LinkActivated { .. } => {}
+        }
+    }
+
+    fn reload_changes(&mut self, cx: &mut FrameCx<'_>) {
+        for failure in self.panels.poll_dev(cx.ui) {
+            self.tell(Tone::Urgent, failure);
+        }
+        let Some(reload) = &mut self.reload else {
+            return;
+        };
+        match reload.poll(cx.host) {
+            None => {}
+            Some(ContentReloaded::Swapped(db)) => {
+                self.db = db;
+                self.tell(Tone::Good, Status::plain("notice-swap"));
+            }
+            Some(ContentReloaded::NeedsRestart(kinds)) => {
+                let kinds = Arg::Text(kinds.join(", "));
+                self.tell(
+                    Tone::Urgent,
+                    Status::message("notice-swap-restart", vec![("kinds", kinds)]),
+                );
+            }
+            Some(ContentReloaded::Failed(why)) => {
+                self.tell(
+                    Tone::Urgent,
+                    failure_status("notice-swap-failed", why.first, why.more),
+                );
+            }
+        }
+    }
+
+    /// Brings the player, the notifications and the map facts up to date with `published`.
+    fn follow(&mut self, cx: &mut FrameCx<'_>, published: &Published) {
+        let snapshot = &published.snapshot;
+        if self.player.is_none()
+            && let Some(player) = Self::world_player(snapshot)
+        {
+            self.set_player(cx, player);
+        }
+        if let Some(player) = self.player
+            && let Some(events) = snapshot.resource::<EventRuntime>()
+        {
+            self.notices.observe(published, player, events.set());
+        }
+        let Some(facts) = &mut self.facts else {
+            return;
+        };
+        let refreshed = if self.mode == ModeKind::Debug {
+            let version = snapshot.table::<ProvinceTable>().map_or(0, |provinces| {
+                use parva_sim::{AnyColumn, AnyTable};
+                provinces
+                    .column_by_name(DEBUG_COLUMNS[self.debug_column % DEBUG_COLUMNS.len()])
+                    .map_or(0, AnyColumn::root_hash)
             });
-        Some(ProvinceDetails {
-            title: province_title(&info.key),
-            kind: match province.kind {
-                KIND_LAND => "Land",
-                KIND_WATER => "Water",
-                KIND_IMPASSABLE => "Impassable",
-                _ => "Unknown",
+            facts.refresh_debug(snapshot, cx.map, self.debug_column, version)
+        } else {
+            facts.refresh(snapshot, cx.map)
+        };
+        if let Err(error) = refreshed {
+            tracing::error!(%error, "the map facts could not be applied");
+        }
+    }
+
+    fn show(&mut self, cx: &mut FrameCx<'_>, published: Arc<Published>) {
+        let speed = speed_state(cx.host.speed(), self.level);
+        let overlay_failure = cx.overlay_failure.map(|failure| {
+            Status::message(
+                "status-devtools-stopped",
+                vec![("reason", Arg::Text(failure.to_owned()))],
+            )
+        });
+        let map = Arc::clone(cx.map.map());
+        let host = cx.host.view().clone();
+        let frame = Frame {
+            db: &self.db,
+            host: &host,
+            map: &map,
+            published,
+            player: self.player,
+            selected: self.selected,
+            mode: self.mode,
+            debug_column: self.debug_column,
+            speed: SpeedRow {
+                paused: speed.paused,
+                level: speed.level,
             },
-            development: province.development,
-            population: province.population,
-            besieger: (!province.besieger.is_none())
-                .then(|| countries.get_tag(province.besieger))
-                .flatten()
-                .map(country_name),
-            owner,
-        })
-    });
-    ProvinceView { selected }
+            status: overlay_failure.as_ref().or(self.status.as_ref()),
+            notices: &self.notices,
+            answered: &self.answered,
+        };
+        for event in self.panels.update(cx.ui, &frame) {
+            self.handle_def_event(cx, event);
+        }
+    }
 }
 
-fn level_speed(level: u8) -> Speed {
+/// The host speed of a level of the speed control.
+pub fn level_speed(level: u8) -> Speed {
     let index = usize::from(level.clamp(1, SPEED_LEVELS)) - 1;
     Speed::running(SPEEDS[index]).unwrap_or(Speed::Paused)
 }
@@ -898,81 +1126,43 @@ impl GameModule for SandboxClient {
     }
 
     fn build(&mut self, cx: &mut FrameCx<'_>) -> Result<(), AppError> {
-        if self.facts.is_none() {
-            self.facts = Some(FactsCache::new(cx.map));
-        } else if let Some(facts) = &mut self.facts {
-            facts.invalidate();
+        if !self.fonts_registered {
+            for font in UI_FONTS {
+                cx.text
+                    .fonts
+                    .register_font(font.to_vec())
+                    .map_err(|error| AppError::Module(error.to_string()))?;
+            }
+            self.fonts_registered = true;
         }
-        self.build_panels(cx);
-        // Everything the panels show is read again on the next update.
-        self.selection_version += 1;
-        self.countries = CountryRows::new();
+        match &mut self.facts {
+            Some(facts) => facts.invalidate(),
+            None => self.facts = Some(FactsCache::new(cx.map)),
+        }
+        self.panels.build(cx.ui).map_err(AppError::Module)?;
         cx.map.set_mode(self.mode.map_mode());
         cx.map.select(self.selected);
-        if let Some(panels) = &mut self.panels {
-            panels.hud.show_mode(cx.ui, self.mode);
-        }
         Ok(())
     }
 
     fn update(&mut self, cx: &mut FrameCx<'_>) {
-        let published = cx.host.latest();
-        let snapshot = &published.snapshot;
+        self.reload_changes(cx);
         let generation = cx.host.generation();
         if generation != self.seen_generation {
             self.seen_generation = generation;
+            // The world may have changed under the selection (a loaded game).
             if let Some(facts) = &mut self.facts {
                 facts.invalidate();
             }
-            // The world may have changed under the selection (a loaded game).
-            self.selection_version += 1;
         }
-        if self.player.is_none()
-            && let Some(player) = Self::default_player(snapshot)
+        let published = cx.host.latest();
+        self.follow(cx, &published);
+        self.show(cx, published);
+        self.frames += 1;
+        if self.frames % 30 == 1
+            && let Some(strings) = &self.strings
         {
-            self.set_player(player);
-        }
-        if let Some(facts) = &mut self.facts
-            && let Err(error) = facts.refresh(snapshot, cx.map)
-        {
-            tracing::error!(%error, "the map facts could not be applied");
-        }
-
-        let view = SimView::new(snapshot, self.selection_version, self.player_version);
-        self.countries.refresh(snapshot, &view);
-        let date = Self::date_text(published.tick);
-        let player = self.player_label(snapshot);
-        let speed = speed_state(cx.host.speed(), self.level);
-        let notice = if let Some(failure) = cx.overlay_failure {
-            format!("Developer tools stopped: {failure}")
-        } else {
-            self.notice.clone()
-        };
-        if let Some(panels) = &mut self.panels {
-            panels.hud.show(
-                cx.ui,
-                &HudInfo {
-                    date: &date,
-                    tick: published.tick,
-                    hash: published.hash,
-                    player: &player,
-                    status: &notice,
-                },
-            );
-            panels.hud.show_speed(cx.ui, speed);
-            let map = Arc::clone(cx.map.map());
-            let host = cx.host.view().clone();
-            panels.province.update(cx.ui, &view, |_| {
-                province_view(&ProvinceInputs {
-                    selected: self.selected,
-                    player: self.player,
-                    db: &self.db,
-                    host: &host,
-                    map: &map,
-                    snapshot,
-                })
-            });
-            cx.ui.update_table(panels.table, &self.countries);
+            strings.record(self.panels.l10n());
         }
 
         if let Some(mut script) = self.script.take() {
@@ -983,14 +1173,22 @@ impl GameModule for SandboxClient {
 
     fn ui_event(&mut self, cx: &mut FrameCx<'_>, event: UiEvent) {
         match event {
-            UiEvent::Action(action) => self.handle_action(cx, action),
+            UiEvent::Action(ActionId(action))
+                if (ACTION_SPEED..=ACTION_SPEED + u32::from(SPEED_LEVELS)).contains(&action) =>
+            {
+                let request = match u8::try_from(action - ACTION_SPEED) {
+                    Ok(0) | Err(_) => SpeedRequest::TogglePause,
+                    Ok(level) => SpeedRequest::SetLevel(level),
+                };
+                self.apply_speed(cx, request);
+            }
+            UiEvent::Action(_) | UiEvent::SortChanged { .. } => {}
             UiEvent::RowActivated { row, .. } => {
-                let capital = self.countries.row(row).map(|country| country.capital);
+                let capital = self.panels.capital_of_row(row);
                 if let Some(province) = capital.and_then(|row| Self::province_at_row(cx, row)) {
                     self.select_and_show(cx, province);
                 }
             }
-            UiEvent::SortChanged { .. } => {}
         }
     }
 

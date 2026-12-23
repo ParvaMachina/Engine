@@ -14,6 +14,7 @@ The retained UI layer: node tree, layout, styling, painting, input routing, the 
 - `RichSpec` is text with colours, bold, inline icons and links: the tags of `parva_l10n::markup` resolved against a `Theme`. A link `[link=concept.x]` opens the concept as a tooltip (`ConceptSource`), `[link=action:x]` fires a registered action, any other target comes back as `DefEvent::LinkActivated`.
 - `def` is the data-driven definition (JSON, comments and trailing commas allowed): `UiDef`, `NodeDef`, `StyleDef`, and a JSON schema (`ui_def_schema`).
 - `paint` records the tree into `parva_gfx`'s 2D draw list; `UiRenderer` draws it.
+- Text is measured and painted in `TextSystem::ui_family`: the system UI font unless the game chose another.
 
 ## Data-driven UI
 

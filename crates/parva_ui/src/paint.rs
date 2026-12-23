@@ -121,9 +121,8 @@ impl Painter<'_> {
             Content::Text(spec)
                 if !spec.text.is_empty() && !rect.intersect(&list.clip()).is_empty() =>
             {
-                let shaped = self
-                    .text
-                    .shape(&spec.text, &text_style(spec), spec.wrap, 1.0);
+                let style = text_style(spec).with_family(self.text.ui_family().clone());
+                let shaped = self.text.shape(&spec.text, &style, spec.wrap, 1.0);
                 let (_, height) = shaped.size();
                 let x = (rect.x + spec.inset_x).round();
                 let y = rect.y + ((rect.h - height) * 0.5).floor().max(0.0);
@@ -156,9 +155,8 @@ impl Painter<'_> {
         if spec.rich.text.is_empty() || rect.intersect(&list.clip()).is_empty() {
             return;
         }
-        let shaped = self
-            .text
-            .shape_rich(&spec.rich, &rich_style(spec), spec.wrap, 1.0);
+        let style = rich_style(spec).with_family(self.text.ui_family().clone());
+        let shaped = self.text.shape_rich(&spec.rich, &style, spec.wrap, 1.0);
         let (_, height) = shaped.size();
         let x = (rect.x + spec.inset_x).round();
         let y = rect.y + ((rect.h - height) * 0.5).floor().max(0.0);

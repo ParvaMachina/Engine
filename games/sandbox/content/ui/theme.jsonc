@@ -1,0 +1,26 @@
+// The colour tokens the sandbox adds to the engine's theme, and the style classes of its panels.
+{
+  "definitions": [
+    { "kind": "ui_theme", "id": "sandbox_colors",
+      "data": { "colors": { "good": "#7fd38a", "bad": "#ff8a80" } } },
+
+    { "kind": "ui_style", "id": "screen",
+      "data": { "direction": "column", "width": "100%", "height": "100%", "padding": 8, "gap": 8 } },
+    { "kind": "ui_style", "id": "stack", "data": { "direction": "column", "gap": 4 } },
+    { "kind": "ui_style", "id": "row", "data": { "direction": "row", "align_items": "center", "gap": 8 } },
+    { "kind": "ui_style", "id": "status_row", "data": { "direction": "row", "align_items": "center", "gap": 18 } },
+    { "kind": "ui_style", "id": "body",
+      "data": { "direction": "row", "align_items": "stretch", "grow": 1, "shrink": 1, "min_height": 0, "gap": 8 } },
+    { "kind": "ui_style", "id": "left",
+      "data": { "direction": "column", "width": 310, "shrink": 0, "min_height": 0, "gap": 8 } },
+    { "kind": "ui_style", "id": "spacer", "data": { "grow": 1, "shrink": 1, "min_width": 0 } },
+    { "kind": "ui_style", "id": "right",
+      "data": { "direction": "column", "width": 472, "shrink": 1, "min_width": 0, "min_height": 0 } },
+    { "kind": "ui_style", "id": "wrapped", "data": { "wrap": 284 } },
+    { "kind": "ui_style", "id": "heading", "data": { "text_size": 16, "bold": true } },
+    { "kind": "ui_style", "id": "secondary", "data": { "text_color": "muted" } },
+    { "kind": "ui_style", "id": "emphasis", "data": { "text_color": "accent", "wrap": 284 } },
+    { "kind": "ui_style", "id": "popup",
+      "data": { "position": "absolute", "left": 0, "right": 0, "top": 132, "direction": "column", "align_items": "center" } },
+  ],
+}

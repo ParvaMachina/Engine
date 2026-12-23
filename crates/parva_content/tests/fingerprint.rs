@@ -304,3 +304,34 @@ fn the_database_cache_returns_the_database_a_fingerprint_names() {
     assert!(cache.get(&fa).is_none(), "the oldest entry is dropped");
     assert!(cache.get(&fb).is_some() && cache.get(&fc).is_some());
 }
+
+/// `ui/` at the root of a layer is the interface of that layer: the content loader does not read
+/// it, so it changes neither the database nor the fingerprints, whatever it holds.
+#[test]
+fn the_interface_of_a_layer_is_not_content() {
+    let text = countries("100");
+    let plain = build(&one(&text)).unwrap().db;
+    let with_ui = build(&mem_vfs(&[(
+        "base",
+        &[
+            ("c.jsonc", text.as_str()),
+            ("ui/layer.jsonc", r#"{ "namespace": "my_mod" }"#),
+            (
+                "ui/main.jsonc",
+                r#"{ "definitions": [ { "kind": "ui_screen", "id": "main" } ] }"#,
+            ),
+            ("ui/broken.jsonc", "{ not a definition"),
+        ],
+    )]))
+    .unwrap();
+    assert_eq!(with_ui.db.fingerprint(), plain.fingerprint());
+    assert_eq!(with_ui.db.source_fingerprint(), plain.source_fingerprint());
+    assert!(with_ui.warnings.is_empty(), "{}", with_ui.warnings);
+
+    // Only the directory at the root: a deeper `ui` directory is content like any other.
+    let deeper = build(&mem_vfs(&[(
+        "base",
+        &[("c.jsonc", text.as_str()), ("rules/ui/broken.jsonc", "{")],
+    )]));
+    assert!(deeper.is_err());
+}

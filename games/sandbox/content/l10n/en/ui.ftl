@@ -1,0 +1,171 @@
+# The client's own texts. Message ids follow the keys the code and the UI definitions use.
+
+## Numbers and dates
+value-percent = { $value }%
+date-long = { $day } { $month } { $year }
+date-value = { $when }
+calendar-month-1 = January
+calendar-month-2 = February
+calendar-month-3 = March
+calendar-month-4 = April
+calendar-month-5 = May
+calendar-month-6 = June
+calendar-month-7 = July
+calendar-month-8 = August
+calendar-month-9 = September
+calendar-month-10 = October
+calendar-month-11 = November
+calendar-month-12 = December
+
+## Top bar
+hud-date = { $date }
+hud-tick = Day { $tick }
+hud-hash = Hash { $hash }
+hud-playing = Playing { $name }
+hud-save = Save
+hud-load = Load
+hud-language = Türkçe
+hud-status = { $status }
+speed-pause = Pause
+speed-resume = Resume
+mode-political = Political
+mode-development = Development
+mode-debug = Debug: { $column }
+
+## Map debug columns
+column-owner = owner
+column-kind = kind
+column-development = development
+column-population = population
+column-besieger = besieger
+column-siege_days = siege days
+
+## Province panel
+province-panel = Province
+province-hint = Click a province on the map.
+province-title = { $title }
+province-line = { $kind ->
+    [0] Land
+    [1] Water
+   *[2] Impassable
+  } | development { $development } | population { $population }k
+province-besieged = Besieged by { $name }
+province-owner = Owner: { $name }
+nobody = nobody
+country-treasury = Treasury { $value }
+country-stability = Stability { $value }
+country-war = At war: { $atWar ->
+    [1] yes
+   *[0] no
+  }
+tax-rate = Tax rate { $rate }%
+tax-down = Tax -2%
+tax-up = Tax +2%
+tax-efficiency = Tax efficiency { $value } (hover for the sources)
+play-as = Play as { $name }
+
+## Country table
+countries-title = Countries
+col-country = Country
+col-treasury = Treasury
+col-tax = Tax
+col-stability = Stability
+col-provinces = Prov.
+col-war = War
+war-yes = yes
+war-no = no
+
+## Tooltips
+why-not = Why not
+tooltip-tax-title = Tax efficiency
+tooltip-tax-body = Base { $base } plus what the sources below add: { $total } in all.
+tooltip-line = { $name }: { $amount }
+tooltip-line-increase = { $name }: { $amount } (increase)
+tooltip-line-multiply = { $name }: x{ $amount } (multiplier)
+tooltip-line-inactive = { $name }: inactive (would be { $amount })
+tooltip-line-inactive-increase = { $name }: inactive (would be { $amount }, increase)
+tooltip-line-inactive-multiply = { $name }: inactive (would be x{ $amount })
+tooltip-stage-flat = Flat: base plus flat sources = { $value }
+tooltip-stage-increase = Increases: times { $factor } = { $value }
+tooltip-stage-multiply = Multipliers: = { $value }
+tooltip-stage-capped = Held within the limits: { $value }
+tooltip-condition = Condition
+tooltip-amount = Amount
+
+## Event window
+event-deadline = Answer by { $date }, or "{ $option }" is taken.
+event-answered = Your choice was sent; it applies when the game runs on.
+
+## Notifications
+notice-fired = { $date }: { $event } ({ $country })
+notice-choice = { $date }: { $event } needs your answer
+notice-resolved = { $date }: { $event } - { $option }
+notice-dropped = An event chain was cut short: { $event }
+notice-saved = Saved day { $tick } (hash { $hash }) to { $path }
+notice-loaded = Loaded day { $tick } (hash { $hash }) from { $path }
+notice-save-failed = Save failed: { $reason }
+notice-load-failed = Load failed: { $reason }
+notice-content-changed = { $count ->
+    [0] The save was made with other content and was loaded with it.
+    [one] The save was made with other content and was brought up to date (1 change).
+   *[other] The save was made with other content and was brought up to date ({ $count } changes).
+}
+notice-options-forgotten = Options that no longer exist were forgotten from past events: { $options }
+notice-swap = Content reloaded.
+notice-swap-restart = A definition or an event option was added, removed or reordered ({ $kinds }): restart the game to apply it (swap.needs_restart).
+notice-swap-failed = The content could not be reloaded: { $reason }
+notice-ui-failed = The UI definition could not be reloaded: { $reason }
+notice-l10n-failed = The translations could not be reloaded: { $reason }
+notice-choice-failed = The choice was refused: { $reason }
+save-failed-busy = orders are still waiting; try again in a moment
+save-failed-orders = the simulation failed while applying orders: { $error }
+failure-with-more = { $first } (and { $count } more; see the log)
+
+## Status line
+status-tax-queued = Tax of { $name } set to { $rate } (applies at the next tick)
+status-no-player = There is no country to act for
+status-select-owner = Select a province that has an owner first
+status-queue-full = The command queue is full
+status-speed-failed = The speed could not be changed: { $reason }
+status-devtools-stopped = Developer tools stopped: { $reason }
+status-simulation-halted = The simulation stopped after an error and takes no more orders
+status-simulation-closed = The game is shutting down and takes no more orders
+status-unknown-order = The game has no order of this kind: { $kind }
+
+## Refusals (the keys of the simulation's denials)
+command-not_your_country = You can only give orders for your own country
+command-not_your_army = That army is not yours
+command-not_your_province = That province is not yours
+command-no_issuer = The command has no issuer
+tax-unknown_country = There is no such country
+tax-out_of_range = The tax rate must stay between 0% and { $max }
+war-unknown_country = There is no such country
+war-self = A country cannot declare war on itself
+war-already_at_war = The country is already at war
+war-target_at_war = The target is already at war
+war-truce = A truce with { $who } holds until { $until }
+war-cannot_schedule_peace = Peace could not be scheduled
+war-cannot_record_opinion = The opinion could not be recorded
+move-unknown_army = There is no such army
+move-not_land = An army can only move to land
+move-already_there = The army is already there
+move-no_route = There is no route there
+build-not_land = Only land can be built on
+build-unowned = Nobody owns that province
+build-no_funds = Building costs { $cost }
+build-fully_developed = The province is fully developed
+build-already_building = Something is already being built there
+build-cooldown = Building there again is possible after { $until }
+build-cannot_start = Construction could not start
+controller-unknown_country = There is no such country
+choice-unavailable = There is nothing to choose
+choice-unknown = That choice no longer waits for an answer
+choice-not_owner = That choice is not yours
+choice-option_unavailable = That option cannot be taken now
+choice-cannot_resolve = The choice could not be applied
+sandbox-table_unavailable = The world is missing a table
+sandbox-resource_unavailable = The world is missing its content
+
+## Tooltip
+tooltip-unlocked = click to lock
+tooltip-locked = locked - Esc closes

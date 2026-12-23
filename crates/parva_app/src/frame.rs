@@ -25,7 +25,7 @@ use parva_platform::{InputEvent, Key, NamedKey, PointerButton, ScrollDelta, Wind
 use parva_text::TextSystem;
 use parva_ui::{Ui, UiRenderer};
 
-use crate::module::{CpuPhases, FrameProfile, KeyPress, OverlayCx};
+use crate::module::{CpuPhases, FrameProfile, KeyPress, OverlayCx, WindowFacts};
 use crate::{AppError, FrameCx, FrameTimes, GameModule, HostHandle, Overlay, RunMode};
 
 /// Pointer travel, in physical pixels, under which a press and release is a click.
@@ -122,6 +122,8 @@ pub(crate) struct Core<M: GameModule> {
     pub(crate) mode: RunMode,
     pub(crate) exit: bool,
     pub(crate) window: Option<Window>,
+    /// [`AppConfig::ui_font_family`](crate::AppConfig::ui_font_family).
+    pub(crate) ui_font_family: Option<String>,
     pub(crate) profile: FrameProfile,
     drag: Option<Drag>,
     pointer: (f32, f32),
@@ -155,6 +157,7 @@ impl<M: GameModule> Core<M> {
             mode,
             exit: false,
             window,
+            ui_font_family: None,
             profile: FrameProfile::default(),
             drag: None,
             pointer: (0.0, 0.0),
@@ -168,6 +171,10 @@ impl<M: GameModule> Core<M> {
 
     /// Runs `f` with the module and a context over the engine.
     pub(crate) fn with_cx<R>(&mut self, f: impl FnOnce(&mut M, &mut FrameCx<'_>) -> R) -> R {
+        let shown = self.window.as_ref().map(|window| WindowFacts {
+            size: window.size(),
+            scale_factor: window.scale_factor(),
+        });
         let Core {
             module,
             engine,
@@ -185,6 +192,7 @@ impl<M: GameModule> Core<M> {
             host,
             viewport: engine.viewport,
             scale: engine.scale,
+            window: shown,
             frame: engine.frame,
             mode: *mode,
             overlay_failure: overlay_failure.as_deref(),
@@ -197,9 +205,14 @@ impl<M: GameModule> Core<M> {
         f(module, &mut cx)
     }
 
-    /// Lets the module build its panels.
+    /// Lets the module build its panels, then sets the interface in the configured font: after
+    /// the module, which may register it, and before the first layout.
     pub(crate) fn build(&mut self) -> Result<(), AppError> {
-        self.with_cx(|module, cx| module.build(cx))
+        self.with_cx(|module, cx| module.build(cx))?;
+        if let Some(family) = &self.ui_font_family {
+            self.engine.text.set_ui_family(family);
+        }
+        Ok(())
     }
 
     /// The window changed size.

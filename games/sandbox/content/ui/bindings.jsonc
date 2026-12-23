@@ -1,0 +1,35 @@
+// The named values the panels show. An expression over `province` and `country` reads the
+// selected province and its owner; `ui` is the client's own state.
+//
+// The rule language has no strings, so a text the client composes (a name, a date) is bound to
+// `ui.text_revision`: the expression only says when to read it again, and the client supplies
+// the text by the binding's name.
+{
+  "definitions": [
+    { "kind": "ui_binding", "id": "date_text", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "hash_text", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "player_name", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "status_text", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "debug_column", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "province_title", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "owner_name", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "besieger_name", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "efficiency_text", "data": { "expr": "ui.text_revision" } },
+
+    { "kind": "ui_binding", "id": "tick", "data": { "expr": "ui.tick" } },
+    { "kind": "ui_binding", "id": "no_selection", "data": { "expr": "not ui.has_selection" } },
+    { "kind": "ui_binding", "id": "has_selection", "data": { "expr": "ui.has_selection" } },
+    { "kind": "ui_binding", "id": "has_owner", "data": { "expr": "ui.has_owner" } },
+    { "kind": "ui_binding", "id": "can_play_as", "data": { "expr": "ui.has_owner and not ui.is_player" } },
+    { "kind": "ui_binding", "id": "can_tax_down", "data": { "expr": "ui.can_tax_down" } },
+    { "kind": "ui_binding", "id": "can_tax_up", "data": { "expr": "ui.can_tax_up" } },
+
+    { "kind": "ui_binding", "id": "province_kind", "data": { "expr": "province.kind" } },
+    { "kind": "ui_binding", "id": "province_development", "data": { "expr": "province.development" } },
+    { "kind": "ui_binding", "id": "province_population", "data": { "expr": "province.population" } },
+    { "kind": "ui_binding", "id": "owner_treasury", "data": { "expr": "country.treasury" } },
+    { "kind": "ui_binding", "id": "owner_stability", "data": { "expr": "country.stability" } },
+    { "kind": "ui_binding", "id": "owner_at_war", "data": { "expr": "country.at_war" } },
+    { "kind": "ui_binding", "id": "owner_tax_percent", "data": { "expr": "country.tax_rate * 100" } },
+  ],
+}

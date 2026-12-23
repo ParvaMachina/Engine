@@ -152,6 +152,17 @@ fn layer_with(name: &str, definitions: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Gives `layer` messages under `ids` in both languages of the game: the base content is
+/// translated, so `validate` asks the same of every definition added to it.
+fn translate(layer: &std::path::Path, ids: &[&str]) {
+    let messages: String = ids.iter().map(|id| format!("{id} = {id}\n")).collect();
+    for locale in ["en", "tr"] {
+        let dir = layer.join("l10n").join(locale);
+        fs::create_dir_all(&dir).expect("the directory is created");
+        fs::write(dir.join("extra.ftl"), &messages).expect("the file is written");
+    }
+}
+
 fn with_base(extra: &std::path::Path, command: &[&str]) -> Out {
     let base = text(&base_layer()).to_owned();
     let mut args: Vec<&str> = command.to_vec();
@@ -366,6 +377,7 @@ fn validate_refuses_an_id_that_is_not_a_tag_and_an_event_that_writes_what_it_may
                     "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
         "#,
     );
+    translate(&bad_tag, &["country-toolong-name"]);
     let findings = setup_findings(&bad_tag);
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert!(
@@ -375,6 +387,7 @@ fn validate_refuses_an_id_that_is_not_a_tag_and_an_event_that_writes_what_it_may
     assert!(findings[0]["help"].as_str().unwrap().contains("four"));
 
     let cheat = layer_with("validate_unwritable", CHEAT);
+    translate(&cheat, &["event-cheat-title"]);
     let out = with_base(&cheat, &["validate"]);
     assert_eq!(out.code, parva_cli::exit::CONTENT, "{}", out.stdout);
     let value = document(&out);
@@ -405,6 +418,7 @@ fn every_mistake_is_reported_not_only_the_first() {
                     "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
         "#,
     );
+    translate(&extra, &["country-aaa-name", "country-bbb-name"]);
     let findings = setup_findings(&extra);
     assert_eq!(findings.len(), 2, "{findings:#?}");
     assert_eq!(
@@ -576,4 +590,49 @@ fn a_run_length_above_the_bound_is_a_usage_error_before_anything_runs() {
         let value = document(&out);
         assert_eq!(value["error"]["code"], "usage.invalid_arguments");
     }
+}
+
+/// A namespaced mod names the messages of its definitions itself (their ids, with `:`, could not:
+/// a message id has no colon), and `validate` accepts it with them and refuses it without.
+#[test]
+fn a_namespaced_mod_with_its_own_translations_passes_validate() {
+    let dir = layer_with(
+        "validate_translated_mod",
+        r#"
+        { "kind": "modifier", "id": "harbour",
+          "data": { "name": "modifier.harbour.name", "amount": "0.05" } },
+        { "kind": "event", "id": "regatta",
+          "data": { "title": "event.regatta.title", "scope": "actor", "chance": "0.01",
+                    "options": [ { "id": "watch", "label": "event.regatta.watch" } ] } }
+        "#,
+    );
+    fs::write(dir.join("layer.jsonc"), r#"{ "namespace": "harbours" }"#).expect("written");
+
+    let untranslated = with_base(&dir, &["validate"]);
+    assert_eq!(
+        untranslated.code,
+        parva_cli::exit::CONTENT,
+        "{}",
+        untranslated.stdout
+    );
+    let codes = diagnostic_codes(&document(&untranslated));
+    assert!(
+        codes.iter().all(|code| code == "content.missing_text_key"),
+        "{codes:?}"
+    );
+    assert_eq!(codes.len(), 3, "{codes:?}");
+
+    translate(
+        &dir,
+        &[
+            "modifier-harbour-name",
+            "event-regatta-title",
+            "event-regatta-watch",
+        ],
+    );
+    let out = with_base(&dir, &["validate"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let value = document(&out);
+    assert_eq!(value["result"]["errors"], 0);
+    assert_eq!(value["result"]["warnings"], 0, "{value}");
 }

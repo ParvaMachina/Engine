@@ -19,6 +19,7 @@ client = [
     "dep:parva_app",
     "dep:parva_devtools",
     "dep:parva_gfx",
+    "dep:parva_l10n",
     "dep:parva_map_render",
     "dep:parva_platform",
     "dep:parva_text",
@@ -43,6 +44,7 @@ tracing.workspace = true
 parva_app = { workspace = true, optional = true }
 parva_devtools = { workspace = true, optional = true }
 parva_gfx = { workspace = true, optional = true }
+parva_l10n = { workspace = true, optional = true }
 parva_map_render = { workspace = true, optional = true }
 parva_platform = { workspace = true, optional = true }
 parva_text = { workspace = true, optional = true }

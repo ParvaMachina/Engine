@@ -12,9 +12,15 @@
 //! the warm-up: it passes at 8 ms or less. The verdict is `INVALID`, never `PASS`, when the
 //! measurement does not fit the definition: the device has no timestamp support, a single
 //! measured frame came back without a GPU time (a frame without one is no frame that can be
-//! left out, it may be the worst), or the window was not 1920x1080 logical points for every
-//! measured frame. The window is opened without decorations so that the title bar does not take
-//! part of the screen, but it cannot be larger than the display lets it be.
+//! left out, it may be the worst), a measured frame was not drawn into 1920x1080 physical
+//! pixels at an interface scale of `1` ([`SURFACE_SIZE`]), or the game measured was not the
+//! shipped one: a content or UI layer was given, or a step of the scenario found nothing on
+//! screen to work with ([`scene_problem`]).
+//!
+//! That surface does not depend on the display ([`parva_app::AppConfig::surface_size`]). The
+//! window is 1920x1080 logical points, without decorations so that the title bar does not take
+//! part of the screen; on a HiDPI display macOS stretches the surface over it. Elsewhere the
+//! window itself is 1920x1080 physical pixels.
 //!
 //! **The diagnostics** (printed before the `RESULT:` line, they change neither the verdict nor the
 //! scenario): what the scenario did in every frame (map mode change, selection, panel rebuild,
@@ -27,7 +33,8 @@
 //! `--bench-dump FILE` writes all of it as one CSV row per measured frame.
 //!
 //! **Diagnostic switches** ([`BenchSwitches`], each opt-in, each makes the verdict `INVALID`):
-//! `--bench-no-borders` (no border pass), `--bench-no-lod` (baked border geometry at every zoom),
+//! `--bench-native-scale` (the display's own resolution and scale), `--bench-no-borders` (no
+//! border pass), `--bench-no-lod` (baked border geometry at every zoom),
 //! `--bench-split-passes` (the map and the UI in two passes, each timed: the GPU time splits into
 //! map, gap and UI), `--bench-gpu-filler N` (after every frame, `N` untimed extra map passes keep
 //! the GPU busy, which shows how much of the GPU time is the GPU's power state) and
@@ -41,14 +48,17 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use parva_app::{App, CpuPhases, FrameCx, FrameTimes};
+use parva_app::{App, CpuPhases, FrameCx, FrameTimes, WindowFacts};
 use parva_gfx::{GpuFrameTime, MAX_TIMED_PASSES, StampTally};
 use parva_map_render::{FrameStats, PALETTE_SIDE};
 use parva_platform::InputEvent;
 
 use super::commands::CommandPort;
 use super::map_modes::ModeKind;
-use super::{ClientMode, ClientOptions, SandboxClient, Script, app_config, level_speed, new_game};
+use super::panels::country_table;
+use super::{
+    ClientMode, ClientOptions, SandboxClient, Script, app_config, level_speed, new_game, new_panels,
+};
 
 /// The worst work time that passes, in milliseconds (ADR-023).
 pub const GATE_MS: f64 = 8.0;
@@ -56,10 +66,11 @@ pub const GATE_MS: f64 = 8.0;
 pub const DEFAULT_FRAMES: u64 = 1500;
 /// Frames drawn and not measured first: shaders compile, atlases fill, caches warm up.
 pub const WARMUP_FRAMES: u64 = 120;
-/// The window of the measurement, in logical pixels (ADR-023).
+/// The window of the measurement, in logical points.
 pub const LOGICAL_SIZE: (f64, f64) = (1920.0, 1080.0);
-/// How far the measured window may be from [`LOGICAL_SIZE`], in logical points per side.
-pub const SIZE_TOLERANCE: f64 = 1.5;
+/// The surface the measured frames are drawn into, in physical pixels, at an interface scale of
+/// `1`, whatever the display (ADR-023).
+pub const SURFACE_SIZE: (u32, u32) = (1920, 1080);
 
 /// What the scenario did in one frame and what the renderers did for it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,6 +85,8 @@ pub struct FrameNote {
     pub zoom: f32,
     /// Open tooltip levels.
     pub tooltip_depth: u8,
+    /// Whether the country table the scenario scrolls was on screen.
+    pub table_shown: bool,
     /// The tick of the newest snapshot.
     pub tick: u64,
     /// What the map renderer uploaded and drew.
@@ -94,6 +107,8 @@ pub struct FrameNote {
 /// makes the run a diagnostic one, whose verdict is `INVALID`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BenchSwitches {
+    /// Draw at the display's own resolution and scale instead of [`SURFACE_SIZE`].
+    pub native_scale: bool,
     /// Leave the border pass out.
     pub no_borders: bool,
     /// Draw the baked border geometry at every zoom.
@@ -115,6 +130,9 @@ impl BenchSwitches {
     /// The switches that are on, for the report; empty when none is.
     pub fn describe(&self) -> String {
         let mut on = Vec::new();
+        if self.native_scale {
+            on.push("the display's own resolution and scale".to_owned());
+        }
         if self.no_borders {
             on.push("no border pass".to_owned());
         }
@@ -270,53 +288,173 @@ impl Verdict {
     }
 }
 
-/// The size of the window over the measured frames.
+/// What the measured frames were drawn into, and on what.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowSpan {
-    /// Physical size of the first measured frame.
-    pub physical: (u32, u32),
-    /// Display scale of the first measured frame.
-    pub scale: f32,
-    /// Smallest logical size seen over the measured frames.
-    pub min: (f64, f64),
-    /// Largest logical size seen over the measured frames.
-    pub max: (f64, f64),
+pub struct SurfaceSpan {
+    /// Smallest width and height of the render target over the measured frames, physical pixels.
+    pub size_min: (u32, u32),
+    /// Largest width and height of it.
+    pub size_max: (u32, u32),
+    /// Smallest interface scale the measured frames were drawn at.
+    pub scale_min: f32,
+    /// Largest one.
+    pub scale_max: f32,
+    /// The smallest and the largest window size and display scale seen over the measured
+    /// frames; `None` without a window.
+    pub window: Option<(WindowFacts, WindowFacts)>,
 }
 
-impl WindowSpan {
-    /// Why this window is not the one ADR-023 measures in, if it is not: 1920x1080 logical
-    /// points ([`SIZE_TOLERANCE`]) and the same for every measured frame.
-    pub fn problem(&self) -> Option<String> {
-        let off = |value: f64, wanted: f64| (value - wanted).abs() > SIZE_TOLERANCE;
-        if off(self.min.0, LOGICAL_SIZE.0)
-            || off(self.max.0, LOGICAL_SIZE.0)
-            || off(self.min.1, LOGICAL_SIZE.1)
-            || off(self.max.1, LOGICAL_SIZE.1)
-        {
-            Some(format!(
-                "the window was {:.0}x{:.0} to {:.0}x{:.0} logical points, not {:.0}x{:.0} \
-                 (the display may be too small for it, or the window changed size)",
-                self.min.0, self.min.1, self.max.0, self.max.1, LOGICAL_SIZE.0, LOGICAL_SIZE.1
-            ))
-        } else {
-            None
+impl SurfaceSpan {
+    /// The span of one frame.
+    fn new(size: (u32, u32), scale: f32, window: Option<WindowFacts>) -> SurfaceSpan {
+        SurfaceSpan {
+            size_min: size,
+            size_max: size,
+            scale_min: scale,
+            scale_max: scale,
+            window: window.map(|window| (window, window)),
         }
+    }
+
+    /// Takes one more frame in.
+    fn add(&mut self, size: (u32, u32), scale: f32, window: Option<WindowFacts>) {
+        if let Some(window) = window {
+            let (min, max) = self.window.get_or_insert((window, window));
+            min.size = (min.size.0.min(window.size.0), min.size.1.min(window.size.1));
+            max.size = (max.size.0.max(window.size.0), max.size.1.max(window.size.1));
+            min.scale_factor = min.scale_factor.min(window.scale_factor);
+            max.scale_factor = max.scale_factor.max(window.scale_factor);
+        }
+        self.size_min = (self.size_min.0.min(size.0), self.size_min.1.min(size.1));
+        self.size_max = (self.size_max.0.max(size.0), self.size_max.1.max(size.1));
+        self.scale_min = self.scale_min.min(scale);
+        self.scale_max = self.scale_max.max(scale);
+    }
+
+    /// The sizes and scales drawn, as `1920x1080 px at scale 1.00`.
+    fn drawn(&self) -> String {
+        let size = |(width, height): (u32, u32)| format!("{width}x{height}");
+        let mut sizes = size(self.size_min);
+        if self.size_max != self.size_min {
+            sizes = format!("{sizes} to {}", size(self.size_max));
+        }
+        let mut scales = format!("{:.2}", self.scale_min);
+        if self.scale_max > self.scale_min {
+            scales = format!("{scales} to {:.2}", self.scale_max);
+        }
+        format!("{sizes} px at scale {scales}")
+    }
+
+    /// The display's scale and the window's size, as `display scale 2.00, window 3840x2160 px`.
+    fn shown(&self) -> String {
+        let Some((min, max)) = self.window else {
+            return "no window".to_owned();
+        };
+        let mut scales = format!("{:.2}", min.scale_factor);
+        if max.scale_factor > min.scale_factor {
+            scales = format!("{scales} to {:.2}", max.scale_factor);
+        }
+        let mut sizes = format!("{}x{}", min.size.0, min.size.1);
+        if max.size != min.size {
+            sizes = format!("{sizes} to {}x{}", max.size.0, max.size.1);
+        }
+        let changed = if min == max {
+            ""
+        } else {
+            " (changed during the run)"
+        };
+        format!("display scale {scales}, window {sizes} px{changed}")
+    }
+
+    /// Why this is not the surface ADR-023 measures, if it is not: [`SURFACE_SIZE`] at scale `1`
+    /// for every measured frame.
+    pub fn problem(&self) -> Option<String> {
+        let unit = |scale: f32| (scale - 1.0).abs() < 1.0e-3;
+        let wanted = self.size_min == SURFACE_SIZE
+            && self.size_max == SURFACE_SIZE
+            && unit(self.scale_min)
+            && unit(self.scale_max);
+        (!wanted).then(|| {
+            format!(
+                "the frames were drawn into {}, not {}x{} px at scale 1.00",
+                self.drawn(),
+                SURFACE_SIZE.0,
+                SURFACE_SIZE.1
+            )
+        })
+    }
+}
+
+/// Why the scenario did not play out on the screen, if it did not: its steps look for the
+/// country table and the tax efficiency's nested tooltip, and a step that finds nothing is
+/// passed over, which would leave a lighter scene to measure. `notes` are by frame index.
+pub fn scene_problem(notes: &[FrameNote]) -> Option<String> {
+    let measured = notes
+        .get(usize::try_from(WARMUP_FRAMES).unwrap_or(usize::MAX)..)
+        .unwrap_or_default();
+    let mut missing = Vec::new();
+    if measured.iter().any(|note| !note.table_shown) {
+        missing.push("the country table was not on screen");
+    }
+    if !measured.iter().any(|note| note.tooltip_depth >= 2) {
+        missing.push("the nested tooltip never opened");
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "the scenario did not play out: {} in the measured frames",
+            missing.join(" and ")
+        )
+    })
+}
+
+/// Why a run cannot be judged, if it cannot: it measured with a diagnostic switch, another game
+/// than the shipped one, another surface than ADR-023's or only part of the scenario.
+fn run_problem(
+    options: &ClientOptions,
+    surface: Option<&SurfaceSpan>,
+    notes: &[FrameNote],
+) -> Option<String> {
+    if options.bench.is_ablation() {
+        return Some(format!(
+            "diagnostic run ({}): the time is not the game's",
+            options.bench.describe()
+        ));
+    }
+    let layers: Vec<String> = [
+        ("--content", &options.content),
+        ("--ui-layer", &options.ui_layers),
+    ]
+    .iter()
+    .flat_map(|(flag, dirs)| {
+        dirs.iter()
+            .map(move |dir| format!("{flag} {}", dir.display()))
+    })
+    .collect();
+    if !layers.is_empty() {
+        return Some(format!(
+            "the measured game is the shipped one, without {}",
+            layers.join(", ")
+        ));
+    }
+    match surface {
+        Some(surface) => surface.problem().or_else(|| scene_problem(notes)),
+        None => Some("no frame was measured".to_owned()),
     }
 }
 
 /// Judges a run: `samples` are the measured frames, `gpu_timed` whether the device can time
-/// them, `window_problem` why the window was not the measured one (see
-/// [`WindowSpan::problem`]).
+/// them, `surface_problem` why they were not drawn into the measured surface (see
+/// [`SurfaceSpan::problem`]) or why the run measures something else.
 pub fn verdict(
     samples: &[FrameSample],
     gpu_timed: bool,
-    window_problem: Option<&str>,
+    surface_problem: Option<&str>,
     gate_ms: f64,
 ) -> Verdict {
     if !gpu_timed {
         return Verdict::Invalid("the device has no GPU timestamp support".to_owned());
     }
-    if let Some(problem) = window_problem {
+    if let Some(problem) = surface_problem {
         return Verdict::Invalid(problem.to_owned());
     }
     if samples.len() < 100 {
@@ -367,7 +505,7 @@ pub struct BenchScript {
     land: Vec<parva_map::ProvinceId>,
     cpu: BTreeMap<u64, CpuRecord>,
     gpu: BTreeMap<u64, GpuFrameTime>,
-    window: Option<WindowSpan>,
+    surface: Option<SurfaceSpan>,
     notes: Vec<FrameNote>,
     pending: FrameNote,
     pending_frame: Option<u64>,
@@ -401,7 +539,7 @@ impl BenchScript {
             land: Vec::new(),
             cpu: BTreeMap::new(),
             gpu: BTreeMap::new(),
-            window: None,
+            surface: None,
         }
     }
 
@@ -458,10 +596,10 @@ impl BenchScript {
         }
 
         // The pointer opens the nested tooltips and leaves again.
-        let efficiency = client
-            .panels
-            .as_ref()
-            .and_then(|panels| panels.province.landmarks().efficiency);
+        let efficiency = cx
+            .ui
+            .node_by_id("efficiency")
+            .filter(|node| cx.ui.rect(*node).w > 0.0);
         match (frame % 240, efficiency) {
             (100, Some(node)) => {
                 let rect = cx.ui.rect(node);
@@ -485,22 +623,20 @@ impl BenchScript {
         }
 
         // The country table scrolls every frame and changes its sort now and then.
-        if let Some(panels) = &client.panels {
-            cx.ui
-                .scroll_table_to(panels.table, (frame as f32 * 4.0) % 1500.0);
+        if let Some(table) = country_table(cx.ui) {
+            cx.ui.scroll_table_to(table, (frame as f32 * 4.0) % 1500.0);
             if frame.is_multiple_of(200) {
                 let column = usize::try_from(frame / 200 % 5).unwrap_or(0);
-                cx.ui.set_table_sort(
-                    panels.table,
-                    Some((column, (frame / 200).is_multiple_of(2))),
-                );
+                cx.ui
+                    .set_table_sort(table, Some((column, (frame / 200).is_multiple_of(2))));
             }
         }
 
-        self.pending.panel_rebuilds = client
-            .panels
-            .as_ref()
-            .map_or(0, |panels| panels.province.rebuilds());
+        self.pending.table_shown = cx.ui.node_by_id("countries").is_some_and(|node| {
+            let rect = cx.ui.rect(node);
+            country_table(cx.ui).is_some() && rect.w > 0.0 && rect.h > 0.0
+        });
+        self.pending.panel_rebuilds = client.panels().rebuilds();
         self.pending.zoom = (cx.camera.scale / lowest) as f32;
         self.pending.tooltip_depth = u8::try_from(cx.ui.tooltips().depth()).unwrap_or(u8::MAX);
         self.pending.tick = cx.host.latest().tick;
@@ -533,19 +669,9 @@ impl BenchScript {
             });
         }
         if times.index >= self.warmup {
-            let scale = f64::from(cx.scale);
-            let logical = (
-                f64::from(cx.viewport.0) / scale,
-                f64::from(cx.viewport.1) / scale,
-            );
-            let span = self.window.get_or_insert(WindowSpan {
-                physical: cx.viewport,
-                scale: cx.scale,
-                min: logical,
-                max: logical,
-            });
-            span.min = (span.min.0.min(logical.0), span.min.1.min(logical.1));
-            span.max = (span.max.0.max(logical.0), span.max.1.max(logical.1));
+            self.surface
+                .get_or_insert_with(|| SurfaceSpan::new(cx.viewport, cx.scale, cx.window))
+                .add(cx.viewport, cx.scale, cx.window);
         }
         if times.index + 1 >= self.total {
             cx.request_exit();
@@ -594,9 +720,9 @@ impl BenchScript {
         self.switches
     }
 
-    /// The window the measured frames were drawn in; `None` when no frame was measured.
-    pub fn window(&self) -> Option<WindowSpan> {
-        self.window
+    /// What the measured frames were drawn into; `None` when no frame was measured.
+    pub fn surface(&self) -> Option<SurfaceSpan> {
+        self.surface
     }
 }
 
@@ -1208,7 +1334,7 @@ fn write_dump(path: &Path, text: &str) {
 pub fn render(
     samples: &[FrameSample],
     verdict: &Verdict,
-    window: Option<&WindowSpan>,
+    surface: Option<&SurfaceSpan>,
     adapter: &str,
     stamps: Option<&StampTally>,
     diagnostics: &str,
@@ -1230,19 +1356,16 @@ pub fn render(
     let mut out = String::new();
     out.push_str("== sandbox bench (ADR-023) ==\n");
     out.push_str(&format!("adapter: {adapter}\n"));
-    match window {
-        Some(span) => out.push_str(&format!(
-            "window: {}x{} physical, scale {:.2}, logical {:.0}x{:.0} to {:.0}x{:.0} (wanted {:.0}x{:.0})\n",
-            span.physical.0,
-            span.physical.1,
-            span.scale,
-            span.min.0,
-            span.min.1,
-            span.max.0,
-            span.max.1,
-            LOGICAL_SIZE.0,
-            LOGICAL_SIZE.1
-        )),
+    match surface {
+        Some(span) => {
+            out.push_str(&format!(
+                "window: drew {} (wanted {}x{} px at scale 1.00); {}\n",
+                span.drawn(),
+                SURFACE_SIZE.0,
+                SURFACE_SIZE.1,
+                span.shown()
+            ));
+        }
         None => out.push_str("window: no frame was measured\n"),
     }
     out.push_str(&format!(
@@ -1302,11 +1425,19 @@ pub fn main(options: &ClientOptions) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let panels = match new_panels(options) {
+        Ok(panels) => panels,
+        Err(message) => {
+            eprintln!("sandbox bench: {message}");
+            return ExitCode::from(1);
+        }
+    };
     let frames = options.frames.unwrap_or(DEFAULT_FRAMES);
     let client = SandboxClient::new(
         Arc::clone(&game.db),
         CommandPort::new(),
         std::env::temp_dir().join(format!("sandbox-bench-{}.prvs", std::process::id())),
+        panels,
         Some(Script::Bench(Box::new(BenchScript::new(
             frames,
             options.bench,
@@ -1318,6 +1449,7 @@ pub fn main(options: &ClientOptions) -> ExitCode {
     config.window.decorations = false;
     config.window.resizable = false;
     config.window.vsync = !options.bench.no_vsync;
+    config.surface_size = (!options.bench.native_scale).then_some(SURFACE_SIZE);
     let app = App::new(config, game.map, game.sim, client);
     let outcome = match app.run() {
         Ok(outcome) => outcome,
@@ -1332,20 +1464,9 @@ pub fn main(options: &ClientOptions) -> ExitCode {
     };
     let samples = script.samples(&outcome.gpu_tail);
     let gpu_timed = outcome.stamps.is_some();
-    let window = script.window();
-    let problem = match &window {
-        Some(span) => span.problem(),
-        None => Some("no frame was measured".to_owned()),
-    };
+    let surface = script.surface();
     let switches = script.switches();
-    let problem = if switches.is_ablation() {
-        Some(format!(
-            "diagnostic run ({}): the time is not the game's",
-            switches.describe()
-        ))
-    } else {
-        problem
-    };
+    let problem = run_problem(options, surface.as_ref(), script.notes());
     let verdict = verdict(&samples, gpu_timed, problem.as_deref(), GATE_MS);
     let diagnostics = diagnostics(&samples, script.notes(), script.lod_levels(), switches);
     if let Some(path) = &options.bench_dump {
@@ -1360,7 +1481,7 @@ pub fn main(options: &ClientOptions) -> ExitCode {
         render(
             &samples,
             &verdict,
-            window.as_ref(),
+            surface.as_ref(),
             &adapter,
             outcome.stamps.as_ref(),
             &diagnostics
@@ -1441,33 +1562,108 @@ mod tests {
         assert_eq!(samples[700].work_ms(), None);
     }
 
-    fn span(min: (f64, f64), max: (f64, f64)) -> WindowSpan {
-        WindowSpan {
-            physical: (3840, 2160),
-            scale: 2.0,
-            min,
-            max,
-        }
+    /// Frames drawn into `size` at `scale`, in a 1920x1080 point window of a Retina display.
+    fn span(size: (u32, u32), scale: f32) -> SurfaceSpan {
+        let window = WindowFacts {
+            size: (3840, 2160),
+            scale_factor: 2.0,
+        };
+        SurfaceSpan::new(size, scale, Some(window))
     }
 
     #[test]
-    fn a_window_that_is_not_1920_by_1080_logical_is_invalid() {
-        let exact = span((1920.0, 1080.0), (1920.0, 1080.0));
+    fn only_1920_by_1080_pixels_at_scale_1_can_pass() {
+        let exact = span(SURFACE_SIZE, 1.0);
         assert_eq!(exact.problem(), None);
-        // Within the tolerance of a rounded physical size.
-        assert_eq!(span((1919.5, 1079.5), (1920.5, 1080.5)).problem(), None);
-        // A window the display cut down to a MacBook's 1512x982.
-        let small = span((1512.0, 982.0), (1512.0, 982.0));
-        let why = small.problem().expect("a problem");
-        assert!(why.contains("1512x982"), "{why}");
-        // A window that was the right size and then changed.
-        assert!(span((1920.0, 1080.0), (1920.0, 1200.0)).problem().is_some());
         let samples = run_of(200, 1.0, Some(1.0));
-        assert!(matches!(
-            verdict(&samples, true, small.problem().as_deref(), GATE_MS),
-            Verdict::Invalid(_)
-        ));
         assert_eq!(verdict(&samples, true, None, GATE_MS), Verdict::Pass);
+        // The display's own resolution, a smaller surface, and the right size at another scale.
+        for other in [
+            span((3840, 2160), 2.0),
+            span((1512, 982), 1.0),
+            span(SURFACE_SIZE, 2.0),
+        ] {
+            let why = other.problem().expect("a problem");
+            assert!(why.contains("not 1920x1080 px at scale 1.00"), "{why}");
+            assert!(matches!(
+                verdict(&samples, true, Some(&why), GATE_MS),
+                Verdict::Invalid(_)
+            ));
+        }
+        // A surface that was right and then changed for one frame.
+        let mut changed = exact;
+        changed.add((1920, 1200), 1.0, None);
+        let why = changed.problem().expect("a problem");
+        assert!(why.contains("1920x1080 to 1920x1200"), "{why}");
+    }
+
+    #[test]
+    fn a_window_or_display_that_changes_during_the_run_is_in_the_report() {
+        let mut moved = span(SURFACE_SIZE, 1.0);
+        let steady = moved.shown();
+        assert_eq!(steady, "display scale 2.00, window 3840x2160 px");
+        moved.add(SURFACE_SIZE, 1.0, moved.window.map(|(first, _)| first));
+        assert_eq!(moved.shown(), steady);
+        moved.add(
+            SURFACE_SIZE,
+            1.0,
+            Some(WindowFacts {
+                size: (1920, 1080),
+                scale_factor: 1.0,
+            }),
+        );
+        assert_eq!(
+            moved.shown(),
+            "display scale 1.00 to 2.00, window 1920x1080 to 3840x2160 px (changed during the run)"
+        );
+        // The pixels drawn are the same, so the run can still be judged.
+        assert_eq!(moved.problem(), None);
+    }
+
+    /// Notes of a run in which the whole scenario played out.
+    fn played() -> Vec<FrameNote> {
+        let note = FrameNote {
+            table_shown: true,
+            tooltip_depth: 2,
+            ..FrameNote::default()
+        };
+        vec![note; usize::try_from(WARMUP_FRAMES).expect("small") + 200]
+    }
+
+    #[test]
+    fn only_the_shipped_game_with_its_whole_scenario_can_be_judged() {
+        let surface = span(SURFACE_SIZE, 1.0);
+        let shipped = ClientOptions::default();
+        assert_eq!(run_problem(&shipped, Some(&surface), &played()), None);
+        for options in [
+            ClientOptions {
+                ui_layers: vec!["mods/bare".into()],
+                ..ClientOptions::default()
+            },
+            ClientOptions {
+                content: vec!["mods/bare".into()],
+                ..ClientOptions::default()
+            },
+        ] {
+            let why = run_problem(&options, Some(&surface), &played()).expect("a layer");
+            assert!(why.contains("mods/bare"), "{why}");
+        }
+        // The table gone for one measured frame, and a tooltip that never got to its second level.
+        let mut notes = played();
+        notes[150].table_shown = false;
+        let why = run_problem(&shipped, Some(&surface), &notes).expect("no table");
+        assert!(why.contains("country table"), "{why}");
+        let mut notes = played();
+        for note in &mut notes {
+            note.tooltip_depth = 1;
+        }
+        let why = run_problem(&shipped, Some(&surface), &notes).expect("no nested tooltip");
+        assert!(why.contains("nested tooltip"), "{why}");
+        // What happens during the warm-up is not judged.
+        let mut notes = played();
+        notes[0].table_shown = false;
+        assert_eq!(run_problem(&shipped, Some(&surface), &notes), None);
+        assert!(run_problem(&shipped, None, &[]).is_some());
     }
 
     #[test]
@@ -1631,11 +1827,11 @@ mod tests {
     #[test]
     fn the_report_ends_with_a_result_line() {
         let samples = run_of(200, 2.0, Some(3.0));
-        let window = span((1920.0, 1080.0), (1920.0, 1080.0));
+        let surface = span(SURFACE_SIZE, 1.0);
         let text = render(
             &samples,
             &Verdict::Pass,
-            Some(&window),
+            Some(&surface),
             "test",
             None,
             "-- d --\n",
@@ -1645,7 +1841,13 @@ mod tests {
             last.starts_with("RESULT: PASS worst_work_ms=5.000"),
             "{last}"
         );
-        assert!(text.contains("logical 1920x1080 to 1920x1080"), "{text}");
+        assert!(
+            text.contains(
+                "window: drew 1920x1080 px at scale 1.00 (wanted 1920x1080 px at scale 1.00); \
+                 display scale 2.00, window 3840x2160 px"
+            ),
+            "{text}"
+        );
         // The diagnostics come before the result line.
         let at = |needle: &str| text.find(needle).expect(needle);
         assert!(at("-- d --") < at("RESULT:"));

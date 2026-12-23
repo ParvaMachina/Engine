@@ -133,4 +133,4 @@ jobs:
         env:
           PARVA_REQUIRE_GPU: "1"
         run: |
-          cargo run --release -p sandbox -- --smoke-offscreen --frames 120
+          cargo run --release -p sandbox -- --smoke-offscreen --frames 240

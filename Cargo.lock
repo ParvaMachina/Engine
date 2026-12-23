@@ -2966,6 +2966,7 @@ dependencies = [
  "parva_devtools",
  "parva_gfx",
  "parva_host",
+ "parva_l10n",
  "parva_map",
  "parva_map_render",
  "parva_mapbake",

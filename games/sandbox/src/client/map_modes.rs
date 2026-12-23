@@ -3,8 +3,10 @@
 //! The renderer paints from [`ProvinceFacts`]: an owner key and one scalar per province. This
 //! module reads them from the snapshot, but only when the columns they come from changed (the
 //! column's Merkle root is the version), and hands the renderer only the provinces whose facts
-//! differ from what it has.
+//! differ from what it has. The debug mode colours every province by one column of the province
+//! table, read through the simulation's reflection.
 
+use parva_devtools::column_numbers;
 use parva_map::ProvinceId;
 use parva_map_render::{MapMode, MapRenderError, MapRenderer, ProvinceFacts};
 use parva_sim::Snapshot;
@@ -14,13 +16,25 @@ use crate::sim::tables::ProvinceTable;
 /// The value that gets the high end of the development ramp: development 15, in tenths.
 pub const DEVELOPMENT_RAMP_MAX: u32 = 150;
 
-/// The two map modes of the sandbox.
+/// The columns of the province table the debug mode can colour by.
+pub const DEBUG_COLUMNS: [&str; 6] = [
+    "development",
+    "owner",
+    "kind",
+    "population",
+    "besieger",
+    "siege_days",
+];
+
+/// The map modes of the sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeKind {
     /// Land coloured by its owner.
     Political,
     /// Land coloured by its development.
     Development,
+    /// Every province coloured by one column of the province table.
+    Debug,
 }
 
 impl ModeKind {
@@ -31,22 +45,15 @@ impl ModeKind {
             ModeKind::Development => MapMode::Data {
                 max: DEVELOPMENT_RAMP_MAX,
             },
+            ModeKind::Debug => MapMode::Debug,
         }
     }
 
-    /// The other mode.
+    /// The mode the key `M` switches to.
     pub fn other(self) -> ModeKind {
         match self {
             ModeKind::Political => ModeKind::Development,
-            ModeKind::Development => ModeKind::Political,
-        }
-    }
-
-    /// The text of the button that selects the mode.
-    pub fn label(self) -> &'static str {
-        match self {
-            ModeKind::Political => "Political",
-            ModeKind::Development => "Development",
+            ModeKind::Development | ModeKind::Debug => ModeKind::Political,
         }
     }
 }
@@ -68,7 +75,7 @@ pub fn development_value(development: parva_det::Fx) -> u32 {
 /// What the renderer was last told, and the column versions that produced it.
 pub struct FactsCache {
     ids: Vec<ProvinceId>,
-    facts: Vec<ProvinceFacts>,
+    facts: Vec<Option<ProvinceFacts>>,
     seen: Option<(u64, u64)>,
 }
 
@@ -84,14 +91,16 @@ impl FactsCache {
             .map(|province| province.id)
             .collect();
         FactsCache {
-            facts: vec![ProvinceFacts::default(); ids.len()],
+            facts: vec![None; ids.len()],
             ids,
             seen: None,
         }
     }
 
-    /// Forgets what the renderer was told (a new world was loaded).
+    /// Forgets what the renderer was told (another mode, a new world): every province is told
+    /// again.
     pub fn invalidate(&mut self) {
+        self.facts.fill(None);
         self.seen = None;
     }
 
@@ -123,13 +132,50 @@ impl FactsCache {
                     .get(row)
                     .map_or(0, |development| development_value(*development)),
             };
-            if facts != *known {
-                *known = facts;
+            if *known != Some(facts) {
+                *known = Some(facts);
                 updates.push((id, facts));
             }
         }
         let changed = renderer.update_provinces(updates)?;
         self.seen = Some(versions);
+        Ok(changed)
+    }
+
+    /// Colours every province by `column` of the province table, when the column changed
+    /// (`version` is its Merkle root).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the renderer does not know a province of the table.
+    pub fn refresh_debug(
+        &mut self,
+        snapshot: &Snapshot,
+        renderer: &mut MapRenderer,
+        column: usize,
+        version: u64,
+    ) -> Result<usize, MapRenderError> {
+        let seen = (version, column as u64);
+        if self.seen == Some(seen) {
+            return Ok(0);
+        }
+        let Some(provinces) = snapshot.table::<ProvinceTable>() else {
+            return Ok(0);
+        };
+        let name = DEBUG_COLUMNS[column % DEBUG_COLUMNS.len()];
+        let numbers = match column_numbers(provinces, name) {
+            Ok(numbers) => numbers,
+            Err(error) => {
+                tracing::warn!(%error, "the column cannot be shown on the map");
+                Vec::new()
+            }
+        };
+        let updates = numbers.into_iter().filter_map(|(slot, value)| {
+            let id = *self.ids.get(usize::try_from(slot).ok()?)?;
+            Some((id, value))
+        });
+        let changed = renderer.update_values(updates)?;
+        self.seen = Some(seen);
         Ok(changed)
     }
 }
@@ -159,6 +205,8 @@ mod tests {
     fn the_modes_alternate() {
         assert_eq!(ModeKind::Political.other(), ModeKind::Development);
         assert_eq!(ModeKind::Development.other(), ModeKind::Political);
+        assert_eq!(ModeKind::Debug.other(), ModeKind::Political);
         assert_eq!(ModeKind::Political.map_mode(), MapMode::Political);
+        assert_eq!(ModeKind::Debug.map_mode(), MapMode::Debug);
     }
 }

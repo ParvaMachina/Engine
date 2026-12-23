@@ -59,7 +59,7 @@ cargo test --release -p sandbox --no-default-features --test golden
 ```
 
 ```bash
-cargo run --release -p sandbox -- --smoke-offscreen --frames 120
+cargo run --release -p sandbox -- --smoke-offscreen --frames 240
 ```
 
 The last command is the offscreen smoke run of the windowed client. CI runs it on Linux only, with `PARVA_REQUIRE_GPU=1` (a missing GPU adapter is then an error instead of a skip). It exits `3` and prints `SKIPPED` when there is no adapter and the variable is not set.

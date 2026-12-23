@@ -647,6 +647,8 @@ pub struct CacheStats {
 pub struct TextSystem {
     /// The font database; register fonts here.
     pub fonts: FontSystem,
+    /// The family of the interface text.
+    ui_family: FamilyChoice,
     cache: BTreeMap<u64, Entry>,
     frame: u64,
     stats: CacheStats,
@@ -677,10 +679,38 @@ impl TextSystem {
     fn with_fonts(fonts: FontSystem) -> Self {
         Self {
             fonts,
+            ui_family: FamilyChoice::SystemUi,
             cache: BTreeMap::new(),
             frame: 0,
             stats: CacheStats::default(),
         }
+    }
+
+    /// The family the interface text is set in: the system UI font, unless
+    /// [`TextSystem::set_ui_family`] chose another. Styles built with an explicit family are not
+    /// affected; the UI asks for this one.
+    pub fn ui_family(&self) -> &FamilyChoice {
+        &self.ui_family
+    }
+
+    /// Sets the interface text in the family called `name`, from the system or registered with
+    /// [`FontSystem::register_font`] (register it first). Call it before the interface is laid
+    /// out: text measured earlier keeps its size until it changes.
+    ///
+    /// Returns `false`, logs a warning and uses the system UI font when no family of that name
+    /// exists.
+    pub fn set_ui_family(&mut self, name: &str) -> bool {
+        let found = self.fonts.has_family(name);
+        self.ui_family = if found {
+            FamilyChoice::Named(name.to_owned())
+        } else {
+            tracing::warn!(
+                family = name,
+                "no font family of this name; the interface uses the system font"
+            );
+            FamilyChoice::SystemUi
+        };
+        found
     }
 
     /// Call once per frame: ages the cache and evicts stale entries when it is large.

@@ -25,6 +25,10 @@ fn live_copy(dir: &Path) -> PathBuf {
     fs::create_dir_all(&live).expect("the layer directory");
     for entry in fs::read_dir(base_layer()).expect("the base layer") {
         let path = entry.expect("an entry").path();
+        // The content files are at the top; `l10n/` holds no content.
+        if path.is_dir() {
+            continue;
+        }
         let name = path.file_name().expect("a file name");
         fs::copy(&path, live.join(name)).expect("the file is copied");
     }

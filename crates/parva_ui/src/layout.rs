@@ -33,7 +33,8 @@ pub trait TextMeasure {
 }
 
 /// The shaping style of a text node. Sizes in a [`TextSpec`] are physical pixels, so text is
-/// shaped at scale 1.
+/// shaped at scale 1. The family is the system UI font; layout and painting replace it with
+/// [`TextSystem::ui_family`].
 pub fn text_style(spec: &TextSpec) -> TextStyle {
     let style = TextStyle::system_ui(spec.size);
     if spec.bold { style.bold() } else { style }
@@ -50,21 +51,24 @@ impl TextMeasure for TextSystem {
         if spec.text.is_empty() {
             return (0.0, 0.0);
         }
-        self.measure(&spec.text, &text_style(spec), spec.wrap, 1.0)
+        let style = text_style(spec).with_family(self.ui_family().clone());
+        self.measure(&spec.text, &style, spec.wrap, 1.0)
     }
 
     fn measure_rich(&mut self, spec: &RichSpec) -> (f32, f32) {
         if spec.rich.text.is_empty() {
             return (0.0, 0.0);
         }
-        self.measure_rich(&spec.rich, &rich_style(spec), spec.wrap, 1.0)
+        let style = rich_style(spec).with_family(self.ui_family().clone());
+        self.measure_rich(&spec.rich, &style, spec.wrap, 1.0)
     }
 
     fn rich_links(&mut self, spec: &RichSpec) -> Vec<LinkRect> {
         if spec.rich.text.is_empty() || !spec.has_links() {
             return Vec::new();
         }
-        self.shape_rich(&spec.rich, &rich_style(spec), spec.wrap, 1.0)
+        let style = rich_style(spec).with_family(self.ui_family().clone());
+        self.shape_rich(&spec.rich, &style, spec.wrap, 1.0)
             .link_rects()
             .to_vec()
     }
