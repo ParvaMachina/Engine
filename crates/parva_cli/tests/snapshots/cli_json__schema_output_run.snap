@@ -453,6 +453,10 @@ expression: run
           "$ref": "#/$defs/ContentInfo",
           "description": "The content the run used."
         },
+        "content_changed": {
+          "description": "Whether the save the run resumed was made with other content than the\nrun's: it was loaded by following its content ids (or a migration step\nof the game accepted it). `false` for a new game.",
+          "type": "boolean"
+        },
         "dry_run": {
           "description": "Whether this was a `--dry-run`: no tick ran and nothing was written.",
           "type": "boolean"
@@ -541,6 +545,7 @@ expression: run
         "seed",
         "scenario",
         "start",
+        "content_changed",
         "start_tick",
         "end_tick",
         "ticks_run",

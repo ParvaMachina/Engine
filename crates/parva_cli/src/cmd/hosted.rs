@@ -14,13 +14,13 @@ use parva_content::{ContentCompiler, ContentDb, DiskSource, LiveContent, Vfs};
 use parva_host::{
     FaultPlan, HaltReason, Host, PendingSwap, SaveContext, Speed, Status, SwapError, exit_save_path,
 };
-use parva_save::{ReplayStart, SaveIdentity};
+use parva_save::{ReplayStart, SaveIdentity, TableRegistry};
 use parva_sim::{Sim, TickError};
 use parva_watch::{Poller, Watcher};
 
 use super::run::{
     AutosaveOut, Completed, Failed, ReloadErrorOut, SaveFailureOut, SavedFileOut, SwapOut,
-    TraceRecorder, WatchOut, attach_bundle, tick_code,
+    SwappedContent, TraceRecorder, WatchOut, attach_bundle, tick_code,
 };
 use super::settings::Settings;
 use super::{ContentArgs, DiagnosticOut, content_layers, hex32, path_text};
@@ -68,6 +68,9 @@ pub(super) struct Hosted<'a> {
 
 /// The content reload of a watching run.
 struct Reload<'a> {
+    game: &'a dyn Game,
+    /// Who writes the saves, with the fingerprint of the content at the start.
+    identity: SaveIdentity,
     layers: Vec<ContentLayer>,
     changes: Watcher,
     live: LiveContent,
@@ -75,7 +78,7 @@ struct Reload<'a> {
     binder: Binder<'a>,
     out: WatchOut,
     /// The content of the last swap applied.
-    fingerprint: Option<[u8; 32]>,
+    swapped: Option<SwappedContent>,
 }
 
 impl Reload<'_> {
@@ -110,7 +113,19 @@ impl Reload<'_> {
         match outcome {
             Ok(report) if report.applied => {
                 tracing::info!(tick = report.tick, "content reloaded");
-                self.fingerprint = Some(report.fingerprint);
+                // The host took the new fingerprint; its saves must carry the
+                // new content's ids too.
+                let registry = self
+                    .game
+                    .content_registry(&self.live.current())
+                    .map_err(|error| setup_failed("save registry", &error))?;
+                let mut identity = self.identity.clone();
+                identity.content_fingerprint = report.fingerprint;
+                host.set_save_context(SaveContext::new(identity, registry.clone()));
+                self.swapped = Some(SwappedContent {
+                    fingerprint: report.fingerprint,
+                    registry,
+                });
                 self.out.swaps.push(SwapOut {
                     tick: report.tick,
                     fingerprint: hex32(&report.fingerprint),
@@ -144,7 +159,7 @@ fn setup_failed(what: &str, error: &dyn std::fmt::Display) -> CliError {
 }
 
 /// A host ready to run `sim`, with the features the settings ask for.
-fn host_for(run: &Hosted<'_>, sim: Sim) -> Result<Host, CliError> {
+fn host_for(run: &Hosted<'_>, registry: TableRegistry, sim: Sim) -> Result<Host, CliError> {
     let config = &run.settings.config;
     let mut host_config = config.host_config();
     host_config.speed = Speed::Paused;
@@ -154,10 +169,6 @@ fn host_for(run: &Hosted<'_>, sim: Sim) -> Result<Host, CliError> {
         Host::new(sim, host_config).map_err(|error| setup_failed("starting the host", &error))?;
     host.set_mode(config.mode);
     host.set_replay_content_policy(config.dev.replay_content);
-    let registry = run
-        .game
-        .table_registry()
-        .map_err(|error| setup_failed("save registry", &error))?;
     host.set_save_context(SaveContext::new(run.identity.clone(), registry));
     if let Some(dirs) = &run.settings.dirs {
         if config.recovery.enabled {
@@ -192,6 +203,10 @@ pub(super) fn execute(
         })
     };
     let start_tick = sim.tick();
+    let registry = run
+        .game
+        .content_registry(&db)
+        .map_err(|error| fail(setup_failed("save registry", &error)))?;
     let mut reload = match watch {
         Some(watch) => {
             let compiler = run
@@ -203,6 +218,8 @@ pub(super) fn execute(
                 .spawn()
                 .map_err(|error| fail(setup_failed("starting the content watcher", &error)))?;
             Some(Reload {
+                game: run.game,
+                identity: run.identity.clone(),
                 layers: watch.layers,
                 changes,
                 live: LiveContent::new(db, CONTENT_HISTORY),
@@ -212,12 +229,12 @@ pub(super) fn execute(
                     swaps: Vec::new(),
                     errors: Vec::new(),
                 },
-                fingerprint: None,
+                swapped: None,
             })
         }
         None => None,
     };
-    let mut host = host_for(&run, sim).map_err(fail)?;
+    let mut host = host_for(&run, registry, sim).map_err(fail)?;
     let pause = run
         .settings
         .pace
@@ -288,7 +305,7 @@ pub(super) fn execute(
     };
     let metrics = host.metrics();
     let (watch, swapped_content) = match reload {
-        Some(reload) => (Some(reload.out), reload.fingerprint),
+        Some(reload) => (Some(reload.out), reload.swapped),
         None => (None, None),
     };
     Ok(Completed {

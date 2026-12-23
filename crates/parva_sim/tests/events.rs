@@ -748,6 +748,75 @@ fn a_malformed_payload_or_a_refusing_mapper_is_an_error() {
 }
 
 #[test]
+fn an_option_field_is_mapped_by_the_definition_as_it_was_written() {
+    /// Definitions swap places; option `o` of the written definition `d` is
+    /// `10 * d + o` now.
+    struct Options;
+    impl RefMapper for Options {
+        fn content(&mut self, _: &str, index: u32) -> Result<u32, String> {
+            Ok(1 - index)
+        }
+        fn row(&mut self, _: &str, index: u32) -> Result<u32, String> {
+            Ok(index)
+        }
+        fn option(&mut self, kind: &str, content: u32, option: u32) -> Result<u32, String> {
+            match (kind, option) {
+                ("event", 9) => Err("option 9 is gone".to_owned()),
+                ("event", _) => Ok(10 * content + option),
+                _ => Err(format!("kind {kind}")),
+            }
+        }
+    }
+    let layout = PayloadLayout::new(vec![
+        FieldKind::Content("event"),
+        FieldKind::ContentOption { content_field: 0 },
+    ])
+    .unwrap();
+    assert!(layout.has_references());
+    let pair = |def, option| {
+        let mut out = CanonWriter::new_vec();
+        out.write_u32(def).write_u32(option);
+        out.into_inner()
+    };
+    let (_, new) = layout.remap(0, &pair(1, 2), &mut Options).unwrap();
+    assert_eq!(new, pair(0, 12));
+    // No option, or no definition to have one, never reaches the mapper.
+    let (_, same) = layout.remap(0, &pair(1, u32::MAX), &mut Options).unwrap();
+    assert_eq!(same, pair(0, u32::MAX));
+    struct Untouched;
+    impl RefMapper for Untouched {
+        fn content(&mut self, _: &str, index: u32) -> Result<u32, String> {
+            Ok(index)
+        }
+        fn row(&mut self, _: &str, index: u32) -> Result<u32, String> {
+            Ok(index)
+        }
+        fn option(&mut self, _: &str, _: u32, _: u32) -> Result<u32, String> {
+            Err("asked".to_owned())
+        }
+    }
+    let (_, same) = layout.remap(0, &pair(u32::MAX, 2), &mut Untouched).unwrap();
+    assert_eq!(same, pair(u32::MAX, 2));
+    assert_eq!(
+        layout.remap(0, &pair(0, 9), &mut Options).unwrap_err(),
+        PayloadError::Mapper("option 9 is gone".to_owned())
+    );
+    // A mapper that says nothing about options keeps them.
+    let (_, kept) = layout.remap(0, &pair(0, 2), &mut Shift).unwrap();
+    assert_eq!(kept, pair(1, 2));
+
+    for bad in [
+        vec![FieldKind::ContentOption { content_field: 0 }],
+        vec![
+            FieldKind::U32,
+            FieldKind::ContentOption { content_field: 0 },
+        ],
+    ] {
+        assert!(PayloadLayout::new(bad).is_err());
+    }
+}
+
+#[test]
 fn a_layout_must_name_an_earlier_content_field() {
     let bad = PayloadLayout::new(vec![FieldKind::RowSlot(RowTable::Indexed {
         content_field: 0,

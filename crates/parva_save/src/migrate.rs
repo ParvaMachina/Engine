@@ -19,12 +19,14 @@
 //! Steps change cells and shape, never the content fingerprints: an old save
 //! carries the fingerprints of the content it was made with, and a loader that
 //! insists on the current ones refuses it unless a step says
-//! [`MigrationOp::AcceptFingerprints`] for exactly those values.
+//! [`MigrationOp::AcceptFingerprints`] for exactly those values, or, for the
+//! content alone, the save carries the id tables to follow its references
+//! (see [`crate::state`]). That second way runs this same route, with no step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use parva_sim::{CellValue, RefMapper};
+use parva_sim::{CellValue, EventKind, RefMapper};
 
 use crate::codec::Codec;
 use crate::container::{Container, encode_container};
@@ -32,7 +34,7 @@ use crate::doc::{DocColumn, DocTable, SaveDoc};
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::registry::{GENERATIONS_COLUMN, LINKS_COLUMN, TableRegistry, saved_type_name};
-use crate::remap::ContentRemap;
+use crate::remap::{ContentRemap, OptionRefusal};
 use crate::rowref::remap_row_refs;
 use crate::state::SavedEvent;
 
@@ -75,19 +77,70 @@ impl EventMapContext<'_> {
     pub fn content(&self, kind: &str, index: u32) -> Result<u32, String> {
         self.content.map_index(kind, index)
     }
+
+    /// The position the option at `option` of a definition of `kind` has now,
+    /// both `definition` and `option` as the save wrote them (so pass the index
+    /// the event held, not what [`content`](Self::content) gave for it).
+    /// `u32::MAX` (none) stays itself. An option is stored by its position, so a
+    /// mapping of an event that holds one has to ask; nothing else moves it.
+    ///
+    /// # Errors
+    ///
+    /// The definition or the option is no longer in the content, or nothing says
+    /// which option the position meant (no option ids, and other content or no
+    /// fingerprint expected).
+    pub fn option(&self, kind: &str, definition: u32, option: u32) -> Result<u32, String> {
+        // The definition's own refusal first.
+        self.content.map_index(kind, definition)?;
+        if definition == u32::MAX || option == u32::MAX {
+            return Ok(option);
+        }
+        self.content
+            .map_option(kind, definition, option)
+            .map_err(|refusal| refusal.to_string())
+    }
 }
 
 /// Lends an [`EventMapContext`] to a payload layout or a row column
 /// (`parva_sim::RefMapper`).
-struct ContextMapper<'c, 'a>(&'c EventMapContext<'a>);
+struct ContextMapper<'c, 'a> {
+    context: &'c EventMapContext<'a>,
+    /// The `(kind, id)` of a reference refused because the content lost the id:
+    /// `RefMapper` can only say so in words.
+    lost: Option<(String, String)>,
+}
+
+impl<'c, 'a> ContextMapper<'c, 'a> {
+    fn new(context: &'c EventMapContext<'a>) -> ContextMapper<'c, 'a> {
+        ContextMapper {
+            context,
+            lost: None,
+        }
+    }
+}
 
 impl RefMapper for ContextMapper<'_, '_> {
     fn content(&mut self, kind: &str, index: u32) -> Result<u32, String> {
-        self.0.content(kind, index)
+        if let Some(id) = self.context.content.lost_id(kind, index) {
+            self.lost = Some((kind.to_owned(), id.to_owned()));
+        }
+        self.context.content(kind, index)
+    }
+
+    fn option(&mut self, kind: &str, content: u32, option: u32) -> Result<u32, String> {
+        self.context
+            .content
+            .map_option(kind, content, option)
+            .map_err(|refusal| {
+                if let OptionRefusal::Lost { kind, id } = &refusal {
+                    self.lost = Some((format!("{kind} option"), id.clone()));
+                }
+                refusal.to_string()
+            })
     }
 
     fn row(&mut self, table: &str, index: u32) -> Result<u32, String> {
-        self.0.row(table, index)
+        self.context.row(table, index)
     }
 }
 
@@ -183,7 +236,9 @@ pub enum MigrationOp {
     /// Rewrites every queued event of `kind`, once all other ops of the load
     /// have run (and the content ids are remapped), with `f`. `f` gets the
     /// event and an [`EventMapContext`] that says where the rows of a table
-    /// that `RemapRows` reordered, and the content ids that changed, went. It
+    /// that `RemapRows` reordered, the content ids that changed, and the options
+    /// of a definition ([`EventMapContext::option`], for a payload that holds
+    /// one: the queued answer `CHOICE_CHOSEN` does), went. It
     /// may change the event's `tick`, `order_key` and `payload`, not its `seq`
     /// or `kind`; the queue is put back in firing order afterwards.
     ///
@@ -225,7 +280,8 @@ pub enum MigrationOp {
         ids: Vec<String>,
     },
     /// Accepts saves made with these content and map fingerprints as if they
-    /// were the current ones. The loader then writes the current fingerprints
+    /// were the current ones. A save of other content that carries its id tables
+    /// loads without this (see [`crate::state`]); one that does not needs it. The loader then writes the current fingerprints
     /// (the ones the caller expects) into the migrated header.
     AcceptFingerprints {
         /// Content fingerprints of the old content.
@@ -287,6 +343,20 @@ pub enum ManifestEntry {
         /// How many events.
         count: u64,
     },
+    /// Cells of the event history held an option the content no longer has. The
+    /// history only records what was chosen, so each names no option now.
+    OptionsForgotten {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+        /// The content kind.
+        kind: String,
+        /// The options that are gone, as `definition/option`, ascending.
+        options: Vec<String>,
+        /// How many cells held one of them.
+        cells: u64,
+    },
     /// A content reference column was remapped to the current content ids.
     ContentRemapped {
         /// Table name.
@@ -325,6 +395,17 @@ impl fmt::Display for ManifestEntry {
             ManifestEntry::EventsMapped { kind, count } => {
                 write!(f, "rewrote {count} queued event(s) of kind {kind}")
             }
+            ManifestEntry::OptionsForgotten {
+                table,
+                column,
+                kind,
+                options,
+                cells,
+            } => write!(
+                f,
+                "forgot removed option(s) `{}` of kind `{kind}` in {cells} cell(s) of `{table}.{column}`",
+                options.join("`, `")
+            ),
             ManifestEntry::ContentRemapped {
                 table,
                 column,
@@ -356,7 +437,8 @@ pub struct MigrationReport {
     pub roots_before: BTreeMap<(String, String), u64>,
     /// Merkle root of every `(table, column)` after the steps.
     pub roots_after: BTreeMap<(String, String), u64>,
-    /// Whether the content fingerprint differed and a step accepted it.
+    /// Whether the content fingerprint differed and was accepted: by a step, or
+    /// because the save carries the id tables to follow its references.
     pub content_fingerprint_accepted: bool,
     /// Whether the map fingerprint differed and a step accepted it.
     pub map_fingerprint_accepted: bool,
@@ -378,6 +460,7 @@ impl MigrationReport {
                 ManifestEntry::ColumnAdded { table, column }
                 | ManifestEntry::ColumnDropped { table, column }
                 | ManifestEntry::ColumnMapped { table, column }
+                | ManifestEntry::OptionsForgotten { table, column, .. }
                 | ManifestEntry::ContentRemapped { table, column, .. } => {
                     listed.insert((table, column));
                 }
@@ -519,23 +602,29 @@ pub(crate) fn migrate_container(
         remap_row_refs(
             &mut doc,
             registry,
-            &mut ContextMapper(&context),
+            &mut ContextMapper::new(&context),
             &mut manifest,
         )
         .map_err(|error| failed("row references", error))?;
     }
     // A content index the engine tables hold that the game did not declare would
-    // stay at its old value.
-    if !remap.is_identity()
+    // stay at its old value. Other content is reason enough: an undeclared
+    // column does not show in the id tables that would say whether it moved.
+    if (!remap.is_identity() || fingerprints.content_accepted)
         && let Some((table, column)) = registry.undeclared_engine_content_refs().first()
     {
         return Err(SaveError::MigrationFailed {
             step: "content ids".to_owned(),
             reason: format!(
-                "`{table}.{column}` holds a content index and the content ids changed: declare it with declare_content_ref"
+                "`{table}.{column}` holds a content index and the content changed: declare it with declare_content_ref"
             ),
         });
     }
+    // By the content indices as the save wrote them, so before they are
+    // rewritten.
+    remap
+        .apply_options(&mut doc, registry, &mut manifest)
+        .map_err(|error| failed("option ids", error))?;
     remap
         .apply(&mut doc, registry, &mut manifest)
         .map_err(|error| failed("content ids", error))?;
@@ -892,7 +981,7 @@ fn remap_row_columns(
         content: remap,
         registry,
     };
-    let mut mapper = ContextMapper(&context);
+    let mut mapper = ContextMapper::new(&context);
     for declared in registry.row_columns() {
         let Some(table) = doc.tables.get_mut(declared.table) else {
             continue;
@@ -972,9 +1061,13 @@ fn map_events(
         || !remap.is_identity()
         || fingerprints.content_accepted
         || fingerprints.map_accepted;
-    if moved
+    // Options nobody can vouch for: the queued answers are read to be refused,
+    // and so is a queued command, which may be one.
+    let unvouched = remap.lacks_option_tables(registry);
+    if (moved || unvouched)
         && let Some(event) = doc.events.events.iter().find(|event| {
-            !plan.mappers.contains_key(&event.kind)
+            (moved || event.kind == EventKind::INTERNAL_COMMAND.0)
+                && !plan.mappers.contains_key(&event.kind)
                 && registry.typed_event(event.kind).is_none()
                 && !registry.is_plain_event(event.kind)
         })
@@ -1015,8 +1108,8 @@ fn map_events(
             manifest.push(ManifestEntry::EventsMapped { kind: *kind, count });
         }
     }
-    if moved {
-        let mut mapper = ContextMapper(&context);
+    if moved || unvouched {
+        let mut mapper = ContextMapper::new(&context);
         let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
         for event in doc.events.events.iter_mut() {
             if plan.mappers.contains_key(&event.kind) {
@@ -1027,11 +1120,12 @@ fn map_events(
             };
             let (order_key, payload) = layout
                 .remap(event.order_key, &event.payload, &mut mapper)
-                .map_err(|error| {
-                fail(format!(
+                .map_err(|error| match mapper.lost.take() {
+                Some((kind, id)) => SaveError::MissingContentId { kind, id },
+                None => fail(format!(
                     "event of kind {} due at tick {}: {error}",
                     event.kind, event.tick
-                ))
+                )),
             })?;
             if order_key != event.order_key || payload != event.payload {
                 event.order_key = order_key;

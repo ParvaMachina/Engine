@@ -307,8 +307,8 @@ pub fn decode_chosen(payload: &[u8]) -> Result<Chosen, DecodeError> {
 
 /// The layout of [`EventKind::CHOICE_CHOSEN`]: `def` is a content reference of
 /// `content_kind`, `scope` a row of the table that definition scopes to
-/// (`scope_tables[def]`), `history` a row of `event_history`. The order key is
-/// the definition's index.
+/// (`scope_tables[def]`), `history` a row of `event_history` and `option` an
+/// option of the definition. The order key is the definition's index.
 pub fn chosen_layout(content_kind: &'static str, scope_tables: Vec<&'static str>) -> PayloadLayout {
     PayloadLayout::plain(vec![
         FieldKind::Content(content_kind),
@@ -317,10 +317,57 @@ pub fn chosen_layout(content_kind: &'static str, scope_tables: Vec<&'static str>
             tables: scope_tables,
         }),
         FieldKind::RowRaw(RowTable::Fixed("event_history")),
-        FieldKind::U32,
+        FieldKind::ContentOption { content_field: 0 },
     ])
     .with_order_key(KeyHalf::Plain, KeyHalf::Content(content_kind))
 }
+
+/// How a column of an engine table holds options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionEncoding {
+    /// A `u32` option index ([`EVENT_NONE_OPTION`]: none).
+    Index,
+    /// A `u64` mask: bit `i` is option `i`.
+    Mask,
+}
+
+/// A column of an engine table that holds options of the definition another
+/// column of the same row names. An option index follows the order of the
+/// definition's option list, so a save rewrites these columns by option id when
+/// a list changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptionColumn {
+    /// The engine table the column belongs to.
+    pub table: &'static str,
+    /// The column holding the options.
+    pub column: &'static str,
+    /// The column holding the content index (`u32`) of the definition.
+    pub content_column: &'static str,
+    /// What the column's cells are.
+    pub encoding: OptionEncoding,
+}
+
+/// The option columns of the two engine tables.
+pub const OPTION_COLUMNS: [OptionColumn; 3] = [
+    OptionColumn {
+        table: "event_history",
+        column: "option",
+        content_column: "def",
+        encoding: OptionEncoding::Index,
+    },
+    OptionColumn {
+        table: "pending_choice",
+        column: "options",
+        content_column: "def",
+        encoding: OptionEncoding::Mask,
+    },
+    OptionColumn {
+        table: "pending_choice",
+        column: "default_option",
+        content_column: "def",
+        encoding: OptionEncoding::Index,
+    },
+];
 
 /// The row-reference columns of the two engine tables, for a save to rewrite
 /// ([`EventHandlers::row_columns`](crate::EventHandlers::row_columns)): the

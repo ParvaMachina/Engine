@@ -191,9 +191,12 @@ impl State {
         tick: Option<u64>,
         limits: &Limits,
     ) -> Result<State, CliError> {
+        // Looking at a save reads it as it was written: no content is compiled,
+        // and a save of other content is no obstacle.
         let registry = game
             .table_registry()
-            .map_err(|error| CliError::new(codes::GAME_SETUP, format!("save registry: {error}")))?;
+            .map_err(|error| CliError::new(codes::GAME_SETUP, format!("save registry: {error}")))?
+            .for_inspection();
         let expect = Expect {
             game_id: Some(game.id().to_owned()),
             ..Expect::default()

@@ -49,7 +49,7 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `replay.swap_failed` | `5` (container) | a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it |
 | `rules.test_failed` | `1` (failure) | one or more rule tests did not hold; the result says which and why |
 | `rules.test_invalid` | `3` (input) | a rule test file is not valid, too large, or no rule test was found |
-| `save.identity_mismatch` | `5` (container) | the replay or save was made by another game, content or map than the one running |
+| `save.identity_mismatch` | `5` (container) | the replay or save was made by another game or map than the one running, or with other content it cannot be read with |
 | `save.invalid` | `5` (container) | a save or replay file is corrupt, truncated, above a limit or of an unsupported version |
 | `save.migration_failed` | `5` (container) | a migration step or the remapping of content ids failed, or a content item moved to another table |
 | `save.missing_content_id` | `5` (container) | the save refers to a content id the current content no longer has |

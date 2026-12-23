@@ -13,16 +13,18 @@
 //! only the sandbox knows about them is the [`binding`]: how to read its tables,
 //! who owns a row and which owners the AI answers for.
 
+use parva_content::ContentDb;
 use parva_rules::DataSource;
 use parva_rules::event::{EventBinding, EventRuntime};
+use parva_save::SaveError;
 use parva_sim::{
-    Access, ApplyCtx, ByteReader, CanonWriter, DecideCtx, EventHandler, EventKind, Issuer, RowId,
-    SystemError,
+    Access, ApplyCtx, ByteReader, CanonWriter, DecideCtx, EventHandler, EventKind, FieldKind,
+    Issuer, KeyHalf, PayloadLayout, RowId, RowTable, SystemError, World,
 };
 
 use super::TRUCE_DAYS;
 use super::commands::{controller_issuer, id_from_raw, is_ai_issuer};
-use super::content::apply_writes;
+use super::content::{KIND_EVENT, apply_writes};
 use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::WorldData;
 
@@ -97,9 +99,36 @@ fn decode_m1_content_event(payload: &[u8]) -> Result<(u32, u64), SystemError> {
     Ok((rule, country))
 }
 
+/// Every [`EVENT_M1_CONTENT`] waiting in the queue of a loaded world names an
+/// event the content still defines. It holds an index into [`M1_EVENT_IDS`], not
+/// a content index, so no load rewrites or checks it, and one whose event is gone
+/// would be dropped without a word when it fires.
+pub(crate) fn check_m1_events(content: &ContentDb, world: &World) -> Result<(), SaveError> {
+    for event in world.events().iter() {
+        if event.kind != EVENT_M1_CONTENT {
+            continue;
+        }
+        let id = decode_m1_content_event(event.payload)
+            .ok()
+            .and_then(|(rule, _)| M1_EVENT_IDS.get(usize::try_from(rule).ok()?))
+            .ok_or_else(|| SaveError::MigrationFailed {
+                step: "queued events".to_owned(),
+                reason: "a queued M1 content event does not name an M1 event".to_owned(),
+            })?;
+        let defined = content.events().and_then(|set| set.index_of(id));
+        if defined.is_none() {
+            return Err(SaveError::MissingContentId {
+                kind: KIND_EVENT.to_owned(),
+                id: (*id).to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Starts the event an M1 game drew, as the engine's event of the same id: its
-/// trigger is checked again when it fires, as M1 did. An id the content no longer
-/// defines is dropped.
+/// trigger is checked again when it fires, as M1 did. A load refuses a queue that
+/// names an event the content no longer defines ([`check_m1_events`]).
 fn start_m1_event(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
     let (rule, country) = decode_m1_content_event(payload)?;
     let id = usize::try_from(rule)
@@ -118,6 +147,25 @@ fn start_m1_event(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemEr
     Ok(())
 }
 
+/// What an [`EVENT_PEACE`] refers to: the two countries. Its order key is the
+/// raw id of the aggressor.
+fn peace_layout() -> PayloadLayout {
+    let country = || FieldKind::RowRaw(RowTable::Fixed("country"));
+    PayloadLayout::plain(vec![country(), country()])
+        .with_order_key(KeyHalf::Plain, KeyHalf::Row("country"))
+}
+
+/// What an [`EVENT_M1_CONTENT`] refers to: the country. The event is an index
+/// into [`M1_EVENT_IDS`], which no content change moves; the order key holds it
+/// above the country's slot.
+fn m1_content_layout() -> PayloadLayout {
+    PayloadLayout::plain(vec![
+        FieldKind::U32,
+        FieldKind::RowRaw(RowTable::Fixed("country")),
+    ])
+    .with_order_key(KeyHalf::Plain, KeyHalf::Row("country"))
+}
+
 /// The handlers of the sandbox's own event kinds.
 pub fn handlers() -> [EventHandler; 2] {
     [
@@ -126,7 +174,8 @@ pub fn handlers() -> [EventHandler; 2] {
             "make_peace",
             Access::new().write::<CountryTable>(),
             make_peace,
-        ),
+        )
+        .with_payload(peace_layout()),
         EventHandler::new(
             EVENT_M1_CONTENT,
             "m1_content_event",
@@ -134,7 +183,8 @@ pub fn handlers() -> [EventHandler; 2] {
                 .resource::<EventRuntime>()
                 .schedules(&[EventKind::FIRE]),
             start_m1_event,
-        ),
+        )
+        .with_payload(m1_content_layout()),
     ]
 }
 

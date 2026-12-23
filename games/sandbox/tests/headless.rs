@@ -476,7 +476,7 @@ fn a_run_resumed_from_a_save_ends_where_the_uninterrupted_run_ends() {
 }
 
 #[test]
-fn a_save_from_other_content_is_refused_when_resuming() {
+fn a_save_from_other_content_resumes_by_its_ids_and_says_so() {
     let dir = scratch("resume_mismatch");
     let save = dir.join("modded.prvs");
     let modded = sandbox(&[
@@ -502,8 +502,10 @@ fn a_save_from_other_content_is_refused_when_resuming() {
         "--format",
         "json",
     ]);
-    assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
-    assert_eq!(document(&out)["error"]["code"], "save.identity_mismatch");
+    // The base content lacks what the mod added, and the save refers to none
+    // of it.
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(document(&out)["result"]["content_changed"], true);
 }
 
 #[test]

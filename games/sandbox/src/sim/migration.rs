@@ -16,6 +16,9 @@
 //! [`EVENT_M1_CONTENT`](super::events::EVENT_M1_CONTENT) and of the commands the
 //! AI had asked for hold only row ids the step does not move.
 //!
+//! An M1 save has no id tables, so [`m1_content_ids`] gives them to the
+//! registries that follow content ids.
+//!
 //! A migrated world does not go on as M1 would have: the rules changed.
 
 use parva_save::{DocTable, EventMapContext, MigrationOp, MigrationStep, SaveError, SavedEvent};
@@ -24,6 +27,8 @@ use parva_sim::{
     PendingChoiceTable, ProcessTable, Table, TemplateOriginTable,
 };
 
+use super::content::KIND_EVENT;
+use super::events::M1_EVENT_IDS;
 use super::tables::OpinionTable;
 
 /// The save schema of M2.
@@ -66,6 +71,23 @@ fn add<T: Table>(table: &T) -> Result<MigrationOp, SaveError> {
     Ok(MigrationOp::AddTable {
         table: DocTable::from_table(table)?,
     })
+}
+
+/// What an M1 save cannot say itself: the ids of the content kinds it has no
+/// table of. Its queued content events name their event by
+/// [`M1_EVENT_IDS`], and it holds no group or template. Only a registry that
+/// declares those kinds takes these ops
+/// ([`Game::content_registry`](parva_cli::Game::content_registry)).
+pub fn m1_content_ids() -> [MigrationOp; 3] {
+    let provide = |kind: &str, ids: &[&str]| MigrationOp::ProvideContentIds {
+        kind: kind.to_owned(),
+        ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    [
+        provide(KIND_EVENT, &M1_EVENT_IDS),
+        provide("group", &[]),
+        provide("template", &[]),
+    ]
 }
 
 /// The step from the saves of M1 to those of M2.

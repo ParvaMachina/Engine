@@ -435,6 +435,53 @@ fn run_from_a_save_refuses_what_it_cannot_resume() {
     }
 }
 
+/// A game that declares a content kind: the commands give its registry the ids.
+#[test]
+fn a_save_with_content_ids_resumes_into_other_content_and_says_so() {
+    let subject = TestGame {
+        tracked: true,
+        ..TestGame::default()
+    };
+    let run = |args: &[&str]| {
+        let mut argv = vec!["run", "--format", "json"];
+        argv.extend_from_slice(args);
+        let out = game(&subject, &argv);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        envelope(&out, OutputCommand::Run)
+    };
+    let dir = scratch("run_tracked");
+    let save = dir.join("a.prva");
+    run(&["--ticks", "10", "--seed", SEED, "--save-out", p(&save)]);
+    let same = run(&["--ticks", "5", "--from-save", p(&save)]);
+    assert_eq!(same["result"]["content_changed"], false);
+    let alt = fixtures().join("content_alt");
+    let other = run(&[
+        "--ticks",
+        "5",
+        "--from-save",
+        p(&save),
+        "--content",
+        p(&alt),
+    ]);
+    assert_eq!(other["result"]["content_changed"], true);
+    let text = game(
+        &subject,
+        &[
+            "run",
+            "--ticks",
+            "5",
+            "--from-save",
+            p(&save),
+            "--content",
+            p(&alt),
+        ],
+    );
+    assert!(text.stdout.contains("other content"), "{}", text.stdout);
+    // Looking at the save compiles no content.
+    let out = game(&subject, &["inspect", p(&save), "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+}
+
 #[test]
 fn run_lengths_have_an_upper_bound() {
     use parva_cli::cmd::run::{MAX_TICKS, MAX_YEARS};

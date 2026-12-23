@@ -26,6 +26,7 @@ use crate::limits::Limits;
 use crate::registry::{
     FREE_HEAD_SCALAR, GENERATIONS_COLUMN, LINKS_COLUMN, LIVE_SCALAR, saved_type_name,
 };
+use crate::remap::option_kind_of;
 use crate::section::{Section, names};
 use crate::state::{
     ColumnMetaPayload, SavedEvents, SimStatePayload, TableMetaPayload, check_payload_len,
@@ -539,8 +540,10 @@ impl SaveDoc {
             // The scope tables a save carries are checked against the game's by
             // the loader before it reads a document (which also refuses the
             // section of a kind the game does not declare); the document has no
-            // place for them (a migrated save is written without them).
-            if names::scope_kind_of(&entry.name).is_some() {
+            // place for them (a migrated save is written without them). The
+            // option tables are read by the loader the same way.
+            if names::scope_kind_of(&entry.name).is_some() || option_kind_of(&entry.name).is_some()
+            {
                 known.insert(entry.name.clone());
             }
             if let Some(kind) = names::content_kind_of(&entry.name) {

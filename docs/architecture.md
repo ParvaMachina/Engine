@@ -137,7 +137,7 @@ Content is JSONC in **layers**: a base and any number of mods on top. Each file 
 - The build either produces an immutable, validated `ContentDb` or a list of diagnostics with stable codes, `file:line:column` and a suggested fix. It never produces a half-valid database.
 - Ids are strings in files and dense indices at run time; references are resolved and checked at build time.
 - The layer reader cannot escape its root (`..`, absolute paths and symbolic links are rejected) and every input has a ceiling (`Limits`).
-- The content has a **fingerprint** that is written into every save and replay, so a save made with other content is refused instead of silently misbehaving.
+- The content has a **fingerprint** that is written into every save and replay. A replay of other content is refused. A save of other content is loaded only when every reference it holds (content ids, the table a definition is scoped to, event options) can be followed by id, and is refused otherwise instead of silently misbehaving (the one reference it may lose is an option chosen in the past: the history forgets it and the load reports that).
 
 ## Saves and replays
 

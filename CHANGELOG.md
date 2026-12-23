@@ -63,5 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sandbox saves are save schema `2`. A save of M1 is migrated on load (the `setup` table is dropped; M1's content and map fingerprints are accepted). A replay of M1 is refused (`save.identity_mismatch`): it was recorded on other content.
 - The columns sandbox content may write are declared in its rule schema, so writing another one is a content diagnostic (it was `setup.invalid`).
 - The golden hashes of the sandbox moved.
+- A save of other content now loads when it carries the id table of every content kind of the game and every id it refers to is still there (it was `save.identity_mismatch`); `run` reports it in the new `content_changed` field. `replay` and `bisect` still demand the content of the recording. Sandbox saves carry the ids of their content kinds, and the sandbox refuses a save with a country, or a waiting M1 event, the content no longer has (`save.missing_content_id`).
+- Saves carry the option ids of every event, and a load follows a chosen, waiting or default option by id when its list changed; a save with an open choice or a queued answer that refers to a removed option is refused, while one chosen only in the past is dropped from the history (the load reports it). A save with a content index or option past the content, in a table or in a queued event, is neither written nor loaded. A content swap that changes the option list of an event (ids or order) is refused (`swap.needs_restart`); it was applied, and moved the options of waiting choices.
+- Sandbox saves hold `content_ids` and `scope_tables` sections: a tool that loads one needs the registry of its content (`Game::content_registry`), or `TableRegistry::for_inspection` to look at it.
+
+### Fixed
+
+- A game that declares content kinds could not write saves, autosaves or crash bundles from the command line ("ids were not set"): the commands now give the save registry the ids of the compiled content (`Game::content_registry`), the new content's after a content swap.
 
 [Unreleased]: https://github.com/ParvaMachina/Engine/commits/main

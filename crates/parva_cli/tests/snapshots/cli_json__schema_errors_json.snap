@@ -305,7 +305,7 @@ expression: value
         {
           "code": "save.identity_mismatch",
           "exit_code": 5,
-          "summary": "the replay or save was made by another game, content or map than the one running"
+          "summary": "the replay or save was made by another game or map than the one running, or with other content it cannot be read with"
         },
         {
           "code": "save.invalid",

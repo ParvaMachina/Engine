@@ -10,7 +10,9 @@ use parva_save::{
     EventMapContext, Expect, Limits, LoadedSave, ManifestEntry, MigrationOp, MigrationStep,
     SaveError, SaveOptions, SimResume, TableRegistry, dump_json, encode_snapshot, load_save,
 };
-use parva_sim::{CellValue, EventKind, Table, World};
+use parva_sim::{
+    CellValue, EventHistoryTable, EventKind, Group, GroupTable, PendingChoiceTable, Table, World,
+};
 
 use common::*;
 
@@ -276,11 +278,39 @@ fn a_save_without_the_id_table_is_refused_when_nobody_checked_the_content() {
     assert_eq!(cells(&loaded)[1], (1, 0));
 }
 
+/// A save whose `culture` cells point past the culture ids it lists: what a
+/// writer would not produce, so it is written with eight ids and then given
+/// `listed`.
+fn forged_save(world: &World, listed: &[&str]) -> Vec<u8> {
+    let longer = registry_with(&["a", "b", "c", "d", "e", "f", "g", "h"], &["x", "y"], &[]);
+    let listed: Vec<String> = listed.iter().map(|id| (*id).to_owned()).collect();
+    with_ids(&save(world, &longer), "content_ids/culture", &listed)
+}
+
+#[test]
+fn a_save_that_could_not_be_loaded_is_not_written() {
+    let registry = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    let rows = [(0, 0), (7, 1), (2, 0), (1, 1), (NONE, 1), (2, NONE)];
+    let error = encode_snapshot(
+        &world(&rows).snapshot(),
+        &SimResume::default(),
+        &identity(),
+        &registry,
+        &SaveOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, SaveError::ContentRefOutOfRange { table, column, row: 1, index: 7, kind, len: 3 }
+            if table == "settlement" && column == "culture" && kind == "culture"),
+        "{error}"
+    );
+}
+
 #[test]
 fn an_index_past_the_current_ids_is_refused_even_when_nothing_is_remapped() {
     let registry = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
     let rows = [(0, 0), (7, 1), (2, 0), (1, 1), (NONE, 1), (2, NONE)];
-    let error = load(save(&world(&rows), &registry), &registry).unwrap_err();
+    let error = load(forged_save(&world(&rows), &["a", "b", "c"]), &registry).unwrap_err();
     assert!(
         matches!(&error, SaveError::ContentRefOutOfRange { table, column, row: 1, index: 7, kind, len: 3 }
             if table == "settlement" && column == "culture" && kind == "culture"),
@@ -290,9 +320,8 @@ fn an_index_past_the_current_ids_is_refused_even_when_nothing_is_remapped() {
 
 #[test]
 fn an_index_past_the_saved_ids_is_refused_when_remapping() {
-    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
     let rows = [(0, 0), (7, 1), (2, 0), (1, 1), (NONE, 1), (2, NONE)];
-    let bytes = save(&world(&rows), &old);
+    let bytes = forged_save(&world(&rows), &["a", "b", "c"]);
     let error = load(bytes, &registry_with(&["c", "b", "a"], &["x", "y"], &[])).unwrap_err();
     assert!(
         matches!(
@@ -558,33 +587,142 @@ fn identical_ids_leave_queued_events_alone() {
     assert_eq!(loaded.world.hash(), original.hash());
 }
 
-#[test]
-fn remapping_after_a_content_fingerprint_change_needs_the_step_that_accepts_it() {
-    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
-    let bytes = save(&world(&ROWS), &old);
-    // The game's content changed: so did its fingerprint, as callers expect.
-    let expect = Expect {
+// --- other content --------------------------------------------------------------------
+
+/// What a game whose content changed expects: another content fingerprint.
+fn expecting_other_content() -> Expect {
+    Expect {
         content_fingerprint: Some([8; 32]),
         ..Expect::default()
-    };
-    let new = || registry_with(&["c", "b", "a"], &["x", "y"], &[]);
+    }
+}
 
-    let error =
-        parva_save::load_save(bytes.clone(), &new(), &expect, &Limits::default()).unwrap_err();
+fn load_into_other_content(
+    bytes: Vec<u8>,
+    registry: &TableRegistry,
+) -> Result<LoadedSave, SaveError> {
+    load_save(
+        bytes,
+        registry,
+        &expecting_other_content(),
+        &Limits::default(),
+    )
+}
+
+#[test]
+fn a_save_of_other_content_loads_when_it_carries_every_id_table() {
+    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    let bytes = save(&world(&ROWS), &old);
+
+    // Reordered and extended: every index follows its id.
+    let new = registry_with(&["c", "new", "b", "a"], &["x", "y"], &[]);
+    let loaded = load_into_other_content(bytes.clone(), &new).unwrap();
+    assert_eq!(loaded.header.content_fingerprint, [8; 32]);
+    // a -> 3, c -> 0.
+    assert_eq!(cells(&loaded)[0].0, 3);
+    assert_eq!(cells(&loaded)[2].0, 0);
+    let report = loaded.migration.as_ref().unwrap();
+    assert!(report.content_fingerprint_accepted);
+    assert!(!report.map_fingerprint_accepted);
+    assert_eq!(report.unlisted_changes(), Vec::<(String, String)>::new());
+
+    // Only values changed, no id moved: the load still says so.
+    let same_ids = load_into_other_content(bytes, &old).unwrap();
+    let report = same_ids.migration.as_ref().unwrap();
+    assert!(report.content_fingerprint_accepted);
+    assert!(report.manifest.is_empty());
+    assert_eq!(same_ids.world.hash(), world(&ROWS).hash());
+}
+
+#[test]
+fn a_save_of_other_content_is_refused_without_every_id_table() {
+    // No table at all, and the table of one kind only.
+    let mut none = TableRegistry::new();
+    none.register::<SettlementTable>().unwrap();
+    let mut one = TableRegistry::new();
+    one.register::<SettlementTable>().unwrap();
+    one.declare_content_ref("settlement", "culture", "culture")
+        .unwrap()
+        .set_content_ids("culture", ids(&["a", "b", "c"]), BTreeMap::new())
+        .unwrap();
+    for old in [&none, &one] {
+        let bytes = save(&world(&ROWS), old);
+        let new = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+        let error = load_into_other_content(bytes, &new).unwrap_err();
+        assert!(matches!(error, SaveError::ContentMismatch), "{error}");
+    }
+
+    // A game that declares no content kind has nothing to prove its indices with.
+    let bytes = save(&world(&ROWS), &none);
+    let error = load_into_other_content(bytes, &none).unwrap_err();
     assert!(matches!(error, SaveError::ContentMismatch), "{error}");
+}
 
+#[test]
+fn a_save_of_other_content_is_refused_when_an_id_it_uses_is_gone() {
+    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    let bytes = save(&world(&ROWS), &old);
+    let error =
+        load_into_other_content(bytes, &registry_with(&["a", "b"], &["x", "y"], &[])).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::MissingContentId { kind, id } if kind == "culture" && id == "c"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_save_of_other_content_is_refused_for_an_event_nobody_can_check() {
+    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    let bytes = save(&with_cultural_event(world(&ROWS), 2), &old);
+
+    // No id moved, but the content is not the same: an opaque payload could
+    // hold anything.
+    let error = load_into_other_content(bytes.clone(), &old).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::MigrationFailed { step, reason }
+            if step == "events" && reason.contains("kind 7")),
+        "{error}"
+    );
+
+    let mut plain = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    plain.declare_plain_events(&[CULTURAL.0]);
+    load_into_other_content(bytes, &plain).unwrap();
+}
+
+#[test]
+fn a_mapped_index_past_the_saved_ids_is_refused_even_when_no_id_moved() {
+    let registry = || {
+        later(
+            registry_with(&["a", "b", "c"], &["x", "y"], &[]),
+            vec![MigrationOp::MapEvents {
+                kind: CULTURAL.0,
+                f: follow_the_culture,
+            }],
+        )
+    };
+    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    let bytes = save(&with_cultural_event(world(&ROWS), 3), &old);
+    let error = load(bytes, &registry()).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::MigrationFailed { step, reason }
+            if step == "events" && reason.contains("past the 3 ids")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_step_can_accept_other_content_too() {
+    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    let bytes = save(&world(&ROWS), &old);
     let accepting = later(
-        new(),
+        registry_with(&["c", "b", "a"], &["x", "y"], &[]),
         vec![MigrationOp::AcceptFingerprints {
             content: vec![[7; 32]],
             map: Vec::new(),
         }],
     );
-    let loaded = parva_save::load_save(bytes, &accepting, &expect, &Limits::default()).unwrap();
-    assert_eq!(loaded.header.content_fingerprint, [8; 32]);
-    // a -> 2, b -> 1, c -> 0.
+    let loaded = load_into_other_content(bytes, &accepting).unwrap();
     assert_eq!(cells(&loaded)[0].0, 2);
-    assert_eq!(cells(&loaded)[2].0, 0);
     assert!(
         loaded
             .migration
@@ -592,6 +730,68 @@ fn remapping_after_a_content_fingerprint_change_needs_the_step_that_accepts_it()
             .unwrap()
             .content_fingerprint_accepted
     );
+}
+
+#[test]
+fn an_inspection_reads_the_save_as_written_and_writes_none() {
+    let old = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+    let original = world(&ROWS);
+    let bytes = save(&original, &old);
+
+    // With no ids at hand, or with ids of other content: the same world.
+    let mut declared = TableRegistry::new();
+    declared.register::<SettlementTable>().unwrap();
+    declared
+        .declare_content_ref("settlement", "culture", "culture")
+        .unwrap();
+    let mut plain = TableRegistry::new();
+    plain.register::<SettlementTable>().unwrap();
+    let other = registry_with(&["c"], &["y"], &[]);
+    for registry in [&declared, &plain, &other] {
+        let loaded = load(bytes.clone(), &registry.for_inspection()).unwrap();
+        assert!(loaded.migration.is_none());
+        assert_eq!(loaded.world.hash(), original.hash());
+    }
+
+    let error = encode_snapshot(
+        &original.snapshot(),
+        &SimResume::default(),
+        &identity(),
+        &old.for_inspection(),
+        &SaveOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, SaveError::Registry(_)), "{error}");
+
+    // The save's own id table still bounds its indices.
+    let short = with_ids(&bytes, "content_ids/culture", &ids(&["a"]));
+    let error = load(short, &declared.for_inspection()).unwrap_err();
+    assert!(
+        matches!(error, SaveError::ContentRefOutOfRange { .. }),
+        "{error}"
+    );
+}
+
+/// Re-encodes a save with `ids` as the content of the id section `name`.
+fn with_ids(bytes: &[u8], name: &str, ids: &[String]) -> Vec<u8> {
+    use parva_save::{Codec, Container, ContainerKind, Section, encode_container};
+    let limits = Limits::default();
+    let container = Container::parse(bytes.to_vec(), ContainerKind::Save, &limits).unwrap();
+    let mut header = container.header().clone();
+    let sections: Vec<Section> = header
+        .sections
+        .iter()
+        .map(|entry| {
+            let payload = if entry.name == name {
+                postcard::to_allocvec(&ids).unwrap()
+            } else {
+                container.reader().bytes(&entry.name, u64::MAX).unwrap()
+            };
+            Section::new(entry.name.clone(), Codec::Raw, payload)
+        })
+        .collect();
+    header.sections.clear();
+    encode_container(header, sections, &limits).unwrap()
 }
 
 #[test]
@@ -904,4 +1104,57 @@ fn an_event_only_kind_needs_a_valid_name_and_its_ids() {
     )
     .unwrap_err();
     assert!(matches!(error, SaveError::Registry(_)), "{error}");
+}
+
+#[test]
+fn other_content_is_refused_for_an_undeclared_engine_content_column() {
+    // The ids are the same, so only the fingerprint says the content differs,
+    // and no id table says whether the index a group holds still means what it
+    // did: an undeclared column must not load without a word.
+    let registry = |declared: bool| {
+        let mut registry = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+        registry.register::<GroupTable>().unwrap();
+        if declared {
+            registry
+                .declare_content_ref("group", "def", "faith")
+                .unwrap();
+        }
+        registry
+    };
+    let mut groups = GroupTable::new();
+    groups
+        .insert(Group {
+            def: 1,
+            kind: 0,
+            member_table: 0,
+        })
+        .unwrap();
+    let mut held = world(&ROWS);
+    held.insert(groups).unwrap();
+
+    let bytes = save(&held, &registry(false));
+    load(bytes.clone(), &registry(false)).unwrap();
+    let error = load_into_other_content(bytes, &registry(false)).unwrap_err();
+    assert!(
+        matches!(&error, SaveError::MigrationFailed { reason, .. } if reason.contains("`group.def`")),
+        "{error}"
+    );
+    load_into_other_content(save(&held, &registry(true)), &registry(true)).unwrap();
+
+    // The event tables are the engine's too: without the event declarations
+    // nothing declares their `def`.
+    let events = || {
+        let mut registry = registry_with(&["a", "b", "c"], &["x", "y"], &[]);
+        registry
+            .register::<EventHistoryTable>()
+            .unwrap()
+            .register::<PendingChoiceTable>()
+            .unwrap();
+        registry
+    };
+    let mut held = world(&ROWS);
+    held.insert(EventHistoryTable::new()).unwrap();
+    held.insert(PendingChoiceTable::new()).unwrap();
+    let error = load_into_other_content(save(&held, &events()), &events()).unwrap_err();
+    assert!(error.to_string().contains("`event_history.def`"), "{error}");
 }

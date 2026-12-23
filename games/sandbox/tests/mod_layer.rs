@@ -140,18 +140,20 @@ fn the_save_header_names_the_modded_content() {
         "the header tells the modded content from the base"
     );
 
-    // A game that expects the base content does not accept the modded save.
-    let registry = SandboxGame.table_registry().expect("the registry builds");
-    let expect_base = Expect {
-        content_fingerprint: Some(*base_db().fingerprint().as_bytes()),
-        ..Expect::default()
-    };
-    assert!(load_save_file(&file, &registry, &expect_base, &Limits::default()).is_err());
-    let expect_mod = Expect {
-        content_fingerprint: Some(*modded.fingerprint().as_bytes()),
-        ..Expect::default()
-    };
-    assert!(load_save_file(&file, &registry, &expect_mod, &Limits::default()).is_ok());
+    // A game on the base content sees that the save is of other content and
+    // follows its ids; one on the mod's content loads it as it is.
+    for (db, other) in [(base_db(), true), (modded, false)] {
+        let registry = SandboxGame
+            .content_registry(&db)
+            .expect("the registry builds");
+        let expect = Expect {
+            content_fingerprint: Some(*db.fingerprint().as_bytes()),
+            ..Expect::default()
+        };
+        let loaded =
+            load_save_file(&file, &registry, &expect, &Limits::default()).expect("the save loads");
+        assert_eq!(loaded.migration.is_some(), other);
+    }
 }
 
 #[test]

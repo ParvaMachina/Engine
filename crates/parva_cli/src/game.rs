@@ -12,10 +12,11 @@
 //! }
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use parva_content::{ContentCompiler, ContentDb, Location};
-use parva_save::TableRegistry;
+use parva_save::{SaveError, TableRegistry};
 use parva_sim::{ContentSwap, Sim, World};
 
 /// A boxed error, for the game's own failures.
@@ -88,6 +89,66 @@ impl SetupFinding {
     }
 }
 
+/// Gives `registry` the ids, with their aliases, of every content kind it
+/// declares, as `content` numbers them. A kind the content does not have gets an
+/// empty id table. The kind the content's events are compiled from also gets
+/// their option ids, when something stores its options. A [`Game`] that overrides
+/// [`content_registry`](Game::content_registry) calls it once it has declared
+/// everything.
+///
+/// # Errors
+///
+/// The registry refuses the ids (an id listed twice).
+pub fn set_content_ids(registry: &mut TableRegistry, content: &ContentDb) -> Result<(), SaveError> {
+    for kind in registry.declared_content_kinds() {
+        let mut ids = Vec::new();
+        let mut aliases = BTreeMap::new();
+        if let Some(table) = content.kind(&kind) {
+            for definition in table.iter() {
+                ids.push(definition.id().to_owned());
+                for alias in definition.aliases() {
+                    aliases.insert(alias.clone(), definition.id().to_owned());
+                }
+            }
+        }
+        registry.set_content_ids(&kind, ids, aliases)?;
+    }
+    set_option_ids(registry, content)
+}
+
+/// Gives the option ids of every event of `content` for the kinds whose options
+/// a save refers to, so that a load follows an option by its id.
+fn set_option_ids(registry: &mut TableRegistry, content: &ContentDb) -> Result<(), SaveError> {
+    let Some(set) = content.events() else {
+        return Ok(());
+    };
+    for kind in registry.option_content_kinds() {
+        // The event set does not carry the name of its kind: the event kind is
+        // the one whose definitions are the events, in their order. For another
+        // one nothing is given, and a save of other content that refers to its
+        // options is refused.
+        let is_event_kind = content.kind(&kind).is_some_and(|table| {
+            table
+                .iter()
+                .map(|definition| definition.id())
+                .eq(set.events().iter().map(|event| event.id()))
+        });
+        if !is_event_kind {
+            continue;
+        }
+        let options = set
+            .events()
+            .iter()
+            .map(|event| {
+                let ids = event.options().iter().map(|option| option.id().to_owned());
+                ids.collect()
+            })
+            .collect();
+        registry.set_option_ids(&kind, options)?;
+    }
+    Ok(())
+}
+
 /// What the commands need from a game.
 ///
 /// A game is `Send + Sync`: the commands hand it to the host's content binder,
@@ -105,8 +166,25 @@ pub trait Game: Send + Sync {
     /// The content layers used when the command line names none, base first.
     fn default_content_layers(&self) -> Vec<ContentLayer>;
 
-    /// The table types the game's saves hold.
+    /// The table types the game's saves hold, with no content at hand. The
+    /// commands that only look at a save read it with this registry
+    /// ([`TableRegistry::for_inspection`]).
     fn table_registry(&self) -> Result<TableRegistry, BoxError>;
+
+    /// The registry a session on `content` writes and loads its saves with: what
+    /// [`table_registry`](Self::table_registry) declares, plus the ids of the
+    /// content kinds. Saves carry those ids, so that a later content can follow
+    /// them; `run`, `replay` and hosted runs (autosave, crash bundle) all build
+    /// their registry here.
+    ///
+    /// The default sets the ids ([`set_content_ids`]) of the kinds
+    /// `table_registry` declares. A game whose declarations depend on the content
+    /// (event payload layouts, say) overrides it.
+    fn content_registry(&self, content: &ContentDb) -> Result<TableRegistry, BoxError> {
+        let mut registry = self.table_registry()?;
+        set_content_ids(&mut registry, content)?;
+        Ok(registry)
+    }
 
     /// Fingerprint of the baked map the game runs on (all zeroes for none).
     fn map_fingerprint(&self) -> [u8; 32];
@@ -149,6 +227,11 @@ pub trait Game: Send + Sync {
 
     /// Builds a simulation: the world from `content` (or the loaded world) with
     /// the game's systems, handlers, commands and invariants, seeded with `seed`.
+    ///
+    /// For a loaded world this is where a game refuses one that `content` cannot
+    /// run (it names something by a key the content no longer has): an error
+    /// that is a [`SaveError`] is reported by `run --from-save` under that
+    /// error's code.
     fn build_sim(
         &self,
         content: &ContentDb,

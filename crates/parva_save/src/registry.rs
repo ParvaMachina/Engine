@@ -22,9 +22,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use parva_sim::{
-    ColumnMeta, EventHandlers, EventKind, FieldKind, KeyHalf, PayloadLayout, PayloadSchema,
-    Reflect, RowColumn, RowRefColumn, RowTable, Snapshot, Table, TableMeta, TableParts,
-    TableVisitor, TagSource, World, framework,
+    ColumnMeta, EventHandlers, EventKind, FieldKind, KeyHalf, MAX_CHOICE_OPTIONS, OPTION_COLUMNS,
+    PayloadLayout, PayloadSchema, Reflect, RowColumn, RowRefColumn, RowTable, Snapshot, Table,
+    TableMeta, TableParts, TableVisitor, TagSource, World, framework,
 };
 
 use crate::cell::ring_type_name;
@@ -101,11 +101,16 @@ pub(crate) struct KindIds {
     pub(crate) aliases: BTreeMap<String, String>,
 }
 
-/// The columns of the framework tables that hold a content index (the game's
-/// own number space for a definition): `group.def` and `template_origin.template`.
-/// `process.kind` and a cooldown's key are the game's fixed numbers instead.
-const ENGINE_CONTENT_COLUMNS: [(&str, &str); 2] =
-    [("group", "def"), ("template_origin", "template")];
+/// The columns of the engine's tables that hold a content index (the game's own
+/// number space for a definition): `group.def`, `template_origin.template` and
+/// the `def` of the two event tables. `process.kind` and a cooldown's key are the
+/// game's own numbers, which only the game knows to be content indices or not.
+const ENGINE_CONTENT_COLUMNS: [(&str, &str); 4] = [
+    ("group", "def"),
+    ("template_origin", "template"),
+    ("event_history", "def"),
+    ("pending_choice", "def"),
+];
 
 /// A declaration that names the table of a content item per content index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,11 +131,15 @@ pub struct TableRegistry {
     migrations: Vec<MigrationStep>,
     content_refs: Vec<ContentRefColumn>,
     content_ids: BTreeMap<String, KindIds>,
+    /// Content kind -> the option ids of each of its indices.
+    option_ids: BTreeMap<String, Vec<Vec<String>>>,
     plain_events: BTreeSet<u32>,
     typed_events: BTreeMap<u32, PayloadLayout>,
     row_columns: Vec<RowColumn>,
     event_kinds: BTreeSet<String>,
     row_refs: Vec<RowRefColumn>,
+    /// Set by [`TableRegistry::for_inspection`]: saves are read as written.
+    inspection: bool,
 }
 
 impl Default for TableRegistry {
@@ -141,11 +150,13 @@ impl Default for TableRegistry {
             migrations: Vec::new(),
             content_refs: Vec::new(),
             content_ids: BTreeMap::new(),
+            option_ids: BTreeMap::new(),
             plain_events: BTreeSet::new(),
             typed_events: BTreeMap::new(),
             row_columns: Vec::new(),
             event_kinds: BTreeSet::new(),
             row_refs: Vec::new(),
+            inspection: false,
         }
     }
 }
@@ -268,12 +279,16 @@ impl TableRegistry {
     /// the table first, and give the kind's ids with
     /// [`set_content_ids`](Self::set_content_ids) before saving or loading.
     ///
-    /// A load only gets that far if the caller lets it: changed content changes
-    /// the content fingerprint, which a loader that passes `Expect::content_fingerprint`
-    /// refuses unless a migration step accepts it (`MigrationOp::AcceptFingerprints`),
-    /// and a save without the id table of a kind is refused in that case, and
-    /// when no content fingerprint was expected at all, unless a step gives the
-    /// old ids (`MigrationOp::ProvideContentIds`). Queued events
+    /// Changed content changes the content fingerprint. A loader that passes
+    /// `Expect::content_fingerprint` accepts a different one when the save
+    /// carries the id table of **every** declared kind (and, for every scope
+    /// declaration, a table for each of those ids), and every id and option
+    /// ([`set_option_ids`](Self::set_option_ids)) a live cell or a queued event
+    /// refers to is still in the content; a migration step can accept it too
+    /// (`MigrationOp::AcceptFingerprints`). Otherwise the save is refused. A save
+    /// without the id table of a kind is refused when a step accepted another
+    /// fingerprint, or when no content fingerprint was expected at all, unless a
+    /// step gives the old ids (`MigrationOp::ProvideContentIds`). Queued events
     /// are remapped through their declared layout
     /// ([`declare_event_payloads`](Self::declare_event_payloads)); one that
     /// declared none is refused unless declared plain
@@ -356,6 +371,103 @@ impl TableRegistry {
             },
         );
         Ok(self)
+    }
+
+    /// Gives the option ids of the definitions of content kind `kind`:
+    /// `options[i]` lists the option ids of index `i`, in their order. One list
+    /// for every id given with [`set_content_ids`](Self::set_content_ids).
+    ///
+    /// An option is stored by its position (`event_history.option`,
+    /// `pending_choice.options` and `.default_option`, a queued answer). With
+    /// these ids a save carries them, and a load into content that lists the
+    /// options differently follows each option by id (a removed one refuses the
+    /// load, except in the history, where it is forgotten and reported); without
+    /// them a save that refers to an option is refused unless the caller expected
+    /// a content fingerprint and it matched.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Registry`] for a list with more than
+    /// `parva_sim::MAX_CHOICE_OPTIONS` options or with one listed twice.
+    pub fn set_option_ids(
+        &mut self,
+        kind: &str,
+        options: Vec<Vec<String>>,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        for list in &options {
+            let mut seen = BTreeSet::new();
+            if list.len() > MAX_CHOICE_OPTIONS || list.iter().any(|id| !seen.insert(id.as_str())) {
+                return Err(SaveError::Registry(format!(
+                    "kind `{kind}` has a definition with too many options or one listed twice"
+                )));
+            }
+        }
+        self.option_ids.insert(kind.to_owned(), options);
+        Ok(self)
+    }
+
+    /// The option lists given for `kind`.
+    pub(crate) fn option_ids(&self, kind: &str) -> Option<&[Vec<String>]> {
+        self.option_ids.get(kind).map(Vec::as_slice)
+    }
+
+    /// The content kinds whose options a save of this game may refer to: the
+    /// ones of the engine's event tables and of the option fields of the
+    /// declared event payloads, in ascending order. These take option ids
+    /// ([`set_option_ids`](Self::set_option_ids)).
+    pub fn option_content_kinds(&self) -> Vec<String> {
+        let mut kinds: BTreeSet<&str> = OPTION_COLUMNS
+            .iter()
+            .filter_map(|column| self.content_ref_kind(column.table, column.content_column))
+            .collect();
+        for layout in self.typed_events.values() {
+            for field in layout.fields() {
+                if let FieldKind::ContentOption { content_field } = field
+                    && let Some(FieldKind::Content(kind)) = layout.fields().get(*content_field)
+                {
+                    kinds.insert(kind);
+                }
+            }
+        }
+        kinds.into_iter().map(str::to_owned).collect()
+    }
+
+    /// The content kind `table.column` is declared to hold an index of.
+    pub(crate) fn content_ref_kind(&self, table: &str, column: &str) -> Option<&str> {
+        self.content_refs
+            .iter()
+            .find(|known| known.table == table && known.column == column)
+            .map(|known| known.kind.as_str())
+    }
+
+    /// The content kinds the game declared (by a content reference column, an
+    /// event payload layout or [`declare_content_kind`](Self::declare_content_kind)),
+    /// in ascending order: each needs its ids
+    /// ([`set_content_ids`](Self::set_content_ids)) before a save is written or
+    /// loaded.
+    pub fn declared_content_kinds(&self) -> Vec<String> {
+        self.content_kinds()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A registry that reads a save **as it was written**, with no content at
+    /// hand: nothing is remapped, so the world hashes as the header says, an id
+    /// the content has lost is no obstacle and no content ids are needed. For
+    /// tools that look at a save, not for loading a game to play: the content
+    /// indices of the world are the save's own, and no save can be written with
+    /// the returned registry.
+    pub fn for_inspection(&self) -> TableRegistry {
+        TableRegistry {
+            inspection: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether this registry came from [`for_inspection`](Self::for_inspection).
+    pub(crate) fn is_for_inspection(&self) -> bool {
+        self.inspection
     }
 
     /// Declares event kinds whose payload and order key hold no row id and no
@@ -650,6 +762,11 @@ impl TableRegistry {
     /// row field of an event payload. See [`crate::scope`].
     pub(crate) fn scope_declarations(&self) -> Vec<ScopeDeclaration> {
         let mut found = Vec::new();
+        // The declarations follow the order of the running content's indices,
+        // which say nothing about the ids of a save read as it was written.
+        if self.inspection {
+            return found;
+        }
         for column in &self.row_columns {
             found.push(ScopeDeclaration {
                 label: format!("column {}.{}", column.table, column.column),

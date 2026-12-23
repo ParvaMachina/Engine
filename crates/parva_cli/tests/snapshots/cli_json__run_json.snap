@@ -25,6 +25,7 @@ expression: value
         "base"
       ]
     },
+    "content_changed": false,
     "dry_run": false,
     "end_date": "0001-05-01",
     "end_tick": 120,

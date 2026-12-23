@@ -109,7 +109,7 @@ pub const SAVE_INVALID: ErrorCode = entry(
 pub const IDENTITY_MISMATCH: ErrorCode = entry(
     "save.identity_mismatch",
     exit::CONTAINER,
-    "the replay or save was made by another game, content or map than the one running",
+    "the replay or save was made by another game or map than the one running, or with other content it cannot be read with",
 );
 /// A trace file is not valid.
 pub const TRACE_INVALID: ErrorCode = entry(

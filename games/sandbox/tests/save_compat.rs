@@ -47,7 +47,9 @@ fn expect_current(db: &ContentDb) -> Expect {
 }
 
 fn load(path: &std::path::Path, db: &ContentDb) -> LoadedSave {
-    let registry = SandboxGame.table_registry().expect("the registry builds");
+    let registry = SandboxGame
+        .content_registry(db)
+        .expect("the registry builds");
     load_save_file(path, &registry, &expect_current(db), &Limits::default())
         .unwrap_or_else(|error| panic!("the save loads: {error}"))
 }

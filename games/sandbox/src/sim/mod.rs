@@ -14,12 +14,12 @@
 
 use std::path::PathBuf;
 
-use parva_cli::game::SetupFinding;
+use parva_cli::game::{SetupFinding, set_content_ids};
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::Fx;
 use parva_rules::event::EventRuntime;
-use parva_save::TableRegistry;
+use parva_save::{MigrationStep, SaveError, TableRegistry};
 use parva_sim::{
     Access, ContentSwap, CooldownTable, EventHistoryTable, GroupMemberTable, GroupTable,
     PendingChoiceTable, ProcessTable, Schedule, Sim, SimBuilder, SimConfig, SystemSpec,
@@ -154,20 +154,51 @@ pub const AI_WAR_THRESHOLD: Fx = Fx::from_int(10);
 /// # Errors
 ///
 /// Fails when the content cannot drive the simulation, the scenario is unknown,
-/// or the simulation cannot be assembled. A loaded world is trusted to match
-/// `content`: the loader checks the fingerprints in the save's header.
+/// or the simulation cannot be assembled. A loaded world comes from the save
+/// loader, which has already followed its content indices to those of
+/// `content`; what it names by key, its countries, is checked here
+/// ([`SaveError::MissingContentId`]).
 pub fn assemble(
     content: &ContentDb,
     seed: u64,
     start: SimStart<'_>,
 ) -> Result<(SimBuilder, World), BoxError> {
-    let runtime = Arc::new(Runtime::build(content)?);
-    let events = content::event_runtime(content)?;
+    let builder = configure(content, seed)?;
     let world = match start {
         SimStart::New { scenario } => setup::build_world(content, scenario)?,
-        SimStart::Loaded { world } => world,
+        SimStart::Loaded { world } => {
+            check_countries(content, &world)?;
+            events::check_m1_events(content, &world)?;
+            world
+        }
     };
+    Ok((builder, world))
+}
 
+/// Every country of a saved world is one the content defines: the rows carry
+/// their content id as a tag, not an index a load could follow.
+fn check_countries(content: &ContentDb, world: &World) -> Result<(), BoxError> {
+    let defined = content.kind(content::KIND_COUNTRY);
+    let countries = world
+        .table::<CountryTable>()
+        .ok_or("the loaded world has no country table")?;
+    for country in countries.ids() {
+        let id = setup::unpack_tag(countries.get_tag(country).unwrap_or(0));
+        let found = defined.is_some_and(|kind| kind.iter().any(|def| def.id() == id));
+        if !found {
+            return Err(Box::new(SaveError::MissingContentId {
+                kind: content::KIND_COUNTRY.to_owned(),
+                id,
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Everything of the simulation but its world.
+fn configure(content: &ContentDb, seed: u64) -> Result<SimBuilder, BoxError> {
+    let runtime = Arc::new(Runtime::build(content)?);
+    let events = content::event_runtime(content)?;
     let mut builder = SimBuilder::new(calendar::calendar()).config(SimConfig {
         seed,
         start_day: calendar::start_day(),
@@ -191,7 +222,27 @@ pub fn assemble(
     for invariant in systems::invariants() {
         builder.add_invariant(invariant)?;
     }
-    Ok((builder, world))
+    Ok(builder)
+}
+
+/// The tables of a save and the step that brings an M1 save to them.
+fn save_tables(step: MigrationStep) -> Result<TableRegistry, SaveError> {
+    let mut registry = TableRegistry::new();
+    registry
+        .register::<tables::ProvinceTable>()?
+        .register::<tables::CountryTable>()?
+        .register::<tables::ArmyTable>()?
+        .register::<tables::OpinionTable>()?
+        .register::<EventHistoryTable>()?
+        .register::<PendingChoiceTable>()?
+        .register::<ProcessTable>()?
+        .register::<CooldownTable>()?
+        .register::<GroupTable>()?
+        .register::<GroupMemberTable>()?
+        .register::<TemplateOriginTable>()?
+        .set_save_schema(migration::SAVE_SCHEMA)?
+        .add_migration(step)?;
+    Ok(registry)
 }
 
 /// The access of a system that evaluates modifiers, whose conditions may ask
@@ -301,23 +352,27 @@ impl Game for SandboxGame {
     }
 
     fn table_registry(&self) -> Result<TableRegistry, BoxError> {
-        let mut registry = TableRegistry::new();
-        registry
-            .register::<tables::ProvinceTable>()?
-            .register::<tables::CountryTable>()?
-            .register::<tables::ArmyTable>()?
-            .register::<tables::OpinionTable>()?
-            .register::<EventHistoryTable>()?
-            .register::<PendingChoiceTable>()?
-            .register::<ProcessTable>()?
-            .register::<CooldownTable>()?
-            .register::<GroupTable>()?
-            .register::<GroupMemberTable>()?
-            .register::<TemplateOriginTable>()?
-            .set_save_schema(migration::SAVE_SCHEMA)?
-            .add_migration(migration::m1_to_m2()?)?;
+        let mut registry = save_tables(migration::m1_to_m2()?)?;
         // Queued events of these kinds hold only row ids no migration step moves.
         registry.declare_plain_events(&[events::EVENT_PEACE.0, events::EVENT_M1_CONTENT.0]);
+        Ok(registry)
+    }
+
+    /// The registry of a session on `content`: every event kind declares what
+    /// its payload refers to (the same declarations the simulation runs with),
+    /// every column that holds a content index says of which kind, and a save
+    /// carries the ids of those kinds.
+    fn content_registry(&self, content: &ContentDb) -> Result<TableRegistry, BoxError> {
+        let mut step = migration::m1_to_m2()?;
+        step.ops.extend(migration::m1_content_ids());
+        let mut registry = save_tables(step)?;
+        // The sandbox makes no groups and no templates: their id tables are
+        // empty, and the columns are declared so that the engine can tell.
+        registry
+            .declare_content_ref("group", "def", "group")?
+            .declare_content_ref("template_origin", "template", "template")?;
+        registry.declare_event_payloads(configure(content, 0)?.event_handlers())?;
+        set_content_ids(&mut registry, content)?;
         Ok(registry)
     }
 

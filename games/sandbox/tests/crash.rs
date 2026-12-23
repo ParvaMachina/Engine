@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use common::*;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
-use parva_save::TableRegistry;
+use parva_save::{Limits, TableRegistry, dump_json};
 use parva_sim::{Access, ApplyCtx, Schedule, Sim, SystemError, SystemSpec};
 use sandbox::SandboxGame;
 use sandbox::sim::assemble;
@@ -48,6 +48,10 @@ impl Game for BrokenGame {
 
     fn table_registry(&self) -> Result<TableRegistry, BoxError> {
         SandboxGame.table_registry()
+    }
+
+    fn content_registry(&self, content: &ContentDb) -> Result<TableRegistry, BoxError> {
+        SandboxGame.content_registry(content)
     }
 
     fn map_fingerprint(&self) -> [u8; 32] {
@@ -134,4 +138,35 @@ fn the_bundle_of_a_failing_simulation_reproduces_the_failure() {
     );
     // It gets as far as the tick that fails.
     assert_eq!(value["result"]["end_tick"], FAULT_TICK + 1);
+}
+
+#[test]
+fn the_save_of_a_crash_bundle_carries_the_content_ids_and_loads() {
+    let dir = scratch("crash_save");
+    // A hosted run keeps the last published state for its bundle.
+    let (replay, _) = crash(&BrokenGame, &dir, &["--autosave"]);
+    let save = replay.with_file_name("recovery.prvs");
+    let bytes = std::fs::read(&save).expect("the bundle holds a save");
+    let dump = dump_json(bytes, &Limits::default()).expect("the save dumps");
+    assert!(
+        dump["content_ids"]["event"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty()),
+        "{}",
+        dump["content_ids"]
+    );
+    let out = sandbox(&[
+        "run",
+        "--ticks",
+        "1",
+        "--from-save",
+        text(&save),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    // The bundle's replay starts from that save.
+    let out = run_on(&BrokenGame, &["replay", text(&replay), "--format", "json"]);
+    let value = document(&out);
+    assert_eq!(value["error"]["code"], "sim.failed", "{}", out.stdout);
 }

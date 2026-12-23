@@ -8,8 +8,8 @@
 //! so the event kind **declares** the layout ([`EventHandler::with_payload`]):
 //!
 //! - [`PayloadLayout`]: the fields of the payload in order (plain numbers,
-//!   content references of a named kind, row references of a named table) and
-//!   what the two halves of the order key hold;
+//!   content references of a named kind, option indices of a definition, row
+//!   references of a named table) and what the two halves of the order key hold;
 //! - [`PayloadSchema`]: a kind's declaration, [`Opaque`](PayloadSchema::Opaque)
 //!   when it declared none. A save refuses to rewrite an opaque payload, because
 //!   it cannot tell whether it holds a reference;
@@ -86,6 +86,13 @@ pub enum FieldKind {
     Bytes,
     /// A `u32` index into the content ids of this kind (`u32::MAX`: none).
     Content(&'static str),
+    /// A `u32` index into the options of the content definition an earlier
+    /// field names (`u32::MAX`: none).
+    ContentOption {
+        /// Position of the [`FieldKind::Content`] field in the payload's field
+        /// list.
+        content_field: usize,
+    },
     /// A `u32` slot index of a row (`u32::MAX`: none).
     RowSlot(RowTable),
     /// A `u64` packed row id; its low 32 bits are the slot (`u32::MAX`: none).
@@ -107,9 +114,10 @@ pub enum KeyHalf {
 /// Why a [`PayloadLayout`] is not well formed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// An indexed row table points at a field that is not an earlier content field.
+    /// An indexed row table, or an option field, points at a field that is not
+    /// an earlier content field.
     #[error(
-        "field {field}: its table follows field {content_field}, which is not an earlier content field"
+        "field {field}: it follows field {content_field}, which is not an earlier content field"
     )]
     BadContentField {
         /// The row field.
@@ -151,6 +159,19 @@ pub trait RefMapper {
     /// Refuses (with the reason) when the content no longer has it.
     fn content(&mut self, kind: &str, index: u32) -> Result<u32, String>;
 
+    /// The index the option at `option` of the definition at `content` of
+    /// `kind` has now; `content` and `option` are the indices the payload was
+    /// written with. The default keeps it, for a mapper that knows nothing about
+    /// option lists.
+    ///
+    /// # Errors
+    ///
+    /// Refuses (with the reason) when the definition no longer has the option.
+    fn option(&mut self, kind: &str, content: u32, option: u32) -> Result<u32, String> {
+        let _ = (kind, content);
+        Ok(option)
+    }
+
     /// The slot the row `index` of `table` has now.
     ///
     /// # Errors
@@ -172,16 +193,16 @@ impl PayloadLayout {
     ///
     /// # Errors
     ///
-    /// [`LayoutError`] for an indexed row field that does not follow a content
-    /// field, or an empty name.
+    /// [`LayoutError`] for an indexed row or option field that does not follow a
+    /// content field, or an empty name.
     pub fn new(fields: Vec<FieldKind>) -> Result<PayloadLayout, LayoutError> {
         let layout = PayloadLayout::plain(fields);
         layout.validate()?;
         Ok(layout)
     }
 
-    /// Checks the layout is well formed: names are not empty and an indexed row
-    /// field follows the content field it names. [`PayloadLayout::new`] checks
+    /// Checks the layout is well formed: names are not empty, and an indexed row
+    /// or option field follows the content field it names. [`PayloadLayout::new`] checks
     /// it, and so does registering the layout ([`EventHandlers::subscribe`]), so
     /// a layout built with [`plain`](PayloadLayout::plain) or
     /// [`with_order_key`](PayloadLayout::with_order_key) is checked too.
@@ -195,21 +216,17 @@ impl PayloadLayout {
         for (position, field) in self.fields.iter().enumerate() {
             let table = match field {
                 FieldKind::Content("") => return Err(LayoutError::EmptyName(position)),
+                FieldKind::ContentOption { content_field } => {
+                    self.check_content_field(position, *content_field)?;
+                    None
+                }
                 FieldKind::RowSlot(table) | FieldKind::RowRaw(table) => Some(table),
                 _ => None,
             };
             match table {
                 Some(RowTable::Fixed("")) => return Err(LayoutError::EmptyName(position)),
                 Some(RowTable::Indexed { content_field, .. }) => {
-                    let earlier = *content_field < position;
-                    let is_content =
-                        matches!(self.fields.get(*content_field), Some(FieldKind::Content(_)));
-                    if !(earlier && is_content) {
-                        return Err(LayoutError::BadContentField {
-                            field: position,
-                            content_field: *content_field,
-                        });
-                    }
+                    self.check_content_field(position, *content_field)?;
                 }
                 _ => {}
             }
@@ -220,6 +237,18 @@ impl PayloadLayout {
             }
         }
         Ok(())
+    }
+
+    fn check_content_field(&self, field: usize, content_field: usize) -> Result<(), LayoutError> {
+        let is_content = matches!(self.fields.get(content_field), Some(FieldKind::Content(_)));
+        if content_field < field && is_content {
+            Ok(())
+        } else {
+            Err(LayoutError::BadContentField {
+                field,
+                content_field,
+            })
+        }
     }
 
     /// A payload of plain values: no reference anywhere.
@@ -263,7 +292,10 @@ impl PayloadLayout {
             || self.fields.iter().any(|field| {
                 matches!(
                     field,
-                    FieldKind::Content(_) | FieldKind::RowSlot(_) | FieldKind::RowRaw(_)
+                    FieldKind::Content(_)
+                        | FieldKind::ContentOption { .. }
+                        | FieldKind::RowSlot(_)
+                        | FieldKind::RowRaw(_)
                 )
             })
     }
@@ -296,8 +328,8 @@ impl PayloadLayout {
 
         let mut reader = ByteReader::new(payload);
         let mut out = CanonWriter::new_vec();
-        // The new content index of every content field read so far.
-        let mut contents: Vec<Option<u32>> = vec![None; self.fields.len()];
+        // The index of every content field read so far: as written, and now.
+        let mut contents: Vec<Option<(u32, u32)>> = vec![None; self.fields.len()];
         for (position, field) in self.fields.iter().enumerate() {
             match field {
                 FieldKind::U8 => {
@@ -330,7 +362,12 @@ impl PayloadLayout {
                 FieldKind::Content(kind) => {
                     let old = reader.read_u32()?;
                     let new = map_content(kind, old, mapper)?;
-                    contents[position] = Some(new);
+                    contents[position] = Some((old, new));
+                    out.write_u32(new);
+                }
+                FieldKind::ContentOption { content_field } => {
+                    let old = reader.read_u32()?;
+                    let new = map_option(&self.fields, *content_field, old, &contents, mapper)?;
                     out.write_u32(new);
                 }
                 FieldKind::RowSlot(table) => {
@@ -360,6 +397,26 @@ fn map_content(kind: &str, index: u32, mapper: &mut dyn RefMapper) -> Result<u32
     mapper.content(kind, index).map_err(PayloadError::Mapper)
 }
 
+fn map_option(
+    fields: &[FieldKind],
+    content_field: usize,
+    option: u32,
+    contents: &[Option<(u32, u32)>],
+    mapper: &mut dyn RefMapper,
+) -> Result<u32, PayloadError> {
+    let definition = contents.get(content_field).copied().flatten();
+    match (fields.get(content_field), definition) {
+        (Some(FieldKind::Content(kind)), Some((content, _)))
+            if option != NO_REFERENCE && content != NO_REFERENCE =>
+        {
+            mapper
+                .option(kind, content, option)
+                .map_err(PayloadError::Mapper)
+        }
+        _ => Ok(option),
+    }
+}
+
 fn map_half(half: &KeyHalf, value: u32, mapper: &mut dyn RefMapper) -> Result<u32, PayloadError> {
     match half {
         KeyHalf::Plain => Ok(value),
@@ -377,7 +434,7 @@ fn map_row(
     field: usize,
     table: &RowTable,
     slot: u32,
-    contents: &[Option<u32>],
+    contents: &[Option<(u32, u32)>],
     mapper: &mut dyn RefMapper,
 ) -> Result<u32, PayloadError> {
     if slot == NO_REFERENCE {
@@ -393,7 +450,7 @@ fn map_row(
                 .get(*content_field)
                 .copied()
                 .flatten()
-                .unwrap_or(NO_REFERENCE);
+                .map_or(NO_REFERENCE, |(_, now)| now);
             let found = usize::try_from(index).ok().and_then(|at| tables.get(at));
             let Some(name) = found else {
                 return Err(PayloadError::NoTable { field, index });

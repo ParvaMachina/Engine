@@ -66,7 +66,7 @@ fn write_save(sim: &mut Sim, db: &ContentDb, path: &Path) -> Result<SaveReport, 
         flushed += 1;
     }
     let registry = SandboxGame
-        .table_registry()
+        .content_registry(db)
         .map_err(|error| error.to_string())?;
     let bytes = encode_sim(sim, &identity(db), &registry, &SaveOptions::default())
         .map_err(|error| error.to_string())?;
@@ -93,8 +93,9 @@ pub fn save_game(host: &mut HostHandle, db: &ContentDb, path: &Path) -> Result<S
 ///
 /// # Errors
 ///
-/// The reason in words: the file is unreadable, damaged, or from other content or another map;
-/// the running game is left alone in every one of those cases.
+/// The reason in words: the file is unreadable, damaged, from another map, or refers to content
+/// this content no longer has; the running game is left alone in every one of those cases. A save
+/// of other content that only reorders or adds definitions loads.
 pub fn load_game(
     host: &mut HostHandle,
     db: &ContentDb,
@@ -102,7 +103,7 @@ pub fn load_game(
     path: &Path,
 ) -> Result<SaveReport, String> {
     let registry = SandboxGame
-        .table_registry()
+        .content_registry(db)
         .map_err(|error| error.to_string())?;
     let loaded = load_save_file(path, &registry, &expectation(db), &Limits::default())
         .map_err(|error| format!("{}: {error}", path.display()))?;

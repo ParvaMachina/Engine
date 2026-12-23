@@ -168,6 +168,10 @@ impl Game for Guarded<'_> {
         call("table_registry", || self.0.table_registry())
     }
 
+    fn content_registry(&self, content: &ContentDb) -> Result<TableRegistry, BoxError> {
+        call("content_registry", || self.0.content_registry(content))
+    }
+
     fn map_fingerprint(&self) -> [u8; 32] {
         call("map_fingerprint", || self.0.map_fingerprint())
     }

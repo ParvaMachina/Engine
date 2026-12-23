@@ -20,7 +20,7 @@
 //! ([`LiveContent::find`]) for as long as the history holds it ([`DbCache`]),
 //! which is how a replay gets back to the content it was recorded against.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cache::{BuildStore, DbCache};
@@ -41,7 +41,9 @@ pub struct KindDiff {
     pub removed: Vec<String>,
     /// Ids both have whose data or aliases differ.
     pub changed: Vec<String>,
-    /// Both have the same ids, but in another order, so dense indices moved.
+    /// Dense indices moved: both have the same ids in another order, or an
+    /// event both have lists its options differently (ids or order), and an
+    /// option is stored by its position.
     pub reordered: bool,
 }
 
@@ -111,7 +113,7 @@ impl ContentDiff {
             }
             let common_old = old_ids.iter().filter(|id| new_set.contains(id.as_str()));
             let common_new = new_ids.iter().filter(|id| old_set.contains(id.as_str()));
-            diff.reordered = !common_old.eq(common_new);
+            diff.reordered = !common_old.eq(common_new) || options_moved(old, new, name);
             if !diff.is_empty() {
                 kinds.push(diff);
             }
@@ -142,6 +144,42 @@ impl ContentDiff {
             .iter()
             .any(|diff| !diff.added.is_empty() || !diff.removed.is_empty() || diff.reordered)
     }
+}
+
+/// The option ids of every event of `db`, by event id; `None` when `kind` is not
+/// the kind its events were compiled from.
+fn event_options<'a>(db: &'a ContentDb, kind: &str) -> Option<BTreeMap<&'a str, Vec<&'a str>>> {
+    let events = db.events()?.events();
+    let table = db.kind(kind)?;
+    // The set does not carry the name of its kind: the event kind is the one
+    // whose definitions are the events, in their order.
+    if !table
+        .iter()
+        .map(|def| def.id())
+        .eq(events.iter().map(|event| event.id()))
+    {
+        return None;
+    }
+    Some(
+        events
+            .iter()
+            .map(|event| {
+                let options = event.options().iter().map(|option| option.id()).collect();
+                (event.id(), options)
+            })
+            .collect(),
+    )
+}
+
+/// Whether an event of `kind` that both databases have lists other options, or
+/// the same ones in another order.
+fn options_moved(old: &ContentDb, new: &ContentDb, kind: &str) -> bool {
+    let (Some(before), Some(after)) = (event_options(old, kind), event_options(new, kind)) else {
+        return false;
+    };
+    before
+        .iter()
+        .any(|(event, options)| after.get(event).is_some_and(|now| now != options))
 }
 
 /// A candidate was prepared against a database that is no longer current.

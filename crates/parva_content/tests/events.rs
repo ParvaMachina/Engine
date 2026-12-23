@@ -5,8 +5,8 @@ mod common;
 
 use common::{at, codes, failure, file, mem_vfs, pos, rules_schema};
 use parva_content::{
-    Build, ContentCompiler, ContentError, DefRef, EventContent, EventKinds, KindRegistry,
-    RecurringContent, SchemaError, Vfs,
+    Build, ContentCompiler, ContentDiff, ContentError, DefRef, EventContent, EventKinds,
+    KindRegistry, RecurringContent, SchemaError, Vfs,
 };
 use parva_rules::event::EventSet;
 use serde_json::json;
@@ -1395,4 +1395,31 @@ fn a_flood_of_unknown_chains_is_bounded_by_the_diagnostic_cap() {
             .iter()
             .all(|e| e.code.as_str() == "content.unresolved_ref")
     );
+}
+
+/// An option is stored by its position, so a changed option list moves indices.
+#[test]
+fn a_changed_option_list_changes_the_shape() {
+    let with = |options: &str| {
+        let data = format!(r#"{{ "scope": "actor", "mtth": "360", "options": {options} }}"#);
+        build(&base_only(&file(&[&event("feast", &data)])))
+            .unwrap()
+            .db
+    };
+    let base = with(r#"[{ "id": "a" }, { "id": "b" }]"#);
+    for changed in [
+        r#"[{ "id": "b" }, { "id": "a" }]"#,
+        r#"[{ "id": "a" }]"#,
+        r#"[{ "id": "a" }, { "id": "c" }]"#,
+        r#"[{ "id": "a" }, { "id": "b" }, { "id": "c" }]"#,
+    ] {
+        let diff = ContentDiff::between(&base, &with(changed));
+        assert!(diff.changes_shape(), "{changed}");
+        assert!(diff.kind("event").unwrap().reordered, "{changed}");
+    }
+    // The same ids in the same order: what an option does may be tuned.
+    let tuned = with(r#"[{ "id": "a", "ai_weight": "3" }, { "id": "b" }]"#);
+    let diff = ContentDiff::between(&base, &tuned);
+    assert!(!diff.changes_shape());
+    assert_eq!(diff.kind("event").unwrap().changed, ["feast"]);
 }

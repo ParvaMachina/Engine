@@ -125,6 +125,8 @@ pub struct TestGame {
     pub undeclared: bool,
     /// A registered cache is wrong from [`CACHE_TICK`] on.
     pub broken_cache: bool,
+    /// The saves declare the content kind `region`, so they carry its ids.
+    pub tracked: bool,
 }
 
 pub struct Gift {
@@ -313,6 +315,9 @@ impl Game for TestGame {
         registry
             .register::<RegionTable>()?
             .register::<LedgerTable>()?;
+        if self.tracked {
+            registry.declare_content_kind("region")?;
+        }
         Ok(registry)
     }
 

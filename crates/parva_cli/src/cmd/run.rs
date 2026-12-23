@@ -17,13 +17,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
+use parva_content::ContentDb;
 use parva_host::{
     CrashBundle, HeadlessError, HeadlessOptions, MetricsSnapshot, SaveContext, Until,
     run_headless_with, write_headless_bundle,
 };
 use parva_save::{
-    Expect, Limits, Replay, ReplayStart, SaveIdentity, SaveOptions, encode_replay, encode_sim,
-    load_save,
+    Expect, Limits, Replay, ReplayStart, SaveError, SaveIdentity, SaveOptions, TableRegistry,
+    encode_replay, encode_sim, load_save,
 };
 use parva_sim::Stage;
 use parva_sim::{CommandOutcome, CommandSource, Sim, TickError};
@@ -253,6 +254,10 @@ pub struct RunResult {
     pub scenario: String,
     /// `scenario` for a new game, `save` for a run resumed with `--from-save`.
     pub start: String,
+    /// Whether the save the run resumed was made with other content than the
+    /// run's: it was loaded by following its content ids (or a migration step
+    /// of the game accepted it). `false` for a new game.
+    pub content_changed: bool,
     /// Tick the run started at.
     pub start_tick: u64,
     /// Tick the run ended at.
@@ -394,6 +399,9 @@ impl Render for RunResult {
             origin,
             self.content.fingerprint,
         );
+        if self.content_changed {
+            text.push_str("\nthe save was made with other content; its references follow by id");
+        }
         text.push_str(&format!(
             "\ncommands: {} applied, {} rejected",
             self.commands.applied, self.commands.rejected
@@ -675,6 +683,8 @@ struct Started {
     /// The scenario, empty for a save.
     scenario: String,
     replay_start: ReplayStart,
+    /// Whether the save was made with other content.
+    content_changed: bool,
 }
 
 fn setup_failed(error: &dyn std::fmt::Display) -> CliError {
@@ -685,11 +695,7 @@ fn setup_failed(error: &dyn std::fmt::Display) -> CliError {
 }
 
 /// Builds the simulation a run starts from: a new game, or the world of a save.
-fn start_sim(
-    game: &dyn Game,
-    args: &RunArgs,
-    db: &parva_content::ContentDb,
-) -> Result<Started, CliError> {
+fn start_sim(game: &dyn Game, args: &RunArgs, db: &ContentDb) -> Result<Started, CliError> {
     let Some(path) = &args.from_save else {
         let scenario = args.scenario.as_deref().unwrap_or(DEFAULT_SCENARIO);
         let sim = game
@@ -701,13 +707,12 @@ fn start_sim(
             replay_start: ReplayStart::Scenario {
                 id: scenario.to_owned(),
             },
+            content_changed: false,
         });
     };
     let limits = Limits::default();
     let bytes = read_file(path, limits.max_file_len)?;
-    let registry = game
-        .table_registry()
-        .map_err(|error| CliError::new(codes::GAME_SETUP, format!("save registry: {error}")))?;
+    let registry = save_registry(game, db)?;
     let expect = Expect {
         game_id: Some(game.id().to_owned()),
         content_fingerprint: Some(*db.fingerprint().as_bytes()),
@@ -715,15 +720,36 @@ fn start_sim(
     };
     let save = load_save(bytes.clone(), &registry, &expect, &limits)
         .map_err(|error| save_error(path, error))?;
+    let content_changed = save
+        .migration
+        .as_ref()
+        .is_some_and(|report| report.content_fingerprint_accepted);
     let mut sim = game
         .build_sim(db, save.resume.seed, SimStart::Loaded { world: save.world })
-        .map_err(|error| setup_failed(&error))?;
+        .map_err(|error| match error.downcast::<SaveError>() {
+            Ok(error) => save_error(path, *error),
+            Err(error) => setup_failed(&error),
+        })?;
     save.resume.apply_to(&mut sim);
     Ok(Started {
         sim,
         scenario: String::new(),
         replay_start: ReplayStart::Save(bytes),
+        content_changed,
     })
+}
+
+/// The registry the saves of a run on `db` are written and loaded with.
+fn save_registry(game: &dyn Game, db: &ContentDb) -> Result<TableRegistry, CliError> {
+    game.content_registry(db)
+        .map_err(|error| CliError::new(codes::GAME_SETUP, format!("save registry: {error}")))
+}
+
+/// What a save needs of content swapped in during a run.
+pub(super) struct SwappedContent {
+    pub(super) fingerprint: [u8; 32],
+    /// The registry with the new content's ids.
+    pub(super) registry: TableRegistry,
 }
 
 /// A run that reached its last tick.
@@ -734,9 +760,9 @@ pub(super) struct Completed {
     pub(super) metrics: MetricsSnapshot,
     pub(super) watch: Option<WatchOut>,
     pub(super) autosave: Option<AutosaveOut>,
-    /// The fingerprint of the content the run ended with, when a swap changed
-    /// it: a save of the final state belongs to that content.
-    pub(super) swapped_content: Option<[u8; 32]>,
+    /// The content the run ended with, when a swap changed it: a save of the
+    /// final state belongs to that content.
+    pub(super) swapped_content: Option<SwappedContent>,
     /// The exit save could not be written: reported once the other files are.
     pub(super) exit_save_error: Option<CliError>,
 }
@@ -754,6 +780,7 @@ fn execute_plain(
     game: &dyn Game,
     args: &RunArgs,
     settings: &Settings,
+    db: &ContentDb,
     identity: SaveIdentity,
     replay_start: ReplayStart,
     ticks: u64,
@@ -794,7 +821,7 @@ fn execute_plain(
                 && !args.dry_run
             {
                 let bundle = game
-                    .table_registry()
+                    .content_registry(db)
                     .map_err(|problem| format!("save registry: {problem}"))
                     .and_then(|registry| {
                         write_headless_bundle(
@@ -866,6 +893,7 @@ fn execute(
         mut sim,
         scenario,
         replay_start,
+        content_changed,
     } = start_sim(game, args, &loaded.db)?;
     let seed = sim.config().seed;
     let start_tick = sim.tick();
@@ -906,6 +934,12 @@ fn execute(
         )
     });
 
+    // Built before the content moves into the host.
+    let exit_registry = if args.save_out.is_some() && planned.is_none() {
+        Some(save_registry(game, &loaded.db)?)
+    } else {
+        None
+    };
     // A dry run computes no tick and makes no host: the plain loop over zero ticks.
     let outcome = if settings.needs_host() && planned.is_none() {
         hosted::execute(
@@ -930,6 +964,7 @@ fn execute(
             game,
             args,
             settings,
+            &loaded.db,
             identity.clone(),
             replay_start,
             ticks,
@@ -964,15 +999,13 @@ fn execute(
             write_file(path, &bytes)?;
             files.push(written("replay", path, bytes.len()));
         }
-        if let Some(path) = &args.save_out {
-            let registry = game.table_registry().map_err(|error| {
-                CliError::new(codes::GAME_SETUP, format!("save registry: {error}"))
-            })?;
+        if let (Some(path), Some(mut registry)) = (&args.save_out, exit_registry) {
             // The replay names the content the run started with and carries the
             // swaps; a save is one state and names the content it ran with.
             let mut identity = identity.clone();
-            if let Some(fingerprint) = swapped_content {
-                identity.content_fingerprint = fingerprint;
+            if let Some(swapped) = swapped_content {
+                identity.content_fingerprint = swapped.fingerprint;
+                registry = swapped.registry;
             }
             let bytes = encode_sim(&sim, &identity, &registry, &SaveOptions::default()).map_err(
                 |error| CliError::new(codes::SAVE_INVALID, format!("encoding the save: {error}")),
@@ -1015,6 +1048,7 @@ fn execute(
             "scenario"
         }
         .to_owned(),
+        content_changed,
         scenario,
         start_tick,
         end_tick: sim.tick(),

@@ -168,7 +168,9 @@ fn a_changed_event_is_swapped_in() {
 
     // A bumper harvest drawn every month for every calm country fires far more
     // often than at four percent.
-    let registry = SandboxGame.table_registry().expect("the registry builds");
+    let registry = SandboxGame
+        .content_registry(&base_db())
+        .expect("the registry builds");
     let loaded = load_save_file(
         &watched.save,
         &registry,
@@ -188,6 +190,38 @@ fn a_changed_event_is_swapped_in() {
         .filter(|id| history.get_def(*id) == bumper)
         .count();
     assert!(harvests > 100, "{harvests} bumper harvests");
+}
+
+/// An option is stored by its position: swapped under a running game, a waiting
+/// choice would be answered with another option, so the swap is refused.
+#[test]
+fn a_changed_option_order_needs_a_restart() {
+    let watched = watched_run("reload_options", |live| {
+        let file = live.join("events.jsonc");
+        let text = fs::read_to_string(&file).expect("the file reads");
+        let first = text
+            .find("          { \"id\": \"concede\"")
+            .expect("concede");
+        let second = text
+            .find("          { \"id\": \"suppress\"")
+            .expect("suppress");
+        let end = second + text[second..].find("        ],\n").expect("the list ends");
+        let swapped = [
+            &text[..first],
+            &text[second..end],
+            &text[first..second],
+            &text[end..],
+        ]
+        .concat();
+        edit(&file, &text, &swapped);
+    });
+    let watch = &watched.result["watch"];
+    assert_eq!(watch["swaps"], json!([]), "{watch}");
+    assert_eq!(watch["errors"][0]["code"], "swap.needs_restart", "{watch}");
+    assert_eq!(
+        watched.result["final_hash"].as_str().expect("a hash"),
+        unchanged_hash("reload_options_plain")
+    );
 }
 
 #[test]

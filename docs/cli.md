@@ -62,7 +62,7 @@ Runs the simulation without a window.
 | `--ticks <TICKS>` | Ticks to run, at most `4000000`. Exactly one of `--years` and `--ticks` is required, and they exclude each other. A value above the bound is a usage error (exit `2`). |
 | `--seed <SEED>` | World seed (default `1`). Not with `--from-save`: a save carries its seed. |
 | `--scenario <SCENARIO>` | Scenario to start from (default: the game's ordinary new game). Not with `--from-save`. |
-| `--from-save <FILE>` | Resume the world of a save (written by `--save-out`) instead of starting a new game. The save must come from this game, content and map, or the command exits `5` with `save.identity_mismatch`; a file that is not a save exits `5` with `save.invalid`. `--replay-out` then embeds the save, so the replay reproduces from it. |
+| `--from-save <FILE>` | Resume the world of a save (written by `--save-out`) instead of starting a new game. The save must come from this game and map, or the command exits `5` with `save.identity_mismatch`; a file that is not a save exits `5` with `save.invalid`. Its content may differ, see below. `--replay-out` then embeds the save, so the replay reproduces from it. |
 | `--content <DIR>` | A content layer directory; repeat for more layers, base first. Without any, the game's default layers are used. |
 | `--replay-out <FILE>` | Write the run as a replay file. |
 | `--hash-interval <N>` | Keep every N-th tick hash in the replay (default `1`; the last is always kept). |
@@ -99,7 +99,9 @@ commands: 84 applied, 0 rejected
 
 A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
 
-The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, and `planned`, `watch` and `autosave` (each `null` unless its flag was given).
+A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content (in the sandbox, an order of the AI that had not run yet: resume with the content the save was made with, or save at another tick). `replay` and `bisect` still demand the content of the recording.
+
+The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, and `planned`, `watch` and `autosave` (each `null` unless its flag was given).
 
 ### `sandbox validate`
 
@@ -185,7 +187,7 @@ Describes what a world is made of: its tables with their columns (type, relation
 | `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. |
 | `--content <DIR>`, `--ignore-identity` | As for `replay`: a replay is built from content; a save needs none. |
 
-A save is loaded with the game's table registry and checked against the game's id only; a replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
+A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
 
 ### `sandbox query <FILE> --table <NAME>`
 

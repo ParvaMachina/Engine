@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use parva_save::replay::{SwapReplayError, verify_replay_with};
-use parva_save::{Expect, Limits, Replay, ReplayError, ReplayStart, load_save, read_replay_file};
+use parva_save::{
+    Expect, Limits, Replay, ReplayError, ReplayStart, SaveError, load_save, read_replay_file,
+};
 use parva_sim::Sim;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -205,21 +207,28 @@ pub(crate) fn prepare(
             .build_sim(&loaded.db, replay.seed, SimStart::New { scenario: id })
             .map_err(|error| setup_error(&error))?,
         ReplayStart::Save(bytes) => {
-            let registry = game.table_registry().map_err(|error| {
+            let registry = game.content_registry(&loaded.db).map_err(|error| {
                 CliError::new(codes::GAME_SETUP, format!("save registry: {error}"))
             })?;
-            let save = load_save(
-                bytes.clone(),
-                &registry,
-                &Expect::default(),
-                &Limits::default(),
-            )
-            .map_err(|error| {
-                CliError::new(
-                    codes::SAVE_INVALID,
-                    format!("{}: the embedded save: {error}", file.display()),
-                )
-            })?;
+            // The same expectation `run --from-save` had: the recorded run may
+            // have resumed a save of other content by its ids.
+            let expect = Expect {
+                content_fingerprint: (!ignore_identity)
+                    .then(|| *loaded.db.fingerprint().as_bytes()),
+                ..Expect::default()
+            };
+            let save = load_save(bytes.clone(), &registry, &expect, &Limits::default()).map_err(
+                |error| {
+                    let code = match error {
+                        SaveError::MissingContentId { .. } => codes::SAVE_MISSING_CONTENT,
+                        _ => codes::SAVE_INVALID,
+                    };
+                    CliError::new(
+                        code,
+                        format!("{}: the embedded save: {error}", file.display()),
+                    )
+                },
+            )?;
             let mut sim = game
                 .build_sim(
                     &loaded.db,

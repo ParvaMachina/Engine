@@ -120,9 +120,10 @@ pub use arena::{Arena, ArenaError, MAX_SLOTS, Slot};
 pub use attribution::{MAX_ATTRIBUTED_CELLS, Writer};
 pub use bus::{
     ChooseOption, Chosen, EVENT_NONE_OPTION, EventHistory, EventHistoryId, EventHistoryTable,
-    MAX_CHOICE_OPTIONS, OpenChoice, PendingChoice, PendingChoiceId, PendingChoiceTable,
-    choose_in_history, chosen_layout, close_choice, decode_chosen, encode_chosen, event_history_id,
-    open_choice, pending_choice_id, record_event, row_columns, timeout_layout,
+    MAX_CHOICE_OPTIONS, OPTION_COLUMNS, OpenChoice, OptionColumn, OptionEncoding, PendingChoice,
+    PendingChoiceId, PendingChoiceTable, choose_in_history, chosen_layout, close_choice,
+    decode_chosen, encode_chosen, event_history_id, open_choice, pending_choice_id, record_event,
+    row_columns, timeout_layout,
 };
 pub use calendar::{
     Calendar, CalendarError, Clock, Date, Day, DayCalendar, Era, MAX_YEAR, TickInfo,

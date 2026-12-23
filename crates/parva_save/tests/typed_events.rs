@@ -175,6 +175,8 @@ fn registry_with(
             BTreeMap::new(),
         )
         .unwrap()
+        .set_option_ids("event", vec![vec!["yes".into(), "no".into()]; 2])
+        .unwrap()
         .declare_event_payloads(&handlers(scope_tables))
         .unwrap();
     if let Some(step) = step {
@@ -543,10 +545,18 @@ fn a_queued_payload_that_names_content_the_new_content_lacks_is_refused() {
     )
     .unwrap_err();
     assert!(
-        matches!(&error, SaveError::MigrationFailed { step, reason }
-            if step == "events" && reason.contains("kind 4294967292") && reason.contains("`fire`")),
+        matches!(&error, SaveError::MissingContentId { kind, id } if kind == "event" && id == "fire"),
         "{error}"
     );
+}
+
+#[test]
+fn an_inspection_reads_a_save_with_scope_tables_and_typed_events_as_written() {
+    let original = world(&OLD);
+    let bytes = save(&original, &registry(&OLD, None));
+    let loaded = load(bytes, &bare_registry().for_inspection()).unwrap();
+    assert!(loaded.migration.is_none());
+    assert_eq!(loaded.world.hash(), original.hash());
 }
 
 #[test]
@@ -670,6 +680,8 @@ fn a_save_that_never_scoped_the_event_to_a_table_has_nothing_to_compare() {
             OLD.events.iter().map(|id| (*id).to_owned()).collect(),
             BTreeMap::new(),
         )
+        .unwrap()
+        .set_option_ids("event", vec![vec!["yes".into(), "no".into()]; 2])
         .unwrap();
     let bytes = save(&world_scoped(&OLD, false, |_| {}), &older);
     assert!(
@@ -886,4 +898,44 @@ fn with_extra_section(bytes: &[u8], name: &str, raw: Vec<u8>) -> Vec<u8> {
     sections.push(Section::new(name, Codec::Zstd, raw));
     header.sections.clear();
     encode_container(header, sections, &limits).unwrap()
+}
+
+#[test]
+fn other_content_needs_a_scope_table_for_every_declaration_and_id() {
+    use parva_save::{Container, ContainerKind};
+    const SECTION: &str = "scope_tables/event";
+    let game = || registry(&OLD, None);
+    let load_expecting = |bytes: Vec<u8>, content: [u8; 32]| {
+        let expect = Expect {
+            content_fingerprint: Some(content),
+            ..Expect::default()
+        };
+        load_save(bytes, &game(), &expect, &Limits::default())
+    };
+    let bytes = save(&world(&OLD), &game());
+    load_expecting(bytes.clone(), [8; 32]).unwrap();
+
+    // `(label, tables by content index)`, as the section holds them.
+    let container =
+        Container::parse(bytes.clone(), ContainerKind::Save, &Limits::default()).unwrap();
+    let section = container.reader().bytes(SECTION, u64::MAX).unwrap();
+    let columns: Vec<(String, Vec<String>)> = postcard::from_bytes(&section).unwrap();
+    assert!(columns.len() > 1);
+
+    let none = Vec::new();
+    let one_less = columns[1..].to_vec();
+    let mut short = columns.clone();
+    short[0].1.pop();
+    let empty = columns
+        .iter()
+        .map(|(label, _)| (label.clone(), Vec::new()))
+        .collect();
+    for damaged in [none, one_less, short, empty] {
+        let damaged: Vec<(String, Vec<String>)> = damaged;
+        let forged = with_section(&bytes, SECTION, postcard::to_allocvec(&damaged).unwrap());
+        // With the content it was made with there is nothing to compare.
+        load_expecting(forged.clone(), [7; 32]).unwrap();
+        let error = load_expecting(forged, [8; 32]).unwrap_err();
+        assert!(matches!(error, SaveError::ContentMismatch), "{error}");
+    }
 }
