@@ -48,6 +48,8 @@ cargo xtask check-layers
 cargo test --all-targets
 ```
 
+On macOS and Windows CI runs it as `cargo test --all-targets --no-fail-fast`, so that one failing test binary does not hide the ones after it.
+
 ```bash
 cargo xtask check-headless -p sandbox
 ```

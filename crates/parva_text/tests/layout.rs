@@ -901,3 +901,165 @@ fn two_pieces_of_one_link_on_a_line_get_two_rectangles() {
     );
     assert_eq!(shaped.link_at(rects[1].x + 1.0, y), Some(1));
 }
+
+/// Left and right end of the underlines under one link rectangle (a line may hold several runs,
+/// each with its own underline).
+fn underline_extent(shaped: &ShapedText, rect: parva_text::LinkRect) -> (f32, f32) {
+    shaped
+        .underlines()
+        .iter()
+        .filter(|line| line.y >= rect.y && line.y < rect.y + rect.height)
+        .fold((f32::MAX, f32::MIN), |(left, right), line| {
+            (left.min(line.x), right.max(line.x + line.width))
+        })
+}
+
+/// The link used by the hanging-whitespace tests: it wraps between its words.
+const LONG_LINK: &str = "kararlılık göstergesi ve ilgili kavramların tam açıklaması";
+
+fn sentence_with_long_link() -> RichText {
+    RichText::new()
+        .plain("Bkz. ")
+        .link(LONG_LINK, 7)
+        .plain(" sayfasında.")
+}
+
+#[test]
+fn a_link_ends_where_its_line_ends_not_after_the_hanging_space() {
+    let Some((mut system, style)) =
+        rich_system("a_link_ends_where_its_line_ends_not_after_the_hanging_space")
+    else {
+        return;
+    };
+    // The width that just holds "Bkz. kararlılık göstergesi" in whatever font is in use, so the
+    // space after it hangs past the end of the first line.
+    let head = RichText::new()
+        .plain("Bkz. ")
+        .link("kararlılık göstergesi", 7);
+    let max_width = system.shape_rich(&head, &style, None, 1.0).width();
+    let rich = sentence_with_long_link();
+    let shaped = system
+        .shape_rich(&rich, &style, Some(max_width), 1.0)
+        .clone();
+    let line = &shaped.lines()[0];
+    assert_eq!(
+        &rich.text[line.text_range.clone()],
+        "Bkz. kararlılık göstergesi ",
+        "the line breaks after the space"
+    );
+    let rect = shaped.link_rects()[0];
+    assert!(
+        (rect.x + rect.width - line.width).abs() < 0.01,
+        "{rect:?} must end at {}",
+        line.width
+    );
+    let (_, underline_end) = underline_extent(&shaped, rect);
+    assert!(
+        (underline_end - line.width).abs() < 0.01,
+        "the underline ends at {underline_end}, the line at {}",
+        line.width
+    );
+    let y = rect.y + rect.height / 2.0;
+    assert_eq!(shaped.link_at(line.width - 1.0, y), Some(7));
+    assert_eq!(
+        shaped.link_at(line.width + 1.0, y),
+        None,
+        "the hanging space is not clickable"
+    );
+}
+
+#[test]
+fn links_and_underlines_stay_within_their_line_at_every_width() {
+    let Some((mut system, style)) =
+        rich_system("links_and_underlines_stay_within_their_line_at_every_width")
+    else {
+        return;
+    };
+    let rich = sentence_with_long_link();
+    let link_range = 5..5 + LONG_LINK.len();
+    for step in 40_u16..=420 {
+        let max_width = f32::from(step);
+        let shaped = system
+            .shape_rich(&rich, &style, Some(max_width), 1.0)
+            .clone();
+        let widths: Vec<f32> = shaped
+            .lines()
+            .iter()
+            .filter(|line| {
+                line.text_range.start < link_range.end && line.text_range.end > link_range.start
+            })
+            .map(|line| line.width)
+            .collect();
+        let rects = shaped.link_rects();
+        assert_eq!(rects.len(), widths.len(), "width {max_width}: {rects:?}");
+        for (rect, width) in rects.iter().zip(widths) {
+            assert!(
+                rect.x + rect.width <= width + 0.01,
+                "width {max_width}: {rect:?} passes the end of its line at {width}"
+            );
+            let (left, right) = underline_extent(&shaped, *rect);
+            assert!(
+                (left - rect.x).abs() < 0.01 && (right - rect.x - rect.width).abs() < 0.01,
+                "width {max_width}: underline {left}..{right} and {rect:?} differ"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_right_to_left_link_leaves_out_the_hanging_space_on_the_left() {
+    let Some((mut system, style)) =
+        rich_system("a_right_to_left_link_leaves_out_the_hanging_space_on_the_left")
+    else {
+        return;
+    };
+    // The whole text is one link, so every line's rectangle is exactly the line's content.
+    let rich = RichText::new().link("שלום עולם וברוכים הבאים אל המשחק החדש שלנו", 3);
+    let mut wrapped = false;
+    for step in 40_u16..=320 {
+        let max_width = f32::from(step);
+        let shaped = system
+            .shape_rich(&rich, &style, Some(max_width), 1.0)
+            .clone();
+        wrapped |= shaped.line_count() > 1;
+        assert_eq!(shaped.link_rects().len(), shaped.line_count());
+        for (rect, line) in shaped.link_rects().iter().zip(shaped.lines()) {
+            assert!(
+                (rect.width - line.width).abs() < 0.01,
+                "width {max_width}: {rect:?} for a line {} wide",
+                line.width
+            );
+            // Right-to-left text is aligned to the right edge; a word wider than the whole
+            // width overflows to the left.
+            assert!(
+                (rect.x + rect.width - max_width).abs() < 0.01,
+                "width {max_width}: {rect:?} does not end at the right edge"
+            );
+        }
+    }
+    assert!(wrapped, "the text must wrap at some width");
+}
+
+#[test]
+fn a_link_made_only_of_hanging_space_has_no_rectangle() {
+    let Some((mut system, style)) =
+        rich_system("a_link_made_only_of_hanging_space_has_no_rectangle")
+    else {
+        return;
+    };
+    let rich = RichText::new()
+        .plain("kararlılık")
+        .link(" ", 2)
+        .plain("göstergesi");
+    let unwrapped = system.shape_rich(&rich, &style, None, 1.0).clone();
+    assert_eq!(unwrapped.link_rects().len(), 1);
+    // Wide enough for the longer of the two words only: the space ends the first line.
+    let word = system
+        .shape("göstergesi", &style, None, 1.0)
+        .width()
+        .max(system.shape("kararlılık", &style, None, 1.0).width());
+    let shaped = system.shape_rich(&rich, &style, Some(word), 1.0).clone();
+    assert_eq!(shaped.line_count(), 2);
+    assert!(shaped.link_rects().is_empty(), "{:?}", shaped.link_rects());
+    assert!(shaped.underlines().is_empty());
+}

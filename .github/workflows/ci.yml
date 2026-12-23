@@ -87,9 +87,10 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: rustfmt, clippy
+      # Every test binary runs even after one fails, so a failure does not hide the ones after it.
       - name: Test
         run: |
-          cargo test --all-targets
+          cargo test --all-targets --no-fail-fast
 
   # The sandbox simulation without any presentation crate, and the golden hashes
   # of its century-long run: the same world hash on every operating system

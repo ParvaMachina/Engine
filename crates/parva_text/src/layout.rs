@@ -129,7 +129,8 @@ pub(crate) struct SpanBrush {
 }
 
 /// A rectangle a link occupies on one line, relative to the top-left corner of the text block,
-/// physical pixels. A link that wraps has one per line.
+/// physical pixels. A link that wraps has one per line. The whitespace a line break leaves
+/// hanging past the end of its line is not part of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinkRect {
     /// The link number from [`SpanStyle::link`].
@@ -151,7 +152,8 @@ impl LinkRect {
     }
 }
 
-/// A line to draw under underlined text, physical pixels relative to the text block.
+/// A line to draw under underlined text, physical pixels relative to the text block. Like a
+/// [`LinkRect`], it stops before the whitespace hanging past the end of its line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Underline {
     /// Left edge.
@@ -457,6 +459,8 @@ impl FontSystem {
                 height: metrics.line_height,
                 baseline: metrics.baseline,
             });
+            // Links and underlines cover the content only, not the hanging whitespace.
+            let content = ContentSpan::new(metrics, layout.is_rtl());
             // The stretches of this line that belong to a link, in line order.
             let mut stretches = LinkStretches::default();
             for item in line.items() {
@@ -465,13 +469,16 @@ impl FontSystem {
                         let parley_run = run.run();
                         let brush = run.style().brush;
                         stretches.visit(brush.link, run.offset(), run.offset() + run.advance());
-                        if let Some(decoration) = &run.style().underline {
+                        if let Some(decoration) = &run.style().underline
+                            && let Some((from, to)) =
+                                content.clip(run.offset(), run.offset() + run.advance())
+                        {
                             let font = parley_run.font_metrics();
                             let offset = decoration.offset.unwrap_or(font.underline_offset);
                             underlines.push(Underline {
-                                x: run.offset(),
+                                x: from,
                                 y: run.baseline() - offset,
-                                width: run.advance(),
+                                width: to - from,
                                 thickness: decoration.size.unwrap_or(font.underline_size),
                                 color: decoration.brush.color.or(brush.color),
                             });
@@ -516,6 +523,9 @@ impl FontSystem {
                 }
             }
             for (link, from, to) in stretches.finish() {
+                let Some((from, to)) = content.clip(from, to) else {
+                    continue;
+                };
                 links.push(LinkRect {
                     link,
                     x: from,
@@ -535,6 +545,42 @@ impl FontSystem {
             underlines,
             boxes: placed_boxes,
         }
+    }
+}
+
+/// Shorter than this many physical pixels is rounding noise, not something to click or draw.
+const MIN_SPAN: f32 = 0.01;
+
+/// The horizontal extent of a line's content: the line without its hanging whitespace.
+#[derive(Clone, Copy)]
+struct ContentSpan {
+    left: f32,
+    right: f32,
+}
+
+impl ContentSpan {
+    /// Whitespace hangs past the end edge of a line: the right edge in a left-to-right
+    /// paragraph, the left edge in a right-to-left one.
+    fn new(metrics: &parley::LineMetrics, is_rtl: bool) -> Self {
+        let left = metrics.inline_min_coord + metrics.offset;
+        let right = left + metrics.advance;
+        if is_rtl {
+            Self {
+                left: left + metrics.hanging_advance,
+                right,
+            }
+        } else {
+            Self {
+                left,
+                right: right - metrics.hanging_advance,
+            }
+        }
+    }
+
+    /// The part of `from..to` inside the content, if any is left.
+    fn clip(self, from: f32, to: f32) -> Option<(f32, f32)> {
+        let (from, to) = (from.max(self.left), to.min(self.right));
+        (to - from > MIN_SPAN).then_some((from, to))
     }
 }
 
