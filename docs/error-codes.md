@@ -76,7 +76,7 @@ Notes:
 - `query.invalid_expression` carries `details.rule_code` (a `rules.*` code), `message`, `line` and `column` of the offending part of the expression; `query.rejected` and `state.tick_out_of_range` name what was refused.
 - `state.needs_replay` and `state.tick_out_of_range` come from the commands that read a state (`inspect`, `query`, `diff`, `explain`): a save is one state at one tick, a replay is played to the tick asked for, and never more than `4000000` ticks (the most `run --ticks` accepts; `bisect` holds the same ceiling).
 - `replay.swap_failed` is a replay of a run that swapped content (a development run) whose swap cannot be redone here: the replay was recorded without the content bundle, the bundle does not build, or the game does not bind content (`Game::bind_content`). A panic inside `bind_content` is the game's bug and is `game.panicked`, not this.
-- `config.*` and `mode.dev_only` are the errors of the engine configuration (the `config/config.jsonc` file, `--set`, `--data-dir`) and of the development tools: `run` refuses `--shuffle-order`, `--verify-caches`, `--watch-content`, `--replay-content`, `--inject-fault` and a `dev.*` setting in release mode.
+- `config.*` and `mode.dev_only` are the errors of the engine configuration (the `config.jsonc` file, `--set`, `--data-dir`) and of the development tools: `run` refuses `--shuffle-order`, `--verify-caches`, `--watch-content`, `--replay-content`, `--inject-fault` and a `dev.*` setting in release mode.
 - `io.would_overwrite` comes from `run` (`--replay-out`, `--save-out`, `--trace-out`) and `bake-map` (`--out`) when the file exists and `--force` is absent; `details` names the `path` and its `kind`. Nothing was run.
 - A failed `run` writes a crash bundle into the data directory (unless `recovery.enabled` is `false`): `details.crash_bundle` names its `directory`, `failed_tick` and `recovery_tick`, or `details.crash_bundle_error` says why there is none. A fault injected with `--inject-fault` is marked `details.injected`; it is not part of the simulation, so the replay in its bundle ends before that tick and replaying it exits `0`. The bundle of a real failure replays the failing tick and reproduces it.
 - `swap.*` are the reasons a changed content file is not swapped into a `run --watch-content`. They are reported in `result.watch.errors` and do not fail the run, which goes on with the content it had.
@@ -175,3 +175,15 @@ The `rules.*` codes come from the expression and effect language of the rule eng
 | `MAPBAKE_BORDER_TOPOLOGY` | error | The extracted borders are inconsistent with the raster. |
 | `MAPBAKE_MULTI_COMPONENT` | warning | A province consists of more than one connected region. |
 | `MAPBAKE_CENTER_OUTSIDE_PROVINCE` | warning | A definition centre lies on a pixel of another province. |
+| `MAPBAKE_GEOGRAPHY_KEY` | error | A geography record (region, terrain, edge kind, feature) has an empty, over-long or duplicate key. |
+| `MAPBAKE_UNKNOWN_REGION_PARENT` | error | A region names a parent that is not defined. |
+| `MAPBAKE_REGION_CYCLE` | error | Following region parents leads back to the region. |
+| `MAPBAKE_REGION_TOO_DEEP` | error | The region tree is nested deeper than 255 levels. |
+| `MAPBAKE_PROVINCE_WITHOUT_REGION` | error | A region is declared but a province names no region. |
+| `MAPBAKE_REGION_NOT_LEAF` | error | A province is attached to a region that has child regions. |
+| `MAPBAKE_UNKNOWN_GEOGRAPHY_REF` | error | `geography.jsonc` names a province, region, terrain or edge kind that is not defined. |
+| `MAPBAKE_DUPLICATE_ASSIGNMENT` | error | A province or link appears twice in the same geography list. |
+| `MAPBAKE_EDGE_NOT_LINKED` | error | A typed edge or a feature edge names two provinces that are not linked. |
+| `MAPBAKE_EMPTY_FEATURE` | error | A feature has no province and no edge. |
+| `MAPBAKE_INVALID_ATTRS` | error | A terrain or edge kind has too many attributes or an unusable attribute name. |
+| `MAPBAKE_INVALID_GEOREF` | error | The georeference is unusable (zero scale, out of range, bad projection label). |

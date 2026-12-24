@@ -31,12 +31,13 @@
 //! declares that, in the same shape as the payload's [`RowTable::Indexed`], so a
 //! save can rewrite the column when rows move.
 //!
-//! **Limit.** A layout names the table of a row reference as the *loading* game
-//! knows it (`tables[content index]`). A save does not carry the table an event
-//! was scoped to when it was written, so when a content update moves an event to
-//! another scope table, references written before it are read against the new
-//! table. The game must treat such a change as a migration of its own (drop or
-//! rewrite the queued events and the history rows of that event).
+//! **Scope changes.** A layout names the table of a row reference as the
+//! *loading* game knows it (`tables[content index]`). A save carries the table
+//! each definition was scoped to when it was written (`scope_tables/<kind>`),
+//! and a load refuses a definition that is scoped to another table now, unless a
+//! migration step has rewritten or dropped the references and says so with
+//! `MigrationOp::AcceptScopeChange`. A save without that section is read the way
+//! the game declares now.
 //!
 //! [`EventHandler::with_payload`]: crate::EventHandler::with_payload
 

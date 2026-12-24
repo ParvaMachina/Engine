@@ -9,7 +9,9 @@ The baked map reader: province graph, pathfinding, wrap-aware coordinates and th
 
 - `format`: the artifact container and its reader and writer (`BakedMap`).
 - `graph`: provinces and the compressed-sparse-row province graph (`MapGraph`).
-- `path`: deterministic shortest paths and travel time.
+- `path`: deterministic shortest paths and travel time, and weighted search (`find_path`, `shortest_path_tree`) over navigation data.
+- `nav`: what a mover pays and may cross. `NavMap` (built once per map), `NavProfile` (integer per-mille factors by terrain, link kind and transition, plus entry costs; values above `MAX_PERMILLE` are clamped), `Passability`, and `NavOverrides` for what the current game state closes or reprices. A search is a pure function of these inputs.
+- `path_cache`: `PathCache`, a bounded least-recently-used cache of shortest path trees per origin, keyed by digests of the map, profile, passability and overrides. It returns exactly what a fresh search returns.
 - `coord`: wrap-aware map coordinates (`MapSize`, `MapPos`).
 - `raster`: the province id raster and CPU picking (`IdRaster`).
 - `border`: baked border polylines for rendering.

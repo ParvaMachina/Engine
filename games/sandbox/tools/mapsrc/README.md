@@ -1,6 +1,6 @@
 # sandbox_mapsrc
 
-Curation tool for the Sandbox Realm map (ADR-020, ADR-022). It turns Natural Earth admin-1
+Curation tool for the Sandbox Realm map. It turns Natural Earth admin-1
 boundaries into the map source contract of `parva_mapbake` and bakes the committed artifact.
 
 The tool belongs to the game, not to the engine: it is a standalone package with its own

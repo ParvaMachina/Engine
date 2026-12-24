@@ -13,8 +13,9 @@ ParvaMachina Engine is a Rust game engine for grand strategy games and large-sca
 | Path | What is in it |
 |---|---|
 | `crates/` | The engine, one crate per responsibility. Each has a `README.md`. |
-| `games/sandbox/` | The reference game: simulation (`src/sim`), windowed client (`src/client`), content (`content/`), map (`map/`), tests (`tests/`). |
-| `xtask/` | Workspace automation: `cargo xtask check-layers`, `cargo xtask check-headless`. |
+| `games/sandbox/` | The reference game: simulation (`src/sim`), windowed client (`src/client`), content (`content/`), map (`map/`), tests (`tests/`, with scenario files and reference pictures). |
+| `fuzz/` | `cargo-fuzz` targets for the readers of untrusted bytes, a workspace of its own. |
+| `xtask/` | Workspace automation: `cargo xtask check-layers`, `check-headless`, `package`, `package-smoke`. |
 | `tools/dev/` | The network-isolated development container (`run.sh`). |
 | `prototypes/` | Disposable experiments with their own workspaces. Not part of the build; do not change them. |
 | `docs/` | [architecture](docs/architecture.md), [command line](docs/cli.md), [error codes](docs/error-codes.md), [extending the engine](docs/extending.md). |
@@ -29,9 +30,10 @@ Crates sit in layers. A crate may depend only on crates of its own or a lower la
 | 1, core | `parva_sim`, `parva_rules`, `parva_map` | layer 0 and 1 |
 | 2, data | `parva_content`, `parva_save` | layer 0 to 2 |
 | 3, host | `parva_host` | layer 0 to 2 |
-| presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | each other, `parva_map` and `parva_det`; none of them depends on `parva_sim` or above |
+| presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | each other, `parva_map`, `parva_det` and `parva_l10n`; none of them depends on `parva_sim` or above |
 | 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli` | everything below |
 | tool | `parva_mapbake` | `parva_map`, `parva_det` |
+| shared, outside the layers | `parva_l10n` (localisation), `parva_watch` (file watcher) | `parva_l10n`: `parva_det`; `parva_watch`: nothing. Layers 0 to 3 must not depend on either |
 
 `cargo xtask check-layers` enforces the rows for layers 0 to 3 (crates listed in the `LAYERS` table of `xtask/src/main.rs`): they may depend only on the same or a lower layer, and the forbidden list below. The presentation, layer 4 and tool rows are a convention that code review enforces, not the tool; do not read a green `check-layers` as proof that they hold. Layers 0 to 3 may not reach `wgpu`, `winit`, `egui`, `eframe`, `parley`, `naga`, `fontique` or `swash`, directly or through a chain of dependencies.
 
@@ -43,6 +45,7 @@ Determinism rules for layers 0 to 3 and for `games/sandbox/src/sim`:
 - Bytes for hashing or saving are written only with `CanonWriter`; hashes are computed only with `StableHasher`. Do not use `usize` in state: tables reject `usize`, `isize`, `f32` and `f64` fields at compile time.
 - `unsafe` is forbidden in the whole workspace.
 - Simulation state changes only through systems (declared reads and writes) and commands. The presentation layer never receives `&mut World`.
+- A save format change (a table, a column, a content reference) needs a migration step or declaration; see [docs/extending.md](docs/extending.md#change-the-saved-format).
 - The golden hashes in `games/sandbox/tests/golden.rs` are part of the source. Never edit an existing value to make a test pass. A change that moves a golden hash changes every earlier save and replay; add a new vector or change it knowingly, and say so in the commit.
 
 Other repository rules:
@@ -62,7 +65,7 @@ tools/dev/run.sh fetch                      # once, and after any Cargo.toml cha
 tools/dev/run.sh cargo test -p parva_det    # then any command, network off
 ```
 
-The container mounts the repository read-only, except `crates/`, `xtask/`, `games/`, `prototypes/` and the root `Cargo.lock`. Write scratch files to `/tmp` inside one `sh -c` invocation; each `run.sh` call starts a fresh container.
+The container mounts the repository read-only, except `crates/`, `xtask/`, `games/`, `prototypes/`, `fuzz/` and the root `Cargo.lock`. Write scratch files to `/tmp` inside one `sh -c` invocation; each `run.sh` call starts a fresh container.
 
 The full gate, as one command:
 
@@ -72,11 +75,18 @@ tools/dev/run.sh sh -c 'cargo fmt --all --check && cargo clippy --all-targets --
 
 (`cargo deny check` also queries the advisory database, which needs the network; CI runs it in full.)
 
+### Fuzz targets, visual tests and packages
+
+- **Fuzzing** (`fuzz/`): five targets (save container, replay, baked map, content, rule expression). Each crate replays the committed corpus in `fuzz/corpus` as a normal test (`fuzz_corpus`), so `cargo test` covers it on stable; a crashing input goes into `fuzz/corpus/<target>/`. After a change of a file format or of load rules, rewrite the seeds with `cargo test -p <crate> --test fuzz_corpus -- --ignored write_seeds`. Fuzzing itself needs the pinned nightly and `cargo-fuzz` of `.github/workflows/fuzz.yml`. If you add a dependency the fuzzed crates use, run `tools/dev/run.sh fetch --manifest-path fuzz/Cargo.toml`.
+- **Scenarios** (`games/sandbox/tests/scenarios/*.json`) play orders and check results; the format is in [docs/extending.md](docs/extending.md#add-a-scenario-test).
+- **Visual references** (`games/sandbox/tests/visual/`): a change of the HUD, texts, map colours or anything they show (the world hash too) changes them. Render them again with `tools/dev/run.sh sh -c 'PARVA_UPDATE_VISUAL=1 cargo test -p sandbox --test visual'` and look at every picture.
+- **Package**: `cargo xtask package -p sandbox --out <new or empty dir>` then `cargo xtask package-smoke <dir>`. It builds with the `packaged` feature, which reads the content beside the executable; do not turn it on for tests (no `--all-features`).
+
 ### The game binary
 
 `sandbox` has two faces. Know which one a flag belongs to:
 
-- **Command line** (no window, safe anywhere): `run`, `validate`, `replay`, `bisect`, `schema`, `bench`. This is the interface for agents; see [docs/cli.md](docs/cli.md).
+- **Command line** (no window, safe anywhere): `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`. This is the interface for agents; see [docs/cli.md](docs/cli.md).
 - **Windowed client**: opens only when started with no arguments or with a mode flag (`--play`, `--bench`, `--smoke-offscreen`). Flags such as `--save`, `--seed`, `--content` and `--screenshot` do not start the client on their own; use them together with a mode flag, for example `sandbox --play --save my.prvs`. Do not start a windowed mode on a machine without a display. `--smoke-offscreen` runs the whole frame loop without a window on a software Vulkan driver and is safe to run.
 
 Build the headless binary without any presentation crate with `--no-default-features`:
@@ -102,7 +112,7 @@ cargo run -q -p sandbox --no-default-features -- schema errors --format json
 | You want to | Read |
 |---|---|
 | Understand the design | [docs/architecture.md](docs/architecture.md) |
-| Add a table, a system, a command or a content kind | [docs/extending.md](docs/extending.md) |
+| Add a table, a system, a command, an event, content, a migration, UI, texts or map data | [docs/extending.md](docs/extending.md) |
 | Run or script the engine | [docs/cli.md](docs/cli.md) |
 | Handle a failure | [docs/error-codes.md](docs/error-codes.md) |
 | Understand one crate | `crates/<name>/README.md`, then `cargo doc -p <name> --open` |

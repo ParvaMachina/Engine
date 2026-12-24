@@ -19,7 +19,7 @@ The reference use is `games/sandbox/src/client`.
 
 ## The UI content pipeline
 
-UI definitions are content: they layer, patch, take namespaces and extend templates like the rest of a game's content, and a mod can restyle or extend a panel without touching code. `parva_app` joins `parva_content`, `parva_rules`, `parva_l10n`, `parva_watch` and `parva_ui` (ADR-014, ADR-015, ADR-017):
+UI definitions are content: they layer, patch, take namespaces and extend templates like the rest of a game's content, and a mod can restyle or extend a panel without touching code. `parva_app` joins `parva_content`, `parva_rules`, `parva_l10n`, `parva_watch` and `parva_ui`:
 
 | Module | What it does |
 |---|---|

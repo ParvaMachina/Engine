@@ -92,9 +92,9 @@ A run that fails writes a crash bundle into the data directory (`details.crash_b
 ```console
 $ sandbox run --headless --years 1
 sandbox 0.0.0: ran 365 tick(s), tick 0 -> 365 (1401-01-01)
-final hash 0x1040bf7f8881e75f
-seed 1, scenario default, content cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6
-commands: 84 applied, 0 rejected
+final hash 0x8160b27e4f4c2e51
+seed 1, scenario default, content 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
+commands: 117 applied, 0 rejected
 ```
 
 A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
@@ -115,7 +115,7 @@ Compiles the content and reports every problem. Content that compiles is then ch
 ```console
 $ sandbox validate
 content is valid: 0 error(s), 0 warning(s)
-layers [base], 19 country, 4 modifier, 8 event; fingerprint cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6
+layers [base], 19 country, 8 modifier, 11 event, 1 recurring_action; fingerprint 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
 ```
 
 Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no content file (no `.json` or `.jsonc` besides its `layer.jsonc` manifest and no translation) is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path.
@@ -136,7 +136,7 @@ Re-runs a replay and verifies every recorded hash.
 
 ```console
 $ sandbox replay run.replay
-run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x97e0466ec5081799
+run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db458b1a2fdc
 ```
 
 A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
@@ -202,12 +202,12 @@ Reads the rows of a table. The state is chosen as for `inspect`.
 | `--limit <N>` | Most rows to return (default `1000`, at most `1000000`). |
 
 ```console
-$ sandbox query run.replay --table country --where 'country.treasury > 100 and country.ai' --select tag,treasury --order-by treasury:desc --limit 3
-run.replay: 3 of 17 row(s) of country at tick 365
+$ sandbox query run.replay --tick 365 --table country --where 'country.treasury > 100 and country.ai' --select tag,treasury --order-by treasury:desc --limit 3
+run.replay: 3 of 14 row(s) of country at tick 365
 row	tag	treasury
-1:0	6713953	822.6981
-0:0	6911073	662.2342
-2:0	6648688	613.4821
+1:0	6713953	681.5712
+0:0	6911073	642.2919
+2:0	6648688	486.7885
 ```
 
 `matched` counts every row that satisfies the condition, `returned` the rows listed. Each cell is `{ "kind": ..., "value": ... }`: `bool`, `unsigned` and `signed` carry JSON values; `fx` is its exact decimal text; `id` is `index:generation` (or `none`); `series` is the samples of a history ring. An unknown table or column is `query.rejected`.
@@ -310,7 +310,7 @@ Bakes a map source directory into a map artifact.
 
 | Option | Meaning |
 |---|---|
-| `<SOURCE_DIR>` | The map source directory (`provinces.png`, `provinces.jsonc`, optional `adjacency_overrides.jsonc`). |
+| `<SOURCE_DIR>` | The map source directory (`provinces.png`, `provinces.jsonc`, optional `adjacency_overrides.jsonc` and `geography.jsonc`). |
 | `-o, --out <FILE>` | Where to write the artifact. |
 | `--check` | Check the source and report, but write nothing. |
 | `--dry-run` | Bake and report where the artifact would be written (`result.would_write`), without writing it. |

@@ -92,7 +92,7 @@ Four kinds of definitions, each a Rust type whose JSON Schema is generated (`san
 - `event`: the engine's event kind: a trigger, a monthly `chance` (or `mtth`), delays, effects and options, written in the rule language (`"actor.capital.development > 4 and not actor.at_war"`). A harvest failure in an uneasy realm starts a chain: bread riots, then demands the country answers, and suppressing them may end in an uprising;
 - `recurring_action`: effects run every so many days.
 
-Content may write `country.treasury`, `country.tax_rate`, `country.stability`, `province.development` and `province.population`. A run that watches its content takes changed values of existing definitions; adding, removing or reordering definitions needs a restart, and a save made with other content is refused.
+Content may write `country.treasury`, `country.tax_rate`, `country.stability`, `province.development` and `province.population`. A run that watches its content takes changed values of existing definitions; adding, removing or reordering definitions needs a restart. A save made with other content loads when its references can be followed by id, and is refused otherwise (see [`sandbox run`](../../docs/cli.md#sandbox-run)).
 
 Add layers on top of the base with `--content`, base first:
 
