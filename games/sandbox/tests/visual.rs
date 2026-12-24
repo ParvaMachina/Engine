@@ -8,8 +8,8 @@
 //! (`PARVA_REQUIRE_GPU=1` turns a missing or another adapter into a failure, and so does
 //! writing the references: a run that was asked to write them must not pass without).
 //!
-//! Every picture is compared with [`parva_gfx::capture::compare`] under
-//! [`Tolerance::DEFAULT`] and its counts are printed (run with `--nocapture` to see them when
+//! Every picture is compared with [`parva_gfx::capture::compare`] under the tolerance of this
+//! test and its counts are printed (run with `--nocapture` to see them when
 //! the test passes). A picture that differs leaves `<name>.actual.png` and `<name>.diff.png` in
 //! `PARVA_VISUAL_DIR` (default: `visual/` under Cargo's temporary directory of the target).
 //!
@@ -58,6 +58,16 @@ const FRAMES: u64 = 90;
 /// Frames before the first step and between steps.
 const SETTLE: u32 = 3;
 const SIZE: (u32, u32) = (1280, 720);
+/// Twice what CI measured against references rendered elsewhere (ubuntu x86_64 with Mesa 26.2.4,
+/// references from aarch64 with Mesa 22.3.6): at most 1 pixel differing by more than the noise,
+/// its channels by at most 51, none of them hard. Measure again when a runner fails on it
+/// without a change of the interface.
+const TOLERANCE: Tolerance = Tolerance {
+    noise: 8,
+    max_pixels: 2,
+    hard: 102,
+    max_hard: 0,
+};
 /// The speed level the game runs at until it is stopped for a choice.
 const RUNNING: u8 = 3;
 /// The smallest window the client allows.
@@ -417,7 +427,6 @@ fn the_frames_look_like_their_references() {
         PathBuf::from,
     );
     let update = env_is_one("PARVA_UPDATE_VISUAL");
-    let tolerance = Tolerance::DEFAULT;
     let mut failures = Vec::new();
 
     for shot in SHOTS {
@@ -459,7 +468,7 @@ fn the_frames_look_like_their_references() {
                 continue;
             }
         };
-        let outcome = compare(&expected, &frame.image, tolerance);
+        let outcome = compare(&expected, &frame.image, TOLERANCE);
         let passed = match &outcome {
             Ok(diff) => {
                 eprintln!(
@@ -469,10 +478,10 @@ fn the_frames_look_like_their_references() {
                     diff.hard,
                     diff.max_delta,
                     diff.passed,
-                    tolerance.noise,
-                    tolerance.max_pixels,
-                    tolerance.hard,
-                    tolerance.max_hard,
+                    TOLERANCE.noise,
+                    TOLERANCE.max_pixels,
+                    TOLERANCE.hard,
+                    TOLERANCE.max_hard,
                     frame.adapter.name,
                     frame.adapter.driver,
                 );

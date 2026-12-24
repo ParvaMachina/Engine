@@ -138,7 +138,7 @@ jobs:
           cargo run --release -p sandbox -- --smoke-offscreen --frames 240
       # Frames of the client against the reference pictures of games/sandbox/tests/visual, which
       # are rendered on lavapipe. The counts of every picture are printed, also when it passes:
-      # they are what the tolerance is set from.
+      # the tolerance of the test was set from them.
       - name: Visual regression (Linux)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         id: visual

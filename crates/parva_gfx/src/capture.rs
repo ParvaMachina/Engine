@@ -21,8 +21,8 @@
 //! * a pixel is *hard* when `delta > hard`; the images fail when more than `max_hard` pixels are
 //!   hard (`0` means a single badly wrong pixel fails the comparison).
 //!
-//! [`Tolerance::DEFAULT`] holds the starting values of the visual regression suite; the suite's
-//! own phase measures the real difference between environments and fixes them.
+//! [`Tolerance::DEFAULT`] holds values to start from; a suite sets its own once it has measured
+//! the environments it runs in.
 
 use std::io::{Cursor, Write};
 use std::path::Path;
@@ -336,8 +336,8 @@ pub struct Tolerance {
 }
 
 impl Tolerance {
-    /// Starting values of the visual regression suite: noise of 8/255, 64 differing pixels, hard
-    /// above 64/255, no hard pixel.
+    /// Values to start from until the difference between two renderers has been measured: noise of
+    /// 8/255, 64 differing pixels, hard above 64/255, no hard pixel.
     pub const DEFAULT: Tolerance = Tolerance {
         noise: 8,
         max_pixels: 64,
