@@ -5,26 +5,37 @@
 //! - [`MoveArmy`]: an army is ordered to a province; the route is found with the
 //!   map's shortest path and walked a leg at a time by the `march` system;
 //! - [`DeclareWar`]: a country declares war on another, and the war ends by a
-//!   scheduled event.
+//!   scheduled event;
+//! - [`Build`]: a country pays to develop one of its provinces, which takes
+//!   months (see [`super::construction`]);
+//! - [`SetController`]: a country is handed to a player, or back to the AI.
 //!
 //! Every command validates twice, as the engine requires: on submission against a
 //! snapshot, and again when its tick boundary comes. Both go through one `check`
-//! function, so the AI, which sends the same commands (see [`Dispatch`]), is held
-//! to exactly the rules the player is.
+//! function. The AI sends these very commands (a decide system asks for them with
+//! `EffectSink::command` and they run at the next tick boundary, in the engine's
+//! internal lane), so it is held to exactly the rules the player is, and a
+//! command the rules refuse is a refusal in the log, not a lost order.
 
 use parva_det::Fx;
 use parva_sim::{
-    ApplyCtx, ByteReader, CanonWriter, Command, DecodeError, Denial, DenialValue, Effect, Issuer,
-    RowId, Snapshot, SystemError, TableAccessError,
+    ApplyCtx, ByteReader, CanonWriter, Command, CooldownTable, DecodeError, Denial, DenialValue,
+    Issuer, PendingChoiceId, PendingChoiceTable, ProcessSpec, ProcessTable, ResourceError, RowId,
+    Snapshot, TableAccessError,
 };
 
+use super::construction::{province_ref, under_way, work_per_day};
+use super::content::Runtime;
+use super::diplomacy::shift_opinion;
 use super::events::{EVENT_PEACE, encode_peace};
-use super::map::next_hop;
+use super::map::{Hop, MapRoutes};
+use super::resources::Resources;
 use super::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::View;
 use super::{
-    KIND_LAND, MAX_STABILITY, MAX_TAX_RATE, WAR_DECLARATION_STABILITY_COST, WAR_MIN_DAYS,
-    WAR_SPREAD_DAYS,
+    BUILD_COST, BUILD_DEVELOPMENT_GAIN, BUILD_WORK, COOLDOWN_BUILD, DECLARATION_OPINION_AGGRESSOR,
+    DECLARATION_OPINION_TARGET, KIND_LAND, MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE,
+    PROCESS_BUILD, WAR_DECLARATION_STABILITY_COST, WAR_MIN_DAYS, WAR_SPREAD_DAYS,
 };
 
 /// Random-stream purpose of the length of a war.
@@ -33,6 +44,34 @@ const PURPOSE_WAR_LENGTH: u32 = 1;
 /// The issuer that speaks for `country`: its slot plus one (issuer `0` is nobody).
 pub fn issuer_of(country: CountryId) -> Issuer {
     Issuer(country.index().saturating_add(1))
+}
+
+/// Set in the issuer the AI speaks with for a country it plays.
+const AI_ISSUER_BIT: u32 = 1 << 31;
+
+/// The issuer the controller of `country` speaks with: a player's is
+/// [`issuer_of`], the AI's carries a bit of its own. So an order or a choice can
+/// be told from whose it was.
+pub fn controller_issuer(country: CountryId, ai: bool) -> Issuer {
+    let issuer = issuer_of(country);
+    if ai {
+        Issuer(issuer.0 | AI_ISSUER_BIT)
+    } else {
+        issuer
+    }
+}
+
+/// Whether `issuer` is one the AI speaks with.
+pub fn is_ai_issuer(issuer: Issuer) -> bool {
+    issuer.0 & AI_ISSUER_BIT != 0
+}
+
+/// Whether `issuer` may give orders for `country`: the country's own issuer
+/// always, the AI's only while the AI plays it, so an order the AI gave before a
+/// player took the country is refused.
+fn may_order(countries: &CountryTable, issuer: Issuer, country: CountryId) -> bool {
+    issuer == issuer_of(country)
+        || (issuer == controller_issuer(country, true) && countries.get_ai(country) == Some(true))
 }
 
 /// A row id from its packed form (`generation << 32 | index`).
@@ -46,23 +85,31 @@ fn denied(key: &str) -> Denial {
     Denial::new(key)
 }
 
-/// Localisation key of a denial that is no rule's refusal but a table access the
-/// system or command did not declare: a bug in the wiring, not an outcome of play.
+/// Localisation key of a denial that is no rule's refusal but a table the world
+/// does not have: a bug in the wiring, not an outcome of play. It is a refusal in
+/// the log like any other and does not stop the simulation.
 const TABLE_UNAVAILABLE: &str = "sandbox.table_unavailable";
+
+/// As [`TABLE_UNAVAILABLE`], for a resource.
+const RESOURCE_UNAVAILABLE: &str = "sandbox.resource_unavailable";
 
 fn table_denial(error: TableAccessError) -> Denial {
     Denial::new(TABLE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
 }
 
-/// A command the AI can also send: its check and its effect on the world, apart
-/// from the engine's plumbing.
+fn resource_denial(error: ResourceError) -> Denial {
+    Denial::new(RESOURCE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
+}
+
+/// A command of the sandbox: its check and its effect on the world, apart from
+/// the engine's plumbing.
 pub trait Act: Command {
     /// Whether `issuer` may do this now.
     ///
     /// # Errors
     ///
     /// The reason it may not.
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial>;
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial>;
 
     /// Checks, then does it. Every refusal happens before the first write, so a
     /// refused command leaves the world as it was.
@@ -71,40 +118,6 @@ pub trait Act: Command {
     ///
     /// The reason it was refused.
     fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial>;
-}
-
-/// Sends a command from inside a tick: a decide system emits it as an effect and
-/// it runs, checked, with the other effects of the tick.
-///
-/// The AI uses it, so that it only ever reads a snapshot and only ever changes
-/// the world through the commands' own rules. A command the rules refuse is
-/// dropped, as the engine has no way to hand a refusal back to a system; one that
-/// could not even reach its tables is a wiring bug and fails the tick.
-pub struct Dispatch<C> {
-    issuer: Issuer,
-    command: C,
-}
-
-impl<C: Act> Dispatch<C> {
-    /// `command`, sent by `issuer`.
-    pub fn new(issuer: Issuer, command: C) -> Dispatch<C> {
-        Dispatch { issuer, command }
-    }
-}
-
-impl<C: Act> Effect for Dispatch<C> {
-    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
-        match self.command.execute(ctx, self.issuer) {
-            Ok(()) => Ok(()),
-            // A table the issuing system did not declare: surface it instead of
-            // letting every command of that system vanish as a "refusal".
-            Err(denial) if denial.keys().contains(&TABLE_UNAVAILABLE) => Err(SystemError::Failed(
-                format!("dispatched command lost its tables: {denial:?}"),
-            )),
-            // A refusal by the rules is an ordinary outcome, not a failure.
-            Err(_) => Ok(()),
-        }
-    }
 }
 
 // --- SetTaxRate -----------------------------------------------------------------
@@ -119,12 +132,12 @@ pub struct SetTaxRate {
 }
 
 impl Act for SetTaxRate {
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
         let countries = view.table::<CountryTable>().map_err(table_denial)?;
         if !countries.contains(self.country) {
             return Err(denied("tax.unknown_country"));
         }
-        if issuer != issuer_of(self.country) {
+        if !may_order(countries, issuer, self.country) {
             return Err(denied("command.not_your_country"));
         }
         if self.rate < Fx::ZERO || self.rate > MAX_TAX_RATE {
@@ -176,11 +189,10 @@ pub struct MoveArmy {
     pub destination: ProvinceId,
 }
 
-/// Starts the next leg of the march of `army` from province row `from` towards
-/// `destination`, or ends the march when no route exists. Returns whether a leg
-/// began.
-pub fn start_leg(armies: &mut ArmyTable, army: ArmyId, from: u32, destination: ProvinceId) -> bool {
-    match next_hop(from, destination.index()) {
+/// Starts the next leg of the march of `army` with `hop`, the first step of its
+/// route, or ends the march when there is none. Returns whether a leg began.
+pub fn start_leg(armies: &mut ArmyTable, army: ArmyId, hop: Option<Hop>) -> bool {
+    match hop {
         Some(hop) => {
             armies.set_next_stop(army, ProvinceId::new(hop.next, 0));
             armies.set_leg_days(army, hop.days);
@@ -194,13 +206,15 @@ pub fn start_leg(armies: &mut ArmyTable, army: ArmyId, from: u32, destination: P
 }
 
 impl Act for MoveArmy {
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
         let armies = view.table::<ArmyTable>().map_err(table_denial)?;
         let provinces = view.table::<ProvinceTable>().map_err(table_denial)?;
+        let routes = view.resource::<MapRoutes>().map_err(resource_denial)?;
         let Some(army) = armies.get(self.army) else {
             return Err(denied("move.unknown_army"));
         };
-        if issuer != issuer_of(army.owner) {
+        let countries = view.table::<CountryTable>().map_err(table_denial)?;
+        if !may_order(countries, issuer, army.owner) {
             return Err(denied("command.not_your_army"));
         }
         if provinces.get_kind(self.destination) != Some(KIND_LAND) {
@@ -216,7 +230,10 @@ impl Act for MoveArmy {
             if army.next_stop.is_none() {
                 return Err(denied("move.already_there"));
             }
-        } else if next_hop(start.index(), self.destination.index()).is_none() {
+        } else if routes
+            .next_hop(start.index(), self.destination.index())
+            .is_none()
+        {
             return Err(denied("move.no_route"));
         }
         Ok(())
@@ -224,13 +241,26 @@ impl Act for MoveArmy {
 
     fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial> {
         self.check(&*ctx, issuer)?;
-        let armies = ctx.table_mut::<ArmyTable>().map_err(table_denial)?;
-        let Some(army) = armies.get(self.army) else {
+        let Some(army) = ctx
+            .table::<ArmyTable>()
+            .map_err(table_denial)?
+            .get(self.army)
+        else {
             return Err(denied("move.unknown_army"));
         };
+        // An army already on a leg finishes it first; the march system takes the
+        // next leg when it arrives.
+        let hop = if army.next_stop.is_none() {
+            ctx.resource::<MapRoutes>()
+                .map_err(resource_denial)?
+                .next_hop(army.location.index(), self.destination.index())
+        } else {
+            None
+        };
+        let armies = ctx.table_mut::<ArmyTable>().map_err(table_denial)?;
         armies.set_destination(self.army, self.destination);
         if army.next_stop.is_none() {
-            start_leg(armies, self.army, army.location.index(), self.destination);
+            start_leg(armies, self.army, hop);
         }
         Ok(())
     }
@@ -273,14 +303,14 @@ pub struct DeclareWar {
 }
 
 impl Act for DeclareWar {
-    fn check<V: View + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
         let countries = view.table::<CountryTable>().map_err(table_denial)?;
         let (Some(aggressor), Some(target)) =
             (countries.get(self.aggressor), countries.get(self.target))
         else {
             return Err(denied("war.unknown_country"));
         };
-        if issuer != issuer_of(self.aggressor) {
+        if !may_order(countries, issuer, self.aggressor) {
             return Err(denied("command.not_your_country"));
         }
         if self.aggressor == self.target {
@@ -339,6 +369,15 @@ impl Act for DeclareWar {
                 .min(MAX_STABILITY);
             countries.set_stability(self.aggressor, lowered);
         }
+        for (from, to, delta) in [
+            (self.target, self.aggressor, DECLARATION_OPINION_TARGET),
+            (self.aggressor, self.target, DECLARATION_OPINION_AGGRESSOR),
+        ] {
+            shift_opinion(ctx, from, to, delta).map_err(|error| {
+                denied("war.cannot_record_opinion")
+                    .with_param("error", DenialValue::Text(error.to_string()))
+            })?;
+        }
         Ok(())
     }
 }
@@ -355,6 +394,187 @@ impl Command for DeclareWar {
         Ok(DeclareWar {
             aggressor: id_from_raw(input.read_u64()?),
             target: id_from_raw(input.read_u64()?),
+        })
+    }
+
+    fn validate(&self, view: &Snapshot, issuer: Issuer) -> Result<(), Denial> {
+        self.check(view, issuer)
+    }
+
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        let issuer = ctx.issuer().ok_or_else(|| denied("command.no_issuer"))?;
+        self.execute(ctx, issuer)
+    }
+}
+
+// --- Build ----------------------------------------------------------------------
+
+/// The owner of a province pays to develop it. The work takes months and goes on
+/// at the owner's construction speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Build {
+    /// The land province to develop.
+    pub province: ProvinceId,
+}
+
+impl Act for Build {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+        let provinces = view.table::<ProvinceTable>().map_err(table_denial)?;
+        if provinces.get_kind(self.province) != Some(KIND_LAND) {
+            return Err(denied("build.not_land"));
+        }
+        let Some(owner) = provinces
+            .get_owner(self.province)
+            .filter(|owner| !owner.is_none())
+        else {
+            return Err(denied("build.unowned"));
+        };
+        let countries = view.table::<CountryTable>().map_err(table_denial)?;
+        if !may_order(countries, issuer, owner) {
+            return Err(denied("command.not_your_province"));
+        }
+        if countries
+            .get_treasury(owner)
+            .is_none_or(|gold| gold < BUILD_COST)
+        {
+            return Err(denied("build.no_funds").with_param("cost", DenialValue::Fx(BUILD_COST)));
+        }
+        if provinces
+            .get_development(self.province)
+            .is_none_or(|level| level + BUILD_DEVELOPMENT_GAIN > MAX_DEVELOPMENT)
+        {
+            return Err(denied("build.fully_developed"));
+        }
+        let processes = view.table::<ProcessTable>().map_err(table_denial)?;
+        if under_way(processes, self.province).is_some() {
+            return Err(denied("build.already_building"));
+        }
+        let cooldowns = view.table::<CooldownTable>().map_err(table_denial)?;
+        if let Some(ready) = cooldowns
+            .ready_at(province_ref(self.province), COOLDOWN_BUILD)
+            .filter(|ready| *ready > view.now())
+        {
+            return Err(denied("build.cooldown").with_param(
+                "until",
+                DenialValue::Int(i64::try_from(ready).unwrap_or(i64::MAX)),
+            ));
+        }
+        Ok(())
+    }
+
+    fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial> {
+        self.check(&*ctx, issuer)?;
+        let cannot_start = |error: parva_sim::SystemError| {
+            denied("build.cannot_start").with_param("error", DenialValue::Text(error.to_string()))
+        };
+        let Some(owner) = ctx
+            .table::<ProvinceTable>()
+            .map_err(table_denial)?
+            .get_owner(self.province)
+        else {
+            return Err(denied("build.unowned"));
+        };
+        let runtime = ctx.resource::<Runtime>().map_err(resource_denial)?;
+        let rate = work_per_day(&*ctx, runtime, owner).map_err(cannot_start)?;
+        // The only step that can still refuse goes first, so a refusal leaves the
+        // world as it was (the `Act::execute` contract).
+        ctx.start_process(ProcessSpec::new(
+            province_ref(self.province),
+            PROCESS_BUILD,
+            BUILD_WORK,
+            rate,
+        ))
+        .map_err(cannot_start)?;
+        let countries = ctx.table_mut::<CountryTable>().map_err(table_denial)?;
+        if let Some(gold) = countries.get_treasury(owner) {
+            countries.set_treasury(owner, gold - BUILD_COST);
+        }
+        Ok(())
+    }
+}
+
+impl Command for Build {
+    const KIND: &'static str = "sandbox.build";
+
+    fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
+        out.write_u64(self.province.to_raw());
+    }
+
+    fn decode(input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Build {
+            province: id_from_raw(input.read_u64()?),
+        })
+    }
+
+    fn validate(&self, view: &Snapshot, issuer: Issuer) -> Result<(), Denial> {
+        self.check(view, issuer)
+    }
+
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        let issuer = ctx.issuer().ok_or_else(|| denied("command.no_issuer"))?;
+        self.execute(ctx, issuer)
+    }
+}
+
+// --- SetController --------------------------------------------------------------
+
+/// Hands a country to a player (`ai: false`) or back to the AI. A player's
+/// country is left alone by the AI: orders the AI had already given and that are
+/// still waiting are refused, and the choices that are open change hands with the
+/// country, as do those that come later. Only the country's own issuer
+/// ([`issuer_of`]) may send it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetController {
+    /// The country.
+    pub country: CountryId,
+    /// Whether the AI plays it from now on.
+    pub ai: bool,
+}
+
+impl Act for SetController {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+        let countries = view.table::<CountryTable>().map_err(table_denial)?;
+        if !countries.contains(self.country) {
+            return Err(denied("controller.unknown_country"));
+        }
+        if issuer != issuer_of(self.country) {
+            return Err(denied("command.not_your_country"));
+        }
+        Ok(())
+    }
+
+    fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial> {
+        self.check(&*ctx, issuer)?;
+        let old = controller_issuer(self.country, !self.ai);
+        let new = controller_issuer(self.country, self.ai);
+        let pending = ctx.table::<PendingChoiceTable>().map_err(table_denial)?;
+        let open: Vec<PendingChoiceId> = pending
+            .ids()
+            .filter(|id| pending.get_owner(*id) == Some(old.0))
+            .collect();
+        let countries = ctx.table_mut::<CountryTable>().map_err(table_denial)?;
+        countries.set_ai(self.country, self.ai);
+        let pending = ctx
+            .table_mut::<PendingChoiceTable>()
+            .map_err(table_denial)?;
+        for id in open {
+            pending.set_owner(id, new.0);
+        }
+        Ok(())
+    }
+}
+
+impl Command for SetController {
+    const KIND: &'static str = "sandbox.set_controller";
+
+    fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
+        out.write_u64(self.country.to_raw()).write_bool(self.ai);
+    }
+
+    fn decode(input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(SetController {
+            country: id_from_raw(input.read_u64()?),
+            ai: input.read_bool()?,
         })
     }
 

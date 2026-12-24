@@ -12,14 +12,14 @@ ParvaMachina Engine is a Rust game engine for developers who build grand strateg
 
 What exists today:
 
-- **Simulation:** column tables with copy-on-write snapshots, an incremental world hash, a deterministic tick with commands, events and declared system access. No floating point, no unordered collections, identical results on Windows, macOS and Linux (checked in CI by golden hashes).
-- **Rules and content:** a small typed expression language with explainable results, JSONC content in layers (base plus mods) with schemas generated from Rust types and precise diagnostics.
-- **Saves and replays:** a versioned, checksummed container, replay verification and `bisect`, which finds the first tick and table where two builds disagree.
-- **Maps:** an offline baker and a runtime reader with a province graph and pathfinding.
-- **Presentation:** a wgpu map renderer, a retained UI, text shaping, developer tools, behind a thin platform layer.
-- **Tooling for agents and scripts:** every command takes `--format json`, has a published output schema and documented exit codes.
+- **Simulation:** column tables with copy-on-write snapshots, an incremental world hash, a deterministic tick with commands, events and declared system access; timed processes, action preview and save migration. No floating point, no unordered collections, identical results on Windows, macOS and Linux (checked in CI by golden hashes).
+- **Rules and content:** a small typed expression language with explainable results, events and choices as content, JSONC content in layers (base plus mods) with schemas generated from Rust types and precise diagnostics, and rule tests.
+- **Saves and replays:** a versioned, checksummed container, replay verification and `bisect`, which finds the first tick where two builds disagree and, with a trace or a second replay, the tables, columns, rows or cells.
+- **Maps:** an offline baker and a runtime reader with a province graph, regions, terrain and weighted pathfinding.
+- **Presentation:** a wgpu map renderer, a retained UI defined as data, Fluent localisation, hot reload in development, developer tools, behind a thin platform layer.
+- **Tooling for agents and scripts:** every command takes `--format json`, has a published output schema and documented exit codes; saves and replays can be inspected, queried, diffed and explained.
 
-Not there yet: a 3D globe, multiplayer, localisation tables, hot reload, audio, and a `parva run` wrapper around a game.
+Not there yet: a 3D globe, multiplayer, audio, a `parva run` wrapper around a game, and a distributable build (a package lacks the licence texts of its dependencies).
 
 ## Quick Start
 
@@ -59,7 +59,7 @@ Run the tests:
 cargo test --all-targets
 ```
 
-No GPU or display? `cargo run --release -p sandbox -- --smoke-offscreen --frames 120` draws the whole client offscreen on a software Vulkan driver (see [CONTRIBUTING.md](CONTRIBUTING.md) for the packages).
+No GPU or display? `cargo run --release -p sandbox -- --smoke-offscreen --frames 240` draws the whole client offscreen on a software Vulkan driver (see [CONTRIBUTING.md](CONTRIBUTING.md) for the packages).
 
 Prefer not to install Rust? The container in `tools/dev/` builds and tests with the network off: run `tools/dev/run.sh fetch` once, then prefix a command with `tools/dev/run.sh`. The container mounts the repository read-only and every `run.sh` call starts a fresh container, so a command that writes a file must write under `/tmp`, and the commands that share the file must run in one `sh -c`. The record-and-replay example becomes:
 
@@ -74,7 +74,7 @@ Commands that only print (`run`, `validate`, `schema`) need no such care.
 - [Architecture](docs/architecture.md): layers, determinism, tables, the tick, commands, content, saves.
 - [Command line](docs/cli.md): every command, the JSON envelope, exit codes.
 - [Error codes](docs/error-codes.md): the full catalogue.
-- [Extending the engine](docs/extending.md): add a table, a system, a command, a content kind, a CLI command or a crate.
+- [Extending the engine](docs/extending.md): tables, systems, commands, events, content, save migration, UI, translations, map data, CLI commands and crates.
 - [AGENTS.md](AGENTS.md): a short guide for AI coding agents.
 - Each crate in `crates/` has a `README.md`; `games/sandbox/README.md` describes the reference game.
 

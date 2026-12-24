@@ -8,12 +8,25 @@
 //! { "op": "replace", "kind": "event", "id": "famine", "data": { ... } }
 //! { "op": "patch",   "kind": "event", "id": "famine", "patch": { ... } }
 //! { "op": "remove",  "kind": "event", "id": "famine" }
+//! { "op": "template", "kind": "event", "id": "disaster", "data": { ... } }
 //! ```
 //!
 //! `op` defaults to `add`. Layers apply in order, files in the order the VFS
 //! lists them, operations in file order. `add` of an id that exists, and
 //! `replace`, `patch` or `remove` of one that does not, are errors: a mod says
 //! what it means.
+//!
+//! # Templates
+//!
+//! A `template` is an abstract definition: it never enters the database. An
+//! `add` or `replace` (or another template) names one with `"extends"` and its
+//! `data` is then a *patch* over the template's data (the rules below), so a
+//! definition spells out only what differs. See [`template`](crate::template).
+//!
+//! # Namespaces
+//!
+//! A layer with a `namespace` in its manifest adds `ns:id` definitions; see
+//! [`namespace`].
 //!
 //! # Patch
 //!
@@ -42,7 +55,9 @@ use std::fmt;
 use crate::diag::{Code, Diagnostic, Diagnostics, Location, SourceMap, Span, suggest_small};
 use crate::jsonc::{Member, Node, NodeValue, escape_pointer};
 use crate::limits::Limits;
+use crate::namespace::{self, is_valid_qualified};
 use crate::schema::{KindRegistry, is_valid_identifier};
+use crate::template::{Budget, Templates};
 
 /// What an operation does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +70,8 @@ pub enum OpKind {
     Patch,
     /// Deletes a definition.
     Remove,
+    /// Defines an abstract template other definitions can extend.
+    Template,
 }
 
 impl OpKind {
@@ -64,6 +81,7 @@ impl OpKind {
             "replace" => Some(OpKind::Replace),
             "patch" => Some(OpKind::Patch),
             "remove" => Some(OpKind::Remove),
+            "template" => Some(OpKind::Template),
             _ => None,
         }
     }
@@ -75,23 +93,30 @@ impl OpKind {
             OpKind::Replace => "replace",
             OpKind::Patch => "patch",
             OpKind::Remove => "remove",
+            OpKind::Template => "template",
         }
     }
 }
 
-const OPS: [&str; 4] = ["add", "replace", "patch", "remove"];
+const OPS: [&str; 5] = ["add", "replace", "patch", "remove", "template"];
 
 /// One parsed operation.
 #[derive(Clone, Debug)]
 pub(crate) struct Operation {
     pub(crate) op: OpKind,
     pub(crate) kind: usize,
+    /// The id as the merge looks it up: already qualified for `add` and
+    /// `template`, as written for the other operations.
     pub(crate) id: String,
     pub(crate) id_span: Span,
     pub(crate) aliases: Option<Vec<(String, Span)>>,
     pub(crate) body: Option<Node>,
+    /// The template named by `extends`, and where.
+    pub(crate) extends: Option<(String, Span)>,
     pub(crate) span: Span,
     pub(crate) layer: usize,
+    /// The namespace of the layer that wrote the operation.
+    pub(crate) namespace: Option<String>,
 }
 
 /// How two layers collided.
@@ -180,6 +205,8 @@ pub(crate) struct MergedDef {
     pub(crate) data: Node,
     /// A patch failed half way; skip validation (the error is already reported).
     pub(crate) broken: bool,
+    /// The template the data was derived from, and where its id is.
+    pub(crate) template: Option<(String, Span)>,
 }
 
 /// The result of merging.
@@ -205,6 +232,7 @@ fn place(sources: &SourceMap, span: Span) -> Location {
 pub(crate) fn parse_file(
     root: &Node,
     layer: usize,
+    namespace: Option<&str>,
     kinds: &KindRegistry,
     limits: &Limits,
     sources: &SourceMap,
@@ -260,7 +288,9 @@ pub(crate) fn parse_file(
     };
     let mut operations = Vec::new();
     for item in items {
-        if let Some(operation) = parse_operation(item, layer, kinds, limits, sources, diagnostics) {
+        if let Some(operation) =
+            parse_operation(item, layer, namespace, kinds, limits, sources, diagnostics)
+        {
             operations.push(operation);
         }
     }
@@ -270,6 +300,7 @@ pub(crate) fn parse_file(
 fn parse_operation(
     item: &Node,
     layer: usize,
+    namespace: Option<&str>,
     kinds: &KindRegistry,
     limits: &Limits,
     sources: &SourceMap,
@@ -326,7 +357,8 @@ fn parse_operation(
     };
 
     let allowed: &[&str] = match op {
-        OpKind::Add | OpKind::Replace => &["op", "kind", "id", "aliases", "data"],
+        OpKind::Add | OpKind::Replace => &["op", "kind", "id", "aliases", "data", "extends"],
+        OpKind::Template => &["op", "kind", "id", "data", "extends"],
         OpKind::Patch => &["op", "kind", "id", "patch"],
         OpKind::Remove => &["op", "kind", "id"],
     };
@@ -411,9 +443,20 @@ fn parse_operation(
         }
     });
 
+    let defines = matches!(op, OpKind::Add | OpKind::Template);
     let id = match item.get("id") {
         Some(node) => match node.as_str() {
-            Some(id) if is_valid_identifier(id, limits.max_id_len) => Some((id, node.span)),
+            Some(id) if is_valid_qualified(id, limits.max_id_len) => id_for(
+                op,
+                id,
+                node.span,
+                namespace,
+                limits,
+                diagnostics,
+                sources,
+                &mut ok,
+            )
+            .map(|full| (full, node.span)),
             Some(id) => {
                 error(
                     diagnostics,
@@ -421,7 +464,7 @@ fn parse_operation(
                     node.span,
                     format!("`{id}` is not a valid id"),
                     Some(format!(
-                        "ids are lowercase letters, digits and `_`, start with a letter and have at most {} characters",
+                        "ids are lowercase letters, digits and `_`, start with a letter and have at most {} characters; `namespace:id` names a definition of another namespace",
                         limits.max_id_len
                     )),
                 );
@@ -461,7 +504,10 @@ fn parse_operation(
                 for entry in entries {
                     match entry.as_str() {
                         Some(alias) if is_valid_identifier(alias, limits.max_id_len) => {
-                            if id.is_some_and(|(id, _)| id == alias) {
+                            if id
+                                .as_ref()
+                                .is_some_and(|(id, _)| namespace::local_id(id) == alias)
+                            {
                                 error(
                                     diagnostics,
                                     Code::ALIAS_CONFLICT,
@@ -511,8 +557,64 @@ fn parse_operation(
         }
     }
 
+    let extends = match item.get("extends") {
+        Some(node) if defines || op == OpKind::Replace => match node.as_str() {
+            Some(name) if is_valid_qualified(name, limits.max_id_len) => {
+                Some((name.to_string(), node.span))
+            }
+            Some(name) => {
+                error(
+                    diagnostics,
+                    Code::BAD_ID,
+                    node.span,
+                    format!("`{name}` is not a valid template id"),
+                    Some("name a template by its id, or `namespace:id`".to_string()),
+                );
+                ok = false;
+                None
+            }
+            None => {
+                error(
+                    diagnostics,
+                    Code::ENVELOPE,
+                    node.span,
+                    format!("`extends` must be a string, found {}", node.type_name()),
+                    None,
+                );
+                ok = false;
+                None
+            }
+        },
+        _ => None,
+    };
+
     let body = match op {
-        OpKind::Add | OpKind::Replace => body_of(item, "data", op, diagnostics, sources, &mut ok),
+        OpKind::Add | OpKind::Replace | OpKind::Template => {
+            let body = if extends.is_some() && item.get("data").is_none() {
+                // Everything comes from the template.
+                Some(Node {
+                    span: item.span,
+                    value: NodeValue::Object(Vec::new()),
+                })
+            } else {
+                body_of(item, "data", op, diagnostics, sources, &mut ok)
+            };
+            if extends.is_some()
+                && let Some(data) = &body
+                && directive_of(data).is_some()
+            {
+                error(
+                    diagnostics,
+                    Code::PATCH,
+                    data.span,
+                    "the top level of `data` over a template is merged key by key; directives apply to fields"
+                        .to_string(),
+                    Some("write the directive on a field, such as `\"tags\": { \"$append\": [...] }`".to_string()),
+                );
+                ok = false;
+            }
+            body
+        }
         OpKind::Patch => {
             let body = body_of(item, "patch", op, diagnostics, sources, &mut ok);
             if let Some(patch) = &body
@@ -540,13 +642,80 @@ fn parse_operation(
     Some(Operation {
         op,
         kind,
-        id: id.to_string(),
+        id,
         id_span,
         aliases,
         body,
+        extends,
         span: item.span,
         layer,
+        namespace: namespace.map(str::to_string),
     })
+}
+
+/// The id an operation works on. `add` and `template` define: the id is
+/// qualified with the layer's namespace, and a layer can define nothing outside
+/// it. The other operations name an existing definition and keep the id as
+/// written; the merge resolves it.
+#[allow(clippy::too_many_arguments)]
+fn id_for(
+    op: OpKind,
+    id: &str,
+    span: Span,
+    namespace: Option<&str>,
+    limits: &Limits,
+    diagnostics: &mut Diagnostics,
+    sources: &SourceMap,
+    ok: &mut bool,
+) -> Option<String> {
+    if !matches!(op, OpKind::Add | OpKind::Template) {
+        return Some(id.to_string());
+    }
+    let reject = |diagnostics: &mut Diagnostics, code: Code, message: String, help: String| {
+        diagnostics.push(
+            Diagnostic::error(code, message)
+                .at(here(sources, span))
+                .with_help(help),
+        );
+    };
+    match (namespace, namespace::namespace_of(id)) {
+        (None, None) => Some(id.to_string()),
+        (None, Some(_)) => {
+            reject(
+                diagnostics,
+                Code::NAMESPACE_CONFLICT,
+                format!("`{id}` is qualified, but this layer has no namespace"),
+                "declare one in the layer's `layer.jsonc`, or write the bare id".to_string(),
+            );
+            *ok = false;
+            None
+        }
+        (Some(own), Some(given)) if own != given => {
+            reject(
+                diagnostics,
+                Code::NAMESPACE_CONFLICT,
+                format!("this layer's namespace is `{own}`; it cannot define `{id}`"),
+                "a layer defines only ids of its own namespace; use `patch` or `replace` to change another one"
+                    .to_string(),
+            );
+            *ok = false;
+            None
+        }
+        (Some(own), _) => {
+            let full = namespace::qualify(own, namespace::local_id(id));
+            if full.len() > limits.max_id_len {
+                reject(
+                    diagnostics,
+                    Code::BAD_ID,
+                    format!("`{full}` is longer than {} characters", limits.max_id_len),
+                    "shorten the id or the namespace".to_string(),
+                );
+                *ok = false;
+                return None;
+            }
+            Some(full)
+        }
+    }
 }
 
 fn body_of(
@@ -594,7 +763,7 @@ struct Touch {
 
 /// Conflicts recorded per build; further ones are not kept (a pathological pack
 /// would otherwise turn every patched path into a conflict).
-const MAX_CONFLICTS: usize = 4096;
+pub(crate) const MAX_CONFLICTS: usize = 4096;
 
 struct Entry {
     kind: usize,
@@ -607,6 +776,8 @@ struct Entry {
     touched: BTreeMap<String, Touch>,
     /// A patch failed half way; the data is not meaningful and is not validated.
     broken: bool,
+    /// The template the data was derived from.
+    template: Option<(String, Span)>,
 }
 
 /// Applies `operations` in order.
@@ -618,10 +789,22 @@ pub(crate) fn merge(
     sources: &SourceMap,
     diagnostics: &mut Diagnostics,
 ) -> Merged {
+    let mut templates = Templates::default();
+    let mut definitions = Vec::with_capacity(operations.len());
+    for operation in operations {
+        if operation.op == OpKind::Template {
+            templates.add(operation, kinds, sources, diagnostics);
+        } else {
+            definitions.push(operation);
+        }
+    }
+    templates.link(kinds, limits, sources, diagnostics);
+    let operations = definitions;
     let mut entries: Vec<Option<Entry>> = Vec::new();
     let mut index: BTreeMap<(usize, String), usize> = BTreeMap::new();
     let mut conflicts = Vec::new();
     let mut patch_work = limits.max_patch_work;
+    let mut template_budget = Budget::new(limits);
     let kind_name = |kind: usize| {
         kinds
             .kind(kind)
@@ -631,8 +814,17 @@ pub(crate) fn merge(
     let layer_name = |layer: usize| layer_names.get(layer).cloned().unwrap_or_default();
 
     for operation in operations {
-        let key = (operation.kind, operation.id.clone());
-        let label = format!("{}/{}", kind_name(operation.kind), operation.id);
+        let id = match operation.op {
+            OpKind::Add | OpKind::Template => operation.id.clone(),
+            _ => resolve_target(
+                &index,
+                operation.kind,
+                &operation.id,
+                operation.namespace.as_deref(),
+            ),
+        };
+        let key = (operation.kind, id.clone());
+        let label = format!("{}/{}", kind_name(operation.kind), id);
         let at = here(sources, operation.span);
         match operation.op {
             OpKind::Add => {
@@ -663,32 +855,50 @@ pub(crate) fn merge(
                     break;
                 }
                 let Some(data) = operation.body else { continue };
+                let derived = derive(
+                    &templates,
+                    operation.extends.as_ref(),
+                    operation.namespace.as_deref(),
+                    operation.kind,
+                    &label,
+                    data,
+                    &mut template_budget,
+                    kinds,
+                    sources,
+                    diagnostics,
+                );
                 index.insert(key, entries.len());
                 entries.push(Some(Entry {
                     kind: operation.kind,
-                    id: operation.id,
+                    aliases: qualify_aliases(&id, operation.aliases.unwrap_or_default()),
+                    id,
                     id_span: operation.id_span,
-                    aliases: operation.aliases.unwrap_or_default(),
-                    data,
+                    data: derived.data,
                     last_replace: None,
                     touched: BTreeMap::new(),
-                    broken: false,
+                    broken: derived.broken,
+                    template: derived.template,
                 }));
             }
+            OpKind::Template => {}
             OpKind::Replace | OpKind::Patch | OpKind::Remove => {
                 let Some(&slot) = index.get(&key) else {
                     let help = diagnostics
                         .suggest(
-                            &operation.id,
+                            &id,
                             index
                                 .keys()
                                 .filter(|(kind, _)| *kind == operation.kind)
                                 .map(|(_, id)| id.as_str()),
                         )
                         .map(|near| format!("did you mean `{near}`?"))
-                        .unwrap_or_else(|| {
-                            "add it first with an `add` operation in this or an earlier layer"
-                                .to_string()
+                        .unwrap_or_else(|| match operation.namespace.as_deref() {
+                            Some(namespace) if !operation.id.contains(':') => format!(
+                                "looked for `{namespace}:{}` and `{}`; add it first with an `add` operation in this or an earlier layer, or qualify the id",
+                                operation.id, operation.id
+                            ),
+                            _ => "add it first with an `add` operation in this or an earlier layer"
+                                .to_string(),
                         });
                     diagnostics.push(
                         Diagnostic::error(
@@ -711,7 +921,7 @@ pub(crate) fn merge(
                             loser_layer: usize,
                             loser: Span| Conflict {
                     kind: kind_name(operation.kind),
-                    id: operation.id.clone(),
+                    id: id.clone(),
                     reason,
                     pointer: pointer.to_string(),
                     winner_layer: layer_name(operation.layer),
@@ -766,10 +976,23 @@ pub(crate) fn merge(
                             );
                         }
                     }
-                    entry.data = body;
-                    entry.broken = false;
+                    let derived = derive(
+                        &templates,
+                        operation.extends.as_ref(),
+                        operation.namespace.as_deref(),
+                        operation.kind,
+                        &label,
+                        body,
+                        &mut template_budget,
+                        kinds,
+                        sources,
+                        diagnostics,
+                    );
+                    entry.data = derived.data;
+                    entry.broken = derived.broken;
+                    entry.template = derived.template;
                     if let Some(aliases) = operation.aliases {
-                        entry.aliases = aliases;
+                        entry.aliases = qualify_aliases(&id, aliases);
                     }
                     entry.touched.clear();
                     entry.last_replace = Some((operation.layer, operation.span));
@@ -876,9 +1099,138 @@ pub(crate) fn merge(
                 aliases: entry.aliases,
                 data: entry.data,
                 broken: entry.broken,
+                template: entry.template,
             })
             .collect(),
         conflicts,
+    }
+}
+
+/// The definition an operation that names an existing one works on: a qualified
+/// id as written; a bare id in a layer with a namespace first in that
+/// namespace, then bare.
+fn resolve_target(
+    index: &BTreeMap<(usize, String), usize>,
+    kind: usize,
+    id: &str,
+    namespace: Option<&str>,
+) -> String {
+    if let Some(namespace) = namespace
+        && !id.contains(':')
+    {
+        let qualified = namespace::qualify(namespace, id);
+        if index.contains_key(&(kind, qualified.clone())) {
+            return qualified;
+        }
+    }
+    id.to_string()
+}
+
+/// Aliases follow the id: a definition of a namespace has aliases of the namespace.
+fn qualify_aliases(id: &str, aliases: Vec<(String, Span)>) -> Vec<(String, Span)> {
+    match namespace::namespace_of(id) {
+        Some(namespace) => aliases
+            .into_iter()
+            .map(|(alias, span)| (namespace::qualify(namespace, &alias), span))
+            .collect(),
+        None => aliases,
+    }
+}
+
+/// What a definition's data is once its template is applied.
+struct Derived {
+    data: Node,
+    broken: bool,
+    template: Option<(String, Span)>,
+}
+
+/// Applies the template `extends` names (if any) under `data`.
+#[allow(clippy::too_many_arguments)]
+fn derive(
+    templates: &Templates,
+    extends: Option<&(String, Span)>,
+    namespace: Option<&str>,
+    kind: usize,
+    label: &str,
+    data: Node,
+    budget: &mut Budget,
+    kinds: &KindRegistry,
+    sources: &SourceMap,
+    diagnostics: &mut Diagnostics,
+) -> Derived {
+    let Some((name, span)) = extends else {
+        return Derived {
+            data,
+            broken: false,
+            template: None,
+        };
+    };
+    let kind_label = kinds.kind(kind).map_or("?", |kind| kind.name.as_str());
+    let Some(template) = templates.find(kind, name, namespace) else {
+        let help = diagnostics
+            .suggest(name, templates.names_of_kind(kind))
+            .map(|near| format!("did you mean `{near}`?"))
+            .unwrap_or_else(|| {
+                format!("define it first with a `template` operation of kind `{kind_label}`")
+            });
+        diagnostics.push(
+            Diagnostic::error(
+                Code::TEMPLATE,
+                format!("`{label}` extends `{name}`, but there is no such template of kind `{kind_label}`"),
+            )
+            .at(here(sources, *span))
+            .with_help(help),
+        );
+        return Derived {
+            data,
+            broken: true,
+            template: None,
+        };
+    };
+    let source = templates.get(template);
+    if source.broken {
+        // Reported where the template is.
+        return Derived {
+            data,
+            broken: true,
+            template: None,
+        };
+    }
+    match templates.expand(template, &data, budget) {
+        Ok(merged) => Derived {
+            data: merged,
+            broken: false,
+            template: Some((source.id.clone(), source.id_span)),
+        },
+        Err(failure) => {
+            diagnostics.push(
+                Diagnostic::error(
+                    if failure.limit {
+                        Code::LIMIT
+                    } else {
+                        Code::PATCH
+                    },
+                    format!(
+                        "cannot apply `{label}` over its template `{name}`: {}",
+                        failure.message
+                    ),
+                )
+                .at(here(
+                    sources,
+                    if failure.span.is_none() {
+                        *span
+                    } else {
+                        failure.span
+                    },
+                ))
+                .with_help(failure.help),
+            );
+            Derived {
+                data,
+                broken: true,
+                template: None,
+            }
+        }
     }
 }
 
@@ -961,12 +1313,12 @@ fn forget_descendants(touched: &mut BTreeMap<String, Touch>, path: &str) {
 }
 
 #[derive(Debug)]
-struct PatchFailure {
-    message: String,
-    help: String,
-    span: Span,
+pub(crate) struct PatchFailure {
+    pub(crate) message: String,
+    pub(crate) help: String,
+    pub(crate) span: Span,
     /// The failure is the work ceiling, not a malformed patch.
-    limit: bool,
+    pub(crate) limit: bool,
 }
 
 fn failure(message: impl Into<String>, help: impl Into<String>, span: Span) -> PatchFailure {
@@ -982,7 +1334,7 @@ fn failure(message: impl Into<String>, help: impl Into<String>, span: Span) -> P
 /// elements visited). Patching is linear in what it touches, but a pack with
 /// thousands of patches on one huge object would still be quadratic overall;
 /// the budget turns that into a `content.limit` error.
-fn charge(work: &mut u64, cost: usize, span: Span) -> Result<(), PatchFailure> {
+pub(crate) fn charge(work: &mut u64, cost: usize, span: Span) -> Result<(), PatchFailure> {
     let cost = cost as u64;
     if *work < cost {
         *work = 0;
@@ -1021,7 +1373,7 @@ const MAX_REMOVE_CRITERIA: usize = 64;
 const DIRECTIVES: [&str; 4] = ["$set", "$append", "$remove_where", "$replace_at"];
 
 /// `Some((name, argument))` when `node` is a directive object.
-fn directive_of(node: &Node) -> Option<(&Member, &Node)> {
+pub(crate) fn directive_of(node: &Node) -> Option<(&Member, &Node)> {
     let members = node.members()?;
     if members.iter().any(|member| member.key.starts_with('$')) {
         let first = members.first()?;
@@ -1030,7 +1382,7 @@ fn directive_of(node: &Node) -> Option<(&Member, &Node)> {
     None
 }
 
-fn apply_patch(
+pub(crate) fn apply_patch(
     target: &mut Node,
     patch: &Node,
     pointer: &mut String,

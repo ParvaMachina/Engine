@@ -1,9 +1,10 @@
 //! Font discovery and registration (system fonts through fontique, plus fonts the game ships).
 
-use parley::fontique::Blob;
+use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use parley::{FontContext, FontFamily, FontFamilyName, GenericFamily, LayoutContext};
 
 use crate::TextError;
+use crate::layout::SpanBrush;
 
 /// Which font family text is set in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +40,7 @@ impl FamilyChoice {
 /// by default; an explicit fallback chain is M6 work.
 pub struct FontSystem {
     pub(crate) fonts: FontContext,
-    pub(crate) layouts: LayoutContext<()>,
+    pub(crate) layouts: LayoutContext<SpanBrush>,
 }
 
 impl Default for FontSystem {
@@ -53,6 +54,28 @@ impl FontSystem {
     pub fn new() -> Self {
         Self {
             fonts: FontContext::new(),
+            layouts: LayoutContext::new(),
+        }
+    }
+
+    /// A font system that finds no system fonts: only fonts passed to
+    /// [`FontSystem::register_font`] exist. Shaping then does not depend on what the machine has
+    /// installed, which is what visual regression tests and packaged games want.
+    ///
+    /// The generic families ([`FamilyChoice::SystemUi`] and friends) resolve to nothing here, so
+    /// text must name a registered family ([`FamilyChoice::Named`]); characters the registered
+    /// fonts lack have no fallback and show up in
+    /// [`ShapedText::missing_glyph_count`](crate::ShapedText::missing_glyph_count).
+    pub fn without_system_fonts() -> Self {
+        let collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        Self {
+            fonts: FontContext {
+                collection,
+                source_cache: SourceCache::default(),
+            },
             layouts: LayoutContext::new(),
         }
     }

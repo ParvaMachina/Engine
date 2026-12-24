@@ -1,36 +1,52 @@
-// Things that can happen to a country. Each month, for every country the
-// trigger holds for, the event happens with probability `chance_permille` /
-// 1000; its effects land `delay_days` later, if the trigger still holds then.
+// Things that happen to a country.
+//
+// An event is drawn once a month for every country its trigger holds for, with
+// probability `chance` (or on average once in `mtth` days), unless it is
+// `triggered_only`, which only another event starts. `delay_days` later, or at
+// once, its `immediate` effects apply; an event with `options` then waits for the
+// choice of the country's player, and takes `default_option` when none comes
+// (the AI chooses at once, by `ai_weight`).
+//
+// One chain: a harvest failure in an uneasy realm ends in bread riots, the riots
+// in demands the country answers, and suppressing them may end in an uprising.
+//
+// A running game (`--watch-content`) takes changed values; adding, removing or
+// reordering definitions needs a restart, and a save made with other content is
+// refused. A save of M1 may name the first eight by id, so keep those ids.
 {
   "definitions": [
     { "kind": "event", "id": "harvest_failure",
       "data": {
         "title": "event.harvest_failure.title",
+        "scope": "actor",
         "trigger": "actor.treasury > 0",
-        "chance_permille": 30,
-        "delay_days": 0,
-        "effects": [
+        "chance": "0.03",
+        "cooldown_days": 720,
+        "immediate": [
           { "op": "add", "target": "actor.treasury", "value": "-20" },
           { "op": "add", "target": "actor.stability", "value": "-3" },
+          { "op": "if", "condition": "actor.stability < 65",
+            "then": [{ "op": "trigger_event", "id": "bread_riots", "delay_days": 30 }] },
         ],
       } },
     { "kind": "event", "id": "bumper_harvest",
       "data": {
         "title": "event.bumper_harvest.title",
+        "scope": "actor",
         "trigger": "actor.stability > 40",
-        "chance_permille": 40,
-        "delay_days": 0,
-        "effects": [
+        "chance": "0.04",
+        "immediate": [
           { "op": "add", "target": "actor.treasury", "value": "25" },
         ],
       } },
     { "kind": "event", "id": "trade_boom",
       "data": {
         "title": "event.trade_boom.title",
+        "scope": "actor",
         "trigger": "actor.capital.development > 4 and not actor.at_war",
-        "chance_permille": 25,
+        "chance": "0.025",
         "delay_days": 10,
-        "effects": [
+        "immediate": [
           { "op": "add", "target": "actor.treasury", "value": "40" },
           { "op": "add", "target": "actor.capital.development", "value": "0.2" },
         ],
@@ -38,10 +54,10 @@
     { "kind": "event", "id": "bankruptcy_riots",
       "data": {
         "title": "event.bankruptcy_riots.title",
+        "scope": "actor",
         "trigger": "actor.treasury < 0",
-        "chance_permille": 300,
-        "delay_days": 0,
-        "effects": [
+        "chance": "0.3",
+        "immediate": [
           { "op": "add", "target": "actor.stability", "value": "-10" },
           { "op": "add", "target": "actor.capital.population", "value": "-20" },
         ],
@@ -49,20 +65,22 @@
     { "kind": "event", "id": "war_fever",
       "data": {
         "title": "event.war_fever.title",
+        "scope": "actor",
         "trigger": "actor.at_war and actor.stability < 70",
-        "chance_permille": 80,
+        "chance": "0.08",
         "delay_days": 3,
-        "effects": [
+        "cooldown_days": 360,
+        "immediate": [
           { "op": "add", "target": "actor.stability", "value": "4" },
         ],
       } },
     { "kind": "event", "id": "plague",
       "data": {
         "title": "event.plague.title",
-        "trigger": "true",
-        "chance_permille": 5,
+        "scope": "actor",
+        "mtth": "6000",
         "delay_days": 20,
-        "effects": [
+        "immediate": [
           { "op": "add", "target": "actor.capital.population", "value": "-150" },
           { "op": "add", "target": "actor.capital.development", "value": "-0.5" },
           { "op": "add", "target": "actor.stability", "value": "-5" },
@@ -71,28 +89,70 @@
     { "kind": "event", "id": "reform_movement",
       "data": {
         "title": "event.reform_movement.title",
+        "scope": "actor",
         "trigger": "actor.stability < 50 and actor.treasury > 100",
-        "chance_permille": 60,
+        "chance": "0.06",
         "delay_days": 5,
-        "effects": [
+        "immediate": [
           { "op": "set", "target": "actor.tax_rate", "value": "0.10" },
           { "op": "add", "target": "actor.stability", "value": "6" },
-          {
-            "op": "if",
-            "condition": "actor.treasury > 300",
-            "then": [{ "op": "add", "target": "actor.treasury", "value": "-50" }],
-          },
+          { "op": "if", "condition": "actor.treasury > 300",
+            "then": [{ "op": "add", "target": "actor.treasury", "value": "-50" }] },
         ],
       } },
     { "kind": "event", "id": "coronation_festival",
       "data": {
         "title": "event.coronation_festival.title",
+        "scope": "actor",
         "trigger": "actor.treasury > 300 and not actor.at_war",
-        "chance_permille": 50,
+        "chance": "0.05",
         "delay_days": 14,
-        "effects": [
+        "cooldown_days": 1800,
+        "immediate": [
           { "op": "add", "target": "actor.treasury", "value": "-100" },
           { "op": "add", "target": "actor.stability", "value": "10" },
+        ],
+      } },
+    { "kind": "event", "id": "bread_riots",
+      "data": {
+        "title": "event.bread_riots.title",
+        "scope": "actor",
+        "triggered_only": true,
+        "immediate": [
+          { "op": "add", "target": "actor.stability", "value": "-6" },
+          { "op": "add", "target": "actor.capital.population", "value": "-10" },
+          { "op": "trigger_event", "id": "peasant_demands", "delay_days": 30 },
+        ],
+      } },
+    { "kind": "event", "id": "peasant_demands",
+      "data": {
+        "title": "event.peasant_demands.title",
+        "scope": "actor",
+        "triggered_only": true,
+        "choice_timeout_days": 30,
+        "default_option": "concede",
+        "options": [
+          { "id": "concede", "label": "event.peasant_demands.concede", "ai_weight": "3",
+            "effects": [
+              { "op": "add", "target": "actor.treasury", "value": "-40" },
+              { "op": "add", "target": "actor.stability", "value": "10" },
+            ] },
+          { "id": "suppress", "label": "event.peasant_demands.suppress", "ai_weight": "1",
+            "effects": [
+              { "op": "add", "target": "actor.treasury", "value": "-10" },
+              { "op": "add", "target": "actor.stability", "value": "-8" },
+              { "op": "trigger_event", "id": "uprising", "delay_days": 90 },
+            ] },
+        ],
+      } },
+    { "kind": "event", "id": "uprising",
+      "data": {
+        "title": "event.uprising.title",
+        "scope": "actor",
+        "triggered_only": true,
+        "immediate": [
+          { "op": "add", "target": "actor.capital.development", "value": "-0.5" },
+          { "op": "add", "target": "actor.stability", "value": "-5" },
         ],
       } },
   ],

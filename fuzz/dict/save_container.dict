@@ -1,0 +1,12 @@
+# Section names and magics the reader looks for.
+"sim/events"
+"sim/state"
+"content_ids/event"
+"content_ids/building"
+"option_ids/event"
+"scope_tables/event"
+"table/agent/meta"
+"table/agent/col/gold"
+"table/agent/col/home"
+"table/event_history/col/scope"
+"table/province/col/key"

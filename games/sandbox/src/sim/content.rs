@@ -4,51 +4,63 @@
 //! Each kind is a Rust type deriving `Deserialize` and `JsonSchema` (ADR-016);
 //! its JSON Schema is generated from the type, so the two cannot drift apart.
 //!
-//! Three kinds exist (ADR-016, ADR-017):
+//! Four kinds exist (ADR-016, ADR-017):
 //!
 //! - `country`: a country and where it starts;
-//! - `modifier`: a contribution to every country's tax efficiency, with an
-//!   optional condition (the sandbox's one modifier key);
-//! - `event`: a monthly chance of something happening to a country, with a
-//!   trigger and effects written in the rule language.
+//! - `modifier`: a contribution to a modifier key of every country (its tax
+//!   efficiency or its construction speed), in one layer of the stacking order,
+//!   with an optional condition;
+//! - `event`: something that happens to a country, drawn or started by another
+//!   event, with immediate effects and optionally a choice
+//!   ([`parva_content::EventContent`]);
+//! - `recurring_action`: effects run every so many days
+//!   ([`parva_content::RecurringContent`]).
+//!
+//! Which columns content may write is a declaration of the rule schema
+//! ([`Schema::writable`]), so a definition that writes another one is a
+//! diagnostic when the content is compiled.
 //!
 //! Systems are plain function pointers, so they cannot capture the compiled
-//! content. The content is compiled into a [`Runtime`] once, kept in a
-//! process-wide registry under a key derived from the content fingerprint, and
-//! the world's `setup` row names the key. Two worlds built from the same content
-//! share one runtime; one process can hold many.
-
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-use std::sync::{Arc, Mutex, PoisonError};
+//! content. The content is compiled into a [`Runtime`] and, for the events, into
+//! an [`EventRuntime`]; both are [resources](parva_sim::resource) of the
+//! simulation: the systems that need them declare them, and the world and every
+//! snapshot carry them. Two simulations in one process each hold their own, and a
+//! snapshot keeps the runtime it was taken with. Which content a world was built
+//! from is told by the fingerprint in the headers of its saves and replays.
 
 use parva_content::{
-    ConditionExpr, ContentCompiler, ContentDb, EffectList, KindRegistry, NumberExpr, SchemaError,
-    TextKey,
+    ConditionExpr, ContentCompiler, ContentDb, EventContent, EventKinds, KindRegistry, NumberExpr,
+    RecurringContent, SchemaError, TextKey,
 };
 use parva_det::Fx;
+use parva_rules::event::{EventConfig, EventRuntime, RuntimeError};
 use parva_rules::{
-    ColumnRef, EffectProgram, Modifier, ModifierKey, ModifierSet, ModifierSource, ModifierTarget,
-    PlannedWrite, Program, Schema, SchemaError as RulesSchemaError, Value, WriteOp,
+    Layer, Modifier, ModifierKey, ModifierKeyDecl, ModifierSet, ModifierSource, ModifierTarget,
+    PlannedWrite, Schema, SchemaError as RulesSchemaError, Stacking, Value, WriteOp,
 };
-use parva_sim::{ApplyCtx, Reflect, SystemError};
+use parva_sim::{ApplyCtx, Reflect, Resource, ResourceError, SystemError};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable, SetupId, SetupTable};
-use super::view::View;
+use super::events;
+use super::resources::Resources;
+use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::{MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE};
 
 /// The kind of country definitions.
 pub const KIND_COUNTRY: &str = "country";
-/// The kind of tax-efficiency modifier definitions.
+/// The kind of modifier definitions.
 pub const KIND_MODIFIER: &str = "modifier";
 /// The kind of event definitions.
 pub const KIND_EVENT: &str = "event";
+/// The kind of recurring action definitions.
+pub const KIND_RECURRING: &str = "recurring_action";
 
-/// The one modifier key of the sandbox: the share added to what a country's tax
-/// base yields, `0.1` meaning ten percent more.
+/// The share added to what a country's tax base yields, `0.1` meaning ten
+/// percent more. Its base is `0`.
 pub const TAX_EFFICIENCY: ModifierKey = ModifierKey(0);
+/// How fast a country builds, `1` being the normal speed. Its base is `1`.
+pub const CONSTRUCTION_SPEED: ModifierKey = ModifierKey(1);
 
 /// [`ModifierSource::kind`] of a modifier defined in content; its `id` is the
 /// definition's dense index.
@@ -79,13 +91,63 @@ pub struct CountryDef {
     pub ai: bool,
 }
 
+/// The modifier key a modifier contributes to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModifierKeyName {
+    /// The share added to what a country's tax base yields.
+    #[default]
+    TaxEfficiency,
+    /// How fast a country builds.
+    ConstructionSpeed,
+}
+
+impl ModifierKeyName {
+    /// The key the name stands for.
+    pub const fn key(self) -> ModifierKey {
+        match self {
+            ModifierKeyName::TaxEfficiency => TAX_EFFICIENCY,
+            ModifierKeyName::ConstructionSpeed => CONSTRUCTION_SPEED,
+        }
+    }
+}
+
+/// Where a modifier sits in the stacking order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModifierLayer {
+    /// Added to the base.
+    #[default]
+    Flat,
+    /// A fraction added to one factor shared by all increases.
+    Increase,
+    /// A factor applied on its own.
+    Multiply,
+}
+
+impl ModifierLayer {
+    const fn layer(self) -> Layer {
+        match self {
+            ModifierLayer::Flat => Layer::Flat,
+            ModifierLayer::Increase => Layer::Increase,
+            ModifierLayer::Multiply => Layer::Multiply,
+        }
+    }
+}
+
 /// A modifier definition (kind `modifier`).
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModifierDef {
     /// Localisation key of the name.
     pub name: TextKey,
-    /// How much it adds to the tax efficiency of the country it applies to.
+    /// The key it contributes to; the tax efficiency, when absent.
+    #[serde(default)]
+    pub key: ModifierKeyName,
+    /// How it stacks; added to the base, when absent.
+    #[serde(default)]
+    pub layer: ModifierLayer,
+    /// What it contributes to the country it applies to.
     pub amount: NumberExpr,
     /// When it applies; always, when absent.
     // `with` keeps `null` out of the type (the field is absent or a condition) and
@@ -101,24 +163,6 @@ fn drop_default(schema: &mut schemars::Schema) {
     schema.remove("default");
 }
 
-/// An event definition (kind `event`).
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EventDef {
-    /// Localisation key of the title.
-    pub title: TextKey,
-    /// Who it can happen to.
-    pub trigger: ConditionExpr,
-    /// Monthly chance in thousandths while the trigger holds.
-    #[schemars(range(min = 1, max = 1000))]
-    pub chance_permille: u32,
-    /// Days between the draw and the effects.
-    #[schemars(range(min = 0, max = 365))]
-    pub delay_days: u32,
-    /// What it does.
-    pub effects: EffectList,
-}
-
 /// The kinds of the sandbox, in the order their definitions are numbered.
 ///
 /// # Errors
@@ -128,17 +172,31 @@ pub fn kinds() -> Result<KindRegistry, SchemaError> {
     KindRegistry::new()
         .register::<CountryDef>(KIND_COUNTRY)?
         .register::<ModifierDef>(KIND_MODIFIER)?
-        .register::<EventDef>(KIND_EVENT)
+        .register::<EventContent>(KIND_EVENT)?
+        .register::<RecurringContent>(KIND_RECURRING)
 }
 
-/// The tables and scopes expressions are checked against: `actor` is a country.
+/// The tables and scopes expressions are checked against (`actor` is a
+/// country), the columns content may write and the modifier keys.
 ///
 /// # Errors
 ///
 /// Fails if the tables do not form a valid schema (a bug in this file).
 pub fn rules_schema() -> Result<Schema, RulesSchemaError> {
     Schema::new(&[ProvinceTable::table_meta(), CountryTable::table_meta()])?
-        .with_scope("actor", "country")
+        .with_scope("actor", "country")?
+        .writable::<CountryTable>(&["treasury", "tax_rate", "stability"])?
+        .writable::<ProvinceTable>(&["development", "population"])?
+        .modifier_key(ModifierKeyDecl {
+            name: "tax_efficiency",
+            target: "country",
+            stacking: Stacking::capped(Fx::from_ratio(-5, 10), Fx::from_ratio(5, 10)),
+        })?
+        .modifier_key(ModifierKeyDecl {
+            name: "construction_speed",
+            target: "country",
+            stacking: Stacking::capped(Fx::from_ratio(25, 100), Fx::from_int(2)),
+        })
 }
 
 /// A content compiler for the sandbox.
@@ -147,7 +205,7 @@ pub fn rules_schema() -> Result<Schema, RulesSchemaError> {
 ///
 /// Fails if the kinds or the rule schema cannot be built.
 pub fn compiler() -> Result<ContentCompiler, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(ContentCompiler::new(kinds()?, rules_schema()?)?)
+    Ok(ContentCompiler::new(kinds()?, rules_schema()?)?.with_events(EventKinds::default())?)
 }
 
 /// Why content that passed validation cannot drive the simulation.
@@ -173,14 +231,6 @@ pub enum ContentSetupError {
         /// Where the program should be.
         pointer: &'static str,
     },
-    /// An event writes a column the simulation does not let content write.
-    #[error("event `{id}` writes `{column}`, which content cannot write")]
-    UnwritableColumn {
-        /// The event.
-        id: String,
-        /// The column.
-        column: ColumnRef,
-    },
     /// A modifier could not be built.
     #[error("modifier `{id}`: {source}")]
     Modifier {
@@ -192,44 +242,47 @@ pub enum ContentSetupError {
     /// The content has no kind the simulation needs (the content is not the sandbox's).
     #[error("the content has no `{0}` kind")]
     MissingKind(&'static str),
+    /// The events could not be made a runtime (a bug in this module).
+    #[error("the events cannot run: {0}")]
+    Events(#[from] RuntimeError),
     /// The rule schema could not be built (a bug in this module).
     #[error("the rule schema is invalid: {0}")]
     Schema(#[from] RulesSchemaError),
 }
 
-/// An event, compiled.
-#[derive(Clone, Debug)]
-pub struct EventRule {
-    /// The definition's id.
-    pub id: String,
-    /// Monthly chance in thousandths.
-    pub chance_permille: u32,
-    /// Days between the draw and the effects.
-    pub delay_days: u32,
-    /// Who it can happen to.
-    pub trigger: Program,
-    /// What it does.
-    pub effects: EffectProgram,
+impl ContentSetupError {
+    /// The kind and id of the definition the problem is in, when it is in one.
+    pub fn definition(&self) -> Option<(&'static str, &str)> {
+        match self {
+            ContentSetupError::Parse { kind, id, .. }
+            | ContentSetupError::MissingProgram { kind, id, .. } => Some((kind, id)),
+            ContentSetupError::Modifier { id, .. } => Some((KIND_MODIFIER, id)),
+            ContentSetupError::MissingKind(_)
+            | ContentSetupError::Events(_)
+            | ContentSetupError::Schema(_) => None,
+        }
+    }
 }
 
 /// What the systems need of the content, ready to use.
 #[derive(Debug)]
 pub struct Runtime {
-    /// Events, in definition order.
-    pub events: Vec<EventRule>,
-    /// Tax-efficiency modifiers of every country.
+    /// Modifiers of every country.
     pub modifiers: ModifierSet,
+    /// The rule schema, which holds the caps of the modifier keys.
+    pub schema: Schema,
     /// Index of the `actor` scope in the rule schema.
     pub actor_scope: usize,
+    /// Fingerprint of the content it was compiled from.
+    fingerprint: [u8; 32],
 }
 
-/// Columns content may write.
-pub fn is_writable(column: ColumnRef) -> bool {
-    matches!(
-        (column.table, column.column),
-        ("country", "treasury" | "tax_rate" | "stability")
-            | ("province", "development" | "population")
-    )
+impl Resource for Runtime {
+    const NAME: &'static str = "sandbox.content";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
 }
 
 impl Runtime {
@@ -237,8 +290,7 @@ impl Runtime {
     ///
     /// # Errors
     ///
-    /// Fails when a definition does not parse, a program is missing, or an
-    /// event writes a column content may not write.
+    /// Fails when a definition does not parse or a program is missing.
     pub fn build(db: &ContentDb) -> Result<Runtime, ContentSetupError> {
         let schema = rules_schema()?;
         let actor_scope = schema
@@ -272,12 +324,12 @@ impl Runtime {
                     kind: SOURCE_CONTENT_MODIFIER,
                     id: u32::try_from(index).unwrap_or(u32::MAX),
                 };
-                let mut modifier = Modifier::computed(source, amount).map_err(|source| {
-                    ContentSetupError::Modifier {
+                let mut modifier = Modifier::computed(source, amount)
+                    .map_err(|source| ContentSetupError::Modifier {
                         id: id.clone(),
                         source,
-                    }
-                })?;
+                    })?
+                    .in_layer(parsed.layer.layer());
                 if parsed.when.is_some() {
                     let condition = definition.expr("/when").cloned().ok_or_else(|| {
                         ContentSetupError::MissingProgram {
@@ -300,101 +352,43 @@ impl Runtime {
                             table: "country",
                             row,
                         },
-                        TAX_EFFICIENCY,
+                        parsed.key.key(),
                         modifier.clone(),
                     );
                 }
             }
         }
 
-        let mut events = Vec::new();
-        if let Some(kind) = db.kind(KIND_EVENT) {
-            for definition in kind.iter() {
-                let id = definition.id().to_owned();
-                let parsed: EventDef =
-                    definition
-                        .parse()
-                        .map_err(|source| ContentSetupError::Parse {
-                            kind: KIND_EVENT,
-                            id: id.clone(),
-                            source,
-                        })?;
-                let trigger = definition.expr("/trigger").cloned().ok_or_else(|| {
-                    ContentSetupError::MissingProgram {
-                        kind: KIND_EVENT,
-                        id: id.clone(),
-                        pointer: "/trigger",
-                    }
-                })?;
-                let effects = definition.effects("/effects").cloned().ok_or_else(|| {
-                    ContentSetupError::MissingProgram {
-                        kind: KIND_EVENT,
-                        id: id.clone(),
-                        pointer: "/effects",
-                    }
-                })?;
-                if let Some(column) = effects
-                    .write_set()
-                    .iter()
-                    .find(|column| !is_writable(**column))
-                {
-                    return Err(ContentSetupError::UnwritableColumn {
-                        id,
-                        column: *column,
-                    });
-                }
-                events.push(EventRule {
-                    id,
-                    chance_permille: parsed.chance_permille,
-                    delay_days: parsed.delay_days,
-                    trigger,
-                    effects,
-                });
-            }
-        }
         Ok(Runtime {
-            events,
             modifiers,
+            schema,
             actor_scope,
+            fingerprint: *db.fingerprint().as_bytes(),
         })
     }
 }
 
-/// The registry key of `db`: the first eight bytes of its fingerprint.
-pub fn content_key(db: &ContentDb) -> u64 {
-    let fingerprint = db.fingerprint();
-    let bytes = fingerprint.as_bytes();
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&bytes[..8]);
-    u64::from_le_bytes(head)
-}
-
-/// Process-wide registry of compiled runtimes, one per content fingerprint. It is
-/// never emptied: fine for the CLI and the tests, but a client that hot-reloads
-/// content would leak one runtime per edit and needs eviction first.
-static RUNTIMES: Mutex<BTreeMap<u64, Arc<Runtime>>> = Mutex::new(BTreeMap::new());
-
-/// Compiles the runtime of `db` (once per fingerprint) and returns its key.
+/// The events of `db` as the engine's runtime, bound to the sandbox's tables.
 ///
 /// # Errors
 ///
-/// As [`Runtime::build`].
-pub fn register(db: &ContentDb) -> Result<u64, ContentSetupError> {
-    let key = content_key(db);
-    let mut runtimes = RUNTIMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Entry::Vacant(slot) = runtimes.entry(key) {
-        slot.insert(Arc::new(Runtime::build(db)?));
-    }
-    Ok(key)
-}
-
-/// The runtime registered under `key`.
-pub fn runtime(key: u64) -> Option<Arc<Runtime>> {
-    RUNTIMES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
+/// Fails when `db` was not compiled by [`compiler`].
+pub fn event_runtime(db: &ContentDb) -> Result<EventRuntime, ContentSetupError> {
+    let set = db
+        .events()
         .cloned()
+        .ok_or(ContentSetupError::MissingKind(KIND_EVENT))?;
+    let config = EventConfig {
+        content_kind: KIND_EVENT,
+        extra_read_tables: vec!["country", "province"],
+        ..EventConfig::default()
+    };
+    Ok(EventRuntime::new(
+        set,
+        events::binding(),
+        config,
+        *db.fingerprint().as_bytes(),
+    )?)
 }
 
 /// Applies the writes an effect list planned, clamping what a rule could push out
@@ -402,8 +396,8 @@ pub fn runtime(key: u64) -> Option<Arc<Runtime>> {
 ///
 /// # Errors
 ///
-/// Fails when a write names a column content may not write (the runtime refuses
-/// such content when it is built, so this signals a bug).
+/// Fails when a write names a column content may not write (the rule schema
+/// refuses such content when it is compiled, so this signals a bug).
 pub fn apply_writes(ctx: &mut ApplyCtx<'_>, writes: &[PlannedWrite]) -> Result<(), SystemError> {
     for write in writes {
         apply_write(ctx, write)?;
@@ -476,16 +470,10 @@ fn apply_write(ctx: &mut ApplyCtx<'_>, write: &PlannedWrite) -> Result<(), Syste
 ///
 /// # Errors
 ///
-/// Fails when the world has no `setup` row or no runtime was registered for its
-/// key (the world was built or loaded without registering its content).
-pub fn runtime_of<V: View + ?Sized>(view: &V) -> Result<Arc<Runtime>, SystemError> {
-    let setup = view.table::<SetupTable>()?;
-    let key = setup
-        .get_content_key(SetupId::new(0, 0))
-        .ok_or_else(|| SystemError::Failed("the world has no setup row".to_owned()))?;
-    runtime(key).ok_or_else(|| {
-        SystemError::Failed(format!("no content is registered under key {key:#018x}"))
-    })
+/// Fails when the caller did not declare the [`Runtime`] resource, or the
+/// simulation was built without one.
+pub fn runtime_of<V: Resources + ?Sized>(view: &V) -> Result<&Runtime, ResourceError> {
+    view.resource::<Runtime>()
 }
 
 #[cfg(test)]
@@ -494,7 +482,7 @@ mod tests {
     use schemars::generate::SchemaSettings;
     use serde_json::Value as Json;
 
-    use super::{CountryDef, EventDef, ModifierDef};
+    use super::{CountryDef, ModifierDef};
 
     fn schema_of<T: JsonSchema>() -> Json {
         SchemaSettings::draft2020_12()
@@ -537,7 +525,6 @@ mod tests {
         let mut found = Vec::new();
         contradictory_defaults(&schema_of::<CountryDef>(), "country", &mut found);
         contradictory_defaults(&schema_of::<ModifierDef>(), "modifier", &mut found);
-        contradictory_defaults(&schema_of::<EventDef>(), "event", &mut found);
         assert!(
             found.is_empty(),
             "null default on a non-null type: {found:?}"
@@ -554,5 +541,7 @@ mod tests {
             serde_json::from_str(r#"{"name": "modifier.a.name", "amount": "1"}"#)
                 .expect("a modifier without `when` parses");
         assert!(parsed.when.is_none());
+        assert_eq!(parsed.key, super::ModifierKeyName::TaxEfficiency);
+        assert_eq!(parsed.layer, super::ModifierLayer::Flat);
     }
 }

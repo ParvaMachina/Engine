@@ -46,6 +46,26 @@ expression: value
           "summary": "A definition operation is malformed (missing `kind`, unknown key, ...)."
         },
         {
+          "code": "content.event_fork",
+          "summary": "Events start each other in a loop that forks (a firing starts two or more events of the loop) and no event of the loop has `once` or a cooldown to bound it."
+        },
+        {
+          "code": "content.event_loop",
+          "summary": "Events start each other without any delay, forever."
+        },
+        {
+          "code": "content.event_option",
+          "summary": "The options of an event are invalid (too many, a repeated id, an unknown default option)."
+        },
+        {
+          "code": "content.event_scope",
+          "summary": "An event or recurring action is scoped to something the rule schema does not declare, or a chain fires an event for a row of another table than the event is scoped to."
+        },
+        {
+          "code": "content.event_timing",
+          "summary": "The timing of an event or recurring action does not fit (`chance` and `mtth` together, a chance on an event only a chain starts, an offset not below the period)."
+        },
+        {
           "code": "content.internal",
           "summary": "An invariant of the loader itself failed."
         },
@@ -62,8 +82,20 @@ expression: value
           "summary": "An input ceiling of [`Limits`](crate::Limits) was exceeded."
         },
         {
+          "code": "content.manifest",
+          "summary": "A layer manifest is malformed (unknown key, invalid namespace)."
+        },
+        {
           "code": "content.missing_field",
           "summary": "A required field is missing."
+        },
+        {
+          "code": "content.missing_text_key",
+          "summary": "A text key the content uses is not defined by the localisation tables (warning)."
+        },
+        {
+          "code": "content.namespace_conflict",
+          "summary": "Two layers claim one namespace, or a layer adds an id outside its own namespace."
         },
         {
           "code": "content.patch",
@@ -86,8 +118,20 @@ expression: value
           "summary": "A file is not valid JSONC."
         },
         {
+          "code": "content.template",
+          "summary": "A template cannot be used (unknown `extends` target, chain too deep, malformed template)."
+        },
+        {
+          "code": "content.template_cycle",
+          "summary": "Templates extend each other in a cycle."
+        },
+        {
           "code": "content.text_key",
           "summary": "A text (localisation) key is malformed."
+        },
+        {
+          "code": "content.unknown_event",
+          "summary": "A rule expression asks `had_event` about an event that does not exist."
         },
         {
           "code": "content.unknown_field",
@@ -159,6 +203,21 @@ expression: value
           "summary": "the 99th percentile tick time is above the budget"
         },
         {
+          "code": "config.invalid_value",
+          "exit_code": 3,
+          "summary": "a configuration value is of the wrong type or outside its range, or the file is not valid or too large"
+        },
+        {
+          "code": "config.io_failed",
+          "exit_code": 3,
+          "summary": "a configuration file or directory could not be read or made"
+        },
+        {
+          "code": "config.unknown_key",
+          "exit_code": 3,
+          "summary": "a configuration key the engine does not have; the message names the nearest known key"
+        },
+        {
           "code": "content.invalid",
           "exit_code": 4,
           "summary": "the content has errors; the diagnostics say where"
@@ -189,9 +248,29 @@ expression: value
           "summary": "a file could not be read"
         },
         {
+          "code": "io.would_overwrite",
+          "exit_code": 2,
+          "summary": "an output file exists already; pass `--force` to replace it"
+        },
+        {
           "code": "io.write_failed",
           "exit_code": 3,
           "summary": "a file could not be written"
+        },
+        {
+          "code": "mode.dev_only",
+          "exit_code": 2,
+          "summary": "a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev`"
+        },
+        {
+          "code": "query.invalid_expression",
+          "exit_code": 2,
+          "summary": "a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where"
+        },
+        {
+          "code": "query.rejected",
+          "exit_code": 2,
+          "summary": "the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range"
         },
         {
           "code": "replay.commands_differ",
@@ -209,9 +288,24 @@ expression: value
           "summary": "the replay could not be started from its recorded start state"
         },
         {
+          "code": "replay.swap_failed",
+          "exit_code": 5,
+          "summary": "a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it"
+        },
+        {
+          "code": "rules.test_failed",
+          "exit_code": 1,
+          "summary": "one or more rule tests did not hold; the result says which and why"
+        },
+        {
+          "code": "rules.test_invalid",
+          "exit_code": 3,
+          "summary": "a rule test file is not valid, too large, or no rule test was found"
+        },
+        {
           "code": "save.identity_mismatch",
           "exit_code": 5,
-          "summary": "the replay or save was made by another game, content or map than the one running"
+          "summary": "the replay or save was made by another game or map than the one running, or with other content it cannot be read with"
         },
         {
           "code": "save.invalid",
@@ -219,9 +313,69 @@ expression: value
           "summary": "a save or replay file is corrupt, truncated, above a limit or of an unsupported version"
         },
         {
+          "code": "save.migration_failed",
+          "exit_code": 5,
+          "summary": "a migration step or the remapping of content ids failed, or a content item moved to another table"
+        },
+        {
+          "code": "save.missing_content_id",
+          "exit_code": 5,
+          "summary": "the save refers to a content id the current content no longer has"
+        },
+        {
+          "code": "save.no_migration_path",
+          "exit_code": 5,
+          "summary": "the save is older than this build's save schema and no chain of migration steps leads to it"
+        },
+        {
+          "code": "sim.cache_mismatch",
+          "exit_code": 1,
+          "summary": "with `--verify-caches`, a cache disagrees with its recomputation; the simulation halted"
+        },
+        {
           "code": "sim.failed",
           "exit_code": 1,
           "summary": "a tick returned an error or panicked; the simulation halted"
+        },
+        {
+          "code": "sim.undeclared_event_access",
+          "exit_code": 1,
+          "summary": "with `--shuffle-order`, a system schedules, publishes or cancels events without declaring it, so its order cannot be shuffled safely"
+        },
+        {
+          "code": "state.needs_replay",
+          "exit_code": 2,
+          "summary": "the option needs a replay to play (a save holds one state and no history)"
+        },
+        {
+          "code": "state.tick_out_of_range",
+          "exit_code": 2,
+          "summary": "the requested tick is outside the range the file spans, or too many ticks away for a command to play"
+        },
+        {
+          "code": "swap.bind_failed",
+          "exit_code": 4,
+          "summary": "the game could not make resources of the changed content"
+        },
+        {
+          "code": "swap.build_failed",
+          "exit_code": 4,
+          "summary": "changed content did not build, so the run kept the old content"
+        },
+        {
+          "code": "swap.needs_restart",
+          "exit_code": 4,
+          "summary": "changed content adds, removes or reorders rows, which a running simulation cannot take; restart to use it"
+        },
+        {
+          "code": "swap.rejected",
+          "exit_code": 1,
+          "summary": "the simulation refused the content swap"
+        },
+        {
+          "code": "swap.stale",
+          "exit_code": 4,
+          "summary": "the content changed again while a swap was being prepared"
         },
         {
           "code": "trace.invalid",
@@ -286,7 +440,44 @@ expression: value
           "name": "budget"
         }
       ],
-      "unparsed_command": "a command line that does not parse is reported with the `command` it was aimed at, or `parse` when no command could be told"
+      "unparsed_command": "a command line that does not parse is reported with the `command` it was aimed at, or `parse` when no command could be told",
+      "validate_diagnostics": [
+        {
+          "code": "l10n.markup",
+          "severity": "error",
+          "summary": "a message uses the rich-text tags wrongly (unknown, unbalanced or malformed)"
+        },
+        {
+          "code": "l10n.syntax",
+          "severity": "error",
+          "summary": "a Fluent file has a syntax error; the broken entry is skipped"
+        },
+        {
+          "code": "l10n.unknown_message",
+          "severity": "warning",
+          "summary": "a locale has messages the base locale lacks; nothing asks for them"
+        },
+        {
+          "code": "l10n.unreadable",
+          "severity": "error",
+          "summary": "a translation file or directory cannot be read: a link, a name that is no locale, text that is not UTF-8, or a size or count above the limits"
+        },
+        {
+          "code": "l10n.untranslated",
+          "severity": "warning",
+          "summary": "a locale lacks messages the base locale has; the base text shows"
+        },
+        {
+          "code": "layer.empty",
+          "severity": "warning",
+          "summary": "a content layer holds no content file (`.json` or `.jsonc` besides its `layer.jsonc` manifest, or `.ftl` translations), so it changes nothing"
+        },
+        {
+          "code": "setup.invalid",
+          "severity": "error",
+          "summary": "the content compiled but the game cannot start from it (a name the game's own data lacks, a value the simulation refuses)"
+        }
+      ]
     },
     "target": "errors"
   },

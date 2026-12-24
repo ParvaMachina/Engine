@@ -1,6 +1,15 @@
-// Contributions to the tax efficiency of every country (the sandbox's modifier
-// key). `amount` is a number expression, `when` an optional condition; an item
-// whose condition is false is still listed, as inactive, in the explanation.
+// Contributions to the modifier keys of every country. `key` picks what a
+// modifier changes and `layer` how it stacks:
+//
+// - `tax_efficiency` (the default), the share added to what the tax base yields,
+//   from 0 and held between -0.5 and 0.5;
+// - `construction_speed`, how fast a country builds, from 1 and held between
+//   0.25 and 2.
+//
+// `flat` amounts (the default) are added to the base, `increase` amounts are
+// summed into one factor, `multiply` amounts are factors of their own.
+// `amount` is a number expression, `when` an optional condition; an item whose
+// condition is false is still listed, as inactive, in the explanation.
 {
   "definitions": [
     { "kind": "modifier", "id": "orderly_realm",
@@ -11,5 +20,13 @@
       "data": { "name": "modifier.war_weariness.name", "amount": "-0.10", "when": "actor.at_war" } },
     { "kind": "modifier", "id": "capital_trade",
       "data": { "name": "modifier.capital_trade.name", "amount": "actor.capital.development / 100" } },
+    { "kind": "modifier", "id": "administrative_reform",
+      "data": { "name": "modifier.administrative_reform.name", "layer": "increase", "amount": "0.25", "when": "actor.treasury > 300" } },
+    { "kind": "modifier", "id": "builders_guild",
+      "data": { "name": "modifier.builders_guild.name", "key": "construction_speed", "amount": "actor.capital.development / 40" } },
+    { "kind": "modifier", "id": "orderly_works",
+      "data": { "name": "modifier.orderly_works.name", "key": "construction_speed", "layer": "increase", "amount": "0.25", "when": "actor.stability >= 70" } },
+    { "kind": "modifier", "id": "war_footing",
+      "data": { "name": "modifier.war_footing.name", "key": "construction_speed", "layer": "multiply", "amount": "0.5", "when": "actor.at_war" } },
   ],
 }

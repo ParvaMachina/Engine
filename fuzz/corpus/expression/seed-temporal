@@ -1,0 +1,1 @@
+clamp(tick() + year() + month() + day(), 0, 100) > 3 or had_event("drought", 30)

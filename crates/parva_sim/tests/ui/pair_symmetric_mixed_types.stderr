@@ -1,0 +1,12 @@
+error[E0308]: `if` and `else` have incompatible types
+  --> tests/ui/pair_symmetric_mixed_types.rs:15:10
+   |
+15 | #[derive(Table)]
+   |          ^^^^^
+   |          |
+   |          expected `(CountryId, CityId)`, found `(CityId, CountryId)`
+   |          expected because of this
+   |
+   = note: expected tuple `(CountryId, CityId)`
+              found tuple `(CityId, CountryId)`
+   = note: this error originates in the derive macro `Table` (in Nightly builds, run with -Z macro-backtrace for more info)

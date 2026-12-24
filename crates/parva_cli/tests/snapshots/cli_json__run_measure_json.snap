@@ -7,6 +7,7 @@ expression: value
   "error": null,
   "ok": true,
   "result": {
+    "autosave": null,
     "commands": {
       "applied": 0,
       "rejected": 0
@@ -24,6 +25,8 @@ expression: value
         "base"
       ]
     },
+    "content_changed": false,
+    "dry_run": false,
     "end_date": "0001-02-20",
     "end_tick": 50,
     "files": [],
@@ -75,10 +78,13 @@ expression: value
       },
       "ticks": 50
     },
+    "planned": null,
     "scenario": "default",
     "seed": 1,
+    "start": "scenario",
     "start_tick": 0,
-    "ticks_run": 50
+    "ticks_run": 50,
+    "watch": null
   },
   "schema_version": 1
 }

@@ -51,6 +51,9 @@ pub struct TooltipContent {
     pub body: Option<String>,
     /// Further lines.
     pub lines: Vec<TooltipLine>,
+    /// The title, the body and the lines are translation markup (`[b]`, `[c=bad]`, `[icon=gold]`,
+    /// `[link=concept.x]`) and not plain text. A link opens the concept as the next level.
+    pub markup: bool,
 }
 
 impl TooltipContent {
@@ -60,6 +63,13 @@ impl TooltipContent {
             title: title.into(),
             ..Self::default()
         }
+    }
+
+    /// The same content, its texts read as translation markup.
+    #[must_use]
+    pub fn with_markup(mut self) -> Self {
+        self.markup = true;
+        self
     }
 
     /// The same content with a body paragraph.

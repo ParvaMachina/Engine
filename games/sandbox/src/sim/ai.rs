@@ -2,38 +2,47 @@
 //! options in front of it.
 //!
 //! The AI is a decide system. It reads the tick's snapshot and nothing else, and
-//! it changes the world only by sending the same commands a player sends
-//! ([`Dispatch`]): there is no second path into the state, and an AI order the
-//! rules refuse is refused like a player's. Its randomness is the engine's
-//! counter-based stream, so a replay makes the same decisions.
+//! it changes the world only by asking for the same commands a player sends
+//! (`EffectSink::command`): there is no second path into the state. Its orders
+//! run at the next tick boundary, in the engine's internal lane, are validated
+//! against the state of that boundary and logged with the AI as their source; an
+//! order the rules refuse is refused like a player's, and shows up in the log with
+//! its reason. Its randomness is the engine's counter-based stream, so a replay
+//! derives the same decisions.
 //!
 //! A country weighs, in turn:
 //!
 //! 1. its tax rate: up when the treasury is thin and the people calm, down when
 //!    they are restless or the treasury overflows;
 //! 2. a war on a neighbour: attractive when its armies outweigh the neighbour's
-//!    by enough, tempered by a little noise and a monthly chance;
-//! 3. its armies: while at war, idle armies go for the nearest enemy province
+//!    by enough and it thinks badly of it, tempered by a little noise and a
+//!    monthly chance;
+//! 3. a construction: with money to spare and in peace, it now and then develops
+//!    its least developed province, one at a time;
+//! 4. its armies: while at war, idle armies go for the nearest enemy province
 //!    they can walk to; at peace they go home to the capital.
-
-use std::collections::BTreeSet;
 
 use parva_det::Fx;
 use parva_map::MapGraph;
-use parva_sim::{DecideCtx, EffectSink, RowId, SystemError};
+use parva_sim::{CooldownTable, DecideCtx, EffectSink, ProcessTable, RowId, SystemError};
 
-use super::commands::{DeclareWar, Dispatch, MoveArmy, SetTaxRate, issuer_of};
-use super::map::{center_distance_squared, graph, next_hop};
+use super::commands::{Build, DeclareWar, MoveArmy, SetTaxRate, controller_issuer};
+use super::construction::{province_ref, under_way};
+use super::diplomacy::{neighbours, opinion};
+use super::map::{MapRoutes, center_distance_squared, graph};
 use super::tables::{
-    ArmyId, ArmyTable, Country, CountryId, CountryTable, ProvinceId, ProvinceTable,
+    ArmyId, ArmyTable, Country, CountryId, CountryTable, OpinionTable, ProvinceId, ProvinceTable,
 };
 use super::{
-    AI_MAX_TAX_RATE, AI_MIN_ARMY_STRENGTH_FOR_WAR, AI_MIN_TAX_RATE, AI_MIN_TREASURY_FOR_WAR,
-    AI_TAX_STEP, AI_WAR_THRESHOLD, KIND_LAND,
+    AI_BUILD_TREASURY, AI_MAX_TAX_RATE, AI_MIN_ARMY_STRENGTH_FOR_WAR, AI_MIN_TAX_RATE,
+    AI_MIN_TREASURY_FOR_WAR, AI_TAX_STEP, AI_WAR_THRESHOLD, BUILD_DEVELOPMENT_GAIN, COOLDOWN_BUILD,
+    GROWTH_PER_MONTH, KIND_LAND, MAX_DEVELOPMENT,
 };
 
 /// Random-stream purpose of the war decision.
 const PURPOSE_WAR: u32 = 2;
+/// Random-stream purpose of the construction decision.
+const PURPOSE_BUILD: u32 = 3;
 
 fn strength_of(armies: &ArmyTable, owner: CountryId) -> Fx {
     armies
@@ -59,33 +68,13 @@ fn tax_decision(country: &Country) -> Option<Fx> {
     (wanted != country.tax_rate).then_some(wanted)
 }
 
-/// The countries that own land next to `country`'s.
-fn neighbours(
-    graph: &MapGraph,
-    provinces: &ProvinceTable,
-    country: CountryId,
-) -> BTreeSet<CountryId> {
-    let mut found = BTreeSet::new();
-    for province in provinces.by_owner(country) {
-        let Some(info) = graph.provinces().get(province.index() as usize) else {
-            continue;
-        };
-        for edge in graph.edges_of(info.id) {
-            let Some(row) = graph.index_of(edge.to) else {
-                continue;
-            };
-            let Ok(row) = u32::try_from(row) else {
-                continue;
-            };
-            let owner = provinces
-                .get_owner(ProvinceId::new(row, 0))
-                .unwrap_or(CountryId::NONE);
-            if !owner.is_none() && owner != country {
-                found.insert(owner);
-            }
-        }
-    }
-    found
+/// What the AI looks at when it weighs a war.
+struct Board<'a> {
+    countries: &'a CountryTable,
+    provinces: &'a ProvinceTable,
+    armies: &'a ArmyTable,
+    opinions: &'a OpinionTable,
+    graph: &'a MapGraph,
 }
 
 /// The neighbour worth declaring war on, with how worthwhile, if any is.
@@ -93,10 +82,7 @@ fn war_decision(
     ctx: &DecideCtx<'_>,
     id: CountryId,
     country: &Country,
-    countries: &CountryTable,
-    provinces: &ProvinceTable,
-    armies: &ArmyTable,
-    graph: &MapGraph,
+    board: &Board<'_>,
 ) -> Option<CountryId> {
     // The dice are thrown before any early exit, so the number of draws does not
     // depend on the state: the streams stay in step whatever the branch.
@@ -110,23 +96,25 @@ fn war_decision(
     {
         return None;
     }
-    let mine = strength_of(armies, id);
+    let mine = strength_of(board.armies, id);
     if mine < AI_MIN_ARMY_STRENGTH_FOR_WAR {
         return None;
     }
     let mut best: Option<(Fx, CountryId)> = None;
-    for other in neighbours(graph, provinces, id) {
-        let Some(theirs) = countries.get(other) else {
+    for other in neighbours(board.graph, board.provinces, id) {
+        let Some(theirs) = board.countries.get(other) else {
             continue;
         };
         if theirs.at_war || ctx.tick() < theirs.truce_until {
             continue;
         }
-        let their_strength = strength_of(armies, other);
+        let their_strength = strength_of(board.armies, other);
         // How much stronger we are, in tens: positive means we would likely win.
+        // A grudge makes a war more attractive, a good neighbourhood less.
         let utility = (mine.saturating_mul_int(4) - their_strength.saturating_mul_int(5))
             .saturating_div_int(20)
-            + noise;
+            + noise
+            - opinion(board.opinions, id, other).saturating_div_int(5);
         if utility >= AI_WAR_THRESHOLD && best.is_none_or(|(score, _)| utility > score) {
             best = Some((utility, other));
         }
@@ -134,9 +122,48 @@ fn war_decision(
     best.map(|(_, other)| other)
 }
 
+/// The province `id` should develop next, if it is time for a construction.
+fn build_decision(
+    ctx: &DecideCtx<'_>,
+    id: CountryId,
+    country: &Country,
+    provinces: &ProvinceTable,
+) -> Result<Option<ProvinceId>, SystemError> {
+    // Thrown before any early exit, as in the war decision.
+    let in_the_mood = ctx.rng(id.to_raw(), PURPOSE_BUILD).chance(1, 6);
+    if country.at_war || country.treasury < AI_BUILD_TREASURY || !in_the_mood {
+        return Ok(None);
+    }
+    let processes = ctx.table::<ProcessTable>()?;
+    let cooldowns = ctx.table::<CooldownTable>()?;
+    let mut best: Option<(Fx, ProvinceId)> = None;
+    for province in provinces.by_owner(id) {
+        // One construction per country at a time.
+        if under_way(processes, *province).is_some() {
+            return Ok(None);
+        }
+        let Some(development) = provinces.get_development(*province) else {
+            continue;
+        };
+        // A month's growth is left over: the command is applied on a later
+        // tick, when the province may have grown.
+        if provinces.get_kind(*province) != Some(KIND_LAND)
+            || development + BUILD_DEVELOPMENT_GAIN + GROWTH_PER_MONTH > MAX_DEVELOPMENT
+            || !cooldowns.is_ready(province_ref(*province), COOLDOWN_BUILD, ctx.tick())
+        {
+            continue;
+        }
+        if best.is_none_or(|(lowest, _)| development < lowest) {
+            best = Some((development, *province));
+        }
+    }
+    Ok(best.map(|(_, province)| province))
+}
+
 /// The enemy province an army at `from` should march on: the nearest one it can
 /// walk to, unless it already stands in one.
 fn target_province(
+    routes: &MapRoutes,
     graph: &MapGraph,
     provinces: &ProvinceTable,
     enemy: CountryId,
@@ -156,7 +183,7 @@ fn target_province(
     candidates.sort();
     candidates
         .into_iter()
-        .find(|(_, province)| next_hop(from.index(), province.index()).is_some())
+        .find(|(_, province)| routes.next_hop(from.index(), province.index()).is_some())
         .map(|(_, province)| province)
 }
 
@@ -165,7 +192,16 @@ pub fn think(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemErro
     let countries = ctx.table::<CountryTable>()?;
     let provinces = ctx.table::<ProvinceTable>()?;
     let armies = ctx.table::<ArmyTable>()?;
+    let opinions = ctx.table::<OpinionTable>()?;
+    let routes = ctx.resource::<MapRoutes>()?;
     let graph = graph().map_err(|error| SystemError::Failed(error.to_string()))?;
+    let board = Board {
+        countries,
+        provinces,
+        armies,
+        opinions,
+        graph,
+    };
 
     for id in countries.ids() {
         if !ctx.owns(u64::from(id.index())) {
@@ -177,27 +213,24 @@ pub fn think(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemErro
         if !country.ai {
             continue;
         }
-        let issuer = issuer_of(id);
-        let entity = id.to_raw();
+        let issuer = controller_issuer(id, true);
 
         if let Some(rate) = tax_decision(&country) {
-            out.emit(
-                entity,
-                Dispatch::new(issuer, SetTaxRate { country: id, rate }),
-            );
+            out.command(issuer, SetTaxRate { country: id, rate });
         }
 
-        let declared = war_decision(ctx, id, &country, countries, provinces, armies, graph);
+        if let Some(province) = build_decision(ctx, id, &country, provinces)? {
+            out.command(issuer, Build { province });
+        }
+
+        let declared = war_decision(ctx, id, &country, &board);
         if let Some(target) = declared {
-            out.emit(
-                entity,
-                Dispatch::new(
-                    issuer,
-                    DeclareWar {
-                        aggressor: id,
-                        target,
-                    },
-                ),
+            out.command(
+                issuer,
+                DeclareWar {
+                    aggressor: id,
+                    target,
+                },
             );
         }
         let enemy = declared.or_else(|| country.at_war.then_some(country.enemy));
@@ -216,22 +249,19 @@ pub fn think(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemErro
                     if standing_in_enemy_land {
                         None
                     } else {
-                        target_province(graph, provinces, enemy, army.location)
+                        target_province(routes, graph, provinces, enemy, army.location)
                     }
                 }
                 None => (army.location != country.capital && !country.capital.is_none())
                     .then_some(country.capital),
             };
             if let Some(destination) = destination {
-                out.emit(
-                    entity,
-                    Dispatch::new(
-                        issuer,
-                        MoveArmy {
-                            army: army_id,
-                            destination,
-                        },
-                    ),
+                out.command(
+                    issuer,
+                    MoveArmy {
+                        army: army_id,
+                        destination,
+                    },
                 );
             }
         }

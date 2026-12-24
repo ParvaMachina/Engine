@@ -6,15 +6,19 @@
 
 mod common;
 
-use common::{ALPHA, BETA, DELTA, GAMMA, ICE, NORTH_SEA, tiny_map};
+use common::{ALPHA, BETA, CHANNEL, DELTA, GAMMA, ICE, ISLET, NORTH_SEA, tiny_map};
+use parva_gfx::capture::{self, Tolerance};
 use parva_gfx::wgpu;
 use parva_gfx::{
     Batcher2d, GfxError, Gpu, GpuConfig, OffscreenTarget, PassList, PassTarget, Resources,
 };
 use parva_map::ProvinceId;
+use parva_map_render::export::{
+    ExportError, ExportRequest, MAX_EXPORT_SIDE, MapRegion, export, export_png,
+};
 use parva_map_render::{
-    Camera, FrameStats, LabelLayer, LabelStyle, MapFrame, MapMode, MapRenderError, MapRenderer,
-    MapTheme, ProvinceFacts, Viewport, owner_color,
+    BORDER_SHADER, Camera, FrameStats, LabelLayer, LabelStyle, MAP_SHADER, MapFrame, MapMode,
+    MapRenderError, MapRenderer, MapTheme, ProvinceFacts, Viewport, debug_color, owner_color,
 };
 use parva_text::{DEFAULT_ATLAS_SIZE, GlyphAtlas, TextSystem};
 
@@ -611,6 +615,402 @@ fn labels_are_placed_by_zoom_and_drawn_as_glyphs() {
         differing(&map_only, &labelled) > 50,
         "labels left no pixels"
     );
+    assert_eq!(
+        gpu.uncaptured_error_count(),
+        0,
+        "{:?}",
+        gpu.last_uncaptured_error()
+    );
+}
+
+/// Every province of the tiny map with a map pixel inside it.
+const ALL_PROVINCES: [(ProvinceId, (u32, u32)); 8] = [
+    (ALPHA, (0, 1)),
+    (BETA, (4, 2)),
+    (GAMMA, (8, 4)),
+    (DELTA, (10, 2)),
+    (NORTH_SEA, (5, 0)),
+    (ISLET, (1, 3)),
+    (ICE, (5, 5)),
+    (CHANNEL, (6, 2)),
+];
+
+#[test]
+fn debug_mode_gives_every_province_the_colour_of_its_column_value() {
+    let Some(gpu) = gpu_or_skip("debug_mode_gives_every_province_a_colour") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    let camera = whole_map_camera();
+    let (_, political) = scene.render(&gpu, camera, true).expect("political");
+
+    // The host maps a column to numbers: water and ice carry values too; the islet's cell is 0.
+    let column = [
+        (ALPHA, 3),
+        (BETA, 3),
+        (GAMMA, 17),
+        (DELTA, 2),
+        (NORTH_SEA, 5),
+        (ISLET, 0),
+        (ICE, 1),
+        (CHANNEL, 9),
+    ];
+    let changed = scene.renderer.update_values(column).expect("values");
+    assert_eq!(changed, 7, "the islet's value was already 0");
+    // Feeding values keeps the owners, so the country borders stay where they were.
+    assert_eq!(scene.renderer.facts(BETA).map(|f| f.owner), Some(2));
+    scene.renderer.set_mode(MapMode::Debug);
+    let (stats, debug) = scene.render(&gpu, camera, true).expect("debug");
+    dump("tiny_debug_mode", &debug, WIDTH, HEIGHT);
+    assert_eq!(stats.palette_writes, 1, "one palette upload for the switch");
+    assert_eq!(stats.style_writes, 0, "borders are not touched by a mode");
+    assert!(!stats.rebuilt);
+
+    let zero = scene.renderer.theme().modes.debug_zero;
+    let (_, fill_only) = scene.render(&gpu, camera, false).expect("fill only");
+    for (id, (mx, my)) in ALL_PROVINCES {
+        let value = column.iter().find(|(c, _)| *c == id).expect("value").1;
+        let expected = if value == 0 { zero } else { debug_color(value) };
+        assert_eq!(scene.renderer.province_color(id), Some(expected), "{id:?}");
+        let actual = scene.colour_at(&fill_only, mx, my);
+        assert!(
+            close(actual, expected, 1),
+            "{id:?}: pixel {actual:?}, expected {expected:?}"
+        );
+        assert_ne!(
+            scene.colour_at(&political, mx, my),
+            actual,
+            "{id:?} still has its political colour"
+        );
+    }
+    // Equal values share a colour (alpha and beta are both 3), different values do not.
+    assert_eq!(
+        scene.colour_at(&fill_only, 0, 1),
+        scene.colour_at(&fill_only, 4, 2)
+    );
+    assert_ne!(
+        scene.colour_at(&fill_only, 8, 4),
+        scene.colour_at(&fill_only, 10, 2)
+    );
+
+    // Back to political restores the earlier frame exactly.
+    scene.renderer.set_mode(MapMode::Political);
+    let (_, back) = scene.render(&gpu, camera, true).expect("political again");
+    assert_eq!(back, political);
+    assert!(matches!(
+        scene.renderer.update_values([(ProvinceId(99), 1)]),
+        Err(MapRenderError::UnknownProvince(99))
+    ));
+    assert_eq!(
+        gpu.uncaptured_error_count(),
+        0,
+        "{:?}",
+        gpu.last_uncaptured_error()
+    );
+}
+
+#[test]
+fn an_export_of_the_whole_map_equals_the_frame_on_screen() {
+    let Some(gpu) = gpu_or_skip("an_export_of_the_whole_map_equals_the_frame_on_screen") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    let camera = whole_map_camera();
+    let (_, on_screen) = scene.render(&gpu, camera, true).expect("frame");
+
+    let request = ExportRequest::whole_map_width(tiny_map().size(), WIDTH);
+    assert_eq!((request.width, request.height), (WIDTH, HEIGHT));
+    let picture = export(&mut scene.renderer, &gpu, &request).expect("export");
+    assert_eq!((picture.width(), picture.height()), (WIDTH, HEIGHT));
+    dump("tiny_export", picture.rgba(), WIDTH, HEIGHT);
+    assert_eq!(picture.rgba(), &on_screen[..], "export is the screen frame");
+
+    // The mode in force decides the colours.
+    scene.renderer.set_mode(MapMode::Data { max: 100 });
+    let data = export(&mut scene.renderer, &gpu, &request).expect("data export");
+    assert_ne!(data, picture);
+    // Without borders only the fill is left.
+    let (_, fill_screen) = {
+        scene.renderer.set_mode(MapMode::Political);
+        scene.render(&gpu, camera, false).expect("fill only")
+    };
+    let plain =
+        export(&mut scene.renderer, &gpu, &request.with_borders(false)).expect("fill export");
+    assert_eq!(plain.rgba(), &fill_screen[..]);
+    assert_eq!(
+        gpu.uncaptured_error_count(),
+        0,
+        "{:?}",
+        gpu.last_uncaptured_error()
+    );
+}
+
+#[test]
+fn a_larger_export_is_the_same_picture_in_tiles_and_in_one_piece() {
+    let Some(gpu) = gpu_or_skip("a_larger_export_is_the_same_picture_in_tiles") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    // 240 x 120 is 20 screen pixels per map pixel; 64-pixel tiles need 4 x 2 tiles, the last
+    // ones overlapping.
+    let request = ExportRequest::new(240, 120);
+    let whole = export(&mut scene.renderer, &gpu, &request).expect("one tile");
+    let tiled = export(&mut scene.renderer, &gpu, &request.with_tile_side(64)).expect("tiles");
+    dump("tiny_export_large", whole.rgba(), 240, 120);
+    assert_eq!((tiled.width(), tiled.height()), (240, 120));
+
+    // The fill joins without a seam: byte for byte.
+    let fill_whole = export(&mut scene.renderer, &gpu, &request.with_borders(false)).expect("fill");
+    let fill_tiled = export(
+        &mut scene.renderer,
+        &gpu,
+        &request.with_borders(false).with_tile_side(64),
+    )
+    .expect("fill tiles");
+    assert_eq!(fill_whole, fill_tiled);
+    // Borders may differ by float rounding of the tile cameras, but not visibly.
+    let diff = capture::compare(&whole, &tiled, Tolerance::DEFAULT).expect("compare");
+    assert!(
+        diff.passed,
+        "{} differing, {} hard, max delta {}",
+        diff.differing, diff.hard, diff.max_delta
+    );
+    // Odd sizes and a tile larger than the picture work too.
+    let odd = export(
+        &mut scene.renderer,
+        &gpu,
+        &ExportRequest::new(97, 53).with_tile_side(40),
+    )
+    .expect("odd");
+    assert_eq!((odd.width(), odd.height()), (97, 53));
+    let small = export(&mut scene.renderer, &gpu, &ExportRequest::new(5, 3)).expect("tiny");
+    assert_eq!((small.width(), small.height()), (5, 3));
+}
+
+#[test]
+fn a_region_export_shows_just_that_part_of_the_map() {
+    let Some(gpu) = gpu_or_skip("a_region_export_shows_just_that_part_of_the_map") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    // The left half (map x 0..6, y 0..6 = alpha, beta and the sea strips) at 16 px per map
+    // pixel.
+    let region = MapRegion {
+        x: 0.0,
+        y: 0.0,
+        width: 6.0,
+        height: 6.0,
+    };
+    let picture = export(
+        &mut scene.renderer,
+        &gpu,
+        &ExportRequest::new(96, 96)
+            .with_region(region)
+            .with_borders(false),
+    )
+    .expect("region");
+    let at = |mx: u32, my: u32| picture.pixel(mx * 16 + 8, my * 16 + 8).expect("pixel");
+    let palette: Vec<(ProvinceId, [u8; 4])> = ALL_PROVINCES
+        .iter()
+        .map(|&(id, _)| (id, scene.renderer.province_color(id).expect("colour")))
+        .collect();
+    let colour = |id: ProvinceId| palette.iter().find(|(p, _)| *p == id).expect("known").1;
+    assert!(close(at(0, 1), colour(ALPHA), 1));
+    assert!(close(at(4, 2), colour(BETA), 1));
+    assert!(close(at(5, 0), colour(NORTH_SEA), 1));
+    assert!(close(at(5, 5), colour(ICE), 1));
+    assert!(close(at(1, 3), colour(ISLET), 1));
+
+    // A region that is not square leaves the rest of the picture to the background.
+    let wide = export(
+        &mut scene.renderer,
+        &gpu,
+        &ExportRequest::new(96, 96)
+            .with_region(MapRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 12.0,
+                height: 3.0,
+            })
+            .with_borders(false),
+    )
+    .expect("wide region");
+    let background = scene
+        .renderer
+        .theme()
+        .background
+        .0
+        .map(|v| (v * 255.0 + 0.5) as u8);
+    // 12 x 3 map pixels at 8 px each fill 96 x 24, centred: rows 36..60.
+    assert!(close(wide.pixel(48, 5).expect("above"), background, 1));
+    assert!(close(wide.pixel(48, 90).expect("below"), background, 1));
+    assert!(close(
+        wide.pixel(4, 36 + 12).expect("alpha"),
+        colour(ALPHA),
+        1
+    ));
+
+    // A region that crosses the seam wraps: x 10..14 shows delta (10, 11) then alpha (0, 1).
+    let seam = export(
+        &mut scene.renderer,
+        &gpu,
+        &ExportRequest::new(64, 64)
+            .with_region(MapRegion {
+                x: 10.0,
+                y: 1.0,
+                width: 4.0,
+                height: 4.0,
+            })
+            .with_borders(false),
+    )
+    .expect("seam region");
+    assert!(close(seam.pixel(8, 24).expect("delta"), colour(DELTA), 1));
+    assert!(close(seam.pixel(56, 24).expect("alpha"), colour(ALPHA), 1));
+}
+
+#[test]
+fn an_export_is_a_png_of_the_expected_size_and_leaves_the_session_alone() {
+    let Some(gpu) = gpu_or_skip("an_export_is_a_png_of_the_expected_size") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    scene.renderer.select(Some(BETA));
+    let camera = whole_map_camera();
+    let (_, before) = scene.render(&gpu, camera, true).expect("frame");
+
+    let request = ExportRequest::new(192, 96);
+    let mut bytes = Vec::new();
+    export_png(&mut scene.renderer, &gpu, &request, &mut bytes).expect("png");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let decoded = capture::decode_png(&bytes).expect("decodable");
+    assert_eq!((decoded.width(), decoded.height()), (192, 96));
+    let direct = export(&mut scene.renderer, &gpu, &request).expect("export");
+    assert_eq!(decoded, direct);
+
+    // The selection is not in the picture unless asked for, and is still selected afterwards.
+    assert_eq!(scene.renderer.selected(), Some(BETA));
+    let beta = scene.renderer.province_color(BETA).expect("colour");
+    assert!(close(
+        direct.pixel(4 * 16 + 8, 2 * 16 + 8).expect("beta"),
+        beta,
+        1
+    ));
+    let highlighted =
+        export(&mut scene.renderer, &gpu, &request.with_selection(true)).expect("with selection");
+    assert!(!close(
+        highlighted.pixel(4 * 16 + 8, 2 * 16 + 8).expect("beta"),
+        beta,
+        8
+    ));
+    // The next frame on screen is the one before the exports.
+    let (_, after) = scene.render(&gpu, camera, true).expect("frame");
+    assert_eq!(before, after);
+}
+
+#[test]
+fn an_export_that_cannot_be_made_is_an_error_not_a_smaller_picture() {
+    let Some(gpu) = gpu_or_skip("an_export_that_cannot_be_made_is_an_error") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    let mut try_export = |request: ExportRequest| export(&mut scene.renderer, &gpu, &request);
+    assert!(matches!(
+        try_export(ExportRequest::new(0, 10)),
+        Err(ExportError::ZeroSize { .. })
+    ));
+    assert!(matches!(
+        try_export(ExportRequest::new(MAX_EXPORT_SIDE + 1, 1)),
+        Err(ExportError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        try_export(ExportRequest::new(30_000, 30_000)),
+        Err(ExportError::TooLarge { .. })
+    ));
+    let region = |width, height| MapRegion {
+        x: 0.0,
+        y: 0.0,
+        width,
+        height,
+    };
+    for bad in [
+        ExportRequest::new(8, 8).with_region(region(0.0, 4.0)),
+        ExportRequest::new(8, 8).with_region(region(f64::NAN, 4.0)),
+        ExportRequest::new(8, 8).with_region(region(4.0, -1.0)),
+        ExportRequest::new(8, 8).with_dpi(0.0),
+        ExportRequest::new(8, 8).with_tile_side(4),
+    ] {
+        assert!(
+            matches!(try_export(bad), Err(ExportError::InvalidRequest)),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(gpu.uncaptured_error_count(), 0);
+}
+
+#[test]
+fn a_reloaded_map_shader_draws_the_next_frame_and_a_broken_one_changes_nothing() {
+    let Some(gpu) = gpu_or_skip("a_reloaded_map_shader_draws_the_next_frame") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    let camera = whole_map_camera();
+    let (_, before) = scene.render(&gpu, camera, false).expect("frame");
+
+    let original = include_str!("../src/shaders/map.wgsl");
+    let swapped = original.replacen("return color;", "return vec4<f32>(color.bgr, color.a);", 1);
+    assert_ne!(swapped, original, "the return line moved; update this test");
+    scene
+        .renderer
+        .reload_shader(&gpu, MAP_SHADER, &swapped)
+        .expect("reload");
+    let (stats, after) = scene
+        .render(&gpu, camera, false)
+        .expect("frame after reload");
+    assert!(
+        stats.rebuilt,
+        "the GPU state is rebuilt from the CPU copies"
+    );
+    let owner = owner_color(1);
+    assert!(close(
+        scene.colour_at(&after, 0, 1),
+        [owner[2], owner[1], owner[0], 255],
+        1
+    ));
+    assert_ne!(before, after);
+
+    // Broken text, or text without the entry points: errors, and the last good shader draws.
+    for broken in [
+        "fn main( { not wgsl".to_owned(),
+        swapped.replace("fn fs_fill(", "fn fs_fill_renamed("),
+    ] {
+        let error = scene
+            .renderer
+            .reload_shader(&gpu, MAP_SHADER, &broken)
+            .expect_err("rejected");
+        assert!(
+            matches!(&error, MapRenderError::Gfx(GfxError::Shader { .. })),
+            "{error:?}"
+        );
+        let (stats, still) = scene.render(&gpu, camera, false).expect("frame");
+        assert!(!stats.rebuilt);
+        assert_eq!(still, after);
+    }
+    assert!(matches!(
+        scene.renderer.reload_shader(&gpu, BORDER_SHADER, "garbage"),
+        Err(MapRenderError::Gfx(GfxError::Shader { .. }))
+    ));
+    assert!(matches!(
+        scene.renderer.reload_shader(&gpu, "nope", original),
+        Err(MapRenderError::Gfx(GfxError::Invalid(_)))
+    ));
+
+    // The original text restores the first frame.
+    scene
+        .renderer
+        .reload_shader(&gpu, MAP_SHADER, original)
+        .expect("reload the original");
+    let (_, restored) = scene.render(&gpu, camera, false).expect("frame");
+    assert_eq!(restored, before);
     assert_eq!(
         gpu.uncaptured_error_count(),
         0,

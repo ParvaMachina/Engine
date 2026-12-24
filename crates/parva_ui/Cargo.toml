@@ -9,11 +9,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+parva_det.workspace = true
 parva_gfx.workspace = true
+parva_l10n.workspace = true
 parva_text.workspace = true
 parva_platform.workspace = true
 taffy.workspace = true
 bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 profiling.workspace = true

@@ -546,6 +546,16 @@ pub enum VfsError {
     NoSuchLayer(usize),
 }
 
+/// Whether `name` is a valid layer name.
+pub(crate) fn is_valid_layer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 struct Layer {
     name: String,
     source: Box<dyn FileSource>,
@@ -561,6 +571,13 @@ pub struct RawFile {
     /// File contents.
     pub bytes: Vec<u8>,
 }
+
+/// The directory at the root of a layer that holds its interface definitions.
+///
+/// The UI pipeline reads it (`<layer>/ui` is a UI layer of its own); the content loader skips it,
+/// so a layer may carry both game content and interface, and the interface never changes the
+/// content or its fingerprint.
+pub const UI_DIR: &str = "ui";
 
 /// An ordered stack of layers: the first is the base, later layers are applied
 /// on top of earlier ones.
@@ -605,13 +622,7 @@ impl Vfs {
         source: impl FileSource + 'static,
     ) -> Result<usize, VfsError> {
         let name = name.into();
-        let valid = !name.is_empty()
-            && name.len() <= 64
-            && !name.starts_with('.')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-        if !valid {
+        if !is_valid_layer_name(&name) {
             return Err(VfsError::BadLayerName(name));
         }
         if self.layers.iter().any(|layer| layer.name == name) {
@@ -658,7 +669,8 @@ impl Vfs {
     }
 
     /// Reads every `.jsonc` and `.json` file of every layer, base first, in a
-    /// deterministic order (directories depth first, names sorted bytewise).
+    /// deterministic order (directories depth first, names sorted bytewise). The
+    /// [`UI_DIR`] directory at the root of a layer is skipped.
     /// Problems become diagnostics; files that were fine are still returned.
     pub(crate) fn scan(&self, diagnostics: &mut Diagnostics) -> Vec<RawFile> {
         let mut files = Vec::new();
@@ -745,6 +757,9 @@ impl ScanState<'_> {
                     &path,
                     "not a regular file or directory".to_string(),
                 ),
+                // The interface definitions of a layer live in `ui/` and are read by the UI
+                // pipeline; they are not game content.
+                EntryKind::Dir if dir.is_root() && entry.name == UI_DIR => {}
                 EntryKind::Dir => {
                     if depth + 1 > limits.max_dir_depth {
                         self.report(

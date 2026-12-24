@@ -13,7 +13,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::run::{
-    ChunksOut, SystemTimeOut, TickTimeOut, chunks_out, length, sim_error, systems_out,
+    ChunksOut, MAX_TICKS, MAX_YEARS, SystemTimeOut, TickTimeOut, chunks_out, length, sim_error,
+    systems_out,
 };
 use super::{ContentArgs, ContentInfo, GameInfo, hash, load_content};
 use crate::codes;
@@ -23,14 +24,19 @@ use crate::output::{CliError, Done, Render};
 /// Arguments of `bench`.
 #[derive(Args, Clone, Debug)]
 pub struct BenchArgs {
-    /// Simulated years to time.
-    #[arg(long, conflicts_with = "ticks", required_unless_present = "ticks")]
+    /// Simulated years to time (at most 10000).
+    #[arg(
+        long,
+        conflicts_with = "ticks",
+        required_unless_present = "ticks",
+        value_parser = clap::value_parser!(u32).range(..=i64::from(MAX_YEARS))
+    )]
     pub years: Option<u32>,
-    /// Ticks to time.
-    #[arg(long)]
+    /// Ticks to time (at most 4000000).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(..=MAX_TICKS))]
     pub ticks: Option<u64>,
-    /// Ticks to run first, untimed (caches, allocator).
-    #[arg(long, default_value_t = 0)]
+    /// Ticks to run first, untimed (caches, allocator); at most 4000000.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=MAX_TICKS))]
     pub warmup_ticks: u64,
     /// World seed.
     #[arg(long, default_value_t = 1)]

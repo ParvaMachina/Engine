@@ -2,7 +2,11 @@
 //! randomized equivalence checks live in `snapshot_props.rs`).
 
 use parva_det::{CanonWriter, Fx, StableHasher};
-use parva_sim::{AnyColumn, Arena, Cell, Column, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT};
+use std::cmp::Ordering;
+
+use parva_sim::{
+    AnyColumn, Arena, Cell, CellValue, Column, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT, ValueKind,
+};
 
 /// Independent restatement of the column hash definition (see `parva_sim::hash`).
 fn model_root(cells: &[u64], rows_per_chunk: usize) -> u64 {
@@ -337,4 +341,57 @@ fn arena_state_is_hashed_like_any_column() {
     for (b, a) in before.0.iter().zip(&after.0) {
         assert_ne!(b.1, a.1, "{} did not change", b.0);
     }
+}
+
+#[test]
+fn a_type_erased_column_reads_cells_as_values_and_reports_dirty_chunks() {
+    let mut column = Column::from_cells(1, [1u32, 2, 3, 4, 5]); // 2 rows per chunk
+    let erased: &dyn AnyColumn = &column;
+    assert_eq!(erased.cell_value(0), Some(CellValue::Unsigned(1)));
+    assert_eq!(erased.cell_value(4), Some(CellValue::Unsigned(5)));
+    assert_eq!(erased.cell_value(5), None);
+    assert!((0..3).all(|chunk| erased.is_dirty(chunk)));
+    assert!(!erased.is_dirty(3), "no such chunk");
+
+    column.clear_dirty();
+    column.set(2, 9); // chunk 1
+    let erased: &dyn AnyColumn = &column;
+    assert_eq!(
+        (0..3)
+            .map(|chunk| erased.is_dirty(chunk))
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
+
+    // Every built-in cell type has a value; the values keep the type's meaning.
+    assert_eq!(true.to_value(), CellValue::Bool(true));
+    assert_eq!((-3i32).to_value(), CellValue::Signed(-3));
+    assert_eq!(u64::MAX.to_value(), CellValue::Unsigned(u64::MAX));
+    assert_eq!(Fx::from_int(2).to_value(), CellValue::Fx(Fx::from_int(2)));
+}
+
+#[test]
+fn cell_values_compare_by_meaning_and_refuse_nonsense() {
+    use CellValue::*;
+    assert_eq!(Unsigned(3).compare(&Unsigned(4)), Some(Ordering::Less));
+    // Mixed signedness compares by mathematical value, with no wrap-around.
+    assert_eq!(
+        Unsigned(u64::MAX).compare(&Signed(-1)),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(Signed(-1).compare(&Unsigned(0)), Some(Ordering::Less));
+    assert_eq!(
+        Fx(parva_det::Fx::ONE).compare(&Fx(parva_det::Fx::ZERO)),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(Bool(false).compare(&Bool(true)), Some(Ordering::Less));
+    assert_eq!(Id(7).compare(&Id(7)), Some(Ordering::Equal));
+    // Different kinds and series do not compare.
+    assert_eq!(Unsigned(1).compare(&Fx(parva_det::Fx::ONE)), None);
+    assert_eq!(Id(1).compare(&Unsigned(1)), None);
+    assert_eq!(Series(vec![]).compare(&Series(vec![])), None);
+
+    assert!(ValueKind::Unsigned.comparable_with(ValueKind::Signed));
+    assert!(!ValueKind::Fx.comparable_with(ValueKind::Unsigned));
+    assert!(!ValueKind::Series.comparable_with(ValueKind::Series));
 }

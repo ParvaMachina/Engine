@@ -4,7 +4,7 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 
 | Binary | Commands | Built with |
 |---|---|---|
-| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
+| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
 | `parva` (no game) | `bake-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
 `sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
@@ -13,7 +13,8 @@ In the examples below, `sandbox ...` stands for `cargo run -q -p sandbox --no-de
 
 ## Conventions for agents and scripts
 
-- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts.
+- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts: a command that would replace a file exits `2` with `io.would_overwrite` unless `--force` is given, and `--dry-run` (on `run` and `bake-map`) checks everything without writing anything.
+- `capabilities` lists the commands, their flags, the schemas and the codes of a binary as data.
 - With `--format json`, **exactly one JSON document goes to stdout and nothing to stderr**, on success and on failure. With `--format text`, results go to stdout and errors to stderr as `error[<code>]: <message>`.
 - **Exit code `0` always and only means success.** Any other exit code comes with an error code from the [catalogue](error-codes.md).
 - Nothing in the output depends on the clock except the timing fields, which are fields of their own. `run` with the same game, content, scenario and seed prints the same final hash on every platform.
@@ -57,30 +58,54 @@ Runs the simulation without a window.
 | Option | Meaning |
 |---|---|
 | `--headless` | Accepted so that game binaries whose `run` can open a window share the command line; always on in this build. |
-| `--years <YEARS>` | Simulated years to run. |
-| `--ticks <TICKS>` | Ticks to run. Exactly one of `--years` and `--ticks` is required, and they exclude each other. |
-| `--seed <SEED>` | World seed (default `1`). |
-| `--scenario <SCENARIO>` | Scenario to start from (default: the game's ordinary new game). |
-| `--content <DIR>` | A content layer directory; repeat for more layers, base first. Without any, the game's default layers are used. |
+| `--years <YEARS>` | Simulated years to run, at most `10000`; with `--from-save`, counted from the date of the save. |
+| `--ticks <TICKS>` | Ticks to run, at most `4000000`. Exactly one of `--years` and `--ticks` is required, and they exclude each other. A value above the bound is a usage error (exit `2`). |
+| `--seed <SEED>` | World seed (default `1`). Not with `--from-save`: a save carries its seed. |
+| `--scenario <SCENARIO>` | Scenario to start from (default: the game's ordinary new game). Not with `--from-save`. |
+| `--from-save <FILE>` | Resume the world of a save (written by `--save-out`) instead of starting a new game. The save must come from this game and map, or the command exits `5` with `save.identity_mismatch`; a file that is not a save exits `5` with `save.invalid`. Its content may differ, see below. `--replay-out` then embeds the save, so the replay reproduces from it. |
+| `--content <DIR>` | A content layer directory; repeat for more layers, base first. Without any, the game's default layers are used. The `ui/` directory of a layer is its interface, not content, and is skipped. |
 | `--replay-out <FILE>` | Write the run as a replay file. |
 | `--hash-interval <N>` | Keep every N-th tick hash in the replay (default `1`; the last is always kept). |
 | `--save-out <FILE>` | Write the final state as a save file. |
-| `--trace-out <FILE>` | Write the world hash and every table hash of every tick, for `bisect --trace`. |
+| `--trace-out <FILE>` | Write the hash of the world, of every table, and of every column and chunk that changed, for every tick, for `bisect --trace` (format `parva-trace-2`). |
 | `--measure` | Time every tick and report the statistics. |
+| `--dry-run` | Build the content and the simulation, check the flags and the output files and say what the run would do (`result.planned`), without computing a tick or writing anything, not even a log. |
+| `--force` | Replace output files that exist. Without it an existing `--replay-out`, `--save-out` or `--trace-out` file exits `2` with `io.would_overwrite`; two outputs naming one file are a usage error. |
+| `--autosave` | Write numbered autosaves (every `autosave.interval_ticks` ticks) and the exit save into the data directory. `result.autosave.saves` lists the autosaves of the run that are still there after rotation (`autosave.keep`), `failures` the ones that could not be written; an exit save that cannot be written exits `3` with `io.write_failed`, after the other outputs are written. |
+| `--mode <dev\|release>` | Run mode (default: `dev` in a debug build, `release` otherwise; also `mode` in `config.jsonc`). |
+| `--data-dir <DIR>` | Directory of the engine's user files (`config/config.jsonc`, `data/autosaves`, `data/crashes`, `logs`, `cache`). By default the platform's user directories for the game. |
+| `--set <KEY=VALUE>` | Set a configuration value over `config.jsonc`, e.g. `recovery.enabled=false`; repeat for more. An unknown key exits `3` with `config.unknown_key`. |
+
+Development flags work in `dev` mode only; in `release` mode they exit `2` with `mode.dev_only`. None of them changes a world hash.
+
+| Development option | Meaning |
+|---|---|
+| `--shuffle-order <SEED[:entities]>` | Run the systems of each tick in an order drawn from `SEED` (with `:entities`, also the entities inside effects). Events get the sequence numbers entity order would give them, and entities whose effects add or remove rows keep their order among themselves, because row ids are state. So this mode cannot find a dependence among the entities that add or remove rows: a run with the same hash says nothing about them. A system that uses the event queue without declaring it exits `1` with `sim.undeclared_event_access`. |
+| `--verify-caches` | Recompute every derived cache after every tick; a cache that disagrees exits `1` with `sim.cache_mismatch`. |
+| `--watch-content` | Watch the content layers and swap changed content into the running simulation at a tick boundary; `result.watch` lists the swaps and the refused changes (the run keeps its content). The replay records the swaps. |
+| `--ticks-per-second <N>` | With `--watch-content`: run at most `N` ticks per second (1 to 10000), so that content can be edited while the run goes on. |
+| `--replay-content <embed\|fingerprint>` | With `--watch-content`: whether the replay carries the swapped content (default `embed`) or only its fingerprint. |
+| `--inject-fault <panic@TICK\|error@TICK>` | Make tick `TICK` fail on purpose, to test what follows a halt: the run exits `1` with `sim.failed` and writes its replay and crash bundle. The tick must be one the run computes. |
+
+A run that fails writes a crash bundle into the data directory (`details.crash_bundle`), unless `--set recovery.enabled=false`. Its `replay.prvr` reproduces a failure of the simulation; for a fault made by `--inject-fault`, which is no failure of the simulation, it ends before that tick and replays cleanly. With `log.file` (on by default) the run's log is also written below `logs/` in the data directory.
 
 ```console
 $ sandbox run --headless --years 1
 sandbox 0.0.0: ran 365 tick(s), tick 0 -> 365 (1401-01-01)
-final hash 0xfd6fa1506fef506e
-seed 1, scenario default, content cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6
-commands: 0 applied, 0 rejected
+final hash 0x8160b27e4f4c2e51
+seed 1, scenario default, content 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
+commands: 117 applied, 0 rejected
 ```
 
-The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario`, `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, and the files written.
+A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
+
+A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content (in the sandbox, an order of the AI that had not run yet: resume with the content the save was made with, or save at another tick). `replay` and `bisect` still demand the content of the recording.
+
+The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, and `planned`, `watch` and `autosave` (each `null` unless its flag was given).
 
 ### `sandbox validate`
 
-Compiles the content and reports every problem.
+Compiles the content and reports every problem. Content that compiles is then checked by the game for what only the game knows (for the sandbox: every country's capital is a land province of the map that no other country owns), so what validates here starts a game in `run`.
 
 | Option | Meaning |
 |---|---|
@@ -90,10 +115,14 @@ Compiles the content and reports every problem.
 ```console
 $ sandbox validate
 content is valid: 0 error(s), 0 warning(s)
-layers [base], 19 country, 4 modifier, 8 event; fingerprint cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6
+layers [base], 19 country, 8 modifier, 11 event, 1 recurring_action; fingerprint 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
 ```
 
-Content errors exit `4` with `content.invalid`; the diagnostics, each with its own `content.*` or `rules.*` code, a severity, `file`, `line`, `column` and a `help` text, are in `result.diagnostics` (the error itself says how many errors there are). A layer directory that cannot be opened exits `3` with `content.layer_unreadable`.
+Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no content file (no `.json` or `.jsonc` besides its `layer.jsonc` manifest and no translation) is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path.
+
+The translation files of the layers (`l10n/<locale>/**/*.ftl` or `l10n/<locale>.ftl`) are checked too: syntax and markup errors (`l10n.syntax`, `l10n.markup`), files that cannot be read (`l10n.unreadable`), and against the game's base locale the messages a locale lacks or adds (`l10n.untranslated`, `l10n.unknown_message`, warnings). A content text key is the Fluent message with its dots turned into hyphens: the text of `event.harvest_failure.title` is `event-harvest_failure-title = …`. When the layers hold any translation, a text key that the base locale does not define is a `content.missing_text_key` error; content without translations is not checked for it. A translation file whose placeables and calls nest more than 8 levels deep is an `l10n.syntax` error at the level that is one too many, and the file is skipped whole. A message that has more than 100 placeables with everything it refers to when formatted without parameters is an `l10n.syntax` error at the line it starts on. So is an entry that is skipped: one longer than 16 KiB, with a call of more than 32 arguments (counting those of the calls inside it), with a reference or a call as the value of a named argument, with a number of more than 18 decimals or with a `\u` escape without its digits. The check of the 100 placeables does work in proportion to the size of the translations; if they ask for more, one `l10n.syntax` error says how many patterns were not checked. The definitions under `ui/` are not checked by `validate`.
+
+The diagnostics, each with its own `content.*`, `rules.*`, `setup.*`, `layer.*` or `l10n.*` code, a severity, `file`, `line`, `column` and a `help` text, are in `result.diagnostics` (the error itself says how many errors there are). A layer directory that cannot be opened exits `3` with `content.layer_unreadable`.
 
 ### `sandbox replay <FILE>`
 
@@ -107,30 +136,152 @@ Re-runs a replay and verifies every recorded hash.
 
 ```console
 $ sandbox replay run.replay
-run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x97e0466ec5081799
+run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db458b1a2fdc
 ```
 
-A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
+A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
+
+A replay of a development run that swapped content is played with its swaps: at each recorded boundary the content bundle the replay embeds is compiled and bound by the game (`Game::bind_content`) and put under the simulation before that tick's commands. `content_swaps` in the result counts them. A swap whose content is not in the file, does not build, or that the game cannot bind exits `5` with `replay.swap_failed`, naming the swap and its tick. `bisect`, `inspect`, `query`, `diff` and `explain` play replays the same way.
 
 ### `sandbox bisect <FILE>`
 
-Finds the first tick (and table) where a replay diverges from the current build.
+Finds where a replay diverges from the current build, as narrowly as what it can compare with allows.
 
 | Option | Meaning |
 |---|---|
 | `<FILE>` | The replay file. |
-| `--trace <FILE>` | A trace from the reference build (`run --trace-out`); adds the table level. |
+| `--trace <FILE>` | A trace from the reference build (`run --trace-out`, format `parva-trace-2`); adds the table, column and chunk levels. |
+| `--against <FILE>` | A second replay, played next to the first from the same start tick; adds the cell level. Excludes `--trace`. |
+| `--against-content <DIR>` | Content layers of the second replay (repeat for more; default: the same as the first's). Needs `--against`. |
+| `--limit <N>` | With `--against`: most cell differences to list (default `16`, at most `1000`). |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
-| `--ignore-identity` | Run even when the replay was recorded with other content or another map. |
+| `--ignore-identity` | Run even when a replay was recorded with other content or another map. |
+
+What the answer holds depends on what it was compared with:
+
+| Compared with | The answer |
+|---|---|
+| the replay's own hashes (nothing given) | the first tick whose hash differs; a window when the replay keeps fewer hashes than ticks (`--hash-interval`) |
+| a trace | the tick, the tables whose hash differs, the columns whose root differs, and in each the chunks whose leaf differs with the rows they cover (`row_start..row_end`). A trace holds hashes, not cells, so the rows are a range |
+| a second replay | the tick, the tables, and the cells that differ: table, row, column and the value in each replay (`before` is the second replay, `after` the first) |
+
+With `--against` both replays are played by this build, so agreement between them does not say that either went as it was recorded. Each is therefore also checked against its own recorded hashes, to its last one (at most `4000000` ticks from the start), also past the tick where the two part. `result.not_reproduced` lists the replays this build does not reproduce, the first replay first: `file`, `tick` (the first recorded tick whose hash differs), `window_start` (the tick after the last matching hash; below `tick` when the replay keeps fewer hashes than ticks), `recorded_hash`, `actual_hash` and `error` (set, with the hashes `null`, when a tick after the comparison could not be played). The list is empty when both reproduce and `null` without `--against`; the text output adds a `warning:` line for each entry. The exit code is `0` as for any other answer. A listed replay is no reference for the run that recorded it: run `sandbox replay` on it.
 
 ```console
 $ sandbox bisect run.replay --trace run.trace
 run.replay: no divergence (730 hashes compared against trace)
 ```
 
-The JSON `result` has `diverged`, `tick`, `window_start`, `exact`, `expected_hash`, `actual_hash`, `tables` and `hashes_checked`; the fields about the divergence are `null` when there is none. `exact` is `false` when the replay keeps fewer hashes than ticks (see `run --hash-interval`): the answer is then the window `window_start` to `tick`. With a trace the answer names the first tick and the tables whose hash differs. Finding a divergence is the command's result, so it exits `0`; read `diverged`.
+The JSON `result` has `diverged`, `tick`, `window_start`, `exact`, `level` (the finest level reached: `tick`, `table`, `column`, `chunk` or `cell`), `expected_hash`, `actual_hash`, `tables`, `columns` (with a trace), `changes` and `changes_truncated` (with `--against`; the same entries `diff` prints), `hashes_checked` and `not_reproduced` (below); the fields about the divergence are `null` when there is none. `exact` is `false` when the replay keeps fewer hashes than ticks: the answer is then the window `window_start` to `tick`. Finding a divergence is the command's result, so it exits `0`; read `diverged`.
 
-A typical hunt for a nondeterminism bug: on the reference build run `run --replay-out a.replay --trace-out a.trace`, copy both files to the suspect build, and run `bisect a.replay --trace a.trace`.
+A trace is `parva-trace-2`: the world hash, every table hash and, below them, the root of every column and the leaf of every chunk, written as what changed since the tick before. A trace of another format (`parva-trace-1`) is refused with `trace.invalid`: record the reference run again. A trace is also refused when it is of another game, seed, scenario, start tick or content, when it lacks an entry for a tick, and, for a replay that starts from a save, when the world it began from is not the save's.
+
+A typical hunt for a nondeterminism bug: on the reference build run `run --replay-out a.replay --trace-out a.trace`, copy both files to the suspect build, and run `bisect a.replay --trace a.trace`. To see which cell an experiment changed, record two replays and run `bisect a.replay --against b.replay`.
+
+### `sandbox inspect <FILE>`
+
+Describes what a world is made of: its tables with their columns (type, relation, history ring, rows per chunk), live rows and hash; the resources it carries; the events waiting; and, for a replay, the systems that run.
+
+| Option | Meaning |
+|---|---|
+| `<FILE>` | A save or a replay (told apart by their magic bytes). |
+| `--tick <TICK>` | For a replay: play it to this tick first (from its start tick to its end tick; default its end). A save is at the one tick it was written at; another tick is `state.tick_out_of_range`. |
+| `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. |
+| `--content <DIR>`, `--ignore-identity` | As for `replay`: a replay is built from content; a save needs none. |
+
+A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
+
+### `sandbox query <FILE> --table <NAME>`
+
+Reads the rows of a table. The state is chosen as for `inspect`.
+
+| Option | Meaning |
+|---|---|
+| `--table <NAME>` | The table to read. |
+| `--where <EXPR>` | A condition a row must satisfy, in the rule language, with the table as its scope: `--where 'country.treasury < 100 and country.capital.development > 3'`. It is compiled against the tables of the world, so a mistake is reported with its position (`query.invalid_expression`: `details.rule_code`, `line`, `column`), and evaluated by the evaluator rules run on. |
+| `--select <COLUMNS>` | The columns to return, comma separated (default: all, in declaration order). |
+| `--order-by <COLUMN[:desc]>` | Sort by a column; equal keys keep slot order. A history ring cannot be sorted. |
+| `--limit <N>` | Most rows to return (default `1000`, at most `1000000`). |
+
+```console
+$ sandbox query run.replay --tick 365 --table country --where 'country.treasury > 100 and country.ai' --select tag,treasury --order-by treasury:desc --limit 3
+run.replay: 3 of 14 row(s) of country at tick 365
+row	tag	treasury
+1:0	6713953	681.5712
+0:0	6911073	642.2919
+2:0	6648688	486.7885
+```
+
+`matched` counts every row that satisfies the condition, `returned` the rows listed. Each cell is `{ "kind": ..., "value": ... }`: `bool`, `unsigned` and `signed` carry JSON values; `fx` is its exact decimal text; `id` is `index:generation` (or `none`); `series` is the samples of a history ring. An unknown table or column is `query.rejected`.
+
+### `sandbox diff <FILE_A> <FILE_B>`
+
+Lists what differs between two states, down to the cell: the tables are compared by hash, then the columns by root, then the chunks by leaf, and only the cells of the chunks that differ are read, so the cost follows what changed. Each file is a save, or a replay played to `--tick` (the same for both).
+
+| Option | Meaning |
+|---|---|
+| `--tick <TICK>`, `--content <DIR>`, `--ignore-identity` | As for `inspect`, applied to both files. |
+| `--limit <N>` | Most differences to list (default `1000`, at most `1000000`). |
+
+Two states with the same hash are `identical: true` with an empty `changes`. Differences are the result, not a failure: the command exits `0`. A change is one of `tick`, `events`, `table_added`, `table_removed`, `table_reshaped`, `rows_added`, `rows_removed`, `chunk_rows`, `scalar` and `cell` (table, row, generation, column, `before`, `after`); `truncated` says the limit cut the list.
+
+### `sandbox explain <FILE>`
+
+Explains why a value is what it is, and why a content event did or did not happen. Exactly one of:
+
+| Option | Meaning |
+|---|---|
+| `--expr <EXPR>` | The value of a rule-language expression with the value of every sub-expression (the branch of an `if` that was not taken is listed as `not_taken`, with its own values). `--scope <NAME=SLOT>` binds a scope, named like its table, to a live row; repeat for more. |
+| `--cell <TABLE:ROW:COLUMN>` | The value of one cell and what wrote it last: a command, the effects of a system, an exclusive system or an event subscriber, and the tick. Needs a replay, which is played with write attribution on; a cell nothing wrote since the start has no writer (`attribution_since` says where the record begins). |
+| `--decisions` | What every command and event subscriber of the last tick played decided: the outcome of each command with the reason a refused one was refused (the key, its parameters and its causes), and the random coordinates of the draws. Needs a replay, which is played with the causality log on. `--tick T` lists the decisions of tick `T-1`. |
+
+The state is chosen as for `inspect`. `--cell` and `--decisions` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
+
+| Option | Meaning |
+|---|---|
+| `--event <ID> --scope <TABLE=SLOT>` | Why the content event `ID` did or did not happen for one row of the table it is scoped to: `now`, what its trigger says in the tick asked about, with every value and the conditions that did not hold (`unmet`; of a condition written `a and b`, the operands that were false); `probability`; `last_draw`, the last pulse that weighed it for the row; `last_firing`, the last time it came due; and `starters`, every option, `immediate` list and recurring action that can start it, with the last time each ran towards the row, the option chosen and the conditions on the way (`tick` is absent for one that did not). Needs a replay; `--tick T` asks about tick `T-1`. An unknown event, another table or a slot without a row exits `2` with `query.rejected`. |
+
+With `--decisions`, the decision of the subscriber that fires content events carries `content_event`: the event's id, the row, `origin` (`pulse` or `chain`), whether it fired and why not (`dropped`: `row_gone`, `chain_budget` or `not_allowed`), the trigger and the history when it came due (`evaluation`, absent for `row_gone`), and either the `draw` that queued it or `started_by`, the event, option or recurring action that did, with its conditions.
+
+The decision for an event the content no longer has carries no `content_event`.
+
+The conditions of events are evaluated during the replay, on the state the engine evaluated them on (the trigger of a recurring action on the state it was decided on, the `if`s of an effect list on the state the list was applied to). That is in the middle of a tick, so the values can differ from those `--expr` reports for the state at the end of it. A draw or a start that happened before the first tick of the replay is not seen (`draw` or `started_by` is absent).
+
+### `sandbox test-rules <PATH>...`
+
+Runs rule unit tests. A `PATH` is a test file or a directory searched for `.json` and `.jsonc` files (links are skipped). A test states a small world, one rule and what it must give; the rule is compiled against the game's rule schema and evaluated against that world only, so no simulation runs.
+
+| Option | Meaning |
+|---|---|
+| `<PATH>...` | Test files or directories. |
+| `--content <DIR>` | Content layers, for rules written as `{"from": ...}`; repeat for more, base first. |
+
+```jsonc
+{
+  "tests": [
+    {
+      "name": "a rich open region qualifies",
+      "world": { "region": { "0": { "wealth": 100, "open": true } } },  // table, row, columns
+      "scopes": { "region": 0 },                                        // scope name, row
+      "condition": "region.open and region.wealth > 50",                // or "value" or "effects"
+      "expect": true
+    },
+    {
+      "name": "the harvest event takes grain",
+      "world": { "region": { "0": { "wealth": 100 } } },
+      "scopes": { "region": 0 },
+      "effects": { "from": { "kind": "event", "id": "base:harvest", "field": "/options/0/effects" } },
+      "expect": { "writes": [ { "target": "region.wealth", "row": 0, "op": "add", "value": -10 } ] }
+    }
+  ]
+}
+```
+
+The names above are examples; `schema rules` lists the tables, columns and scopes of the game. Each test has exactly one of `condition` (a trigger; `expect` is `true` or `false`), `value` (an expression; `expect` is its value) and `effects` (a list of effects; `expect` is `writes` of `{target, row, op, value}` and `events` of `{id, row, delay_days}`, both compared in order). A test may also set `now` (`tick`, `year`, `month`, `day`) and `fired` events (`id`, `table`, `row`, `age_days`). Numbers have at most four decimal places. A test that does not hold, and a rule that does not compile, fail the command with exit `1` (`rules.test_failed`); `result.tests` says which and why. A file that is not a valid test file, or no test at all, exits `3` (`rules.test_invalid`).
+
+### `sandbox capabilities`
+
+Lists what the binary can do, as data: the commands with their flags, the names `schema output` knows, the schema targets, the content kinds, the exit codes and the error codes.
 
 ### `sandbox schema`
 
@@ -139,10 +290,12 @@ Prints a published schema. Subcommands:
 | Subcommand | Prints |
 |---|---|
 | `schema content` | The JSON Schema of the content files (generated from the game's Rust types). |
-| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `schema`, `bench`, `bake-map`, `save-dump`. |
+| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`. |
 | `schema errors` | The error code catalogue and the exit codes (see [error-codes.md](error-codes.md)). |
+| `schema docs` | The documentation of the content kinds (every field) and of the commands. |
+| `schema rules` | The rule dictionary of the game: scopes, tables, columns, modifier keys, functions, operators and ceilings. |
 
-Schemas are printed as JSON in both formats. Under `--format json` the document is wrapped in the envelope as `result: { "target": ..., "document": ... }`.
+Schemas are printed as JSON in both formats; `docs` and `rules` print Markdown in text format. Under `--format json` the document is wrapped in the envelope as `result: { "target": ..., "document": ... }`.
 
 ### `sandbox bench`
 
@@ -150,7 +303,7 @@ Times the simulation tick by tick.
 
 | Option | Meaning |
 |---|---|
-| `--years <YEARS>` / `--ticks <TICKS>` | How long to time. Exactly one is required. |
+| `--years <YEARS>` / `--ticks <TICKS>` | How long to time. Exactly one is required. Bounded like `run`: at most `10000` years or `4000000` ticks (also for `--warmup-ticks`); above it is a usage error. |
 | `--warmup-ticks <WARMUP_TICKS>` | Ticks to run first, untimed (caches, allocator); default `0`. |
 | `--seed <SEED>` | World seed (default `1`). |
 | `--scenario <SCENARIO>` | Scenario to start from. |
@@ -169,9 +322,11 @@ Bakes a map source directory into a map artifact.
 
 | Option | Meaning |
 |---|---|
-| `<SOURCE_DIR>` | The map source directory (`provinces.png`, `provinces.jsonc`, optional `adjacency_overrides.jsonc`). |
+| `<SOURCE_DIR>` | The map source directory (`provinces.png`, `provinces.jsonc`, optional `adjacency_overrides.jsonc` and `geography.jsonc`). |
 | `-o, --out <FILE>` | Where to write the artifact. |
 | `--check` | Check the source and report, but write nothing. |
+| `--dry-run` | Bake and report where the artifact would be written (`result.would_write`), without writing it. |
+| `--force` | Replace the artifact file if it exists; without it an existing file exits `2` with `io.would_overwrite`. |
 
 ```console
 $ parva bake-map games/sandbox/map/source --check
@@ -199,7 +354,7 @@ A file that is corrupt, truncated, above a limit or of an unsupported version ex
 
 ### `parva schema`
 
-`schema output <COMMAND>` and `schema errors` work as in `sandbox`. `schema content` needs a game and exits `2` with `usage.requires_game`; use `sandbox schema content`.
+`schema output <COMMAND>` and `schema errors` work as in `sandbox`. `schema content`, `schema docs` and `schema rules` need a game and exit `2` with `usage.requires_game`; use `sandbox schema ...`.
 
 ## The windowed client
 
@@ -207,12 +362,28 @@ A file that is corrupt, truncated, above a limit or of an unsupported version ex
 
 | Flag | Meaning |
 |---|---|
-| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches the map mode. |
-| `--smoke-offscreen [--frames N]` | The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
-| `--bench` | The frame-time measurement, in a window, on a 1920 by 1080 logical window. The verdict is the `RESULT:` line (`PASS`, `FAIL` or `INVALID`). |
+| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches between the political and the development map (from the debug map, back to political), `F12` opens and closes the developer tools (closed at the start). |
+| `--smoke-offscreen [--frames N]` | `N` is at least `180` (default `240`); a smaller value is a command line error (exit `2`), because the script needs about 110 frames and its result would depend on the machine. The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, shows the debug map and the Turkish panels, swaps the content of the running game, follows an event chain to the player's choice, answers it, loads the save made before the swap and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
+| `--bench` | The frame-time measurement, in a window. The frames are drawn into 1920 by 1080 physical pixels at interface scale 1 on every display (see below). The verdict is the `RESULT:` line (`PASS`, `FAIL` or `INVALID`). |
 
-Modifiers: `--seed <N>`, `--save <FILE>` (where Save writes and Load reads; default `sandbox.prvs`), `--content <DIR>` (repeatable), `--no-devtools`, `--screenshot <FILE>` (writes the last frame of a smoke run as a PNG), `--frames <N>`.
+Modifiers: `--seed <N>`, `--save <FILE>` (where Save writes and Load reads; default `sandbox.prvs`), `--content <DIR>` (repeatable), `--ui-layer <DIR>` (repeatable), `--locale <en|tr>` (default `en`; the button on the panel switches it in the window), `--no-devtools` (leaves the developer tools out), `--screenshot <FILE>` (writes the last frame of a smoke run as a PNG), `--frames <N>`.
 
-`--bench` has diagnostic switches (`--bench-no-borders`, `--bench-no-lod`, `--bench-split-passes`, `--bench-no-vsync`, `--bench-gpu-filler <1-64>`, `--bench-dump <FILE>`). Any switch that changes what is measured makes the verdict `INVALID`: a diagnostic run explains a result, it never passes one.
+The panels are data: `games/sandbox/content/ui/*.jsonc` holds the screens, styles, theme colours and bindings, and `games/sandbox/content/l10n/<locale>/*.ftl` holds the client's own texts. The texts of the content itself (the names of countries and modifiers, events and their options) belong to the content layers, in `<layer>/l10n/<locale>/`, under the keys their definitions name (`name`, `title`, `description`, `label`); the base content's are in `games/sandbox/content/base/l10n/`. A layer, of content (`--content`) or of the interface only (`--ui-layer`), is read the same way: its `ui/` directory (with its own `layer.jsonc`) patches or adds panel definitions and its `l10n/<locale>/` directory adds or replaces messages. The content loader skips `ui/`, so it changes neither the content nor its fingerprint. The panels are set in DejaVu Sans, which the game ships.
+
+The first country the player plays is Italy; "Play as" on the province panel takes another, and the AI takes over the one left. An event with a choice opens a window; its option is chosen there, and the default is taken at the deadline it names. The notifications on the left tell what happened.
+
+When a choice comes up while the game runs, the game stops on that very day, at every speed and also while the window is minimised; the top panel and the window say why, and it goes on at the speed it had once every waiting choice is answered. A game that was paused stays paused (the client runs the one day that applies the answer, so the window closes). A key pressed before the stop is on the screen does not run past it: `Space` then counts as the pause it was meant as, and a speed key sets the speed the game goes on at. After that, `Space` or a speed key runs on without answering: the same choice does not stop the game again, a new one does, and after a speed set by hand nothing goes on by itself. Loading a running game with a waiting choice stops it at once; going back on the timeline stops the game again when it comes to a choice it has to ask anew. The simulation is not told: saves, replays and the command line run the same without it.
+
+Save writes the game as it stands. An order that waits for its day (a tax order, a choice, "Play as") is applied first, by running one day; the client's own order that says who plays at the start does not count.
+
+A window narrower than 1000 logical pixels shows the first three columns of the country table, so that the map stays in view between the panels. The client logs warnings and errors to stderr; that is the log its notifications refer to. The command line commands are not affected: with `--format json` they write nothing to stderr.
+
+The debug map mode paints a column of the province table; choosing it again moves to the next column (development, owner, kind, population, besieger, siege days).
+
+In a debug build the client reloads changed content, UI definitions, translations and shaders while it runs, and records a timeline for the developer tools. A change of content that adds, removes or reorders definitions or event options is refused with a notification (`swap.needs_restart`) that names the content kinds; restart the game. Content that does not build leaves the old content running: the notification shows the first problem and how many more there are, and the log has all of them. The notification is taken back when the files load again (the same holds for UI definitions and translations). Release builds (and `--bench`) reload nothing.
+
+`--bench` measures one surface whatever the display: 1920 by 1080 physical pixels at interface scale 1, in a window of 1920 by 1080 logical points without decorations. On a HiDPI Mac the system stretches that surface over the window, so the picture looks soft; on other systems the window itself is 1920 by 1080 physical pixels. The `window:` line of the report says what was drawn and, separately, the display's scale and the window's size; a run that did not draw every measured frame into 1920 by 1080 at scale 1 is `INVALID`. A change of the window or of the display during the run is marked on that line. It is the shipped game that is measured: a run with `--content` or `--ui-layer`, or one in which the country table or the nested tooltip the script works with did not come on screen, is `INVALID` too. `--bench-native-scale` draws at the display's own resolution and scale, to see what that costs; its verdict is always `INVALID`.
+
+`--bench` has diagnostic switches (`--bench-native-scale`, `--bench-no-borders`, `--bench-no-lod`, `--bench-split-passes`, `--bench-no-vsync`, `--bench-gpu-filler <1-64>`, `--bench-dump <FILE>`). Any switch that changes what is measured makes the verdict `INVALID`: a diagnostic run explains a result, it never passes one.
 
 The client opens a window, so do not run `--play` or `--bench` in a container or over SSH without a display. `PARVA_REQUIRE_GPU=1` turns a missing adapter into an error instead of a skip.

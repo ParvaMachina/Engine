@@ -286,3 +286,27 @@ fn the_table_swallows_pointer_input_and_the_scroll_wheel() {
     // A header cell has a hover highlight; the empty strip right of the table is not covered.
     let _ = (center, move_to_node);
 }
+
+#[test]
+fn the_rows_reach_the_right_edge_of_a_wider_table_and_keep_the_columns_in_a_narrower_one() {
+    let data = People::new(ROWS);
+    let columns_width = 90.0 + 210.0 + 120.0 + 90.0;
+    for window in [800.0, 300.0] {
+        let mut ui = Ui::new(window, 600.0, 1.0);
+        let root = ui.root();
+        let id = ui.add_table(
+            root,
+            Style {
+                flex_grow: 1.0,
+                ..flex_column()
+            },
+            &columns(),
+        );
+        settle(&mut ui, |ui| ui.update_table(id, &data));
+        let table = ui.table(id).expect("table");
+        let viewport = ui.rect(table.viewport_node());
+        let row = ui.rect(table.row_node(0).expect("row"));
+        assert_eq!(row.x, viewport.x, "at {window}");
+        assert_eq!(row.w, viewport.w.max(columns_width), "at {window}");
+    }
+}

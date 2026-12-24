@@ -1,0 +1,17 @@
+{
+  "description": "Developing a province costs gold at once and raises its development when the works are done, months later.",
+  "seed": 1,
+  "players": ["ita"],
+  "steps": [
+    { "do": "run", "days": 1 },
+    { "do": "expect_country", "country": "ita", "values": { "treasury": "208.07" } },
+    { "do": "build", "country": "ita", "province": "fra_paris", "refused": "command.not_your_province" },
+    { "do": "build", "country": "ita", "province": "ita_genova" },
+    { "do": "run", "days": 1 },
+    { "do": "expect_country", "country": "ita", "values": { "treasury": "148.07" } },
+    { "do": "expect_province", "province": "ita_genova", "values": { "owner": "ita", "development": { "at_least": "5", "at_most": "5.5" } } },
+    { "do": "build", "country": "ita", "province": "ita_genova", "refused": "build.already_building" },
+    { "do": "run", "days": 300 },
+    { "do": "expect_province", "province": "ita_genova", "values": { "development": { "at_least": "6" } } }
+  ]
+}

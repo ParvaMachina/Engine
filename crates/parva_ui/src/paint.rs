@@ -9,7 +9,9 @@ use parva_gfx::{Batcher2d, Color, DrawList, GfxError, Gpu, Rect, Resources, wgpu
 use parva_text::{GlyphAtlas, ShapedText, TextError, TextSystem};
 use taffy::NodeId;
 
-use crate::layout::text_style;
+use crate::layout::{rich_style, text_style};
+use crate::rich::RichSpec;
+use crate::style::pal;
 use crate::tree::{Content, Tree};
 use crate::ui::Ui;
 
@@ -61,6 +63,8 @@ pub struct PaintState {
     pub hovered: Option<NodeId>,
     /// The node the primary button went down on.
     pub pressed: Option<NodeId>,
+    /// The link under the pointer: the rich text node and the link number in its text.
+    pub link: Option<(NodeId, u32)>,
 }
 
 /// Records the whole tree into `list`. Call after layout.
@@ -113,19 +117,21 @@ impl Painter<'_> {
         };
         list.rounded_rect(rect, visual.radius, fill, visual.border);
 
-        if let Content::Text(spec) = &data.content
-            && !spec.text.is_empty()
-            && !rect.intersect(&list.clip()).is_empty()
-        {
-            let shaped = self
-                .text
-                .shape(&spec.text, &text_style(spec), spec.wrap, 1.0);
-            let (_, height) = shaped.size();
-            let x = (rect.x + spec.inset_x).round();
-            let y = rect.y + ((rect.h - height) * 0.5).floor().max(0.0);
-            list.push_clip(rect);
-            self.sink.text(list, shaped, (x, y), spec.color);
-            list.pop_clip();
+        match &data.content {
+            Content::Text(spec)
+                if !spec.text.is_empty() && !rect.intersect(&list.clip()).is_empty() =>
+            {
+                let style = text_style(spec).with_family(self.text.ui_family().clone());
+                let shaped = self.text.shape(&spec.text, &style, spec.wrap, 1.0);
+                let (_, height) = shaped.size();
+                let x = (rect.x + spec.inset_x).round();
+                let y = rect.y + ((rect.h - height) * 0.5).floor().max(0.0);
+                list.push_clip(rect);
+                self.sink.text(list, shaped, (x, y), spec.color);
+                list.pop_clip();
+            }
+            Content::Rich(spec) => self.rich(id, rect, spec, list),
+            _ => {}
         }
 
         if visual.clip {
@@ -141,6 +147,69 @@ impl Painter<'_> {
         }
     }
 }
+
+impl Painter<'_> {
+    /// Styled text: glyphs by colour layer, underlines, inline icons and the highlight under
+    /// the hovered link.
+    fn rich(&mut self, id: NodeId, rect: Rect, spec: &RichSpec, list: &mut DrawList) {
+        if spec.rich.text.is_empty() || rect.intersect(&list.clip()).is_empty() {
+            return;
+        }
+        let style = rich_style(spec).with_family(self.text.ui_family().clone());
+        let shaped = self.text.shape_rich(&spec.rich, &style, spec.wrap, 1.0);
+        let (_, height) = shaped.size();
+        let x = (rect.x + spec.inset_x).round();
+        let y = rect.y + ((rect.h - height) * 0.5).floor().max(0.0);
+        list.push_clip(rect);
+        if let Some((node, number)) = self.state.link
+            && node == id
+        {
+            for link in shaped.link_rects().iter().filter(|r| r.link == number) {
+                list.rounded_rect(
+                    Rect::new(x + link.x, y + link.y, link.width, link.height),
+                    2.0,
+                    Some(spec.link_color.with_alpha_scaled(LINK_HIGHLIGHT)),
+                    None,
+                );
+            }
+        }
+        if shaped.runs().iter().all(|run| run.color.is_none()) {
+            self.sink.text(list, shaped, (x, y), spec.color);
+        } else {
+            // The atlas draws one colour at a time.
+            for (color, layer) in shaped.color_layers() {
+                self.sink
+                    .text(list, &layer, (x, y), color.unwrap_or(spec.color));
+            }
+        }
+        for line in shaped.underlines() {
+            list.rounded_rect(
+                Rect::new(x + line.x, y + line.y, line.width, line.thickness),
+                0.0,
+                Some(line.color.unwrap_or(spec.color)),
+                None,
+            );
+        }
+        for placed in shaped.inline_boxes() {
+            let icon = Rect::new(x + placed.x, y + placed.y, placed.width, placed.height);
+            let colour = usize::try_from(placed.id)
+                .ok()
+                .and_then(|index| spec.icons.get(index))
+                .and_then(|(_, colour)| *colour);
+            match colour {
+                Some(colour) => list.rounded_rect(icon, ICON_RADIUS, Some(colour), None),
+                // An icon the theme does not know shows as an empty box: visible, not silent.
+                None => list.rounded_rect(icon, ICON_RADIUS, None, Some((pal::MUTED, 1.0))),
+            }
+        }
+        list.pop_clip();
+    }
+}
+
+/// Alpha of the highlight under the hovered link.
+const LINK_HIGHLIGHT: f32 = 0.22;
+/// Corner radius of an inline icon, in pixels.
+const ICON_RADIUS: f32 = 3.0;
 
 /// Owns what drawing the UI on a device needs: the 2D batcher and the glyph atlas.
 pub struct UiRenderer {
@@ -198,6 +267,18 @@ impl UiRenderer {
     /// Records the prepared frame into `pass`.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.batcher.draw(pass);
+    }
+
+    /// Replaces the WGSL of the UI's quad batcher (`name` is `parva_gfx::QUAD_SHADER`) with
+    /// `source`; the next frame draws with it. When the text does not compile or cannot make the
+    /// pipelines, the error comes back and the old shader keeps drawing.
+    ///
+    /// # Errors
+    ///
+    /// The batcher's refusal ([`Batcher2d::reload_shader`]).
+    pub fn reload_shader(&mut self, gpu: &Gpu, name: &str, source: &str) -> Result<(), UiError> {
+        self.batcher.reload_shader(gpu, name, source)?;
+        Ok(())
     }
 
     /// The batcher (statistics, the draw list of the last frame).

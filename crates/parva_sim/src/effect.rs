@@ -11,13 +11,25 @@
 //! handlers, commands) does so through an [`ApplyCtx`]. A context created for a
 //! system or handler is restricted to its declared [`Access`]; the one a
 //! command gets is not, because commands are the authority on state changes.
+//!
+//! A decide system that wants something done *as a command* (the AI sending the
+//! orders a player would send) says so with [`EffectSink::command`]. The command
+//! does not run in the tick that asked for it: it runs at the next tick
+//! boundary, in the engine's **internal lane**, after the commands that came from
+//! outside, validated and applied exactly like theirs and logged with its source.
+
+use std::any::Any;
+use std::cell::Cell;
+use std::sync::Arc;
 
 use parva_det::RngStream;
 use parva_det::rng::mix64;
 
 use crate::calendar::{Date, TickInfo};
-use crate::command::Issuer;
-use crate::events::{EventHandle, EventHandlers, EventKind};
+use crate::command::{Command, DynCommand, Issuer};
+use crate::events::{EventAccessError, EventHandle, EventHandlers, EventKind};
+use crate::notify::{Notes, Notification};
+use crate::resource::{Resource, ResourceError};
 use crate::system::{Access, AccessMode, SystemError, TableAccessError};
 use crate::table::Table;
 use crate::world::World;
@@ -28,7 +40,9 @@ const COMMAND_STREAM: u32 = u32::MAX;
 const EVENT_STREAM: u32 = u32::MAX - 1;
 
 const COMMAND_SALT_TAG: u64 = 0x434D_445F_5341_4C54; // "CMD_SALT"
+const INTERNAL_SALT_TAG: u64 = 0x494E_545F_5341_4C54; // "INT_SALT"
 const EVENT_SALT_TAG: u64 = 0x4556_545F_5341_4C54; // "EVT_SALT"
+const SUBSCRIBER_SALT_TAG: u64 = 0x5355_425F_5341_4C54; // "SUB_SALT"
 
 /// Salt that keeps the random draws of two commands of one tick apart.
 fn command_salt(issuer: Issuer, seq: u64) -> u64 {
@@ -40,21 +54,73 @@ fn event_salt(seq: u64) -> u64 {
     mix64(seq ^ EVENT_SALT_TAG)
 }
 
+/// What a development tool hands the game code of a running simulation
+/// ([`Sim::set_probe`](crate::Sim::set_probe)) to report to, so that the tool can
+/// see a decision **at the moment it is taken**, on the state it was taken on.
+/// The code asks for its own type ([`ApplyCtx::probe`],
+/// [`DecideCtx::probe`](crate::DecideCtx::probe)) and does nothing when there is
+/// none.
+///
+/// A probe is not state and must not change what the code does: it is in neither
+/// the hash nor a save, and a run with one is the run without one.
+pub type Probe = Arc<dyn Any + Send + Sync>;
+
+/// What a context writes besides the world: the notification buffer, the
+/// ceiling of the event history and the installed probe.
+pub(crate) struct Outputs<'a> {
+    pub(crate) notes: &'a mut Notes,
+    pub(crate) history_capacity: u32,
+    pub(crate) probe: Option<&'a Probe>,
+}
+
+/// Where the random draws of a command, an event subscriber or a system come
+/// from: the part of a stream's coordinate that the thing running fixes. The rest
+/// is the world seed, the tick, and the `entity` and `purpose` the caller asks
+/// [`ApplyCtx::rng`] with; [`RngCoord::rng`] puts them together and gives the
+/// very stream `ApplyCtx::rng` handed out, which is how a recorded decision
+/// shows which draw it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RngCoord {
+    /// The stream coordinate: a system's registration index, or the one shared
+    /// by commands, or the one shared by event subscribers.
+    pub stream: u32,
+    /// What keeps two commands or two subscribers of one tick apart (`0` for a
+    /// system); folded into the entity coordinate.
+    pub salt: u64,
+}
+
+impl RngCoord {
+    /// The stream for `(seed, tick, entity, purpose)` at this coordinate.
+    pub fn rng(&self, seed: u64, tick: u64, entity: u64, purpose: u32) -> RngStream {
+        RngStream::new(seed, tick, self.stream, entity ^ self.salt, purpose)
+    }
+}
+
 /// What is running in a context: its random-stream coordinates and issuer.
 #[derive(Clone, Copy)]
 pub(crate) struct Origin {
     stream: u32,
     salt: u64,
     issuer: Option<Issuer>,
+    event_seq: Option<u64>,
 }
 
 impl Origin {
+    /// The coordinate its random draws come from.
+    pub(crate) fn coord(&self) -> RngCoord {
+        RngCoord {
+            stream: self.stream,
+            salt: self.salt,
+        }
+    }
+
     /// A system (or one of its effects); `id` is the system's registration index.
     pub(crate) fn system(id: u32) -> Origin {
         Origin {
             stream: id,
             salt: 0,
             issuer: None,
+            event_seq: None,
         }
     }
 
@@ -64,21 +130,48 @@ impl Origin {
             stream: COMMAND_STREAM,
             salt: command_salt(issuer, seq),
             issuer: Some(issuer),
+            event_seq: None,
         }
     }
 
-    /// An event handler running the event with sequence number `seq`.
-    pub(crate) fn event(seq: u64) -> Origin {
+    /// An internal-lane command of `issuer` at position `seq` of its boundary.
+    ///
+    /// Keyed apart from [`Origin::command`]: an issuer's external command and its
+    /// internal one may share `(issuer, seq)` and must not replay each other's draws.
+    pub(crate) fn internal_command(issuer: Issuer, seq: u64) -> Origin {
+        Origin {
+            stream: COMMAND_STREAM,
+            salt: mix64(command_salt(issuer, seq) ^ INTERNAL_SALT_TAG),
+            issuer: Some(issuer),
+            event_seq: None,
+        }
+    }
+
+    /// The `index`-th subscriber (from `0`) running the event with sequence
+    /// number `seq`. The first one keeps the event's own draws; the others are
+    /// keyed apart so that two subscribers never replay each other's draws.
+    pub(crate) fn event(seq: u64, index: usize) -> Origin {
+        let base = event_salt(seq);
+        let salt = if index == 0 {
+            base
+        } else {
+            mix64(base ^ mix64(index as u64 ^ SUBSCRIBER_SALT_TAG))
+        };
         Origin {
             stream: EVENT_STREAM,
-            salt: event_salt(seq),
+            salt,
             issuer: None,
+            event_seq: Some(seq),
         }
     }
 }
 
 /// A change a decide system asks for. Applied later, in a deterministic order,
 /// with the emitting system's declared write access.
+///
+/// What an effect does must go through its context: with entity
+/// [shuffling](crate::shuffle) on, it is applied once to a throwaway copy of the
+/// world before it is applied for real.
 pub trait Effect: Send + 'static {
     /// Applies the change. It sees the state left by the effects before it.
     fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError>;
@@ -91,11 +184,28 @@ pub(crate) struct PendingEffect {
     pub(crate) effect: Box<dyn Effect>,
 }
 
-/// Where a decide system puts its effects.
+/// A command a decide system asked for; queued for the next tick boundary.
+pub(crate) struct PendingCommand {
+    pub(crate) system: u32,
+    pub(crate) entity: u64,
+    pub(crate) seq: u64,
+    pub(crate) issuer: Issuer,
+    pub(crate) kind: &'static str,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// What a decide system emitted in one run.
+pub(crate) struct Emitted {
+    pub(crate) effects: Vec<PendingEffect>,
+    pub(crate) commands: Vec<PendingCommand>,
+}
+
+/// Where a decide system puts its effects and the commands it asks for.
 pub struct EffectSink {
     system: u32,
     next_seq: u64,
     pending: Vec<PendingEffect>,
+    commands: Vec<PendingCommand>,
 }
 
 impl EffectSink {
@@ -104,6 +214,7 @@ impl EffectSink {
             system,
             next_seq: 0,
             pending: Vec::new(),
+            commands: Vec::new(),
         }
     }
 
@@ -119,18 +230,49 @@ impl EffectSink {
         self.next_seq += 1;
     }
 
-    /// Number of effects emitted so far.
+    /// Asks for `command` to be run on behalf of `issuer`: the way a system (the
+    /// AI, say) sends a command (ADR-011).
+    ///
+    /// The command runs at the **next** tick boundary, after the commands that
+    /// reached the engine from outside, in `(system, issuer, emission order)`
+    /// order. It is validated against the state of that boundary, applied if it
+    /// passes and logged either way, with the system as its source; a refusal is
+    /// an ordinary outcome that costs the tick nothing. Its `seq` in the log is its
+    /// position among the internal commands of that boundary, and it takes no part
+    /// in the issuer's idempotency (that is the external lane's).
+    ///
+    /// A system that emits more than
+    /// [`SimConfig::internal_commands_per_system`](crate::SimConfig::internal_commands_per_system)
+    /// commands in one tick has the excess refused with `engine.internal_queue_full`.
+    /// A command type the simulation has not registered halts the tick, like any
+    /// other wiring bug.
+    pub fn command<C: Command>(&mut self, issuer: Issuer, command: C) {
+        self.commands.push(PendingCommand {
+            system: self.system,
+            entity: u64::from(issuer.0),
+            seq: self.next_seq,
+            issuer,
+            kind: C::KIND,
+            payload: command.dyn_payload(),
+        });
+        self.next_seq += 1;
+    }
+
+    /// Number of effects and commands emitted so far.
     pub fn len(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.commands.len()
     }
 
     /// Whether nothing was emitted.
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.commands.is_empty()
     }
 
-    pub(crate) fn into_pending(self) -> Vec<PendingEffect> {
-        self.pending
+    pub(crate) fn into_emitted(self) -> Emitted {
+        Emitted {
+            effects: self.pending,
+            commands: self.commands,
+        }
     }
 }
 
@@ -140,10 +282,17 @@ pub struct ApplyCtx<'a> {
     access: Option<&'a Access>,
     info: &'a TickInfo,
     handlers: &'a EventHandlers,
+    notes: &'a mut Notes,
+    history_capacity: usize,
     seed: u64,
     stream: u32,
     salt: u64,
     issuer: Option<Issuer>,
+    event_seq: Option<u64>,
+    probe: Option<&'a Probe>,
+    /// How many times [`ApplyCtx::rng`] was called: an observation (the action
+    /// preview reports it), never state.
+    rng_calls: Cell<u32>,
 }
 
 impl<'a> ApplyCtx<'a> {
@@ -152,6 +301,7 @@ impl<'a> ApplyCtx<'a> {
         access: Option<&'a Access>,
         info: &'a TickInfo,
         handlers: &'a EventHandlers,
+        outputs: Outputs<'a>,
         seed: u64,
         origin: Origin,
     ) -> ApplyCtx<'a> {
@@ -160,10 +310,15 @@ impl<'a> ApplyCtx<'a> {
             access,
             info,
             handlers,
+            notes: outputs.notes,
+            history_capacity: usize::try_from(outputs.history_capacity).unwrap_or(usize::MAX),
             seed,
             stream: origin.stream,
             salt: origin.salt,
             issuer: origin.issuer,
+            event_seq: origin.event_seq,
+            probe: outputs.probe,
+            rng_calls: Cell::new(0),
         }
     }
 
@@ -199,6 +354,20 @@ impl<'a> ApplyCtx<'a> {
             .ok_or(TableAccessError::Missing { table: name })
     }
 
+    /// The resource of type `R`: shared, immutable game data (see
+    /// [`resource`](crate::resource)). Refused when the system or handler did not
+    /// declare it; a command's context may use any.
+    pub fn resource<R: Resource>(&self) -> Result<&R, ResourceError> {
+        if let Some(access) = self.access
+            && !access.can_use_resource(R::NAME)
+        {
+            return Err(ResourceError::Undeclared { resource: R::NAME });
+        }
+        self.world
+            .resource::<R>()
+            .ok_or(ResourceError::Missing { resource: R::NAME })
+    }
+
     /// The tick being processed.
     pub fn tick(&self) -> u64 {
         self.info.tick
@@ -219,6 +388,17 @@ impl<'a> ApplyCtx<'a> {
         self.issuer
     }
 
+    /// The sequence number of the event being handled; `None` outside event
+    /// handlers.
+    pub fn event_seq(&self) -> Option<u64> {
+        self.event_seq
+    }
+
+    /// The installed [`Probe`], when it is a `T`.
+    pub fn probe<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(self.probe?).downcast().ok()
+    }
+
     /// Random stream for `(this tick, the running system, entity, purpose)`.
     ///
     /// Commands and event handlers share one stream coordinate per kind, so the
@@ -227,13 +407,24 @@ impl<'a> ApplyCtx<'a> {
     /// of the same tick therefore never replay each other's draws, even for
     /// the same `entity` and `purpose`.
     pub fn rng(&self, entity: u64, purpose: u32) -> RngStream {
-        RngStream::new(
-            self.seed,
-            self.info.tick,
-            self.stream,
-            entity ^ self.salt,
-            purpose,
-        )
+        self.rng_calls.set(self.rng_calls.get().saturating_add(1));
+        self.rng_coord()
+            .rng(self.seed, self.info.tick, entity, purpose)
+    }
+
+    /// Where this context's random draws come from (see [`RngCoord`]).
+    pub(crate) fn rng_coord(&self) -> RngCoord {
+        RngCoord {
+            stream: self.stream,
+            salt: self.salt,
+        }
+    }
+
+    /// How many random streams this context handed out so far ([`ApplyCtx::rng`]).
+    /// Not state: it is in neither the hash nor a save, and nothing in a tick
+    /// reads it; the action preview uses it to tell whether a command drew.
+    pub fn rng_calls(&self) -> u32 {
+        self.rng_calls.get()
     }
 
     /// Schedules an event due at `tick`. A `tick` that is not in the future is
@@ -254,8 +445,72 @@ impl<'a> ApplyCtx<'a> {
         Ok(self.world.schedule_event(tick, order_key, kind, payload))
     }
 
-    /// Cancels a queued event; `false` when it already fired or was cancelled.
-    pub fn cancel_event(&mut self, handle: EventHandle) -> bool {
-        self.world.cancel_event(handle)
+    /// Publishes an event: schedules it for the **current** tick, so every
+    /// subscriber of `kind` runs for it the next time the queue is drained (in
+    /// the same tick when a handler publishes it, at the next tick boundary when
+    /// a system or effect does), in `(order_key, insertion)` order with the other
+    /// events due then. There is no immediate path: nothing runs inside this call.
+    pub fn publish(
+        &mut self,
+        kind: EventKind,
+        order_key: u64,
+        payload: Vec<u8>,
+    ) -> Result<EventHandle, SystemError> {
+        self.schedule_event(self.info.tick, order_key, kind, payload)
+    }
+
+    /// Raises a [notification](crate::notify) for the presentation. It is not
+    /// state: it changes neither the hash nor a save. Its tick is set here.
+    pub fn notify(&mut self, mut notification: Notification) {
+        notification.tick = self.info.tick;
+        self.notes.push(notification);
+    }
+
+    /// The most rows the `event_history` table keeps
+    /// ([`SimConfig::event_history_capacity`](crate::SimConfig::event_history_capacity)).
+    pub fn event_history_capacity(&self) -> usize {
+        self.history_capacity
+    }
+
+    /// The packed raw id (`generation << 32 | slot`) of the live row at `slot`
+    /// of `table`, `None` when the slot is free or past the table.
+    ///
+    /// # Errors
+    ///
+    /// The table must be declared for reading, and must exist in the world.
+    pub fn row_raw(&self, table: &'static str, slot: u32) -> Result<Option<u64>, TableAccessError> {
+        if let Some(access) = self.access
+            && !access.can_read(table)
+        {
+            return Err(TableAccessError::Undeclared {
+                table,
+                mode: AccessMode::Read,
+            });
+        }
+        let any = self
+            .world
+            .any_table(table)
+            .ok_or(TableAccessError::Missing { table })?;
+        Ok(match any.slot_info(slot) {
+            Some((generation, true)) => Some((u64::from(generation) << 32) | u64::from(slot)),
+            _ => None,
+        })
+    }
+
+    /// Cancels a queued event; `Ok(false)` when it already fired or was cancelled.
+    ///
+    /// # Errors
+    ///
+    /// A system or handler may only cancel the kinds its [`Access::events`]
+    /// declares; another kind is an [`EventAccessError`]. A command's context may
+    /// cancel any.
+    pub fn cancel_event(&mut self, handle: EventHandle) -> Result<bool, EventAccessError> {
+        if let Some(access) = self.access
+            && let Some(kind) = self.world.events().kind_of(handle)
+            && !access.can_cancel_event(kind)
+        {
+            return Err(EventAccessError { kind });
+        }
+        Ok(self.world.cancel_event(handle))
     }
 }

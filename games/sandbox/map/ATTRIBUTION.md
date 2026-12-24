@@ -20,3 +20,6 @@ borders carry no political meaning.
 
 The raw download is not committed; see `games/sandbox/tools/mapsrc/README.md` for how to fetch and
 verify it.
+
+`source/geography.jsonc` (regions, terrain and typed links) is not derived from Natural Earth: it
+was written for this game.

@@ -42,6 +42,15 @@ pub enum SchemaError {
     /// The schema does not describe objects; definitions are always objects.
     #[error("the schema of kind `{0}` must describe an object")]
     NotAnObject(String),
+    /// A kind cannot hold events or recurring actions
+    /// ([`ContentCompiler::with_events`](crate::ContentCompiler::with_events)).
+    #[error("kind `{kind}` cannot hold events: {reason}")]
+    EventKind {
+        /// The kind named for events or recurring actions.
+        kind: String,
+        /// Why it cannot.
+        reason: &'static str,
+    },
     /// A reference field names a kind that is not registered.
     #[error("kind `{kind}` has a reference to kind `{target}`, which is not registered")]
     UnknownRefKind {

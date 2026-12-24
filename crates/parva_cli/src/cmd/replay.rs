@@ -4,17 +4,21 @@
 //! command that reached a tick boundary, and the world hash after the recorded
 //! ticks. Running it again on the same game and content must reproduce every
 //! hash; the first one that differs is where the simulation diverged (exit 6).
+//! A replay longer than `run` accepts is refused (`state.tick_out_of_range`).
 
 use std::path::{Path, PathBuf};
 
 use clap::Args;
+use parva_save::replay::{SwapReplayError, verify_replay_with};
 use parva_save::{
-    Expect, Limits, Replay, ReplayError, ReplayStart, load_save, read_replay_file, verify_replay,
+    Expect, Limits, Replay, ReplayError, ReplayStart, SaveError, load_save, read_replay_file,
 };
 use parva_sim::Sim;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::playback::{ReplaySwaps, swap_error};
+use super::state::check_playable;
 use super::{ContentArgs, ContentInfo, GameInfo, hash, hex32, load_content, path_text, save_error};
 use crate::codes;
 use crate::game::{Game, SimStart};
@@ -86,6 +90,8 @@ pub struct ReplayResult {
     pub hashes_checked: u64,
     /// Commands replayed.
     pub commands_replayed: u64,
+    /// Content swaps of the recording that were redone.
+    pub content_swaps: u64,
     /// World hash at the end of the replay; absent when it diverged.
     pub final_hash: Option<String>,
     /// Where it diverged, when it did.
@@ -201,21 +207,28 @@ pub(crate) fn prepare(
             .build_sim(&loaded.db, replay.seed, SimStart::New { scenario: id })
             .map_err(|error| setup_error(&error))?,
         ReplayStart::Save(bytes) => {
-            let registry = game.table_registry().map_err(|error| {
+            let registry = game.content_registry(&loaded.db).map_err(|error| {
                 CliError::new(codes::GAME_SETUP, format!("save registry: {error}"))
             })?;
-            let save = load_save(
-                bytes.clone(),
-                &registry,
-                &Expect::default(),
-                &Limits::default(),
-            )
-            .map_err(|error| {
-                CliError::new(
-                    codes::SAVE_INVALID,
-                    format!("{}: the embedded save: {error}", file.display()),
-                )
-            })?;
+            // The same expectation `run --from-save` had: the recorded run may
+            // have resumed a save of other content by its ids.
+            let expect = Expect {
+                content_fingerprint: (!ignore_identity)
+                    .then(|| *loaded.db.fingerprint().as_bytes()),
+                ..Expect::default()
+            };
+            let save = load_save(bytes.clone(), &registry, &expect, &Limits::default()).map_err(
+                |error| {
+                    let code = match error {
+                        SaveError::MissingContentId { .. } => codes::SAVE_MISSING_CONTENT,
+                        _ => codes::SAVE_INVALID,
+                    };
+                    CliError::new(
+                        code,
+                        format!("{}: the embedded save: {error}", file.display()),
+                    )
+                },
+            )?;
             let mut sim = game
                 .build_sim(
                     &loaded.db,
@@ -253,6 +266,14 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
         Ok(prepared) => prepared,
         Err(error) => return Done::failed(error),
     };
+    if let Err(error) = check_playable(
+        &args.file,
+        prepared.replay.start_tick,
+        prepared.replay.end_tick,
+        "there is no way to verify a replay that long",
+    ) {
+        return Done::failed(error);
+    }
     let base = ReplayResult {
         game: GameInfo::of(game),
         file: path_text(&args.file),
@@ -266,11 +287,15 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
         ticks_run: 0,
         hashes_checked: 0,
         commands_replayed: 0,
+        content_swaps: 0,
         final_hash: None,
         divergence: None,
     };
     let replay = &prepared.replay;
-    let verified = match catch_sim(&mut prepared.sim, |sim| verify_replay(sim, replay)) {
+    let mut swaps = ReplaySwaps::new(game);
+    let verified = match catch_sim(&mut prepared.sim, |sim| {
+        verify_replay_with(sim, replay, &mut swaps)
+    }) {
         Ok(verified) => verified,
         Err(panic) => return Done::failed_with(base, panic),
     };
@@ -280,10 +305,17 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
             ticks_run: report.ticks_run,
             hashes_checked: report.hashes_checked,
             commands_replayed: report.commands_replayed,
+            content_swaps: prepared.replay.swaps.len() as u64,
             final_hash: Some(hash(prepared.sim.world().hash())),
             ..base
         }),
-        Err(error) => {
+        Err(swap @ SwapReplayError::Swap { .. }) => {
+            let failure = swaps
+                .panic_error()
+                .unwrap_or_else(|| swap_error(&args.file, &swap));
+            Done::failed_with(base, failure)
+        }
+        Err(SwapReplayError::Replay(error)) => {
             let divergence = match &error {
                 ReplayError::Diverged {
                     tick,

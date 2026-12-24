@@ -1,0 +1,71 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "diff",
+  "error": null,
+  "ok": true,
+  "result": {
+    "a": {
+      "date": null,
+      "end_tick": 30,
+      "file": "<tmp>/early.prva",
+      "game_id": "test-game",
+      "hash": "0x43c96ca24d9436f6",
+      "kind": "save",
+      "start_tick": 30,
+      "tick": 30
+    },
+    "b": {
+      "date": null,
+      "end_tick": 60,
+      "file": "<tmp>/late.prva",
+      "game_id": "test-game",
+      "hash": "0x60a6060bc7671d4d",
+      "kind": "save",
+      "start_tick": 60,
+      "tick": 60
+    },
+    "changes": [
+      {
+        "after": 60,
+        "before": 30,
+        "kind": "tick"
+      },
+      {
+        "after": {
+          "kind": "fx",
+          "value": "243"
+        },
+        "before": {
+          "kind": "fx",
+          "value": "119"
+        },
+        "column": "wealth",
+        "generation": 0,
+        "kind": "cell",
+        "row": 0,
+        "table": "region"
+      },
+      {
+        "after": {
+          "kind": "fx",
+          "value": "367"
+        },
+        "before": {
+          "kind": "fx",
+          "value": "183"
+        },
+        "column": "wealth",
+        "generation": 0,
+        "kind": "cell",
+        "row": 1,
+        "table": "region"
+      }
+    ],
+    "identical": false,
+    "truncated": false
+  },
+  "schema_version": 1
+}

@@ -1,22 +1,16 @@
 //! The tables of the sandbox world (ADR-007): one row per map province, one per
-//! country, one per army, and a single row that ties the world to its content.
+//! country, one per army, and a row for every pair of countries that have an
+//! opinion of each other.
 //!
 //! Province rows follow the map graph's order, so the row index of a province is
 //! its position in [`MapGraph::provinces`](parva_map::MapGraph::provinces).
+//!
+//! The engine's own tables sit next to them: the framework tables (`process`,
+//! `cooldown`, `group`, `group_member`, `template_origin`; see
+//! [`parva_sim::add_framework_tables`]) and the event tables (`event_history`,
+//! `pending_choice`).
 
 use parva_sim::{Fx, Table};
-
-/// The row that ties a world to the content it was built from.
-///
-/// Systems are plain function pointers and cannot capture the compiled content,
-/// so they find it through this key (see [`super::content`]). The key is part of
-/// the world state: a save made with other content does not load.
-#[derive(Table)]
-#[table(name = "setup", id = SetupId, kind = Static)]
-pub struct Setup {
-    /// Short form of the content fingerprint the world was built from.
-    pub content_key: u64,
-}
 
 /// A province of the map: land, water or impassable.
 #[derive(Table)]
@@ -47,7 +41,9 @@ pub struct Country {
     /// The capital province.
     #[relation]
     pub capital: ProvinceId,
-    /// Gold in the treasury; may go negative.
+    /// Gold in the treasury; may go negative. The last two years of monthly
+    /// values are kept in `treasury_history`.
+    #[history(len = 24, every = "monthly")]
     pub treasury: Fx,
     /// Share of the tax base collected each month, `0..=MAX_TAX_RATE`.
     pub tax_rate: Fx,
@@ -84,4 +80,19 @@ pub struct Army {
     pub leg_days: u32,
     /// Men under arms, in hundreds.
     pub strength: Fx,
+}
+
+/// What one country thinks of another, `-100..=100`. The relation has a
+/// direction: `from` thinks of `to`. A pair without a row is neutral (`0`).
+#[derive(Table)]
+#[table(name = "opinion", id = OpinionId, kind = Pair, key = (from, to))]
+pub struct Opinion {
+    /// Whose opinion it is.
+    #[relation]
+    pub from: CountryId,
+    /// About whom.
+    #[relation]
+    pub to: CountryId,
+    /// The opinion.
+    pub value: Fx,
 }

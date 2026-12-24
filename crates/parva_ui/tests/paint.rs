@@ -172,3 +172,33 @@ fn an_offscreen_render_shows_the_panel_and_its_text() {
         assert!(lit > 40, "only {lit} text pixels");
     }
 }
+
+#[test]
+fn the_renderer_reloads_its_quad_shader_or_refuses_and_keeps_the_old_one() {
+    let Ok(gpu) = Gpu::new(GpuConfig::default()) else {
+        assert!(
+            !env_is_one("PARVA_REQUIRE_GPU"),
+            "PARVA_REQUIRE_GPU=1 but no adapter is available"
+        );
+        eprintln!("SKIP the_renderer_reloads_its_quad_shader: no GPU adapter");
+        return;
+    };
+    let mut resources = Resources::new();
+    let mut renderer =
+        UiRenderer::new(&gpu, &mut resources, wgpu::TextureFormat::Rgba8Unorm).expect("renderer");
+    let original = include_str!("../../parva_gfx/src/shaders/quad.wgsl");
+    renderer
+        .reload_shader(&gpu, parva_gfx::QUAD_SHADER, original)
+        .expect("the original text reloads");
+    assert!(matches!(
+        renderer.reload_shader(&gpu, parva_gfx::QUAD_SHADER, "fn main( { not wgsl"),
+        Err(parva_ui::UiError::Gfx(_))
+    ));
+    assert!(
+        renderer.reload_shader(&gpu, "nope", original).is_err(),
+        "an unknown shader name is refused"
+    );
+    renderer
+        .reload_shader(&gpu, parva_gfx::QUAD_SHADER, original)
+        .expect("the old shader still works");
+}

@@ -8,8 +8,8 @@
 ## What is in it
 
 - Generates a typed generational id, the column table (one chunked copy-on-write column per field, an arena, and a reverse index per `#[relation]` field) and the `Table` and `Reflect` implementations.
-- Struct attribute `#[table(name = "...", id = Ident, table = Ident, kind = Static | Dynamic)]`; only `name` is required.
-- Field attributes: `#[relation]`, `#[save(skip)]`, `#[derived]`.
+- Struct attribute `#[table(name = "...", id = Ident, table = Ident, kind = Static | Dynamic | Pair)]`; only `name` is required. `kind = Pair` takes `key = (a, b)`, optionally `symmetric`.
+- Field attributes: `#[relation]`, `#[save(skip)]`, `#[derived]`, `#[history(len = N, every = "daily" | "monthly" | "yearly")]`.
 - Fields of type `usize`, `isize`, `f32` or `f64` are rejected at compile time.
 
 The generated code refers to `parva_sim`, so use the derive through `parva_sim` (it re-exports it). See [docs/extending.md](../../docs/extending.md#add-a-table).

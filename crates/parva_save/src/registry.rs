@@ -13,12 +13,24 @@
 //!
 //! The slot allocator is checked by [`parva_sim::Arena::from_parts`], the same
 //! code that rebuilds it, so the two can never disagree about what is valid.
+//!
+//! The registry also carries what a loader needs to bring an older save up to
+//! date (ADR-018): the game's current **save schema**, the **migration steps**
+//! that lead to it, the columns that hold **content references** and the
+//! **content id tables** they are remapped through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use parva_sim::{Reflect, Snapshot, Table, TableMeta, TableParts, TableVisitor, World};
+use parva_sim::{
+    ColumnMeta, EventHandlers, EventKind, FieldKind, KeyHalf, MAX_CHOICE_OPTIONS, OPTION_COLUMNS,
+    PayloadLayout, PayloadSchema, Reflect, RowColumn, RowRefColumn, RowTable, Snapshot, Table,
+    TableMeta, TableParts, TableVisitor, TagSource, World, framework,
+};
 
+use crate::cell::ring_type_name;
 use crate::error::SaveError;
+use crate::header::DEFAULT_SAVE_SCHEMA;
+use crate::migrate::MigrationStep;
 
 /// Name of the allocator's generation column.
 pub(crate) const GENERATIONS_COLUMN: &str = "$generations";
@@ -29,16 +41,23 @@ pub(crate) const FREE_HEAD_SCALAR: &str = "$free_head";
 /// Name of the allocator's live-row count scalar.
 pub(crate) const LIVE_SCALAR: &str = "$live";
 
-/// Number of bytes one cell of column type `ty` takes in the canonical form.
-pub(crate) fn cell_width(ty: &str, is_relation: bool) -> Option<usize> {
-    match ty {
-        "u8" | "bool" => Some(1),
-        "u16" => Some(2),
-        "u32" | "i32" => Some(4),
-        "u64" | "i64" | "Fx" => Some(8),
-        _ if is_relation => Some(8),
-        _ => None,
+/// The type name a column has in a save: the declaration's, except that a
+/// history ring is saved with its sample type and length (`Ring<T,N>`), which
+/// its width depends on.
+pub(crate) fn saved_type_name(meta: &TableMeta, column: &ColumnMeta) -> Result<String, SaveError> {
+    if column.ty != "Ring" {
+        return Ok(column.ty.to_owned());
     }
+    let history = meta
+        .histories
+        .iter()
+        .find(|history| history.column == column.name)
+        .ok_or_else(|| SaveError::ColumnMismatch {
+            table: meta.name.to_owned(),
+            column: column.name.to_owned(),
+            reason: "a ring column without a history declaration cannot be saved".into(),
+        })?;
+    Ok(ring_type_name(history.value_ty, history.len))
 }
 
 /// The decoded, validated state of one table, on its way to `Table::restore`.
@@ -63,10 +82,83 @@ pub(crate) struct TableEntry {
     pub(crate) restore: RestoreFn,
 }
 
+/// A column that holds an index into a content kind's id table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContentRefColumn {
+    pub(crate) table: String,
+    pub(crate) column: String,
+    pub(crate) kind: String,
+}
+
+/// The ids of one content kind in the content a game is running now.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KindIds {
+    /// Id of each index.
+    pub(crate) ids: Vec<String>,
+    /// Index of each id.
+    pub(crate) index: BTreeMap<String, u32>,
+    /// Old id -> id it was renamed to.
+    pub(crate) aliases: BTreeMap<String, String>,
+}
+
+/// The columns of the engine's tables that hold a content index (the game's own
+/// number space for a definition): `group.def`, `template_origin.template` and
+/// the `def` of the two event tables. `process.kind` and a cooldown's key are the
+/// game's own numbers, which only the game knows to be content indices or not.
+const ENGINE_CONTENT_COLUMNS: [(&str, &str); 4] = [
+    ("group", "def"),
+    ("template_origin", "template"),
+    ("event_history", "def"),
+    ("pending_choice", "def"),
+];
+
+/// A declaration that names the table of a content item per content index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScopeDeclaration {
+    /// Which declaration this is (stable between builds).
+    pub(crate) label: String,
+    /// The content kind whose index picks the table.
+    pub(crate) kind: String,
+    /// The table of every content index.
+    pub(crate) tables: Vec<&'static str>,
+}
+
 /// The table types a game's saves hold. See the [module docs](self).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TableRegistry {
     entries: BTreeMap<&'static str, TableEntry>,
+    save_schema: u32,
+    migrations: Vec<MigrationStep>,
+    content_refs: Vec<ContentRefColumn>,
+    content_ids: BTreeMap<String, KindIds>,
+    /// Content kind -> the option ids of each of its indices.
+    option_ids: BTreeMap<String, Vec<Vec<String>>>,
+    plain_events: BTreeSet<u32>,
+    typed_events: BTreeMap<u32, PayloadLayout>,
+    row_columns: Vec<RowColumn>,
+    event_kinds: BTreeSet<String>,
+    row_refs: Vec<RowRefColumn>,
+    /// Set by [`TableRegistry::for_inspection`]: saves are read as written.
+    inspection: bool,
+}
+
+impl Default for TableRegistry {
+    fn default() -> Self {
+        TableRegistry {
+            entries: BTreeMap::new(),
+            save_schema: DEFAULT_SAVE_SCHEMA,
+            migrations: Vec::new(),
+            content_refs: Vec::new(),
+            content_ids: BTreeMap::new(),
+            option_ids: BTreeMap::new(),
+            plain_events: BTreeSet::new(),
+            typed_events: BTreeMap::new(),
+            row_columns: Vec::new(),
+            event_kinds: BTreeSet::new(),
+            row_refs: Vec::new(),
+            inspection: false,
+        }
+    }
 }
 
 impl std::fmt::Debug for TableRegistry {
@@ -106,6 +198,665 @@ impl TableRegistry {
     pub(crate) fn entries(&self) -> impl Iterator<Item = &TableEntry> + '_ {
         self.entries.values()
     }
+
+    pub(crate) fn entry(&self, table: &str) -> Option<&TableEntry> {
+        self.entries.get(table)
+    }
+
+    /// The save schema this game writes and loads without migration. `1` until
+    /// [`set_save_schema`](Self::set_save_schema) says otherwise.
+    pub fn save_schema(&self) -> u32 {
+        self.save_schema
+    }
+
+    /// Sets the game's current save schema: the version number saves are
+    /// written with. Bump it whenever the saved shape of the state changes and
+    /// add the [`MigrationStep`] that leads from the previous one.
+    pub fn set_save_schema(&mut self, schema: u32) -> Result<&mut TableRegistry, SaveError> {
+        if schema == 0 {
+            return Err(SaveError::Registry("save schema 0 does not exist".into()));
+        }
+        self.save_schema = schema;
+        Ok(self)
+    }
+
+    /// Adds a migration step. Steps are applied in a chain from the save's
+    /// schema up to [`save_schema`](Self::save_schema); a step is found by its
+    /// `from`, so two steps may not start at the same schema.
+    pub fn add_migration(&mut self, step: MigrationStep) -> Result<&mut TableRegistry, SaveError> {
+        if step.from == 0 || step.to <= step.from {
+            return Err(SaveError::Registry(format!(
+                "migration step {} -> {} must go to a newer schema",
+                step.from, step.to
+            )));
+        }
+        if self.migrations.iter().any(|known| known.from == step.from) {
+            return Err(SaveError::Registry(format!(
+                "two migration steps start at save schema {}",
+                step.from
+            )));
+        }
+        self.migrations.push(step);
+        Ok(self)
+    }
+
+    /// The registered migration steps, in registration order.
+    pub fn migrations(&self) -> &[MigrationStep] {
+        &self.migrations
+    }
+
+    /// The steps that bring a save of schema `from` to the current one, in
+    /// order. Empty when it already is the current one.
+    pub(crate) fn migration_plan(&self, from: u32) -> Result<Vec<&MigrationStep>, SaveError> {
+        let to = self.save_schema;
+        if from > to {
+            return Err(SaveError::UnsupportedVersion {
+                what: "save schema".into(),
+                found: from,
+                supported: to,
+            });
+        }
+        let mut plan = Vec::new();
+        let mut at = from;
+        while at != to {
+            let step = self
+                .migrations
+                .iter()
+                .find(|step| step.from == at && step.to <= to)
+                .ok_or(SaveError::NoMigrationPath { from, to })?;
+            plan.push(step);
+            at = step.to;
+        }
+        Ok(plan)
+    }
+
+    /// Declares that `column` of `table` holds an index into the id table of
+    /// content kind `kind` (a `u32` cell; `u32::MAX` means "no reference").
+    ///
+    /// Saves then carry the kind's id table, and a load remaps the column from
+    /// the ids the save was written with to the ids the content has now, so that
+    /// a reordered, extended or reduced content does not corrupt a save. Register
+    /// the table first, and give the kind's ids with
+    /// [`set_content_ids`](Self::set_content_ids) before saving or loading.
+    ///
+    /// Changed content changes the content fingerprint. A loader that passes
+    /// `Expect::content_fingerprint` accepts a different one when the save
+    /// carries the id table of **every** declared kind (and, for every scope
+    /// declaration, a table for each of those ids), and every id and option
+    /// ([`set_option_ids`](Self::set_option_ids)) a live cell or a queued event
+    /// refers to is still in the content; a migration step can accept it too
+    /// (`MigrationOp::AcceptFingerprints`). Otherwise the save is refused. A save
+    /// without the id table of a kind is refused when a step accepted another
+    /// fingerprint, or when no content fingerprint was expected at all, unless a
+    /// step gives the old ids (`MigrationOp::ProvideContentIds`). Queued events
+    /// are remapped through their declared layout
+    /// ([`declare_event_payloads`](Self::declare_event_payloads)); one that
+    /// declared none is refused unless declared plain
+    /// ([`declare_plain_events`](Self::declare_plain_events)) or mapped by a step.
+    pub fn declare_content_ref(
+        &mut self,
+        table: &str,
+        column: &str,
+        kind: &str,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        let entry = self
+            .entries
+            .get(table)
+            .ok_or_else(|| SaveError::Registry(format!("table `{table}` is not registered")))?;
+        let meta = entry.meta.column(column).filter(|meta| meta.canonical);
+        let meta = meta.ok_or_else(|| {
+            SaveError::Registry(format!("`{table}` has no saved column `{column}`"))
+        })?;
+        if meta.ty != "u32" || meta.relation.is_some() {
+            return Err(SaveError::Registry(format!(
+                "`{table}.{column}` is `{}`, a content reference is a plain u32",
+                meta.ty
+            )));
+        }
+        if kind.is_empty()
+            || !kind
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b'/')
+        {
+            return Err(SaveError::Registry(format!(
+                "content kind `{}` is not a printable ASCII name without `/`",
+                kind.escape_debug()
+            )));
+        }
+        let declared = ContentRefColumn {
+            table: table.to_owned(),
+            column: column.to_owned(),
+            kind: kind.to_owned(),
+        };
+        if self
+            .content_refs
+            .iter()
+            .any(|known| known.table == declared.table && known.column == declared.column)
+        {
+            return Err(SaveError::Registry(format!(
+                "`{table}.{column}` is declared twice"
+            )));
+        }
+        self.content_refs.push(declared);
+        Ok(self)
+    }
+
+    /// Gives the ids of content kind `kind` as the content has them now:
+    /// `ids[i]` is the id of index `i`. `aliases` maps an id a save may still
+    /// hold to the id it was renamed to.
+    pub fn set_content_ids(
+        &mut self,
+        kind: &str,
+        ids: Vec<String>,
+        aliases: BTreeMap<String, String>,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        let mut index = BTreeMap::new();
+        for (position, id) in ids.iter().enumerate() {
+            let position = u32::try_from(position)
+                .ok()
+                .filter(|position| *position < u32::MAX)
+                .ok_or_else(|| SaveError::Registry(format!("kind `{kind}` has too many ids")))?;
+            if index.insert(id.clone(), position).is_some() {
+                return Err(SaveError::Registry(format!(
+                    "kind `{kind}` lists id `{id}` twice"
+                )));
+            }
+        }
+        self.content_ids.insert(
+            kind.to_owned(),
+            KindIds {
+                ids,
+                index,
+                aliases,
+            },
+        );
+        Ok(self)
+    }
+
+    /// Gives the option ids of the definitions of content kind `kind`:
+    /// `options[i]` lists the option ids of index `i`, in their order. One list
+    /// for every id given with [`set_content_ids`](Self::set_content_ids).
+    ///
+    /// An option is stored by its position (`event_history.option`,
+    /// `pending_choice.options` and `.default_option`, a queued answer). With
+    /// these ids a save carries them, and a load into content that lists the
+    /// options differently follows each option by id (a removed one refuses the
+    /// load, except in the history, where it is forgotten and reported); without
+    /// them a save that refers to an option is refused unless the caller expected
+    /// a content fingerprint and it matched.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Registry`] for a list with more than
+    /// `parva_sim::MAX_CHOICE_OPTIONS` options or with one listed twice.
+    pub fn set_option_ids(
+        &mut self,
+        kind: &str,
+        options: Vec<Vec<String>>,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        for list in &options {
+            let mut seen = BTreeSet::new();
+            if list.len() > MAX_CHOICE_OPTIONS || list.iter().any(|id| !seen.insert(id.as_str())) {
+                return Err(SaveError::Registry(format!(
+                    "kind `{kind}` has a definition with too many options or one listed twice"
+                )));
+            }
+        }
+        self.option_ids.insert(kind.to_owned(), options);
+        Ok(self)
+    }
+
+    /// The option lists given for `kind`.
+    pub(crate) fn option_ids(&self, kind: &str) -> Option<&[Vec<String>]> {
+        self.option_ids.get(kind).map(Vec::as_slice)
+    }
+
+    /// The content kinds whose options a save of this game may refer to: the
+    /// ones of the engine's event tables and of the option fields of the
+    /// declared event payloads, in ascending order. These take option ids
+    /// ([`set_option_ids`](Self::set_option_ids)).
+    pub fn option_content_kinds(&self) -> Vec<String> {
+        let mut kinds: BTreeSet<&str> = OPTION_COLUMNS
+            .iter()
+            .filter_map(|column| self.content_ref_kind(column.table, column.content_column))
+            .collect();
+        for layout in self.typed_events.values() {
+            for field in layout.fields() {
+                if let FieldKind::ContentOption { content_field } = field
+                    && let Some(FieldKind::Content(kind)) = layout.fields().get(*content_field)
+                {
+                    kinds.insert(kind);
+                }
+            }
+        }
+        kinds.into_iter().map(str::to_owned).collect()
+    }
+
+    /// The content kind `table.column` is declared to hold an index of.
+    pub(crate) fn content_ref_kind(&self, table: &str, column: &str) -> Option<&str> {
+        self.content_refs
+            .iter()
+            .find(|known| known.table == table && known.column == column)
+            .map(|known| known.kind.as_str())
+    }
+
+    /// The content kinds the game declared (by a content reference column, an
+    /// event payload layout or [`declare_content_kind`](Self::declare_content_kind)),
+    /// in ascending order: each needs its ids
+    /// ([`set_content_ids`](Self::set_content_ids)) before a save is written or
+    /// loaded.
+    pub fn declared_content_kinds(&self) -> Vec<String> {
+        self.content_kinds()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A registry that reads a save **as it was written**, with no content at
+    /// hand: nothing is remapped, so the world hashes as the header says, an id
+    /// the content has lost is no obstacle and no content ids are needed. For
+    /// tools that look at a save, not for loading a game to play: the content
+    /// indices of the world are the save's own, and no save can be written with
+    /// the returned registry.
+    pub fn for_inspection(&self) -> TableRegistry {
+        TableRegistry {
+            inspection: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether this registry came from [`for_inspection`](Self::for_inspection).
+    pub(crate) fn is_for_inspection(&self) -> bool {
+        self.inspection
+    }
+
+    /// Declares event kinds whose payload and order key hold no row id and no
+    /// content index. When a load rewrites rows or content ids (`RemapRows`, a
+    /// changed content id table) or accepts a content or map fingerprint that
+    /// differs (`AcceptFingerprints`), it refuses a queue that holds an event of any
+    /// other kind unless a `MigrationOp::MapEvents` rewrites that kind: an event
+    /// that still points at the old index would fire on the wrong target.
+    /// The engine's internal-command kind (`EventKind::INTERNAL_COMMAND`) is
+    /// ignored here: it is refused whenever something moves.
+    /// A kind that declared its payload layout needs neither:
+    /// [`declare_event_payloads`](Self::declare_event_payloads).
+    pub fn declare_plain_events(&mut self, kinds: &[u32]) -> &mut TableRegistry {
+        self.plain_events.extend(kinds.iter().copied());
+        self
+    }
+
+    /// Whether `kind` was declared plain. The engine's internal-command kind is
+    /// never plain, whatever was declared: it carries a command whose payload
+    /// the save cannot read (`ChooseOption` holds a `pending_choice` row), so a
+    /// load that moved anything refuses it.
+    pub(crate) fn is_plain_event(&self, kind: u32) -> bool {
+        kind != EventKind::INTERNAL_COMMAND.0 && self.plain_events.contains(&kind)
+    }
+
+    /// The payload layout `kind` declared, when it holds references.
+    pub(crate) fn typed_event(&self, kind: u32) -> Option<&PayloadLayout> {
+        self.typed_events.get(&kind)
+    }
+
+    /// The table columns that hold a row reference picked by another column.
+    pub(crate) fn row_columns(&self) -> &[RowColumn] {
+        &self.row_columns
+    }
+
+    /// Reads what a game declared about its event payloads and engine table
+    /// columns (`SimBuilder::event_handlers` / `Sim::event_handlers`), so that
+    /// the references inside them follow a change of content or of rows without
+    /// a hand-written migration step:
+    ///
+    /// - a kind whose payload layout holds no reference is declared plain, as by
+    ///   [`declare_plain_events`](Self::declare_plain_events);
+    /// - a kind whose layout holds content or row references is rewritten
+    ///   through the layout whenever a load moves rows or content ids (or
+    ///   accepts a content or map fingerprint that differs), and every content
+    ///   kind it names is declared ([`declare_content_kind`](Self::declare_content_kind);
+    ///   give its ids with [`set_content_ids`](Self::set_content_ids)). A
+    ///   `MigrationOp::MapEvents` for the kind takes precedence;
+    /// - a kind that declared nothing stays opaque: as before, it refuses a
+    ///   load that moved anything, unless declared plain or mapped by hand;
+    /// - every row column (`scope` of `event_history` and `pending_choice`) has
+    ///   its content column declared as a content reference
+    ///   ([`declare_content_ref`](Self::declare_content_ref), unless it already
+    ///   is, for the same kind) and its row reference rewritten on load. Register
+    ///   the tables first.
+    ///
+    /// Saves written with these declarations also record the table every content
+    /// index is scoped to, and a load refuses a definition scoped to another table
+    /// than the save says ([`SaveError::ScopeTableChanged`], or
+    /// `MigrationOp::AcceptScopeChange`).
+    ///
+    /// The declaration is all or nothing: on an error the registry is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Registry`] for a kind already declared plain whose layout
+    /// holds references, a row column of a table that is not registered or whose
+    /// columns have the wrong type, or a content kind with an unusable name.
+    pub fn declare_event_payloads(
+        &mut self,
+        handlers: &EventHandlers,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        let mut staged = self.clone();
+        for (kind, schema) in handlers.payload_schemas() {
+            let PayloadSchema::Declared(layout) = schema else {
+                continue;
+            };
+            if !layout.has_references() {
+                staged.plain_events.insert(kind.0);
+                continue;
+            }
+            if staged.plain_events.contains(&kind.0) {
+                return Err(SaveError::Registry(format!(
+                    "event kind {} is declared plain, but its payload layout holds references",
+                    kind.0
+                )));
+            }
+            for content_kind in layout_content_kinds(layout) {
+                staged.declare_content_kind(content_kind)?;
+            }
+            staged.typed_events.insert(kind.0, layout.clone());
+        }
+        for column in handlers.row_columns() {
+            staged.declare_row_column(column)?;
+        }
+        *self = staged;
+        Ok(self)
+    }
+
+    fn declare_row_column(&mut self, column: &RowColumn) -> Result<(), SaveError> {
+        let (table, name) = (column.table, column.column);
+        let entry = self
+            .entries
+            .get(table)
+            .ok_or_else(|| SaveError::Registry(format!("table `{table}` is not registered")))?;
+        let meta = entry.meta.column(name).filter(|meta| meta.canonical);
+        let meta = meta.ok_or_else(|| {
+            SaveError::Registry(format!("`{table}` has no saved column `{name}`"))
+        })?;
+        if meta.ty != "u64" || meta.relation.is_some() {
+            return Err(SaveError::Registry(format!(
+                "`{table}.{name}` is `{}`, a row column is a plain u64 (a packed row id)",
+                meta.ty
+            )));
+        }
+        if let Some(known) = self
+            .row_columns
+            .iter()
+            .find(|known| known.table == table && known.column == name)
+        {
+            if known == column {
+                return Ok(());
+            }
+            return Err(SaveError::Registry(format!(
+                "row column `{table}.{name}` is declared twice, differently"
+            )));
+        }
+        match self
+            .content_refs
+            .iter()
+            .find(|known| known.table == table && known.column == column.content_column)
+        {
+            Some(known) if known.kind == column.content_kind => {}
+            Some(known) => {
+                return Err(SaveError::Registry(format!(
+                    "`{table}.{}` is declared as content kind `{}`, the row column `{name}` needs `{}`",
+                    column.content_column, known.kind, column.content_kind
+                )));
+            }
+            None => {
+                self.declare_content_ref(table, column.content_column, column.content_kind)?;
+            }
+        }
+        self.row_columns.push(column.clone());
+        Ok(())
+    }
+
+    /// Declares columns of tables of the game that hold a row of a table named by
+    /// a tag, in the shape of the engine's own (`parva_sim::RowRefColumn`), so
+    /// that a load that renumbers rows rewrites them. The engine's framework
+    /// tables (`process`, `cooldown`, `group_member`, `template_origin`) need no
+    /// declaration: [`parva_sim::framework::row_ref_columns`] is read for every
+    /// one of them the game registers.
+    ///
+    /// A value a migration step writes into such a column is in the numbering of
+    /// the save: the load rewrites it along with the rest once the steps ran,
+    /// `RemapRows` included (see `MigrationOp::MapColumn`).
+    ///
+    /// The declaration is all or nothing: on an error the registry is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Registry`] for a table that is not registered, a column that
+    /// is missing or is not a packed row id (`u64`, `RawRef`), a tag source that
+    /// does not exist or has the wrong type, or a column that is already declared
+    /// (the framework's included).
+    pub fn declare_row_refs(
+        &mut self,
+        columns: &[RowRefColumn],
+    ) -> Result<&mut TableRegistry, SaveError> {
+        let mut staged = self.clone();
+        for column in columns {
+            staged.check_row_ref(column)?;
+            staged.row_refs.push(*column);
+        }
+        *self = staged;
+        Ok(self)
+    }
+
+    fn check_row_ref(&self, declared: &RowRefColumn) -> Result<(), SaveError> {
+        let (table, column) = (declared.table, declared.column);
+        if self
+            .row_ref_columns()
+            .any(|known| known.table == table && known.column == column)
+        {
+            return Err(SaveError::Registry(format!(
+                "row reference `{table}.{column}` is already declared (the framework's tables are declared by themselves)"
+            )));
+        }
+        let ty = |table: &str, column: &str| -> Result<&'static str, SaveError> {
+            let entry = self
+                .entries
+                .get(table)
+                .ok_or_else(|| SaveError::Registry(format!("table `{table}` is not registered")))?;
+            entry
+                .meta
+                .column(column)
+                .filter(|meta| meta.canonical)
+                .map(|meta| meta.ty)
+                .ok_or_else(|| {
+                    SaveError::Registry(format!("`{table}` has no saved column `{column}`"))
+                })
+        };
+        let found = ty(table, column)?;
+        if found != "u64" && found != "RawRef" {
+            return Err(SaveError::Registry(format!(
+                "`{table}.{column}` is `{found}`, a row reference is a packed row id (`u64` or `RawRef`)"
+            )));
+        }
+        match declared.source {
+            TagSource::Column(tag) => {
+                let found = ty(table, tag)?;
+                if found != "u32" {
+                    return Err(SaveError::Registry(format!(
+                        "`{table}.{tag}` is `{found}`, a table tag column is a `u32`"
+                    )));
+                }
+            }
+            TagSource::KeyGeneration(key) => {
+                let found = ty(table, key)?;
+                if found != "u64" && found != "RawRef" {
+                    return Err(SaveError::Registry(format!(
+                        "`{table}.{key}` is `{found}`, a tagged key column is a `u64` or `RawRef`"
+                    )));
+                }
+            }
+            TagSource::Related {
+                relation,
+                table: other,
+                column: tag,
+            } => {
+                let points_at = self
+                    .entries
+                    .get(table)
+                    .and_then(|entry| entry.meta.column(relation))
+                    .and_then(|meta| meta.relation);
+                if points_at != Some(other) {
+                    return Err(SaveError::Registry(format!(
+                        "`{table}.{relation}` is not a relation to `{other}`"
+                    )));
+                }
+                let found = ty(other, tag)?;
+                if found != "u32" {
+                    return Err(SaveError::Registry(format!(
+                        "`{other}.{tag}` is `{found}`, a table tag column is a `u32`"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The row references of the framework's tables the game registered.
+    fn framework_row_refs(&self) -> impl Iterator<Item = RowRefColumn> + '_ {
+        framework::row_ref_columns()
+            .into_iter()
+            .filter(|column| self.entries.contains_key(column.table))
+    }
+
+    /// Every declared row reference: the framework's (for the tables the game
+    /// registered) and the game's own.
+    fn row_ref_columns(&self) -> impl Iterator<Item = RowRefColumn> + '_ {
+        self.framework_row_refs()
+            .chain(self.row_refs.iter().copied())
+    }
+
+    /// The row references a load rewrites when rows move.
+    pub(crate) fn row_refs(&self) -> Vec<RowRefColumn> {
+        self.row_ref_columns().collect()
+    }
+
+    /// The columns of the framework tables that hold a content index, which a
+    /// game must declare with [`declare_content_ref`](Self::declare_content_ref)
+    /// for a load to follow a change of content: `(table, column)` of each one
+    /// the game registered and did not declare.
+    pub(crate) fn undeclared_engine_content_refs(&self) -> Vec<(&'static str, &'static str)> {
+        ENGINE_CONTENT_COLUMNS
+            .iter()
+            .copied()
+            .filter(|(table, column)| {
+                self.entries.contains_key(table)
+                    && !self
+                        .content_refs
+                        .iter()
+                        .any(|known| known.table == *table && known.column == *column)
+            })
+            .collect()
+    }
+
+    /// What the game declared about the table a content item is scoped to, one
+    /// entry per declaration: a row column (`event_history.scope`) or an indexed
+    /// row field of an event payload. See [`crate::scope`].
+    pub(crate) fn scope_declarations(&self) -> Vec<ScopeDeclaration> {
+        let mut found = Vec::new();
+        // The declarations follow the order of the running content's indices,
+        // which say nothing about the ids of a save read as it was written.
+        if self.inspection {
+            return found;
+        }
+        for column in &self.row_columns {
+            found.push(ScopeDeclaration {
+                label: format!("column {}.{}", column.table, column.column),
+                kind: column.content_kind.to_owned(),
+                tables: column.scope_tables.clone(),
+            });
+        }
+        for (event, layout) in &self.typed_events {
+            for (position, field) in layout.fields().iter().enumerate() {
+                let (FieldKind::RowSlot(table) | FieldKind::RowRaw(table)) = field else {
+                    continue;
+                };
+                let RowTable::Indexed {
+                    content_field,
+                    tables,
+                } = table
+                else {
+                    continue;
+                };
+                let Some(FieldKind::Content(kind)) = layout.fields().get(*content_field) else {
+                    continue;
+                };
+                found.push(ScopeDeclaration {
+                    label: format!("payload {event}.{position}"),
+                    kind: (*kind).to_owned(),
+                    tables: tables.clone(),
+                });
+            }
+        }
+        found
+    }
+
+    pub(crate) fn content_refs(&self) -> &[ContentRefColumn] {
+        &self.content_refs
+    }
+
+    /// Declares a content kind that no table column refers to, because its
+    /// indices live in event payloads only (a rule the queue points at, say).
+    /// Like a kind a column declares, it needs its ids
+    /// ([`set_content_ids`](Self::set_content_ids)), is saved with them, and
+    /// is what `EventMapContext::content` can map; asking for any other kind
+    /// there is an error.
+    pub fn declare_content_kind(&mut self, kind: &str) -> Result<&mut TableRegistry, SaveError> {
+        if kind.is_empty()
+            || !kind
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b'/')
+        {
+            return Err(SaveError::Registry(format!(
+                "content kind `{}` is not a printable ASCII name without `/`",
+                kind.escape_debug()
+            )));
+        }
+        self.event_kinds.insert(kind.to_owned());
+        Ok(self)
+    }
+
+    /// The content kinds some declared column or the game itself refers to.
+    pub(crate) fn content_kinds(&self) -> BTreeSet<&str> {
+        self.content_refs
+            .iter()
+            .map(|declared| declared.kind.as_str())
+            .chain(self.event_kinds.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// The current ids of `kind`; an error when a declared kind has none.
+    pub(crate) fn kind_ids(&self, kind: &str) -> Result<&KindIds, SaveError> {
+        self.content_ids.get(kind).ok_or_else(|| {
+            SaveError::Registry(format!(
+                "content kind `{kind}` is declared but its ids were not set"
+            ))
+        })
+    }
+}
+
+/// The content kinds a layout's fields and order key hold indices of.
+fn layout_content_kinds(layout: &PayloadLayout) -> BTreeSet<&'static str> {
+    let mut kinds = BTreeSet::new();
+    for field in layout.fields() {
+        if let FieldKind::Content(kind) = field {
+            kinds.insert(*kind);
+        }
+    }
+    for half in [layout.key_high(), layout.key_low()] {
+        if let KeyHalf::Content(kind) = half {
+            kinds.insert(*kind);
+        }
+    }
+    kinds
 }
 
 fn visit_table<T: Table>(snapshot: &Snapshot, visitor: &mut dyn TableVisitor) -> bool {

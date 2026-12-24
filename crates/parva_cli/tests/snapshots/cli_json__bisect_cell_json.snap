@@ -1,0 +1,54 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "bisect",
+  "error": null,
+  "ok": true,
+  "result": {
+    "actual_hash": "0x52b3902ad58c787c",
+    "against": "<tmp>/tweaked.prvr",
+    "changes": [
+      {
+        "after": {
+          "kind": "unsigned",
+          "value": 0
+        },
+        "before": {
+          "kind": "unsigned",
+          "value": 1
+        },
+        "column": "grants",
+        "generation": 0,
+        "kind": "cell",
+        "row": 0,
+        "table": "ledger"
+      }
+    ],
+    "changes_truncated": false,
+    "columns": null,
+    "compared_against": "replay",
+    "diverged": true,
+    "exact": true,
+    "expected_hash": "0xc6b1d1bbdec59e97",
+    "file": "<tmp>/default.prvr",
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "hashes_checked": 0,
+    "level": "cell",
+    "not_reproduced": [],
+    "tables": [
+      {
+        "actual_hash": "0xe08544f233afddb7",
+        "expected_hash": "0x6710622e79efea53",
+        "table": "ledger"
+      }
+    ],
+    "tick": 0,
+    "window_start": 0
+  },
+  "schema_version": 1
+}

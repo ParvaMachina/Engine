@@ -111,3 +111,40 @@ fn compilation_is_deterministic() {
     assert_eq!(a.nodes(), b.nodes());
     assert_eq!(a.read_set(), b.read_set());
 }
+
+#[test]
+fn calls_and_conditionals_read_every_argument_and_branch() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "min(actor.stability, province.population) > 1",
+            &["country.stability", "province.population"],
+        ),
+        (
+            "clamp(actor.treasury, 0, target.stability) > 1",
+            &["country.stability", "country.treasury"],
+        ),
+        (
+            "abs(province.owner.stability) > 1",
+            &["country.stability", "province.owner"],
+        ),
+        // Both branches count, whichever one a run takes.
+        (
+            "if(province.coastal, actor.treasury, target.stability) > 1",
+            &["country.stability", "country.treasury", "province.coastal"],
+        ),
+        // A constant condition does not hide a branch from the read set.
+        ("if(true, 1, actor.stability) > 0", &["country.stability"]),
+        ("if(false, actor.stability, 1) > 0", &["country.stability"]),
+        // Nested.
+        (
+            "if(actor.is_player, if(province.coastal, 1, province.level), 0) > 0",
+            &["country.is_player", "province.coastal", "province.level"],
+        ),
+        // The clock and the event history are not table columns.
+        ("tick() > 10 and year() < 2000", &[]),
+        ("had_event(\"plague\", actor.rank)", &["country.rank"]),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(read_names(source), *expected, "read set of `{source}`");
+    }
+}

@@ -6,20 +6,29 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use parva_cli::game::SetupFinding;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
+use parva_content::events::TriggerDef;
+use parva_content::types::{EffectDef, TextKey};
 use parva_content::{ContentCompiler, ContentDb, KindRegistry};
 use parva_rules::Schema;
 use parva_save::TableRegistry;
 use parva_sim::{
-    Access, ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecideCtx, DecodeError,
-    Denial, DenialValue, Effect, EffectSink, Fx, Issuer, Reflect, RowId, Schedule, Sim, Snapshot,
-    SystemError, SystemSpec, Table, World,
+    Access, ApplyCtx, ByteReader, CanonWriter, Command, ContentSwap, DayCalendar, DecideCtx,
+    DecodeError, Denial, DenialValue, Effect, EffectSink, EventHandler, EventKind, Fx, Issuer,
+    Reflect, Resource, RowId, Schedule, Sim, Snapshot, SystemError, SystemSpec, Table, Verifiable,
+    World,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+/// The highest income the test game's setup check accepts.
+pub const MAX_INCOME: i64 = 1_000;
 pub const GLITCH_TICK: u64 = 40;
 pub const PANIC_TICK: u64 = 40;
+/// The tick from which the broken cache of [`TestGame::broken_cache`] is wrong.
+pub const CACHE_TICK: u64 = 20;
+const PING: EventKind = EventKind(40);
 
 #[derive(Table)]
 #[table(name = "region", id = RegionId, kind = Static)]
@@ -42,6 +51,55 @@ pub struct RegionDef {
     pub open: bool,
 }
 
+/// Only in [`TestGame::scoped`]: a definition with a text key and rules.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabelDef {
+    /// The text shown.
+    pub title: TextKey,
+    /// A rule over the scoped region.
+    pub when: Option<TriggerDef>,
+    /// Effects on the scoped region.
+    pub then: Option<Vec<EffectDef>>,
+}
+
+/// What the content tunes: the income of all regions above what the default
+/// content has, added to every open region's daily earnings. Zero for the
+/// default content, so it changes nothing there; one with `content_alt`.
+pub struct Tuning {
+    pub extra: i64,
+    content: [u8; 32],
+}
+
+impl Resource for Tuning {
+    const NAME: &'static str = "test.tuning";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.content
+    }
+}
+
+/// Total income of the default content.
+const DEFAULT_TOTAL_INCOME: i64 = 10;
+
+impl Tuning {
+    pub fn of(content: &ContentDb) -> Tuning {
+        let total: i64 = content
+            .kind("region")
+            .map(|kind| {
+                kind.iter()
+                    .filter_map(|definition| definition.parse::<RegionDef>().ok())
+                    .map(|def| def.income)
+                    .sum()
+            })
+            .unwrap_or(DEFAULT_TOTAL_INCOME);
+        Tuning {
+            extra: total - DEFAULT_TOTAL_INCOME,
+            content: *content.fingerprint().as_bytes(),
+        }
+    }
+}
+
 pub fn ledger_id() -> LedgerId {
     LedgerId::new(0, 0)
 }
@@ -59,6 +117,16 @@ pub fn fixtures() -> PathBuf {
 pub struct TestGame {
     pub glitch: bool,
     pub panic: bool,
+    /// `bind_content` panics: a game whose content binding is broken.
+    pub bind_panic: bool,
+    /// The rules have the scope `region`, and content has the kind `label`.
+    pub scoped: bool,
+    /// A system schedules events without declaring it.
+    pub undeclared: bool,
+    /// A registered cache is wrong from [`CACHE_TICK`] on.
+    pub broken_cache: bool,
+    /// The saves declare the content kind `region`, so they carry its ids.
+    pub tracked: bool,
 }
 
 pub struct Gift {
@@ -127,6 +195,7 @@ impl Effect for AddWealth {
 
 fn earn(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     let regions = ctx.table::<RegionTable>()?;
+    let extra = Fx::from_int(ctx.resource::<Tuning>()?.extra);
     for id in regions.ids() {
         if regions.get_open(id) != Some(true) {
             continue;
@@ -137,7 +206,7 @@ fn earn(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
             id.to_raw(),
             AddWealth {
                 region: id,
-                amount: income + luck,
+                amount: income + luck + extra,
             },
         );
     }
@@ -158,6 +227,24 @@ fn explode(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
     Ok(())
 }
 
+fn plan_ping(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    let due = ctx.tick() + 2;
+    ctx.schedule_event(due, 0, PING, Vec::new())?;
+    Ok(())
+}
+
+fn ping(_ctx: &mut ApplyCtx<'_>, _payload: &[u8]) -> Result<(), SystemError> {
+    Ok(())
+}
+
+fn goes_wrong(world: &World) -> Result<(), String> {
+    if world.tick() >= CACHE_TICK {
+        Err(format!("holds the value of tick {CACHE_TICK}"))
+    } else {
+        Ok(())
+    }
+}
+
 fn rules_schema() -> Schema {
     Schema::new(&[RegionTable::table_meta(), LedgerTable::table_meta()]).unwrap()
 }
@@ -167,6 +254,7 @@ impl TestGame {
         let start_wealth = match scenario {
             "default" => Fx::ZERO,
             "rich" => Fx::from_int(100),
+            "tweaked" => Fx::ZERO,
             "explode" => panic!("the test game cannot build this scenario"),
             other => return Err(format!("unknown scenario `{other}`").into()),
         };
@@ -184,8 +272,10 @@ impl TestGame {
             }
         }
         let mut ledgers = LedgerTable::new();
+        // The scenario `tweaked` differs from `default` in this one cell.
+        let grants = u32::from(scenario == "tweaked");
         ledgers
-            .insert(Ledger { grants: 0 })
+            .insert(Ledger { grants })
             .ok_or("the ledger table is full")?;
         let mut world = World::new();
         world.insert(regions)?;
@@ -204,8 +294,13 @@ impl Game for TestGame {
     }
 
     fn content_compiler(&self) -> Result<ContentCompiler, BoxError> {
-        let kinds = KindRegistry::new().register::<RegionDef>("region")?;
-        Ok(ContentCompiler::new(kinds, rules_schema())?)
+        let mut kinds = KindRegistry::new().register::<RegionDef>("region")?;
+        let mut rules = rules_schema();
+        if self.scoped {
+            kinds = kinds.register::<LabelDef>("label")?;
+            rules = rules.with_scope("region", "region")?;
+        }
+        Ok(ContentCompiler::new(kinds, rules)?)
     }
 
     fn default_content_layers(&self) -> Vec<ContentLayer> {
@@ -220,11 +315,41 @@ impl Game for TestGame {
         registry
             .register::<RegionTable>()?
             .register::<LedgerTable>()?;
+        if self.tracked {
+            registry.declare_content_kind("region")?;
+        }
         Ok(registry)
     }
 
     fn map_fingerprint(&self) -> [u8; 32] {
         [9; 32]
+    }
+
+    fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
+        let Some(regions) = content.kind("region") else {
+            return Vec::new();
+        };
+        regions
+            .iter()
+            .filter_map(|definition| {
+                let def: RegionDef = definition.parse().ok()?;
+                (def.income > MAX_INCOME).then(|| {
+                    SetupFinding::new(format!(
+                        "region `{}` has an income of {}, above {MAX_INCOME}",
+                        definition.id(),
+                        def.income
+                    ))
+                    .at(definition.origin().cloned())
+                    .with_help("lower the income")
+                })
+            })
+            .collect()
+    }
+
+    fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
+        assert!(!self.bind_panic, "the test game cannot bind this content");
+        Ok(ContentSwap::new(*content.fingerprint().as_bytes())
+            .with_resource(Arc::new(Tuning::of(content))))
     }
 
     fn build_sim(
@@ -238,10 +363,11 @@ impl Game for TestGame {
             SimStart::Loaded { world } => world,
         };
         let mut builder = parva_sim::SimBuilder::new(Arc::new(DayCalendar)).seed(seed);
+        builder.resource(Arc::new(Tuning::of(content)))?;
         builder.add_system(SystemSpec::decide(
             "earn",
             Schedule::daily(),
-            Access::new().write::<RegionTable>(),
+            Access::new().write::<RegionTable>().resource::<Tuning>(),
             earn,
         ))?;
         if self.glitch {
@@ -259,6 +385,18 @@ impl Game for TestGame {
                 Access::new(),
                 explode,
             ))?;
+        }
+        if self.undeclared {
+            builder.add_event_handler(EventHandler::new(PING, "ping", Access::new(), ping))?;
+            builder.add_system(SystemSpec::exclusive(
+                "plan",
+                Schedule::daily(),
+                Access::new(),
+                plan_ping,
+            ))?;
+        }
+        if self.broken_cache {
+            builder.add_verifiable(Verifiable::new("test.broken", goes_wrong))?;
         }
         builder.register_command::<Gift>()?;
         Ok(builder.build(world)?)

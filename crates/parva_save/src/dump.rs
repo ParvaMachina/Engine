@@ -4,17 +4,20 @@
 //! table's `meta` section carries its columns' names and types. Values are the
 //! canonical cells: integers as numbers, `bool` as booleans, `Fx` as its raw
 //! `i64` (scale 10 000, noted per column), relation ids as raw `u64`
-//! (`generation << 32 | index`). Nothing here is sim state: it is a read-only
+//! (`generation << 32 | index`), a history ring as `{ "slots": [..], "head": n }`
+//! (the slots in storage order). Nothing here is sim state: it is a read-only
 //! view built from the same bytes the loader reads.
 
 use serde_json::{Map, Value, json};
 
+use crate::cell::{CellType, Scalar};
 use crate::container::{Container, Count, VALUES_PER_COLUMN, VALUES_PER_EVENT};
+use crate::doc::{count_content_ids, read_content_ids};
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::limits::Limits;
-use crate::registry::cell_width;
 use crate::replay::{ReplayOutcome, ReplayStart, decode_replay_with};
+use crate::scope::{count_scope_tables, read_scope_columns};
 use crate::section::names;
 use crate::state::{TableMetaPayload, check_shape, decode_events, read_sim_state};
 
@@ -37,6 +40,7 @@ fn dump_header(header: &Header) -> Value {
     json!({
         "kind": match header.kind { ContainerKind::Save => "save", ContainerKind::Replay => "replay" },
         "format_version": header.format_version,
+        "save_schema": header.save_schema,
         "game_id": header.game_id,
         "game_version": header.game_version,
         "content_fingerprint": hex(&header.content_fingerprint),
@@ -76,21 +80,28 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
             }),
         )?;
         // Everything the file claims is checked against the limits before any
-        // section is inflated or any JSON value is built.
+        // section is inflated or any JSON value is built. A table has two
+        // scalars; a file that lists more pays for them, table after table.
+        reader.charge((meta.scalars.len() as u64).saturating_sub(2))?;
         let mut slot_count = None;
         for column in &meta.columns {
             check_shape(table, column, &mut slot_count, container.limits())?;
-            reader.charge(column.rows)?;
+            // A ring becomes an object with one value per slot, plus its head.
+            let per_cell = match CellType::parse(&column.ty, column.relation.is_some()) {
+                Some(CellType::Ring { len, .. }) => u64::from(len) + 2,
+                _ => 1,
+            };
+            reader.charge(column.rows.saturating_mul(per_cell))?;
         }
         let mut columns = Vec::with_capacity(meta.columns.len());
         for column in &meta.columns {
-            let width = cell_width(&column.ty, column.relation.is_some()).ok_or_else(|| {
-                SaveError::ColumnMismatch {
+            let width = CellType::parse(&column.ty, column.relation.is_some())
+                .map(CellType::width)
+                .ok_or_else(|| SaveError::ColumnMismatch {
                     table: table.to_owned(),
                     column: column.name.clone(),
                     reason: format!("cell type `{}` cannot be dumped", column.ty),
-                }
-            })?;
+                })?;
             let cells = reader.exact_bytes(
                 &names::table_column(table, &column.name),
                 column.rows.saturating_mul(width as u64),
@@ -140,6 +151,55 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
             })).collect::<Vec<_>>(),
         });
     }
+    let kinds: Vec<(&str, &str)> = header
+        .sections
+        .iter()
+        .filter_map(|entry| {
+            names::content_kind_of(&entry.name).map(|kind| (kind, entry.name.as_str()))
+        })
+        .collect();
+    if !kinds.is_empty() {
+        let mut content_ids = Map::new();
+        let mut listed = 0;
+        for (kind, section) in kinds {
+            let ids = read_content_ids(&reader, section, container.limits())?;
+            count_content_ids(&mut listed, ids.len(), container.limits())?;
+            reader.charge_bytes(ids.iter().map(|id| id.len() as u64).sum())?;
+            content_ids.insert(kind.to_owned(), json!(ids));
+        }
+        out["content_ids"] = Value::Object(content_ids);
+    }
+    let scopes: Vec<(&str, &str)> = header
+        .sections
+        .iter()
+        .filter_map(|entry| {
+            names::scope_kind_of(&entry.name).map(|kind| (kind, entry.name.as_str()))
+        })
+        .collect();
+    if !scopes.is_empty() {
+        let mut scope_tables = Map::new();
+        let mut listed = 0;
+        for (kind, section) in scopes {
+            let columns = read_scope_columns(&reader, section, container.limits())?;
+            count_scope_tables(&mut listed, &columns, container.limits())?;
+            reader.charge(
+                columns
+                    .iter()
+                    .map(|column| 1 + column.tables.len() as u64)
+                    .sum(),
+            )?;
+            scope_tables.insert(
+                kind.to_owned(),
+                json!(
+                    columns
+                        .iter()
+                        .map(|column| json!({ "label": column.label, "tables": column.tables }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        out["scope_tables"] = Value::Object(scope_tables);
+    }
     if reader.has(names::SIM_STATE) {
         let applied = read_sim_state(&reader, container.limits())?;
         out["applied_seqs"] = Value::Array(
@@ -157,13 +217,14 @@ fn cell_values(
     column: &crate::state::ColumnMetaPayload,
     cells: &[u8],
 ) -> Result<Value, SaveError> {
-    let width = cell_width(&column.ty, column.relation.is_some()).ok_or_else(|| {
+    let kind = CellType::parse(&column.ty, column.relation.is_some()).ok_or_else(|| {
         SaveError::ColumnMismatch {
             table: table.to_owned(),
             column: column.name.clone(),
             reason: format!("cell type `{}` cannot be dumped", column.ty),
         }
     })?;
+    let width = kind.width();
     if column.rows.checked_mul(width as u64) != Some(cells.len() as u64) {
         return Err(SaveError::ColumnMismatch {
             table: table.to_owned(),
@@ -171,22 +232,37 @@ fn cell_values(
             reason: "the byte length does not match the row count".into(),
         });
     }
-    let signed = matches!(column.ty.as_str(), "i32" | "i64" | "Fx");
-    let values = cells.chunks_exact(width).map(|cell| {
-        let mut word = [0u8; 8];
-        word[..width].copy_from_slice(cell);
-        let unsigned = u64::from_le_bytes(word);
-        if column.ty == "bool" {
-            Value::Bool(unsigned != 0)
-        } else if signed {
-            let shift = 64 - 8 * width as u32;
-            // Sign-extend the little-endian cell to an `i64`.
-            Value::from(((unsigned << shift) as i64) >> shift)
-        } else {
-            Value::from(unsigned)
+    let values = cells.chunks_exact(width).map(|cell| match kind {
+        CellType::Scalar(scalar) => scalar_value(scalar, cell),
+        CellType::Ring { value, len } => {
+            let sample = value.width();
+            let slots = len as usize * sample;
+            json!({
+                "slots": cell[..slots]
+                    .chunks_exact(sample)
+                    .map(|slot| scalar_value(value, slot))
+                    .collect::<Vec<_>>(),
+                "head": u16::from_le_bytes([cell[slots], cell[slots + 1]]),
+            })
         }
     });
     Ok(Value::Array(values.collect()))
+}
+
+fn scalar_value(scalar: Scalar, cell: &[u8]) -> Value {
+    let width = cell.len();
+    let mut word = [0u8; 8];
+    word[..width].copy_from_slice(cell);
+    let unsigned = u64::from_le_bytes(word);
+    match scalar {
+        Scalar::Bool => Value::Bool(unsigned != 0),
+        Scalar::I32 | Scalar::I64 | Scalar::Fx => {
+            let shift = 64 - 8 * width as u32;
+            // Sign-extend the little-endian cell to an `i64`.
+            Value::from(((unsigned << shift) as i64) >> shift)
+        }
+        Scalar::U8 | Scalar::U16 | Scalar::U32 | Scalar::U64 | Scalar::Id => Value::from(unsigned),
+    }
 }
 
 fn dump_replay(container: &Container) -> Result<Value, SaveError> {

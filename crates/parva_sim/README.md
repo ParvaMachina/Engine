@@ -13,10 +13,26 @@ The simulation core: table storage, the tick, systems, commands, scheduled event
 - `SystemSpec`, `Access`, `Schedule`: systems with declared read and write sets and daily, monthly or yearly frequencies, optionally staggered by entity.
 - `Command`, `Denial`, `CommandLog`: the only way to change state from outside; validated twice and replayable.
 - `EventQueue`, `Calendar`, `Clock`, `TickObserver`, `ChunkHashes`.
+- **Events.** A kind has any number of subscribers (`EventHandler`, optional filter); `ApplyCtx::publish` schedules for the current tick. A kind can declare its payload layout (`payload`), so that saves can rewrite the content and row references in it. `bus` holds the `event_history` and `pending_choice` tables and the `ChooseOption` command; `notify` is the output to the presentation and is not state.
+- **Commands from systems.** `EffectSink::command` queues a command for the next tick boundary.
+- **Resources.** `Resource`: shared, immutable game data (compiled content, a map), carried by the world and its snapshots but not part of the state. A development run can replace them at a tick boundary (`ContentSwap`).
+
+## Storage and framework
+
+- `#[derive(Table)]` also takes `kind = Pair, key = (from, to)` for a relation between two rows (`find`, `upsert`, `remove_pair`, `iter_from`) and `#[history(len, every)]` for a ring of a column's past values, sampled by the systems `history_systems` returns.
+- `World::query` (`Query`, `CmpOp`, `Dir`) reads rows by table and column name as `CellValue`s; `diff` lists what differs between two worlds, cell by cell, descending the Merkle tree.
+- `process` (timed work with lazy progress, and cooldowns), `group` (named sets of rows) and `template` (which content template a row came from) are engine tables a game adds with `add_framework_tables` and `register_processes`.
+- `Sim::preview` and `preview_on` run a command on a copy of the world and report what it would change.
+
+## Development observers
+
+Write attribution (`Sim::last_writer`), the causality log, order shuffling, cache verification and `Sim::rewind_to` sit around the simulation: the world, its hash and its saves are the same with each of them on or off.
 
 The tick order and the command rules are described in [docs/architecture.md](../../docs/architecture.md#time-and-the-tick). The crate root denies float arithmetic and `clippy.toml` bans `f32`, `f64`, `HashMap`, `HashSet`, `Instant` and `SystemTime`.
 
 Determinism rules apply: no floating point, no `HashMap`/`HashSet`, no wall-clock time; see [AGENTS.md](../../AGENTS.md).
+
+See [docs/extending.md](../../docs/extending.md) for worked examples.
 
 ## Working on it
 

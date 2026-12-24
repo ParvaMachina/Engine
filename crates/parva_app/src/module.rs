@@ -28,6 +28,17 @@ pub enum RunMode {
     Offscreen,
 }
 
+/// The window the frames are shown in, and the display it is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFacts {
+    /// Content size in physical pixels of the display. The render target ([`FrameCx::viewport`])
+    /// has this size unless [`AppConfig::surface_size`](crate::AppConfig::surface_size) fixes it.
+    pub size: (u32, u32),
+    /// The display's physical pixels per logical point; [`FrameCx::scale`] is this unless the
+    /// surface size is fixed.
+    pub scale_factor: f64,
+}
+
 /// What a module sees and can change during a callback.
 pub struct FrameCx<'a> {
     /// The UI. Build panels in it and feed them data.
@@ -44,6 +55,8 @@ pub struct FrameCx<'a> {
     pub viewport: (u32, u32),
     /// Physical pixels per logical pixel.
     pub scale: f32,
+    /// The window on screen; `None` offscreen.
+    pub window: Option<WindowFacts>,
     /// Index of the frame being prepared, from `0`.
     pub frame: u64,
     /// Windowed or offscreen.

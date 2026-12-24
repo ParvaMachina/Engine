@@ -18,16 +18,39 @@
 //!   asynchronously and without saying which pass caused them, so they only show up in the
 //!   `gpu_errors` of the run's outcome.
 //!
+//! - The UI content pipeline joins `parva_content`, `parva_rules`, `parva_l10n` and `parva_ui`:
+//!   UI definitions are content that layers, namespaces and patches like the rest
+//!   ([`ui_content`]), binding expressions are rule-language programs whose read sets come from
+//!   the compiler ([`ui_bind`]), translations load in layer order ([`l10n`]), and in
+//!   development mode a file watcher reloads definitions, translations and shaders
+//!   ([`dev_reload`]). None of that reload touches the simulation: it writes no command and
+//!   cannot move the world hash.
+//!
 //! Wall-clock time and floats are legitimate here (presentation layer); none of it reaches the
 //! simulation.
 
 mod app;
+pub mod dev_reload;
 mod frame;
 mod host;
+pub mod l10n;
 mod module;
+pub mod ui_bind;
+pub mod ui_content;
 
 pub use app::{App, AppConfig, AppError, AppOutcome, OffscreenOptions, OffscreenOutcome};
+pub use dev_reload::{DevWatch, DevWatchError, ShaderOutcome, ShaderReload, ShaderTarget};
 pub use host::HostHandle;
+pub use l10n::{FtlIssue, FtlLayer, FtlLayers, FtlLoad};
 pub use module::{
-    CpuPhases, FrameCx, FrameProfile, FrameTimes, GameModule, KeyPress, Overlay, OverlayCx, RunMode,
+    CpuPhases, FrameCx, FrameProfile, FrameTimes, GameModule, KeyPress, Overlay, OverlayCx,
+    RunMode, WindowFacts,
+};
+pub use ui_bind::{
+    BindError, BindingSet, ColumnMap, ExprResolver, SourceProvider, UI_TABLE, UiSnapshot, UiState,
+    WithUi,
+};
+pub use ui_content::{
+    DevReload, FrameOutcome, PipelineStats, UiContent, UiContentCompiler, UiContentError,
+    UiDiagnostic, UiLayer, UiPipeline,
 };

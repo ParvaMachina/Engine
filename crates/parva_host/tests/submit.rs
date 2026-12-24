@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use parva_host::{Host, HostConfig, Receipt, SubmitError};
+use parva_host::{Host, HostConfig, Receipt, Session, SubmitError};
 use parva_sim::{CommandOutcome, Fx, Issuer, SubmitError as SimSubmitError};
 
 use common::*;
@@ -248,4 +248,86 @@ fn senders_work_from_many_threads_at_once() {
             .iter()
             .all(|record| record.outcome == CommandOutcome::Applied)
     );
+}
+
+/// What the simulation counted as grants: one per applied `Grant`.
+fn grants_applied(sim: &parva_sim::Sim) -> u32 {
+    sim.snapshot()
+        .table::<LedgerTable>()
+        .unwrap()
+        .get_grants(ledger_id())
+        .unwrap()
+}
+
+#[test]
+fn a_host_that_stops_hands_its_queued_commands_to_the_simulation() {
+    let host = host(8);
+    let view = host.view();
+    for seq in 1..=5 {
+        view.submit(Issuer(1), seq, grant(0, 10)).unwrap();
+    }
+    assert_eq!(view.sender().depth(), 5);
+
+    let mut sim = host.into_sim();
+    assert_eq!(sim.pending_commands(), 5, "nothing was lost with the host");
+    // The queue is closed: a sender that outlived the host is told so.
+    assert_eq!(
+        view.submit(Issuer(1), 6, grant(0, 10)),
+        Err(SubmitError::Closed)
+    );
+    sim.step().unwrap();
+    assert_eq!(grants_applied(&sim), 5);
+}
+
+#[test]
+fn commands_accepted_while_a_session_stops_are_kept_or_refused_never_lost() {
+    const SUBMITTERS: u32 = 4;
+    const PER_SUBMITTER: u64 = 400;
+    for round in 0..8u64 {
+        let session = Session::spawn(
+            sim(SEED + round),
+            HostConfig {
+                command_capacity: 64,
+                ..HostConfig::default()
+            },
+        )
+        .unwrap();
+        let view = session.view().clone();
+        let submitters: Vec<_> = (1..=SUBMITTERS)
+            .map(|issuer| {
+                let view = view.clone();
+                std::thread::spawn(move || {
+                    let mut accepted = 0u32;
+                    let mut seq = 1;
+                    while seq <= PER_SUBMITTER {
+                        match view.submit(Issuer(issuer), seq, grant(0, 1)) {
+                            Ok(_) => {
+                                accepted += 1;
+                                seq += 1;
+                            }
+                            Err(SubmitError::Busy) => std::thread::yield_now(),
+                            Err(SubmitError::Closed) => break,
+                            Err(other) => panic!("unexpected refusal: {other:?}"),
+                        }
+                    }
+                    accepted
+                })
+            })
+            .collect();
+        // Stop while the submitters are still going.
+        std::thread::sleep(Duration::from_millis(1 + round));
+        let mut sim = session.stop().unwrap();
+        let accepted: u32 = submitters
+            .into_iter()
+            .map(|submitter| submitter.join().unwrap())
+            .sum();
+        assert!(view.take_refusals().is_empty());
+
+        sim.step().unwrap();
+        assert_eq!(
+            grants_applied(&sim),
+            accepted,
+            "round {round}: every accepted command reached the simulation"
+        );
+    }
 }

@@ -10,8 +10,15 @@ use crate::codec::Codec;
 use crate::error::SaveError;
 use crate::limits::Limits;
 
-/// Schema version written for every section by this build.
+/// Schema version written for every section by this build, and the newest a
+/// loader reads. A section declaring a newer one is refused
+/// (`SaveError::UnsupportedVersion`).
 pub const SECTION_SCHEMA_VERSION: u16 = 1;
+
+/// The oldest section schema a loader reads. Anything older would need a
+/// section-level migration, which does not exist yet: version 1 is the first
+/// (game-level changes go through the save schema and its migration steps).
+pub const MIN_SECTION_SCHEMA_VERSION: u16 = 1;
 
 /// Names of the well-known sections.
 pub mod names {
@@ -28,9 +35,37 @@ pub mod names {
     /// Replay: the tick hashes.
     pub const REPLAY_HASHES: &str = "replay/hashes";
 
+    const CONTENT_IDS_PREFIX: &str = "content_ids/";
+    const SCOPE_TABLES_PREFIX: &str = "scope_tables/";
     const TABLE_PREFIX: &str = "table/";
     const META_SUFFIX: &str = "/meta";
     const COLUMN_INFIX: &str = "/col/";
+
+    /// The section holding the id table of content kind `kind` (index -> id).
+    pub fn content_ids(kind: &str) -> String {
+        format!("{CONTENT_IDS_PREFIX}{kind}")
+    }
+
+    /// The content kind a `content_ids/<kind>` section belongs to.
+    pub fn content_kind_of(section: &str) -> Option<&str> {
+        section
+            .strip_prefix(CONTENT_IDS_PREFIX)
+            .filter(|kind| !kind.is_empty())
+    }
+
+    /// The section holding, for content kind `kind`, the table each content
+    /// item was scoped to when the save was written (the tables an indexed row reference points
+    /// into, declared with `TableRegistry::declare_event_payloads`).
+    pub fn scope_tables(kind: &str) -> String {
+        format!("{SCOPE_TABLES_PREFIX}{kind}")
+    }
+
+    /// The content kind a `scope_tables/<kind>` section belongs to.
+    pub fn scope_kind_of(section: &str) -> Option<&str> {
+        section
+            .strip_prefix(SCOPE_TABLES_PREFIX)
+            .filter(|kind| !kind.is_empty())
+    }
 
     /// The `meta` section of table `table`.
     pub fn table_meta(table: &str) -> String {

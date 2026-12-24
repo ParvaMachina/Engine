@@ -26,6 +26,14 @@ pub struct Limits {
     pub max_total_len: u64,
     /// Most rows (slots) a table may hold.
     pub max_rows: u64,
+    /// Most names one list may hold: the ids of a content kind
+    /// (`content_ids/<kind>`), which is as many as the content loader takes
+    /// definitions. A name costs a few bytes of the file and far more memory, so
+    /// this is much lower than the row ceiling. Names that are counted together
+    /// get a multiple of it: 8 times for the tables of all `scope_tables`
+    /// sections of a save and for the ids of all its content kinds, 32 times for
+    /// the option ids of an `option_ids/<kind>` section.
+    pub max_list_names: u64,
     /// Most queued events a save may carry.
     pub max_events: u64,
     /// Largest event sequence counter a save may carry (a sanity ceiling: the
@@ -42,6 +50,33 @@ pub struct Limits {
     pub max_dump_cells: u64,
 }
 
+/// Lists of the largest size the names counted together may fill: the tables of
+/// every scope declaration (the engine makes four for its events, each with a
+/// table for every definition), or the ids of every content kind of a save. The
+/// content loader counts definitions of all kinds together, so up to eight
+/// declarations a kind stay within it.
+const LISTS_COUNTED_TOGETHER: u64 = 8;
+
+/// Option ids per definition of a full list. An option takes at least 11 bytes of
+/// content (`{"id":"a"},`), of which the loader reads 64 MiB at most: 6.1 million
+/// options. Templates add under half a million (they are counted at 64 bytes a
+/// node, within 64 MiB of their own). So no content the loader accepts reaches
+/// 32 times 262,144.
+const OPTION_LISTS_COUNTED_TOGETHER: u64 = 32;
+
+impl Limits {
+    /// Most names the lists counted together may hold, options aside.
+    pub(crate) fn max_total_names(&self) -> u64 {
+        self.max_list_names.saturating_mul(LISTS_COUNTED_TOGETHER)
+    }
+
+    /// Most option ids one section may hold.
+    pub(crate) fn max_total_option_names(&self) -> u64 {
+        self.max_list_names
+            .saturating_mul(OPTION_LISTS_COUNTED_TOGETHER)
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
@@ -53,6 +88,8 @@ impl Default for Limits {
             max_section_len: 1 << 30,
             max_total_len: 1 << 33,
             max_rows: 1 << 24,
+            // `parva_content::limits::MAX_DEFINITIONS`.
+            max_list_names: 1 << 18,
             max_events: 1 << 24,
             max_event_seq: 1 << 62,
             max_records: 1 << 24,

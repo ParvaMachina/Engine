@@ -1,0 +1,48 @@
+// Rule tests of the modifiers: `sandbox test-rules games/sandbox/content/rule_tests
+// --content games/sandbox/content/base`.
+{
+  "tests": [
+    {
+      "name": "an orderly realm collects more",
+      "world": { "country": { "0": { "stability": 75 } } },
+      "scopes": { "actor": 0 },
+      "condition": { "from": { "kind": "modifier", "id": "orderly_realm", "field": "/when" } },
+      "expect": true,
+    },
+    {
+      "name": "a middling realm is not orderly",
+      "world": { "country": { "0": { "stability": 50 } } },
+      "scopes": { "actor": 0 },
+      "condition": { "from": { "kind": "modifier", "id": "orderly_realm", "field": "/when" } },
+      "expect": false,
+    },
+    {
+      "name": "the capital's trade follows its development",
+      "world": { "country": { "0": { "capital": 1 } }, "province": { "1": { "development": 8 } } },
+      "scopes": { "actor": 0 },
+      "value": { "from": { "kind": "modifier", "id": "capital_trade", "field": "/amount" } },
+      "expect": 0.08,
+    },
+    {
+      "name": "the builders' guild grows with the capital",
+      "world": { "country": { "0": { "capital": 1 } }, "province": { "1": { "development": 10 } } },
+      "scopes": { "actor": 0 },
+      "value": { "from": { "kind": "modifier", "id": "builders_guild", "field": "/amount" } },
+      "expect": 0.25,
+    },
+    {
+      "name": "a country at war builds on a war footing",
+      "world": { "country": { "0": { "at_war": true } } },
+      "scopes": { "actor": 0 },
+      "condition": { "from": { "kind": "modifier", "id": "war_footing", "field": "/when" } },
+      "expect": true,
+    },
+    {
+      "name": "a full treasury pays for the administrative reform",
+      "world": { "country": { "0": { "treasury": 301 } } },
+      "scopes": { "actor": 0 },
+      "condition": { "from": { "kind": "modifier", "id": "administrative_reform", "field": "/when" } },
+      "expect": true,
+    },
+  ],
+}

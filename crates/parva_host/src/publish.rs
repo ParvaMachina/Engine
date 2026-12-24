@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use parva_sim::Snapshot;
+use parva_sim::{Notification, NotificationBatch, Snapshot};
 
 /// One published state of the world.
 #[derive(Clone, Debug)]
@@ -23,6 +23,15 @@ pub struct Published {
     /// Number of publications before this one; readers use it to tell whether
     /// anything new arrived.
     pub sequence: u64,
+    /// The notifications the simulation raised since the previous publication,
+    /// oldest first. They are not state: they are in no hash and no save, and
+    /// only this publication carries them, so a reader that skips one misses its
+    /// notifications (compare [`sequence`](Published::sequence) to tell).
+    pub notifications: Vec<Notification>,
+    /// Notifications dropped (oldest first) because more were raised since the
+    /// previous publication than the simulation keeps
+    /// ([`SimConfig::max_notifications`](parva_sim::SimConfig::max_notifications)).
+    pub dropped_notifications: u64,
 }
 
 /// The writing end, owned by the host loop.
@@ -41,6 +50,8 @@ impl Publisher {
                 tick,
                 hash,
                 sequence: 0,
+                notifications: Vec::new(),
+                dropped_notifications: 0,
             })),
             next_sequence: 1,
         }
@@ -52,13 +63,15 @@ impl Publisher {
         }
     }
 
-    pub(crate) fn publish(&mut self, snapshot: Snapshot, hash: u64) {
+    pub(crate) fn publish(&mut self, snapshot: Snapshot, hash: u64, batch: NotificationBatch) {
         let tick = snapshot.tick();
         self.cell.store(Arc::new(Published {
             snapshot,
             tick,
             hash,
             sequence: self.next_sequence,
+            notifications: batch.items,
+            dropped_notifications: batch.dropped,
         }));
         self.next_sequence += 1;
     }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use parva_det::SortedVec;
 
+use crate::column::AnyColumn;
 use crate::hash::HashVisitor;
 use crate::id::RowId;
 use crate::reflect::{Reflect, TableMeta};
@@ -40,9 +41,26 @@ pub trait Table: Reflect + Clone + Send + Sync + 'static {
     where
         Self: Sized;
 
-    /// Rebuilds every reverse relation index from the columns. Needed after
-    /// loading a save, since indexes are derived data and never saved.
+    /// Rebuilds every reverse relation index (and a pair table's pair index)
+    /// from the columns. Needed after loading a save, since indexes are
+    /// derived data and never saved.
     fn rebuild_indexes(&mut self);
+
+    /// The column called `name`, canonical or not, history rings included.
+    /// The allocator's `$generations` and `$links` are not reachable this way;
+    /// [`Table::visit`] reports them.
+    fn column_dyn(&self, name: &str) -> Option<&dyn AnyColumn>;
+
+    /// The occupied slots as `(index, generation)`, in index order.
+    fn live_slots_dyn(&self) -> Vec<(u32, u32)>;
+
+    /// The generation of slot `slot` and whether it is occupied; `None` past
+    /// the last slot.
+    fn slot_state(&self, slot: u32) -> Option<(u32, bool)>;
+
+    /// Resets the dirty flags of every column, the allocator's included. No
+    /// chunk is copied; the flags are not part of the state.
+    fn clear_dirty(&mut self);
 }
 
 /// Type-erased table, as stored by the world. Implemented for every [`Table`].
@@ -61,6 +79,14 @@ pub trait AnyTable: Any + Send + Sync {
     fn live_rows(&self) -> usize;
     /// Reports the canonical state to `visitor`.
     fn visit_dyn(&self, visitor: &mut dyn TableVisitor);
+    /// See [`Table::column_dyn`].
+    fn column_by_name(&self, name: &str) -> Option<&dyn AnyColumn>;
+    /// See [`Table::live_slots_dyn`].
+    fn live_slot_list(&self) -> Vec<(u32, u32)>;
+    /// See [`Table::slot_state`].
+    fn slot_info(&self, slot: u32) -> Option<(u32, bool)>;
+    /// See [`Table::clear_dirty`].
+    fn clear_dirty_flags(&mut self);
 
     /// Table hash. With `from_scratch` no cached hash is used.
     fn state_hash(&self, from_scratch: bool) -> u64 {
@@ -97,6 +123,22 @@ impl<T: Table> AnyTable for T {
 
     fn visit_dyn(&self, visitor: &mut dyn TableVisitor) {
         self.visit(visitor);
+    }
+
+    fn column_by_name(&self, name: &str) -> Option<&dyn AnyColumn> {
+        self.column_dyn(name)
+    }
+
+    fn live_slot_list(&self) -> Vec<(u32, u32)> {
+        self.live_slots_dyn()
+    }
+
+    fn slot_info(&self, slot: u32) -> Option<(u32, bool)> {
+        self.slot_state(slot)
+    }
+
+    fn clear_dirty_flags(&mut self) {
+        self.clear_dirty();
     }
 }
 

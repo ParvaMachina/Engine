@@ -10,6 +10,18 @@
 //! ordered by `(tick, order_key, seq)`: due tick first, then the caller's
 //! tie-break key, then insertion order, so ties never depend on anything but
 //! the simulation's own history.
+//!
+//! **Publishing and subscribing.** A kind may have several subscribers
+//! ([`EventHandlers::subscribe`]); a publication ([`ApplyCtx::publish`]) is an
+//! event due at the current tick, and each subscriber runs for it, in
+//! registration order, unless its [filter](FilterFn) says no. There is no
+//! second, immediate path: a subscriber runs when the queue is next drained.
+//! Every subscriber call counts against
+//! [`SimConfig::max_events_per_tick`](crate::SimConfig::max_events_per_tick).
+//!
+//! **Payload layout.** A kind may declare which bytes of its payload and order
+//! key are content or row references ([`EventHandler::with_payload`]), so a
+//! save can rewrite them when content or rows moved; see [`payload`](crate::payload).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -17,11 +29,21 @@ use std::sync::OnceLock;
 use parva_det::{ByteSink, CanonWriter, StableHasher};
 
 use crate::effect::ApplyCtx;
+use crate::payload::{LayoutError, PayloadLayout, PayloadSchema, RowColumn};
 use crate::system::{Access, AccessError, SystemError};
 
 /// What an event is. The game assigns the numbers and registers a handler per kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventKind(pub u32);
+
+impl EventKind {
+    /// The kind the engine keeps commands of the **internal lane** under between
+    /// the tick that emitted them and the boundary they run at (see
+    /// [`EffectSink::command`](crate::EffectSink::command)). They are queued as
+    /// events so that a save carries them and the world hash covers them. No
+    /// handler may be registered for it and a game must not schedule it.
+    pub const INTERNAL_COMMAND: EventKind = EventKind(u32::MAX);
+}
 
 /// Identifies a queued event; also its sort key. Returned when scheduling and
 /// accepted by [`EventQueue::cancel`].
@@ -52,11 +74,22 @@ pub struct ScheduledEvent<'a> {
     pub payload: &'a [u8],
 }
 
+/// Sequence numbers set aside for the effects of one entity while entities are
+/// applied out of their order (see [`shuffle`](crate::shuffle)).
+#[derive(Clone, Copy, Debug)]
+struct Reserved {
+    next: u64,
+    end: u64,
+}
+
 /// Time-ordered queue of future events. See the [module docs](self).
 #[derive(Clone, Debug, Default)]
 pub struct EventQueue {
     entries: BTreeMap<EventHandle, EventBody>,
     next_seq: u64,
+    /// The block of set-aside numbers [`EventQueue::schedule`] takes from first.
+    /// Lives only inside the effects stage of a shuffled tick: not state.
+    reserved: Option<Reserved>,
     hash_cache: OnceLock<u64>,
 }
 
@@ -94,6 +127,7 @@ impl EventQueue {
         Ok(EventQueue {
             entries,
             next_seq,
+            reserved: None,
             hash_cache: OnceLock::new(),
         })
     }
@@ -111,6 +145,11 @@ impl EventQueue {
     /// Whether `handle` is still queued.
     pub fn contains(&self, handle: EventHandle) -> bool {
         self.entries.contains_key(&handle)
+    }
+
+    /// The kind of the queued event `handle`, `None` when it is not queued.
+    pub fn kind_of(&self, handle: EventHandle) -> Option<EventKind> {
+        self.entries.get(&handle).map(|body| body.kind)
     }
 
     /// Queued events in firing order.
@@ -140,15 +179,60 @@ impl EventQueue {
         kind: EventKind,
         payload: Vec<u8>,
     ) -> EventHandle {
+        let seq = self.take_seq();
         let handle = EventHandle {
             tick,
             order_key,
-            seq: self.next_seq,
+            seq,
         };
-        self.next_seq = self.next_seq.wrapping_add(1);
         self.entries.insert(handle, EventBody { kind, payload });
         self.hash_cache = OnceLock::new();
         handle
+    }
+
+    fn take_seq(&mut self) -> u64 {
+        match self.reserved.as_mut() {
+            Some(block) if block.next < block.end => {
+                let seq = block.next;
+                block.next += 1;
+                seq
+            }
+            _ => {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                seq
+            }
+        }
+    }
+
+    /// The number the next event scheduled outside a reservation gets.
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Sets `count` sequence numbers aside and returns the first of them: the
+    /// counter moves past all of them at once, and [`EventQueue::use_reserved`]
+    /// says which part the next events take.
+    pub(crate) fn reserve(&mut self, count: u64) -> u64 {
+        let start = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(count);
+        self.hash_cache = OnceLock::new();
+        start
+    }
+
+    /// Makes the events scheduled from now on take the `count` set-aside numbers
+    /// from `start`, and fresh ones when more are scheduled than that: a number
+    /// is never handed out twice.
+    pub(crate) fn use_reserved(&mut self, start: u64, count: u64) {
+        self.reserved = Some(Reserved {
+            next: start,
+            end: start.wrapping_add(count),
+        });
+    }
+
+    /// Goes back to handing out fresh numbers.
+    pub(crate) fn end_reservation(&mut self) {
+        self.reserved = None;
     }
 
     /// Removes a queued event; `false` when it already fired or was cancelled.
@@ -166,6 +250,22 @@ impl EventQueue {
         let (handle, body) = self.entries.pop_first()?;
         self.hash_cache = OnceLock::new();
         Some((handle, body.kind, body.payload))
+    }
+
+    /// The first event of `kind` due at or before `now`.
+    pub(crate) fn find_due_of(&self, now: u64, kind: EventKind) -> Option<EventHandle> {
+        self.entries
+            .iter()
+            .take_while(|(handle, _)| handle.tick <= now)
+            .find(|(_, body)| body.kind == kind)
+            .map(|(handle, _)| *handle)
+    }
+
+    /// Removes the queued event `handle` and returns its payload.
+    pub(crate) fn take(&mut self, handle: EventHandle) -> Option<Vec<u8>> {
+        let body = self.entries.remove(&handle)?;
+        self.hash_cache = OnceLock::new();
+        Some(body.payload)
     }
 
     /// Writes the canonical form: the sequence counter, then every event in order.
@@ -196,14 +296,25 @@ impl EventQueue {
 /// Function that runs one event. It gets the event's payload.
 pub type EventFn = fn(&mut ApplyCtx<'_>, &[u8]) -> Result<(), SystemError>;
 
+/// Decides whether a subscriber runs for an event. It reads the world through
+/// the same context the subscriber would run in (so only what the subscriber
+/// declared) and the event's payload; it cannot write.
+pub type FilterFn = fn(&ApplyCtx<'_>, &[u8]) -> bool;
+
 /// How a kind of event is handled, and which tables the handler may touch.
 #[derive(Clone, Debug)]
 pub struct EventHandler {
     pub(crate) kind: EventKind,
     pub(crate) name: &'static str,
     pub(crate) access: Access,
+    pub(crate) filter: Option<FilterFn>,
+    pub(crate) schema: PayloadSchema,
     pub(crate) run: EventFn,
 }
+
+/// A subscriber to an event kind: the same value as a handler, registered with
+/// [`EventHandlers::subscribe`] or [`SimBuilder::subscribe`](crate::SimBuilder::subscribe).
+pub type Subscriber = EventHandler;
 
 impl EventHandler {
     /// Handler `run` for events of `kind`, allowed to touch what `access` declares.
@@ -212,8 +323,27 @@ impl EventHandler {
             kind,
             name,
             access,
+            filter: None,
+            schema: PayloadSchema::Opaque,
             run,
         }
+    }
+
+    /// The same handler, run only for events `filter` accepts.
+    #[must_use]
+    pub fn with_filter(mut self, filter: FilterFn) -> EventHandler {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// The same handler, declaring the layout of the kind's payload: which of
+    /// its bytes are content or row references (see [`payload`](crate::payload)).
+    /// One declaration per kind is enough; another subscriber of the kind that
+    /// declares a different one is refused.
+    #[must_use]
+    pub fn with_payload(mut self, layout: PayloadLayout) -> EventHandler {
+        self.schema = PayloadSchema::Declared(layout);
+        self
     }
 
     /// The kind handled.
@@ -229,6 +359,11 @@ impl EventHandler {
     /// Declared access.
     pub fn access(&self) -> &Access {
         &self.access
+    }
+
+    /// The payload declaration of this handler.
+    pub fn payload_schema(&self) -> &PayloadSchema {
+        &self.schema
     }
 }
 
@@ -252,12 +387,45 @@ pub enum EventError {
         /// What is wrong with its declaration.
         source: AccessError,
     },
+    /// The kind belongs to the engine ([`EventKind::INTERNAL_COMMAND`]).
+    #[error("event kind {0:?} is reserved by the engine")]
+    ReservedKind(EventKind),
+    /// A row column is declared twice.
+    #[error("row column `{table}.{column}` is declared twice")]
+    DuplicateRowColumn {
+        /// The table.
+        table: &'static str,
+        /// The column.
+        column: &'static str,
+    },
+    /// A declared payload layout is not well formed.
+    #[error("event kind {kind:?} declares a malformed payload layout: {source}")]
+    BadLayout {
+        /// The kind.
+        kind: EventKind,
+        /// What is wrong with it.
+        source: LayoutError,
+    },
+    /// Two subscribers of a kind declare different payload layouts.
+    #[error("event kind {0:?} is given two different payload layouts")]
+    PayloadConflict(EventKind),
 }
 
-/// The registered handler of every event kind.
+/// A system or handler cancelled an event of a kind it did not declare
+/// ([`Access::events`]). A bug in the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("event kind {kind:?} was not declared for scheduling or cancelling")]
+pub struct EventAccessError {
+    /// The kind that was refused.
+    pub kind: EventKind,
+}
+
+/// The subscribers of every event kind, in registration order.
 #[derive(Clone, Debug, Default)]
 pub struct EventHandlers {
-    handlers: BTreeMap<EventKind, EventHandler>,
+    handlers: BTreeMap<EventKind, Vec<EventHandler>>,
+    schemas: BTreeMap<EventKind, PayloadSchema>,
+    row_columns: Vec<RowColumn>,
 }
 
 impl EventHandlers {
@@ -266,8 +434,19 @@ impl EventHandlers {
         EventHandlers::default()
     }
 
-    /// Registers a handler.
+    /// Registers the **only** handler of a kind. Fails when the kind already
+    /// has one (or a subscriber); use [`subscribe`](EventHandlers::subscribe)
+    /// for a kind several parties listen to.
     pub fn add(&mut self, handler: EventHandler) -> Result<(), EventError> {
+        if self.handlers.contains_key(&handler.kind) {
+            return Err(EventError::DuplicateKind(handler.kind));
+        }
+        self.subscribe(handler)
+    }
+
+    /// Adds a subscriber to its kind. Subscribers of one kind run in the order
+    /// they were added.
+    pub fn subscribe(&mut self, handler: EventHandler) -> Result<(), EventError> {
         handler
             .access
             .validate()
@@ -275,25 +454,80 @@ impl EventHandlers {
                 name: handler.name,
                 source,
             })?;
-        if self.handlers.contains_key(&handler.kind) {
-            return Err(EventError::DuplicateKind(handler.kind));
+        if handler.kind == EventKind::INTERNAL_COMMAND {
+            return Err(EventError::ReservedKind(handler.kind));
         }
-        self.handlers.insert(handler.kind, handler);
+        if let PayloadSchema::Declared(layout) = &handler.schema {
+            layout.validate().map_err(|source| EventError::BadLayout {
+                kind: handler.kind,
+                source,
+            })?;
+            match self.schemas.get(&handler.kind) {
+                Some(PayloadSchema::Declared(known)) if known != layout => {
+                    return Err(EventError::PayloadConflict(handler.kind));
+                }
+                _ => {
+                    self.schemas.insert(handler.kind, handler.schema.clone());
+                }
+            }
+        }
+        self.handlers.entry(handler.kind).or_default().push(handler);
         Ok(())
     }
 
-    /// The handler of `kind`.
+    /// The first subscriber of `kind`.
     pub fn get(&self, kind: EventKind) -> Option<&EventHandler> {
-        self.handlers.get(&kind)
+        self.handlers.get(&kind)?.first()
     }
 
-    /// Whether `kind` has a handler.
+    /// Every subscriber of `kind`, in registration order.
+    pub fn subscribers(&self, kind: EventKind) -> &[EventHandler] {
+        self.handlers.get(&kind).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// Whether `kind` has a subscriber.
     pub fn contains(&self, kind: EventKind) -> bool {
         self.handlers.contains_key(&kind)
     }
 
-    /// Handlers in kind order.
+    /// Handlers in kind order, a kind's subscribers in registration order.
     pub fn iter(&self) -> impl Iterator<Item = &EventHandler> + '_ {
-        self.handlers.values()
+        self.handlers.values().flatten()
+    }
+
+    /// What `kind` declared about its payload: [`PayloadSchema::Opaque`] when
+    /// nothing was (and for kinds nobody registered).
+    pub fn payload_schema(&self, kind: EventKind) -> &PayloadSchema {
+        static OPAQUE: PayloadSchema = PayloadSchema::Opaque;
+        self.schemas.get(&kind).unwrap_or(&OPAQUE)
+    }
+
+    /// Declares a table column that holds a row reference of a table picked by
+    /// another column ([`RowColumn`]). Declaring the same column twice is an
+    /// error.
+    pub fn declare_row_column(&mut self, column: RowColumn) -> Result<(), EventError> {
+        if self
+            .row_columns
+            .iter()
+            .any(|known| known.table == column.table && known.column == column.column)
+        {
+            return Err(EventError::DuplicateRowColumn {
+                table: column.table,
+                column: column.column,
+            });
+        }
+        self.row_columns.push(column);
+        Ok(())
+    }
+
+    /// The row columns declared, in declaration order: what a save needs to
+    /// rewrite row references that live in tables.
+    pub fn row_columns(&self) -> &[RowColumn] {
+        &self.row_columns
+    }
+
+    /// Every kind that declared a payload layout, in kind order.
+    pub fn payload_schemas(&self) -> impl Iterator<Item = (EventKind, &PayloadSchema)> + '_ {
+        self.schemas.iter().map(|(kind, schema)| (*kind, schema))
     }
 }

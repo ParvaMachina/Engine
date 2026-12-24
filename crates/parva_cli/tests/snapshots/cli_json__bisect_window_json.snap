@@ -8,6 +8,10 @@ expression: value
   "ok": true,
   "result": {
     "actual_hash": "0x05a4a329f60ec950",
+    "against": null,
+    "changes": null,
+    "changes_truncated": null,
+    "columns": null,
     "compared_against": "replay_hashes",
     "diverged": true,
     "exact": false,
@@ -18,6 +22,8 @@ expression: value
       "version": "0.1.0"
     },
     "hashes_checked": 4,
+    "level": "tick",
+    "not_reproduced": null,
     "tables": null,
     "tick": 40,
     "window_start": 31

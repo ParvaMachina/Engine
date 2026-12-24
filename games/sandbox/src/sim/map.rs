@@ -3,14 +3,23 @@
 //!
 //! The map is a constant of the game, like the code: it is compiled in, never
 //! changes while the process runs, and its fingerprint is written into every save
-//! and replay. Systems are plain function pointers, so they reach it through a
-//! process-wide cell instead of through the world.
+//! and replay. The decoded graph is a plain read-only value, shared by anything
+//! that wants to look at the map (the interface, the setup of a new world). The
+//! route lookups are a [resource](MapRoutes) the systems declare: their memo
+//! belongs to one simulation, not to the process.
+//!
+//! Armies march on the cheapest route, not the shortest: the terrain of the
+//! province entered and the kind of the link crossed scale the distance by their
+//! `march_permille` attribute, and no army crosses a `ridge` link.
 
-use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use parva_det::{Fx, StableHasher};
-use parva_map::{BakedMap, FormatError, MapGraph, Mobility, shortest_path};
+use parva_map::{
+    BakedMap, FormatError, MapGraph, Mobility, NavMap, NavOverrides, NavProfile, NavQuery,
+    Passability, PathCache,
+};
+use parva_sim::Resource;
 
 /// The committed baked map (`games/sandbox/map/baked/sandbox.pmap`).
 const MAP_BYTES: &[u8] = include_bytes!("../../map/baked/sandbox.pmap");
@@ -54,8 +63,62 @@ pub fn map_fingerprint() -> [u8; 32] {
     out
 }
 
-/// Map pixels a marching army covers in a day.
+/// Map pixels a marching army covers in a day on neutral ground.
 pub const MARCH_SPEED: Fx = Fx::from_int(8);
+
+/// The attribute of a terrain or link kind that scales the cost of a march, in
+/// thousandths.
+pub const MARCH_COST_ATTR: &str = "march_permille";
+
+/// The key of the link kind no army crosses.
+pub const RIDGE_KIND: &str = "ridge";
+
+/// Route trees remembered: more than the map has provinces, so none is evicted.
+const ROUTE_CACHE_CAPACITY: usize = 1024;
+
+/// Everything a route search reads of the map: the costs and the restrictions
+/// that follow from its geography.
+struct Navigation {
+    map: NavMap<'static>,
+    profile: NavProfile,
+    passability: Passability,
+    overrides: NavOverrides,
+}
+
+impl Navigation {
+    fn build() -> Result<Navigation, MapError> {
+        let baked = baked_map()?;
+        let geography = baked.geography();
+        let mut profile = NavProfile::builder();
+        profile
+            .terrains_from_attr(geography, MARCH_COST_ATTR)
+            .edge_kinds_from_attr(geography, MARCH_COST_ATTR);
+        let ridge = geography
+            .edge_kinds()
+            .iter()
+            .find(|kind| kind.key == RIDGE_KIND)
+            .ok_or_else(|| MapError(format!("the map has no `{RIDGE_KIND}` link kind")))?;
+        Ok(Navigation {
+            map: NavMap::of(baked),
+            profile: profile.build(),
+            passability: Passability::from_mobility(Mobility::Land).deny_edge_kind(ridge.id),
+            overrides: NavOverrides::new(),
+        })
+    }
+
+    fn query(&self) -> NavQuery<'_> {
+        NavQuery::new(&self.map, &self.profile, &self.passability, &self.overrides)
+    }
+}
+
+static NAVIGATION: OnceLock<Result<Navigation, MapError>> = OnceLock::new();
+
+fn navigation() -> Result<&'static Navigation, MapError> {
+    NAVIGATION
+        .get_or_init(Navigation::build)
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 /// One step of a route: the next province and the days the step takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,44 +129,66 @@ pub struct Hop {
     pub days: u32,
 }
 
-type HopKey = (u32, u32);
-
-/// Next steps already worked out. The answer is a pure function of the constant
-/// map, so remembering it cannot change a result, only how long one takes.
-static HOPS: Mutex<BTreeMap<HopKey, Option<Hop>>> = Mutex::new(BTreeMap::new());
-
-/// The first step of the shortest land route from province row `from` to row `to`.
+/// The route lookups of the map, as a resource of the simulation.
 ///
-/// `None` when no land route exists, or either end is not a land province.
-pub fn next_hop(from: u32, to: u32) -> Option<Hop> {
-    if from == to {
-        return None;
-    }
-    let mut cache = HOPS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(known) = cache.get(&(from, to)) {
-        return *known;
-    }
-    let computed = compute_hop(from, to);
-    cache.insert((from, to), computed);
-    computed
+/// A route is a pure function of the constant map, so the search trees are
+/// remembered: a memo can change how long an answer takes, never the answer. It
+/// is the one interior state a resource may have (see [`parva_sim::resource`])
+/// and it is never part of the world state.
+#[derive(Debug)]
+pub struct MapRoutes {
+    cache: Mutex<PathCache>,
 }
 
-fn compute_hop(from: u32, to: u32) -> Option<Hop> {
-    let graph = graph().ok()?;
-    let provinces = graph.provinces();
-    let source = provinces.get(usize::try_from(from).ok()?)?.id;
-    let target = provinces.get(usize::try_from(to).ok()?)?.id;
-    let path = shortest_path(graph, source, target, Mobility::Land)?;
-    let next = *path.provinces.get(1)?;
-    let edge = graph.edge(source, next)?;
-    let next_row = u32::try_from(graph.index_of(next)?).ok()?;
-    Some(Hop {
-        next: next_row,
-        days: days_for(edge.distance),
-    })
+impl Default for MapRoutes {
+    fn default() -> Self {
+        MapRoutes {
+            cache: Mutex::new(PathCache::new(ROUTE_CACHE_CAPACITY)),
+        }
+    }
 }
 
-/// Whole days a march of `distance` pixels takes, rounded up, at least one.
+impl Resource for MapRoutes {
+    const NAME: &'static str = "sandbox.map";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        map_fingerprint()
+    }
+}
+
+impl MapRoutes {
+    /// Route lookups with nothing remembered yet.
+    pub fn new() -> MapRoutes {
+        MapRoutes::default()
+    }
+
+    /// The first step of the cheapest land route from province row `from` to row `to`.
+    ///
+    /// `None` when no route an army can walk exists, or either end is not a land
+    /// province.
+    pub fn next_hop(&self, from: u32, to: u32) -> Option<Hop> {
+        if from == to {
+            return None;
+        }
+        let navigation = navigation().ok()?;
+        let graph = navigation.map.graph();
+        let provinces = graph.provinces();
+        let source = provinces.get(usize::try_from(from).ok()?)?.id;
+        let target = provinces.get(usize::try_from(to).ok()?)?.id;
+        let query = navigation.query();
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let tree = cache.tree(&query, source)?;
+        let next = *tree.path_to(target)?.provinces.get(1)?;
+        let cost = i64::try_from(tree.cost_to(next)?).unwrap_or(i64::MAX);
+        Some(Hop {
+            next: u32::try_from(graph.index_of(next)?).ok()?,
+            days: days_for(Fx::from_raw(cost)),
+        })
+    }
+}
+
+/// Whole days a march of `distance` pixels of neutral ground takes, rounded up, at
+/// least one.
 pub fn days_for(distance: Fx) -> u32 {
     let speed = MARCH_SPEED.raw();
     let days = distance.raw().saturating_add(speed - 1) / speed;

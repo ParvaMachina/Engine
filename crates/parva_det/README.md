@@ -8,7 +8,7 @@ Deterministic foundation of the engine: the pieces that make the simulation bit-
 ## What is in it
 
 - `Fx`: decimal fixed-point number (`i64`, scale 10^4), saturating, truncating toward zero.
-- `rng`: stateless counter-based random numbers, `(seed, stream, counter) -> u64`, plus streams keyed by `(tick, system, entity, purpose)`.
+- `rng`: stateless counter-based random numbers, `(seed, stream, counter) -> u64`, plus streams keyed by `(tick, system, entity, purpose)` and a weighted choice (`weighted_index`).
 - `collections`: sorted collections with a reproducible iteration order.
 - `StableHasher`: platform-independent 64-bit hash (XXH64, little endian, seed 0).
 - `CanonWriter`: the canonical little-endian byte writer, the only sanctioned way to turn state into bytes for hashing or saving.

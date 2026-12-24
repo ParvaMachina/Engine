@@ -33,6 +33,12 @@
 //! stays within [`LOD_MAX_ERROR_PX`]; zoomed out, a quarter of a million sub-pixel segments become
 //! a fifth of that. [`FrameStats::lod_level`] says which level a frame used.
 //!
+//! # Export
+//!
+//! [`export::export`] draws the whole map, or a region of it, into an image of a requested size
+//! independent of any camera, tile by tile when the image is larger than a texture may be, and
+//! [`export::export_png`] writes it as a PNG.
+//!
 //! Not here yet: curved labels, overlays, fog of war and the 3D surface (M3, M6).
 
 mod borders;
@@ -42,6 +48,7 @@ mod modes;
 mod palette;
 
 pub mod camera;
+pub mod export;
 pub mod picking;
 
 use std::collections::BTreeMap;
@@ -51,6 +58,7 @@ use std::sync::Arc;
 use parva_gfx::wgpu;
 use parva_gfx::{
     Color, GfxError, Gpu, GpuTimer, PassList, PassTarget, ShaderLibrary, ShaderSource, Submission,
+    with_validation,
 };
 use parva_map::{BakedMap, ProvinceId, ProvinceKind};
 
@@ -61,8 +69,15 @@ pub use borders::{
 pub use camera::{Camera, DEFAULT_MAX_SCALE, MIN_SCALE_FLOOR, Viewport};
 pub use fill::{GLOBALS_SIZE, Globals};
 pub use labels::{LabelLayer, LabelStyle, PlacedLabel};
-pub use modes::{MapMode, ModeColors, ProvinceFacts, owner_color, province_color};
+pub use modes::{MapMode, ModeColors, ProvinceFacts, debug_color, owner_color, province_color};
 pub use palette::{PALETTE_SIDE, Palette};
+
+/// Name of the fill shader in the renderer's [`ShaderLibrary`] (see
+/// [`MapRenderer::reload_shader`]).
+pub const MAP_SHADER: &str = "parva_map_render::map";
+
+/// Name of the border shader in the renderer's [`ShaderLibrary`].
+pub const BORDER_SHADER: &str = "parva_map_render::border";
 
 /// Most wrap copies of the map one frame draws. A viewport much wider than the map is clipped to
 /// the copies around the view centre: copy 0 (which holds the centre, as the camera keeps
@@ -232,11 +247,11 @@ impl MapRenderer {
         let count = map.graph().province_count();
         let mut shaders = ShaderLibrary::new();
         shaders.register(
-            "parva_map_render::map",
+            MAP_SHADER,
             ShaderSource::Embedded(include_str!("shaders/map.wgsl")),
         );
         shaders.register(
-            "parva_map_render::border",
+            BORDER_SHADER,
             ShaderSource::Embedded(include_str!("shaders/border.wgsl")),
         );
         let mut renderer = Self {
@@ -406,6 +421,29 @@ impl MapRenderer {
         Ok(true)
     }
 
+    /// Gives provinces new values and keeps their owners: the feed of [`MapMode::Debug`], where
+    /// the host maps one table column to a number per province. Returns how many changed; stops
+    /// at the first unknown province (the ones before it stay applied).
+    pub fn update_values(
+        &mut self,
+        values: impl IntoIterator<Item = (ProvinceId, u32)>,
+    ) -> Result<usize, MapRenderError> {
+        let mut changed = 0;
+        for (id, value) in values {
+            let index = self
+                .map
+                .graph()
+                .index_of(id)
+                .ok_or(MapRenderError::UnknownProvince(id.0))?;
+            let facts = ProvinceFacts {
+                value,
+                ..self.facts[index]
+            };
+            changed += usize::from(self.update_province(id, facts)?);
+        }
+        Ok(changed)
+    }
+
     /// [`MapRenderer::update_province`] for many provinces; returns how many changed. Stops at
     /// the first unknown province (the ones before it stay applied).
     pub fn update_provinces(
@@ -454,11 +492,8 @@ impl MapRenderer {
             });
         }
 
-        let map_module = self.shaders.module(gpu, "parva_map_render::map")?.clone();
-        let border_module = self
-            .shaders
-            .module(gpu, "parva_map_render::border")?
-            .clone();
+        let map_module = self.shaders.module(gpu, MAP_SHADER)?.clone();
+        let border_module = self.shaders.module(gpu, BORDER_SHADER)?.clone();
 
         let id_texture = fill::create_id_texture(device, gpu.queue(), self.map.raster());
         let palette_texture = fill::create_palette_texture(device);
@@ -569,6 +604,69 @@ impl MapRenderer {
             bind_group,
             _segments: segments,
         })
+    }
+
+    /// Replaces the WGSL of the fill ([`MAP_SHADER`]) or the border ([`BORDER_SHADER`]) pass
+    /// with `source`; the next frame draws with it. The GPU state is rebuilt from the CPU copies
+    /// (the id raster is uploaded again), which is fine for development hot reload.
+    ///
+    /// When the text does not compile, or the pipelines cannot be built from it, the error comes
+    /// back and the old shader keeps drawing.
+    pub fn reload_shader(
+        &mut self,
+        gpu: &Gpu,
+        name: &str,
+        source: &str,
+    ) -> Result<(), MapRenderError> {
+        gpu.ensure_alive()?;
+        if name != MAP_SHADER && name != BORDER_SHADER {
+            return Err(GfxError::Invalid(format!("unknown shader `{name}`")).into());
+        }
+        let other = if name == MAP_SHADER {
+            BORDER_SHADER
+        } else {
+            MAP_SHADER
+        };
+        let other = self.shaders.module(gpu, other)?.clone();
+        let format = self.format;
+        self.shaders.reload_checked(gpu, name, source, |module| {
+            let (map_module, border_module) = if name == MAP_SHADER {
+                (module, &other)
+            } else {
+                (&other, module)
+            };
+            // Build the pipelines once to see that they are valid; the real ones come with the
+            // rebuilt state below.
+            with_validation(gpu, name, |device| {
+                let bind_layout = fill::bind_group_layout(device);
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("parva_map_render reload check"),
+                        bind_group_layouts: &[Some(&bind_layout)],
+                        immediate_size: 0,
+                    });
+                let _fill = fill::make_pipeline(
+                    device,
+                    &pipeline_layout,
+                    map_module,
+                    ["vs_fill", "fs_fill"],
+                    format,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleList,
+                );
+                let _border = fill::make_pipeline(
+                    device,
+                    &pipeline_layout,
+                    border_module,
+                    ["vs_border", "fs_border"],
+                    format,
+                    Some(wgpu::BlendState::ALPHA_BLENDING),
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                );
+            })
+        })?;
+        self.state = None;
+        Ok(())
     }
 
     /// Builds (or after a device loss rebuilds) the GPU state, uploads what changed since the

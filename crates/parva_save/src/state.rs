@@ -8,9 +8,14 @@
 //! - the scheduled event queue, in its canonical form;
 //! - the simulation state that is not a table: the per-issuer idempotency marks.
 //!
-//! The tick, the seed, the content and map fingerprints and the world hash are
-//! in the header. Derived data (reverse relation indexes) is never written; it
-//! is rebuilt on load.
+//! - per content kind a game declared, an id table (`content_ids/<kind>`), so
+//!   that a load can remap content references (see [`crate::remap`]);
+//! - per content kind whose options are stored and the game gave the option ids
+//!   of, an option id table (`option_ids/<kind>`), for the same reason.
+//!
+//! The tick, the seed, the content and map fingerprints, the game's save schema
+//! and the world hash are in the header. Derived data (reverse relation
+//! indexes, a pair table's pair index) is never written; it is rebuilt on load.
 //!
 //! **What is checked on load.** Everything the file claims is verified before
 //! it is trusted: header and section checksums, layout, length ceilings, that
@@ -18,29 +23,60 @@
 //! relation ids point inside their target table, that the slot allocator state
 //! is consistent, and finally that the restored world hashes to the header's
 //! hash. Any failure rejects the whole save: there is no partial load.
+//!
+//! **Older saves.** A save whose save schema is older than the registry's is
+//! brought up to date first (see [`crate::migrate`]): read raw, hash-checked
+//! against its header, reshaped by the game's migration steps, then written as
+//! an in-memory container and loaded by exactly the checks above. The same
+//! route remaps content references when the content's ids changed.
+//!
+//! **Other content.** When the caller expects a content fingerprint and the
+//! save has another, and no migration step accepts it, the save still loads if
+//! it carries everything needed to follow its references: the id table of every
+//! content kind the game declares, for every scope declaration of the game a
+//! table for each of those ids, the option id table of every kind whose options
+//! it refers to, and no reference (in a live cell or a queued event) to an id or
+//! an option the content has lost. It then takes the route of a migration, so a
+//! queued event
+//! nobody can rewrite (opaque: no payload layout and not declared plain, the
+//! engine's internal commands included) refuses it too. A game that declares no
+//! content kind has nothing to prove its indices with, and its saves load only
+//! into the content they were made with.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use parva_sim::{
-    AnyColumn, ByteReader, CanonWriter, ColumnMeta, ColumnParts, EventHandle, EventKind,
-    EventQueue, Issuer, Sim, Snapshot, TableParts, TableVisitor, World,
+    ByteReader, CanonWriter, ColumnParts, EventHandle, EventKind, EventQueue, Issuer, Sim,
+    Snapshot, TableParts, World,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_atomic;
+use crate::cell::CellType;
 use crate::codec::Codec;
 use crate::container::{
     Container, Count, SectionReader, VALUES_PER_COLUMN, VALUES_PER_MARK, encode_container,
 };
+use crate::doc::{DocTable, content_ids_section, count_content_ids, read_content_ids};
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::limits::Limits;
+use crate::migrate::{
+    Fingerprints, MigrationReport, accepted_fingerprints, migrate_container, provided_content_ids,
+};
 use crate::registry::{
     FREE_HEAD_SCALAR, GENERATIONS_COLUMN, LINKS_COLUMN, LIVE_SCALAR, TableEntry, TableRegistry,
-    TableState, cell_width,
+    TableState, saved_type_name,
 };
-use crate::section::{Section, names};
+use crate::remap::{
+    ContentRemap, check_content_cells, check_event_references, check_option_cells, doc_cells,
+    option_kind_of, option_section, option_sections,
+};
+use crate::scope::{
+    accepted_scope_changes, check_scope_tables, read_scope_columns, scope_sections,
+};
+use crate::section::{MIN_SECTION_SCHEMA_VERSION, SECTION_SCHEMA_VERSION, Section, names};
 
 /// Smallest and largest accepted chunk size (rows per chunk), as in `parva_sim`.
 const MIN_CHUNK_ROWS: u32 = 2;
@@ -73,6 +109,17 @@ impl Default for SaveOptions {
         SaveOptions {
             codec: Codec::Zstd,
             limits: Limits::default(),
+        }
+    }
+}
+
+impl SaveOptions {
+    /// Options for an autosave: lz4 sections, which compress much faster than
+    /// zstd at a somewhat larger size. The file loads exactly like any other.
+    pub fn autosave() -> SaveOptions {
+        SaveOptions {
+            codec: Codec::Lz4,
+            ..SaveOptions::default()
         }
     }
 }
@@ -126,6 +173,14 @@ pub struct LoadedSave {
     pub world: World,
     /// Seed and idempotency marks.
     pub resume: SimResume,
+    /// What was changed to bring the save up to date: `None` when the file
+    /// already matched the game's save schema, content ids and, if the caller
+    /// expected one, content fingerprint. After a migration `header` is the
+    /// migrated one (current save schema, the fingerprints the caller expects,
+    /// the migrated world hash).
+    /// [`MigrationReport::content_fingerprint_accepted`] says that the save was
+    /// made with other content than the one expected.
+    pub migration: Option<MigrationReport>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -167,41 +222,6 @@ pub(crate) fn encode_payload<T: Serialize>(section: &str, value: &T) -> Result<V
 
 // --- writing -------------------------------------------------------------------
 
-struct CollectedColumn {
-    payload: ColumnMetaPayload,
-    bytes: Vec<u8>,
-}
-
-/// Visitor that collects a table's canonical state for writing.
-#[derive(Default)]
-struct CollectVisitor {
-    columns: Vec<CollectedColumn>,
-    scalars: Vec<(String, u64)>,
-}
-
-impl TableVisitor for CollectVisitor {
-    fn column(&mut self, meta: &ColumnMeta, column: &dyn AnyColumn) {
-        let mut bytes = Vec::new();
-        for chunk in 0..column.chunk_count() {
-            column.write_chunk(chunk, &mut bytes);
-        }
-        self.columns.push(CollectedColumn {
-            payload: ColumnMetaPayload {
-                name: meta.name.to_owned(),
-                ty: meta.ty.to_owned(),
-                relation: meta.relation.map(str::to_owned),
-                rows: column.len() as u64,
-                chunk_rows: u32::try_from(column.chunk_rows()).unwrap_or(u32::MAX),
-            },
-            bytes,
-        });
-    }
-
-    fn scalar(&mut self, name: &'static str, value: u64) {
-        self.scalars.push((name.to_owned(), value));
-    }
-}
-
 /// Encodes `snapshot` as a save container.
 ///
 /// `resume` carries the seed and idempotency marks that are not in the world;
@@ -214,6 +234,11 @@ pub fn encode_snapshot(
     registry: &TableRegistry,
     options: &SaveOptions,
 ) -> Result<Vec<u8>, SaveError> {
+    if registry.is_for_inspection() {
+        return Err(SaveError::Registry(
+            "a registry made to inspect a save writes none".into(),
+        ));
+    }
     let registered: BTreeSet<&str> = registry.names().collect();
     for name in snapshot.table_names() {
         if !registered.contains(name) {
@@ -228,49 +253,20 @@ pub fn encode_snapshot(
         if !present.contains(name) {
             return Err(SaveError::TableMismatch(name.to_owned()));
         }
-        let mut collect = CollectVisitor::default();
-        if !(entry.visit)(snapshot, &mut collect) {
-            return Err(SaveError::TableMismatch(name.to_owned()));
-        }
         // The reader's ceilings and shape rules apply to what is written too:
         // a save that could not be loaded must never replace one that can.
-        let mut slot_count = None;
-        for column in &collect.columns {
-            check_shape(name, &column.payload, &mut slot_count, &options.limits)?;
-        }
-        let meta_section = names::table_meta(name);
-        let payload = TableMetaPayload {
-            columns: collect
-                .columns
-                .iter()
-                .map(|column| ColumnMetaPayload {
-                    name: column.payload.name.clone(),
-                    ty: column.payload.ty.clone(),
-                    relation: column.payload.relation.clone(),
-                    rows: column.payload.rows,
-                    chunk_rows: column.payload.chunk_rows,
-                })
-                .collect(),
-            scalars: collect.scalars,
-        };
-        let meta_bytes = encode_payload(&meta_section, &payload)?;
-        check_payload_len(&meta_section, &meta_bytes, options.limits.max_meta_len)?;
-        sections.push(Section::new(meta_section.clone(), codec, meta_bytes));
-        for column in collect.columns {
-            sections.push(Section::new(
-                names::table_column(name, &column.payload.name),
-                codec,
-                column.bytes,
-            ));
-        }
+        let table = DocTable::collect(entry.meta, |visitor| (entry.visit)(snapshot, visitor))?;
+        check_references(&table, registry)?;
+        sections.extend(table.sections(codec, &options.limits)?);
     }
 
     let mut events = CanonWriter::new_vec();
     snapshot.events().write_canon(&mut events);
     let events = events.into_inner();
     // Reading what was just written back through the loader's own decoder
-    // enforces its ceilings (event count, sequence counter, payload length).
-    decode_events(&events, &options.limits)?;
+    // enforces its ceilings (event count, sequence counter, payload length);
+    // the references of the queued events are held to the loader's rule.
+    check_event_references(&decode_events(&events, &options.limits)?, registry)?;
     sections.push(Section::new(names::EVENTS, codec, events));
     let sim_state = SimStatePayload {
         applied_seqs: resume
@@ -282,6 +278,14 @@ pub fn encode_snapshot(
     check_sim_state(&sim_state, &options.limits)?;
     let sim_state = encode_payload(names::SIM_STATE, &sim_state)?;
     sections.push(Section::new(names::SIM_STATE, codec, sim_state));
+    let mut listed = 0;
+    for kind in registry.content_kinds() {
+        let ids = &registry.kind_ids(kind)?.ids;
+        count_content_ids(&mut listed, ids.len(), &options.limits)?;
+        sections.push(content_ids_section(kind, ids, codec, &options.limits)?);
+    }
+    sections.extend(scope_sections(registry, codec, &options.limits)?);
+    sections.extend(option_sections(registry, codec, &options.limits)?);
 
     let mut header = Header::new(
         ContainerKind::Save,
@@ -293,7 +297,29 @@ pub fn encode_snapshot(
     header.tick = snapshot.tick();
     header.seed = resume.seed;
     header.world_hash = snapshot.hash();
+    header.save_schema = registry.save_schema();
     encode_container(header, sections, &options.limits)
+}
+
+/// The content indices and options the live cells of `table` hold must be ones
+/// the ids given to the registry have: the load would refuse them, so the save
+/// is not written.
+fn check_references(table: &DocTable, registry: &TableRegistry) -> Result<(), SaveError> {
+    for declared in registry.content_refs() {
+        if declared.table != table.name() {
+            continue;
+        }
+        let cells = |name: &str| doc_cells(table, name);
+        check_content_cells(
+            &declared.table,
+            &declared.column,
+            &declared.kind,
+            registry.kind_ids(&declared.kind)?.ids.len() as u64,
+            cells(&declared.column)?,
+            cells(LINKS_COLUMN)?,
+        )?;
+    }
+    check_option_cells(table.name(), registry, |name| doc_cells(table, name))
 }
 
 /// Encodes the current state of `sim`.
@@ -357,13 +383,87 @@ pub fn load_save(
 }
 
 /// Loads an opened save container.
+///
+/// A save of the registry's save schema whose content ids are the current ones
+/// is restored as it is. An older one is migrated first, and one whose content
+/// ids differ has its content references remapped; both go through the same
+/// strict restore afterwards, and [`LoadedSave::migration`] says what was done.
 pub fn load_container(
     container: &Container,
     registry: &TableRegistry,
     expect: &Expect,
 ) -> Result<LoadedSave, SaveError> {
     let header = container.header();
-    check_expectations(header, expect)?;
+    check_game(header, expect)?;
+    check_versions(container, registry)?;
+    let plan = registry.migration_plan(header.save_schema)?;
+    let fingerprints = resolve_fingerprints(container, registry, expect, &plan)?;
+    let provided = provided_content_ids(&plan)?;
+    let remap = ContentRemap::build(
+        container,
+        registry,
+        &provided,
+        fingerprints.content_accepted,
+        expect.content_fingerprint.is_some(),
+    )?;
+    // Before anything is read or rewritten: a definition scoped to another table
+    // than the save was written with would have its rows read against the wrong one.
+    // A save read as written has nothing to be compared with.
+    if !registry.is_for_inspection() {
+        let accepted = accepted_scope_changes(&plan, registry, &remap)?;
+        check_scope_tables(container, registry, &remap, &accepted)?;
+    }
+    // Other content takes the migrating route even when no id moved: that is
+    // where a queued event nobody answers for refuses the load.
+    if plan.is_empty() && remap.is_identity() && !fingerprints.content_accepted {
+        // Nothing is to be rewritten, but a reference to an option nobody can
+        // vouch for refuses the load, and the migrating route is what looks at
+        // every one of them.
+        if remap.lacks_option_tables(registry) {
+            migrate_container(container, registry, &plan, &remap, &fingerprints)?;
+        }
+        return restore_container(container, registry, None);
+    }
+    let migrated = migrate_container(container, registry, &plan, &remap, &fingerprints)?;
+    restore_container(&migrated.container, registry, Some(migrated.report))
+}
+
+/// Section schema versions and the game's save schema must be ones this build
+/// reads: a newer one is refused, as is one older than every migration.
+fn check_versions(container: &Container, registry: &TableRegistry) -> Result<(), SaveError> {
+    let header = container.header();
+    for entry in &header.sections {
+        if entry.schema_version > SECTION_SCHEMA_VERSION {
+            return Err(SaveError::UnsupportedVersion {
+                what: format!("section `{}`", entry.name),
+                found: u32::from(entry.schema_version),
+                supported: u32::from(SECTION_SCHEMA_VERSION),
+            });
+        }
+        if entry.schema_version < MIN_SECTION_SCHEMA_VERSION {
+            return Err(SaveError::InvalidSectionTable(format!(
+                "section `{}` declares schema version {}, the oldest this build reads is {}",
+                entry.name, entry.schema_version, MIN_SECTION_SCHEMA_VERSION
+            )));
+        }
+    }
+    if header.save_schema > registry.save_schema() {
+        return Err(SaveError::UnsupportedVersion {
+            what: "save schema".into(),
+            found: header.save_schema,
+            supported: registry.save_schema(),
+        });
+    }
+    Ok(())
+}
+
+/// Restores a container the registry's tables match exactly.
+fn restore_container(
+    container: &Container,
+    registry: &TableRegistry,
+    migration: Option<MigrationReport>,
+) -> Result<LoadedSave, SaveError> {
+    let header = container.header();
     let limits = container.limits();
     let reader = container.reader();
 
@@ -381,6 +481,23 @@ pub fn load_container(
     let mut known: BTreeSet<String> = BTreeSet::new();
     known.insert(names::EVENTS.to_owned());
     known.insert(names::SIM_STATE.to_owned());
+    for kind in registry.content_kinds() {
+        known.insert(names::content_ids(kind));
+        known.insert(names::scope_tables(kind));
+        known.insert(option_section(kind));
+    }
+    // A registry made for inspection declares nothing about content, and reads
+    // the tables of whatever kinds the save has.
+    if registry.is_for_inspection() {
+        for entry in &header.sections {
+            if names::content_kind_of(&entry.name).is_some()
+                || names::scope_kind_of(&entry.name).is_some()
+                || option_kind_of(&entry.name).is_some()
+            {
+                known.insert(entry.name.clone());
+            }
+        }
+    }
     let mut states = BTreeMap::new();
     for entry in registry.entries() {
         let state = decode_table(&reader, entry, limits, &mut known)?;
@@ -394,11 +511,16 @@ pub fn load_container(
         return Err(SaveError::UnknownSection(unknown.name.clone()));
     }
     check_relations(&states)?;
+    check_content_refs(&states, registry, container)?;
+    for (name, state) in &states {
+        check_option_cells(name, registry, |column| state_cells(state, column))?;
+    }
 
     let events = decode_events(
         &reader.bytes(names::EVENTS, limits.max_section_len)?,
         limits,
     )?;
+    check_event_references(&events, registry)?;
     let applied_seqs = read_sim_state(&reader, limits)?;
 
     let mut world = World::new();
@@ -424,10 +546,11 @@ pub fn load_container(
             seed: header.seed,
             applied_seqs,
         },
+        migration,
     })
 }
 
-fn check_expectations(header: &Header, expect: &Expect) -> Result<(), SaveError> {
+fn check_game(header: &Header, expect: &Expect) -> Result<(), SaveError> {
     if let Some(game_id) = &expect.game_id
         && *game_id != header.game_id
     {
@@ -436,17 +559,138 @@ fn check_expectations(header: &Header, expect: &Expect) -> Result<(), SaveError>
             found: header.game_id.clone(),
         });
     }
-    if expect
-        .content_fingerprint
-        .is_some_and(|fingerprint| fingerprint != header.content_fingerprint)
+    Ok(())
+}
+
+/// Whether `container` holds what following its content references needs: the
+/// game declares at least one content kind, the save has the id table of each,
+/// and for every scope declaration of the game a table for every one of those
+/// ids (a list it lacks, or a short one, would leave a definition uncompared).
+/// Whether the ids it refers to are still there is checked while they are
+/// remapped, and so is whether its options can be followed.
+fn carries_content_tables(
+    container: &Container,
+    registry: &TableRegistry,
+) -> Result<bool, SaveError> {
+    let kinds = registry.content_kinds();
+    if kinds.is_empty()
+        || !kinds
+            .iter()
+            .all(|kind| container.has_section(&names::content_ids(kind)))
     {
-        return Err(SaveError::ContentMismatch);
+        return Ok(false);
     }
-    if expect
-        .map_fingerprint
-        .is_some_and(|fingerprint| fingerprint != header.map_fingerprint)
+    let reader = container.reader();
+    let limits = container.limits();
+    for declared in registry.scope_declarations() {
+        let section = names::scope_tables(&declared.kind);
+        if !container.has_section(&section) {
+            return Ok(false);
+        }
+        let ids = names::content_ids(&declared.kind);
+        let ids = read_content_ids(&reader, &ids, limits)?.len();
+        let complete = read_scope_columns(&reader, &section, limits)?
+            .iter()
+            .any(|column| column.label == declared.label && column.tables.len() == ids);
+        if !complete {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compares the fingerprints with the caller's expectations. A map fingerprint
+/// that differs is refused unless a step of `plan` accepts exactly that one; a
+/// content fingerprint also when the save carries the tables to follow its
+/// references ([`carries_content_tables`]). The header of a migrated save then
+/// carries the expected (current) fingerprint.
+fn resolve_fingerprints(
+    container: &Container,
+    registry: &TableRegistry,
+    expect: &Expect,
+    plan: &[&crate::migrate::MigrationStep],
+) -> Result<Fingerprints, SaveError> {
+    let header = container.header();
+    let (accepted_content, accepted_map) = accepted_fingerprints(plan);
+    let mut resolved = Fingerprints {
+        content: header.content_fingerprint,
+        map: header.map_fingerprint,
+        content_accepted: false,
+        map_accepted: false,
+    };
+    if let Some(current) = expect.content_fingerprint
+        && current != header.content_fingerprint
     {
-        return Err(SaveError::MapMismatch);
+        if !accepted_content.contains(&header.content_fingerprint)
+            && !carries_content_tables(container, registry)?
+        {
+            return Err(SaveError::ContentMismatch);
+        }
+        resolved.content = current;
+        resolved.content_accepted = true;
+    }
+    if let Some(current) = expect.map_fingerprint
+        && current != header.map_fingerprint
+    {
+        if !accepted_map.contains(&header.map_fingerprint) {
+            return Err(SaveError::MapMismatch);
+        }
+        resolved.map = current;
+        resolved.map_accepted = true;
+    }
+    Ok(resolved)
+}
+
+/// The cells of the column `name` of a decoded table.
+fn state_cells<'a>(state: &'a TableState, name: &str) -> Result<&'a [u8], SaveError> {
+    if name == LINKS_COLUMN {
+        return Ok(&state.parts.links.cells);
+    }
+    state
+        .parts
+        .columns
+        .iter()
+        .find(|column| column.name == name)
+        .map(|column| column.cells.as_slice())
+        .ok_or_else(|| SaveError::MissingSection(names::table_column(&state.name, name)))
+}
+
+/// Every live cell of a declared content reference column must point inside
+/// the current id table of its kind.
+fn check_content_refs(
+    states: &BTreeMap<&'static str, TableState>,
+    registry: &TableRegistry,
+    container: &Container,
+) -> Result<(), SaveError> {
+    for declared in registry.content_refs() {
+        let Some(state) = states.get(declared.table.as_str()) else {
+            continue;
+        };
+        let len = if registry.is_for_inspection() {
+            // Against the save's own table; with none there is nothing to
+            // hold the index against.
+            let section = names::content_ids(&declared.kind);
+            if !container.has_section(&section) {
+                continue;
+            }
+            read_content_ids(&container.reader(), &section, container.limits())?.len() as u64
+        } else {
+            registry.kind_ids(&declared.kind)?.ids.len() as u64
+        };
+        let column = state
+            .parts
+            .columns
+            .iter()
+            .find(|column| column.name == declared.column)
+            .ok_or_else(|| SaveError::MissingSection(declared.column.clone()))?;
+        check_content_cells(
+            &declared.table,
+            &declared.column,
+            &declared.kind,
+            len,
+            &column.cells,
+            &state.parts.links.cells,
+        )?;
     }
     Ok(())
 }
@@ -470,16 +714,17 @@ fn decode_table(
     )?;
 
     // The declaration: the allocator's columns, then the canonical columns.
-    let mut expected: Vec<(&str, &str, Option<&str>)> = vec![
-        (GENERATIONS_COLUMN, "u32", None),
-        (LINKS_COLUMN, "u32", None),
+    let mut expected: Vec<(&str, String, Option<&str>)> = vec![
+        (GENERATIONS_COLUMN, "u32".to_owned(), None),
+        (LINKS_COLUMN, "u32".to_owned(), None),
     ];
-    expected.extend(
-        entry
-            .meta
-            .canonical_columns()
-            .map(|column| (column.name, column.ty, column.relation)),
-    );
+    for column in entry.meta.canonical_columns() {
+        expected.push((
+            column.name,
+            saved_type_name(entry.meta, column)?,
+            column.relation,
+        ));
+    }
     let mismatch = |column: &str, reason: String| SaveError::ColumnMismatch {
         table: table.to_owned(),
         column: column.to_owned(),
@@ -529,7 +774,8 @@ fn decode_table(
             ));
         }
         check_shape(table, &column, &mut slot_count, limits)?;
-        let width = cell_width(ty, relation.is_some())
+        let width = CellType::parse(&ty, relation.is_some())
+            .map(CellType::width)
             .ok_or_else(|| mismatch(name, format!("cell type `{ty}` cannot be saved")))?;
         let section = names::table_column(table, name);
         known.insert(section.clone());
@@ -764,6 +1010,24 @@ pub(crate) fn decode_events(bytes: &[u8], limits: &Limits) -> Result<SavedEvents
         return Err(bad("bytes remain after the queue"));
     }
     Ok(SavedEvents { next_seq, events })
+}
+
+/// The canonical bytes of a saved event queue: what `EventQueue::write_canon`
+/// writes for the queue it was read from.
+pub(crate) fn encode_events(events: &SavedEvents) -> Vec<u8> {
+    let mut writer = CanonWriter::new_vec();
+    writer
+        .write_u64(events.next_seq)
+        .write_len(events.events.len());
+    for event in &events.events {
+        writer
+            .write_u64(event.tick)
+            .write_u64(event.order_key)
+            .write_u64(event.seq)
+            .write_u32(event.kind)
+            .write_bytes_prefixed(&event.payload);
+    }
+    writer.into_inner()
 }
 
 /// The issuer marks of a save, read through the bounded reader.

@@ -15,7 +15,8 @@
 //!
 //! The same module holds [`DbCache`], an in-process cache of compiled
 //! [`ContentDb`]s by content fingerprint, so a replay can get back to the content
-//! it was recorded against after a reload.
+//! it was recorded against after a reload. [`LiveContent`](crate::LiveContent)
+//! owns one as the history of the databases that were in use.
 
 use std::collections::BTreeMap;
 use std::io::Read;

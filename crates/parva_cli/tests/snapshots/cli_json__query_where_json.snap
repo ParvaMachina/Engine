@@ -1,0 +1,60 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "query",
+  "error": null,
+  "ok": true,
+  "result": {
+    "columns": [
+      "income",
+      "open"
+    ],
+    "filter": "region.income > 2 and region.open",
+    "matched": 2,
+    "returned": 2,
+    "rows": [
+      {
+        "cells": [
+          {
+            "kind": "fx",
+            "value": "3"
+          },
+          {
+            "kind": "bool",
+            "value": true
+          }
+        ],
+        "generation": 0,
+        "index": 0
+      },
+      {
+        "cells": [
+          {
+            "kind": "fx",
+            "value": "5"
+          },
+          {
+            "kind": "bool",
+            "value": true
+          }
+        ],
+        "generation": 0,
+        "index": 1
+      }
+    ],
+    "state": {
+      "date": "0001-04-11",
+      "end_tick": 100,
+      "file": "<tmp>/run.prvr",
+      "game_id": "test-game",
+      "hash": "0x4b2ac340d45f626f",
+      "kind": "replay",
+      "start_tick": 0,
+      "tick": 100
+    },
+    "table": "region"
+  },
+  "schema_version": 1
+}

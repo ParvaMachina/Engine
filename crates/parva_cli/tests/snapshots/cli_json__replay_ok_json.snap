@@ -21,6 +21,7 @@ expression: value
         "base"
       ]
     },
+    "content_swaps": 0,
     "divergence": null,
     "end_tick": 100,
     "file": "<tmp>/run.prvr",

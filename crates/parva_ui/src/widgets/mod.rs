@@ -6,7 +6,10 @@
 //! layer in [`binding`](crate::binding) and [`explain`](crate::explain).
 
 mod button;
+pub(crate) mod event_window;
+pub(crate) mod kinds;
 mod label;
+pub(crate) mod notifications;
 mod panel;
 mod speed;
 mod table;

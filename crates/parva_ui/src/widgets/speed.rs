@@ -143,6 +143,12 @@ impl SpeedControl {
         }
     }
 
+    /// Replaces the words on the pause button (a translation after a locale change).
+    pub fn set_labels(&mut self, tree: &mut Tree, labels: SpeedLabels) {
+        self.labels = labels;
+        self.apply(tree);
+    }
+
     /// What the action id of a clicked button asks for, if it belongs to this control.
     pub fn decode(&self, action: ActionId) -> Option<SpeedRequest> {
         if action == self.pause.action() {

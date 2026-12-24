@@ -551,3 +551,52 @@ pub fn world_with_plague() -> World {
 pub fn full_sim(seed: u64) -> Sim {
     full_builder(seed).build(world_with_plague()).unwrap()
 }
+
+// --- saved parts -------------------------------------------------------------
+
+/// Collects what `Table::visit` reports, the way a save does.
+#[derive(Default)]
+struct CollectParts {
+    columns: Vec<parva_sim::ColumnParts>,
+    scalars: Vec<(String, u64)>,
+}
+
+impl parva_sim::TableVisitor for CollectParts {
+    fn column(&mut self, meta: &parva_sim::ColumnMeta, column: &dyn parva_sim::AnyColumn) {
+        let mut cells = Vec::new();
+        for chunk in 0..column.chunk_count() {
+            column.write_chunk(chunk, &mut cells);
+        }
+        self.columns.push(parva_sim::ColumnParts {
+            name: meta.name.to_owned(),
+            chunk_rows: column.chunk_rows() as u32,
+            cells,
+        });
+    }
+
+    fn scalar(&mut self, name: &'static str, value: u64) {
+        self.scalars.push((name.to_owned(), value));
+    }
+}
+
+/// The saved form of `table`: what a save writes and a load hands back.
+pub fn parts_of<T: Table>(table: &T) -> parva_sim::TableParts {
+    let mut collect = CollectParts::default();
+    table.visit(&mut collect);
+    let scalar = |name: &str| {
+        collect
+            .scalars
+            .iter()
+            .find(|(scalar, _)| scalar == name)
+            .map(|(_, value)| u32::try_from(*value).unwrap())
+            .unwrap()
+    };
+    let mut columns = collect.columns.clone().into_iter();
+    parva_sim::TableParts {
+        generations: columns.next().unwrap(),
+        links: columns.next().unwrap(),
+        free_head: scalar("$free_head"),
+        live: scalar("$live"),
+        columns: columns.collect(),
+    }
+}

@@ -3,6 +3,7 @@
 //! Two binaries use them:
 //!
 //! - a game's binary calls [`run_game`]: `run`, `validate`, `replay`, `bisect`,
+//!   `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`,
 //!   `schema`, `bench`, all of which need the game;
 //! - the `parva` binary calls [`run_tools`]: `bake-map`, `save-dump` and the
 //!   game-independent parts of `schema`.
@@ -28,10 +29,25 @@ use crate::output::{CliError, Format, Io, emit, emit_error, hash_text, hex};
 pub mod bake_map;
 pub mod bench;
 pub mod bisect;
+pub mod capabilities;
+mod cells;
+mod columns;
+pub mod diff;
+pub mod explain;
+mod explain_events;
+mod hosted;
+pub mod inspect;
+mod outputs;
+mod playback;
+pub mod query;
 pub mod replay;
 pub mod run;
 pub mod save_dump;
 pub mod schema;
+mod settings;
+mod state;
+pub mod test_rules;
+mod translations;
 pub mod validate;
 
 /// Options every command takes.
@@ -103,8 +119,20 @@ enum GameCommand {
     Validate(validate::ValidateArgs),
     /// Re-run a replay and verify every recorded hash.
     Replay(replay::ReplayArgs),
-    /// Find the first tick (and table) where a replay diverges.
+    /// Find the first tick (and table, column, chunk or cell) where a replay diverges.
     Bisect(bisect::BisectArgs),
+    /// Describe the tables, columns and systems of a save or a replay.
+    Inspect(inspect::InspectArgs),
+    /// Read the rows of a table, filtered with a rule-language condition.
+    Query(query::QueryArgs),
+    /// List what differs between two saves or replays, cell by cell.
+    Diff(diff::DiffArgs),
+    /// Explain an expression, a cell or the decisions of a tick.
+    Explain(explain::ExplainArgs),
+    /// Run rule unit tests: conditions, values and effects against a small world.
+    TestRules(test_rules::TestRulesArgs),
+    /// List the commands, flags, schemas and codes of this binary.
+    Capabilities(capabilities::CapabilitiesArgs),
     /// Print a published schema: content files, command output, error codes.
     Schema(schema::SchemaArgs),
     /// Time the simulation tick by tick.
@@ -142,23 +170,40 @@ where
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    init_logging(cli.global.log_level);
+    let log_level = cli.global.log_level;
+    init_logging(log_level);
     let format = cli.global.format;
     let name = match &cli.command {
         GameCommand::Run(_) => "run",
         GameCommand::Validate(_) => "validate",
         GameCommand::Replay(_) => "replay",
         GameCommand::Bisect(_) => "bisect",
+        GameCommand::Inspect(_) => "inspect",
+        GameCommand::Query(_) => "query",
+        GameCommand::Diff(_) => "diff",
+        GameCommand::Explain(_) => "explain",
+        GameCommand::TestRules(_) => "test-rules",
+        GameCommand::Capabilities(_) => "capabilities",
         GameCommand::Schema(_) => "schema",
         GameCommand::Bench(_) => "bench",
     };
     contain(name, format, io, |io| {
         let game = &Guarded(game);
         match cli.command {
-            GameCommand::Run(args) => emit("run", format, run::run(game, &args), io),
+            GameCommand::Run(args) => emit("run", format, run::run(game, &args, log_level), io),
             GameCommand::Validate(args) => emit("validate", format, validate::run(game, &args), io),
             GameCommand::Replay(args) => emit("replay", format, replay::run(game, &args), io),
             GameCommand::Bisect(args) => emit("bisect", format, bisect::run(game, &args), io),
+            GameCommand::Inspect(args) => emit("inspect", format, inspect::run(game, &args), io),
+            GameCommand::Query(args) => emit("query", format, query::run(game, &args), io),
+            GameCommand::Diff(args) => emit("diff", format, diff::run(game, &args), io),
+            GameCommand::Explain(args) => emit("explain", format, explain::run(game, &args), io),
+            GameCommand::TestRules(args) => {
+                emit("test-rules", format, test_rules::run(game, &args), io)
+            }
+            GameCommand::Capabilities(args) => {
+                emit("capabilities", format, capabilities::run(game, &args), io)
+            }
             GameCommand::Schema(args) => emit("schema", format, schema::run(Some(game), &args), io),
             GameCommand::Bench(args) => emit("bench", format, bench::run(game, &args), io),
         }
@@ -166,7 +211,20 @@ where
 }
 
 /// The commands of a game's binary, for naming the command of a usage error.
-const GAME_COMMANDS: [&str; 6] = ["run", "validate", "replay", "bisect", "schema", "bench"];
+const GAME_COMMANDS: [&str; 12] = [
+    "run",
+    "validate",
+    "replay",
+    "bisect",
+    "inspect",
+    "query",
+    "diff",
+    "explain",
+    "test-rules",
+    "capabilities",
+    "schema",
+    "bench",
+];
 
 /// The commands of the `parva` binary.
 const TOOL_COMMANDS: [&str; 3] = ["bake-map", "save-dump", "schema"];
@@ -470,6 +528,14 @@ pub(crate) fn identity(game: &dyn Game, db: &ContentDb) -> SaveIdentity {
 pub(crate) fn save_error(path: &Path, error: SaveError) -> CliError {
     let code = match &error {
         SaveError::Io(_) => codes::IO_READ,
+        SaveError::GameMismatch { .. } | SaveError::ContentMismatch | SaveError::MapMismatch => {
+            codes::IDENTITY_MISMATCH
+        }
+        SaveError::NoMigrationPath { .. } => codes::SAVE_NO_MIGRATION,
+        SaveError::MissingContentId { .. } => codes::SAVE_MISSING_CONTENT,
+        SaveError::MigrationFailed { .. } | SaveError::ScopeTableChanged { .. } => {
+            codes::SAVE_MIGRATION_FAILED
+        }
         _ => codes::SAVE_INVALID,
     };
     CliError::new(code, format!("{}: {error}", path.display()))
@@ -514,4 +580,54 @@ pub(crate) fn hash(hash: u64) -> String {
 /// Hex text of a 32-byte value.
 pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
     hex(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_of(error: SaveError) -> &'static str {
+        save_error(Path::new("x.prva"), error).code.code
+    }
+
+    #[test]
+    fn a_save_error_maps_to_the_code_that_says_what_to_do() {
+        assert_eq!(
+            code_of(SaveError::NoMigrationPath { from: 1, to: 3 }),
+            "save.no_migration_path"
+        );
+        assert_eq!(
+            code_of(SaveError::MissingContentId {
+                kind: "country".to_owned(),
+                id: "gone".to_owned()
+            }),
+            "save.missing_content_id"
+        );
+        assert_eq!(
+            code_of(SaveError::MigrationFailed {
+                step: "rename".to_owned(),
+                reason: "no such column".to_owned()
+            }),
+            "save.migration_failed"
+        );
+        assert_eq!(
+            code_of(SaveError::ScopeTableChanged {
+                kind: "event".to_owned(),
+                id: "a".to_owned(),
+                label: "scope".to_owned(),
+                saved: "country".to_owned(),
+                current: "province".to_owned()
+            }),
+            "save.migration_failed"
+        );
+        assert_eq!(
+            code_of(SaveError::ContentMismatch),
+            "save.identity_mismatch"
+        );
+        assert_eq!(code_of(SaveError::HeaderCrcMismatch), "save.invalid");
+        assert_eq!(
+            code_of(SaveError::Io(std::io::Error::other("gone"))),
+            "io.read_failed"
+        );
+    }
 }

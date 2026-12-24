@@ -1,0 +1,1 @@
+actor.is_player and not (province.coastal or target.stability <= 0) and actor != target

@@ -9,6 +9,11 @@
 //! - `check-headless -p <package>`: verifies that the package, built with
 //!   `--no-default-features`, does not reach any forbidden presentation crate
 //!   through its normal or build dependencies (ADR-022, criterion 5).
+//! - `package -p sandbox --out <dir>` and `package-smoke <dir> [--require-gpu]`: the release
+//!   package of the reference game and the test that it runs from its own files (ADR-022). See
+//!   the [`package`] module.
+
+mod package;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::{Command, ExitCode};
@@ -48,6 +53,8 @@ fn main() -> ExitCode {
     match args.next().as_deref() {
         Some("check-layers") => check_layers(),
         Some("check-headless") => check_headless(args),
+        Some("package") => package::package(args),
+        Some("package-smoke") => package::package_smoke(args),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`");
             usage()
@@ -59,6 +66,8 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("usage: cargo xtask check-layers");
     eprintln!("       cargo xtask check-headless -p <package>");
+    eprintln!("       cargo xtask package -p sandbox --out <directory>");
+    eprintln!("       cargo xtask package-smoke <directory> [--require-gpu]");
     ExitCode::from(2)
 }
 
@@ -495,6 +504,17 @@ mod tests {
         ]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("not in layers 0-3"));
+    }
+
+    #[test]
+    fn simulation_layers_may_not_depend_on_the_localization_and_watch_crates() {
+        for closed in ["parva_l10n", "parva_watch"] {
+            for layered in ["parva_det", "parva_sim", "parva_content", "parva_host"] {
+                let (_, found) = violations(&[(layered, true, &[closed]), (closed, true, &[])]);
+                assert_eq!(found.len(), 1, "{layered} -> {closed}: {found:?}");
+                assert!(found[0].contains("not in layers 0-3"), "{}", found[0]);
+            }
+        }
     }
 
     #[test]

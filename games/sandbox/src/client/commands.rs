@@ -1,5 +1,5 @@
-//! Commands from the client: sequence numbers, the player's tax command, and how a refusal is
-//! worded.
+//! Commands from the client: sequence numbers, the player's orders (tax, controller, event
+//! choice), and how their outcome is worded.
 //!
 //! Every command goes through `HostView::submit`, which validates it against the newest snapshot
 //! and answers with the reason when the rules refuse it. The same pre-validation (`can_submit`)
@@ -8,15 +8,18 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use parva_content::ContentDb;
 use parva_det::Fx;
 use parva_host::{HostView, SubmitError};
-use parva_sim::{Denial, DenialValue};
+use parva_l10n::{Arg, Localization, MessageRef};
+use parva_sim::{ChooseOption, Denial, DenialValue, PendingChoiceId, Snapshot};
 use parva_ui::{DenialView, KeyLocalizer, Localizer};
 
-use super::names::percent;
+use super::numbers::parse_fx;
+use super::strings::{country_name, date_text, percent, text};
 use crate::sim::MAX_TAX_RATE;
-use crate::sim::commands::{SetTaxRate, issuer_of};
-use crate::sim::tables::CountryId;
+use crate::sim::commands::{SetController, SetTaxRate, id_from_raw, issuer_of};
+use crate::sim::tables::{CountryId, CountryTable};
 
 /// How far one click moves a tax rate.
 pub const TAX_STEP: Fx = Fx::from_ratio(2, 100);
@@ -41,6 +44,11 @@ impl CommandPort {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// The last number handed out, or what [`CommandPort::raise_above`] raised it to.
+    pub fn last_seq(&self) -> u64 {
+        self.next.load(Ordering::Relaxed).saturating_sub(1)
+    }
+
     /// Makes sure only numbers above `seen` are handed out from now on.
     pub fn raise_above(&self, seen: u64) {
         self.next
@@ -58,40 +66,153 @@ pub fn stepped_rate(current: Fx, up: bool) -> Fx {
     moved.max(Fx::ZERO).min(MAX_TAX_RATE)
 }
 
+/// Something to tell the player, kept as a key so that it reads in the current language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// A message of the client with its parameters.
+    Message {
+        /// The message key.
+        key: &'static str,
+        /// The parameters.
+        args: Vec<(&'static str, Arg)>,
+    },
+    /// A command the rules refused.
+    Refused(DenialView),
+}
+
+impl Status {
+    /// The message `key` with `args`.
+    pub fn message(key: &'static str, args: Vec<(&'static str, Arg)>) -> Status {
+        Status::Message { key, args }
+    }
+
+    /// A message without parameters.
+    pub fn plain(key: &'static str) -> Status {
+        Status::message(key, Vec::new())
+    }
+
+    /// The text, in the language of `l10n`; `snapshot` and `db` name the rows a refusal points
+    /// at.
+    pub fn render(&self, l10n: &Localization, db: &ContentDb, snapshot: &Snapshot) -> String {
+        match self {
+            Status::Message { key, args } => l10n.format(key, args),
+            Status::Refused(denial) => denial.message(&DenialText { l10n, db, snapshot }),
+        }
+    }
+}
+
+/// The message `key` saying why something was not reloaded: the first problem and, when there
+/// are `more`, how many of them the log has.
+pub fn failure_status(key: &'static str, first: String, more: usize) -> Status {
+    let reason = if more == 0 {
+        Arg::Text(first)
+    } else {
+        Arg::Key(
+            MessageRef::new("failure-with-more")
+                .with("first", Arg::Text(first))
+                .with("count", Arg::Int(i64::try_from(more).unwrap_or(i64::MAX))),
+        )
+    };
+    Status::message(key, vec![("reason", reason)])
+}
+
 /// What a command attempt came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Attempt {
     /// Accepted; it applies at the next tick boundary.
-    Queued(String),
-    /// Refused, with the reason in words.
-    Refused(String),
+    Queued(Status),
+    /// Refused, with the reason.
+    Refused(Status),
+}
+
+impl Attempt {
+    /// What to show.
+    pub fn status(&self) -> &Status {
+        match self {
+            Attempt::Queued(status) | Attempt::Refused(status) => status,
+        }
+    }
+}
+
+fn refusal(error: SubmitError) -> Attempt {
+    Attempt::Refused(match error {
+        SubmitError::Denied(denial) => Status::Refused(denial_view(&denial)),
+        SubmitError::Busy => Status::plain("status-queue-full"),
+        SubmitError::Halted => Status::plain("status-simulation-halted"),
+        SubmitError::Closed => Status::plain("status-simulation-closed"),
+        SubmitError::UnregisteredKind(kind) => {
+            Status::message("status-unknown-order", vec![("kind", Arg::Text(kind))])
+        }
+    })
 }
 
 /// Sends the command that sets `country`'s tax rate to `rate`, as the player plays `player`.
-/// `label` names the country in the confirmation.
+/// `name` is the message naming the country in the confirmation.
 pub fn submit_tax(
     view: &HostView,
     port: &CommandPort,
     player: CountryId,
     country: CountryId,
     rate: Fx,
-    label: &str,
+    name: MessageRef,
 ) -> Attempt {
     let command = SetTaxRate { country, rate };
     match view.submit(issuer_of(player), port.next_seq(), command) {
-        Ok(_) => Attempt::Queued(format!(
-            "Tax of {label} set to {} (applies at the next tick)",
-            percent(rate)
+        Ok(_) => Attempt::Queued(Status::message(
+            "status-tax-queued",
+            vec![
+                ("name", Arg::Key(name)),
+                (
+                    "rate",
+                    Arg::Key(MessageRef::new("value-percent").with(
+                        "value",
+                        Arg::Fx(Fx::from_raw(
+                            rate.saturating_mul_int(100).raw() / 1000 * 1000,
+                        )),
+                    )),
+                ),
+            ],
         )),
-        Err(SubmitError::Denied(denial)) => Attempt::Refused(first_reason(&denial)),
-        Err(SubmitError::Busy) => Attempt::Refused("The command queue is full".to_owned()),
-        Err(other) => Attempt::Refused(other.to_string()),
+        Err(error) => refusal(error),
     }
 }
 
-/// The refusal in one sentence: the top-level reason.
-pub fn first_reason(denial: &Denial) -> String {
-    denial_view(denial).message(&SandboxLocalizer)
+/// Says who plays `country`: the player (`ai` false) or the AI.
+///
+/// # Errors
+///
+/// The refusal, as [`Attempt::Refused`].
+pub fn submit_controller(
+    view: &HostView,
+    port: &CommandPort,
+    country: CountryId,
+    ai: bool,
+) -> Result<(), Attempt> {
+    let command = SetController { country, ai };
+    view.submit(issuer_of(country), port.next_seq(), command)
+        .map(|_| ())
+        .map_err(refusal)
+}
+
+/// Answers the pending choice with the raw id `choice` with its option `option`, as `player`.
+///
+/// # Errors
+///
+/// The refusal, as [`Attempt::Refused`].
+pub fn submit_choice(
+    view: &HostView,
+    port: &CommandPort,
+    player: CountryId,
+    choice: u64,
+    option: u16,
+) -> Result<(), Attempt> {
+    let command = ChooseOption {
+        choice: id_from_raw::<PendingChoiceId>(choice),
+        option,
+    };
+    view.submit(issuer_of(player), port.next_seq(), command)
+        .map(|_| ())
+        .map_err(refusal)
 }
 
 /// The UI's copy of a refusal tree.
@@ -116,42 +237,65 @@ fn denial_value_text(value: &DenialValue) -> String {
     }
 }
 
-/// English text for the refusal keys the sandbox's commands use; a key it does not know is shown
-/// as it is.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SandboxLocalizer;
+/// The refusal keys of the sandbox's commands as sentences of the player's language. A key the
+/// translations do not have is shown as it is.
+#[derive(Clone, Copy)]
+pub struct DenialText<'a> {
+    /// The messages.
+    pub l10n: &'a Localization,
+    /// The content, for the keys of the names.
+    pub db: &'a ContentDb,
+    /// The world, for the names of the countries a refusal points at.
+    pub snapshot: &'a Snapshot,
+}
 
-impl Localizer for SandboxLocalizer {
-    fn message(&self, key: &str, params: &[(String, String)]) -> String {
-        let param = |name: &str| {
-            params
-                .iter()
-                .find(|(candidate, _)| candidate == name)
-                .map_or("?", |(_, value)| value.as_str())
-        };
-        match key {
-            "command.not_your_country" => {
-                "You can only give orders for your own country".to_owned()
-            }
-            "command.not_your_army" => "That army is not yours".to_owned(),
-            "command.no_issuer" => "The command has no issuer".to_owned(),
-            "tax.unknown_country" => "There is no such country".to_owned(),
-            "tax.out_of_range" => format!(
-                "The tax rate must stay between 0% and {}",
-                super::names::parse_fx(param("max")).map_or_else(
-                    || param("max").to_owned(),
-                    |share| format!(
-                        "{}%",
-                        super::names::fx_fixed(share.saturating_mul_int(100), 0)
-                    ),
-                )
+impl DenialText<'_> {
+    fn param(&self, name: &str, value: &str) -> Arg {
+        match name {
+            // A share: the largest tax rate.
+            "max" => parse_fx(value).map_or_else(
+                || Arg::Text(value.to_owned()),
+                |share| Arg::Text(percent(self.l10n, share)),
             ),
-            "war.truce" => format!("A truce holds until tick {}", param("until")),
-            "war.already_at_war" => "The country is already at war".to_owned(),
-            "war.target_at_war" => "The target is already at war".to_owned(),
-            _ => KeyLocalizer.message(key, params),
+            // A tick the rules will allow it again after.
+            "until" => value.parse().map_or_else(
+                |_| Arg::Text(value.to_owned()),
+                |tick| Arg::Text(date_text(self.l10n, tick)),
+            ),
+            // A country, as the raw id of its row.
+            "who" => value
+                .strip_prefix('#')
+                .and_then(|raw| raw.parse().ok())
+                .and_then(|raw| {
+                    self.snapshot
+                        .table::<CountryTable>()?
+                        .get_tag(id_from_raw::<CountryId>(raw))
+                })
+                .map_or_else(
+                    || Arg::Text(value.to_owned()),
+                    |tag| Arg::Text(country_name(self.l10n, self.db, tag)),
+                ),
+            _ => Arg::Text(value.to_owned()),
         }
     }
+}
+
+impl Localizer for DenialText<'_> {
+    fn message(&self, key: &str, params: &[(String, String)]) -> String {
+        if !self.l10n.has_message(key) {
+            return KeyLocalizer.message(key, params);
+        }
+        let args: Vec<(&str, Arg)> = params
+            .iter()
+            .map(|(name, value)| (name.as_str(), self.param(name, value)))
+            .collect();
+        self.l10n.format(key, &args)
+    }
+}
+
+/// The title of the "why not" tooltip of a refused button.
+pub fn why_not_title(l10n: &Localization) -> String {
+    text(l10n, "why-not")
 }
 
 /// Everything one tax button needs: whether the command would be accepted now, and if not, why.
@@ -220,6 +364,7 @@ mod tests {
         assert_eq!(port.next_seq(), 11);
         port.raise_above(3);
         assert_eq!(port.next_seq(), 12);
+        assert_eq!(port.last_seq(), 12);
     }
 
     #[test]
@@ -230,22 +375,6 @@ mod tests {
             stepped_rate(Fx::from_ratio(2, 10), true),
             Fx::from_ratio(22, 100)
         );
-    }
-
-    #[test]
-    fn refusals_read_as_sentences() {
-        let foreign = DenialView::new("command.not_your_country");
-        assert_eq!(
-            foreign.message(&SandboxLocalizer),
-            "You can only give orders for your own country"
-        );
-        let range = DenialView::new("tax.out_of_range").with_param("max", "0.6");
-        assert_eq!(
-            range.message(&SandboxLocalizer),
-            "The tax rate must stay between 0% and 60%"
-        );
-        let unknown = DenialView::new("something.new");
-        assert_eq!(unknown.message(&SandboxLocalizer), "something.new");
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! `adjacency_overrides.jsonc`), checks it, and writes the baked artifact. A
 //! source with errors produces no artifact (exit 7) and the diagnostics say
 //! why. Baking is deterministic: equal sources give bit-equal artifacts.
+//! An existing artifact is replaced only with `--force`; `--dry-run` says what
+//! would be written and writes nothing.
 
 use std::path::PathBuf;
 
@@ -13,6 +15,7 @@ use parva_mapbake::{BakeError, BakeReport, Severity};
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::outputs;
 use super::{hash, path_text, write_file};
 use crate::codes;
 use crate::output::{CliError, Done, Render};
@@ -34,6 +37,12 @@ pub struct BakeMapArgs {
     /// Check the source and report, but write nothing.
     #[arg(long)]
     pub check: bool,
+    /// Bake and say where the artifact would be written, without writing it.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Replace the artifact file if it exists.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// One finding of the baker.
@@ -91,12 +100,16 @@ pub struct BakeMapResult {
     pub stats: Option<BakeStatsOut>,
     /// Hash of the map source (`0x` and 16 hex digits).
     pub source_hash: Option<String>,
-    /// Where the artifact was written; absent with `--check`.
+    /// Where the artifact was written; absent with `--check` and `--dry-run`.
     pub artifact: Option<String>,
     /// Size of the artifact in bytes.
     pub artifact_bytes: Option<u64>,
     /// Fingerprint of the artifact (hex, 32 bytes).
     pub artifact_fingerprint: Option<String>,
+    /// Whether this was a `--dry-run`: nothing was written.
+    pub dry_run: bool,
+    /// Where `--dry-run` found the artifact would be written.
+    pub would_write: Option<String>,
 }
 
 impl Render for BakeMapResult {
@@ -123,6 +136,9 @@ impl Render for BakeMapResult {
         }
         if let (Some(path), Some(bytes)) = (&self.artifact, self.artifact_bytes) {
             lines.push(format!("wrote {path} ({bytes} bytes)"));
+        }
+        if let Some(path) = &self.would_write {
+            lines.push(format!("dry run: would write {path}"));
         }
         lines.push(format!(
             "{} error(s), {} warning(s)",
@@ -158,6 +174,12 @@ fn counts(report: &BakeReport) -> (u32, u32) {
 /// Runs `bake-map`.
 pub fn run(args: &BakeMapArgs) -> Done<BakeMapResult> {
     let source = path_text(&args.source);
+    // `--check` writes nothing, so there is nothing to protect.
+    if let (false, Some(path)) = (args.check, &args.out)
+        && let Err(error) = outputs::check(&[("map", path)], args.force)
+    {
+        return Done::failed(error);
+    }
     match parva_mapbake::bake_dir(&args.source) {
         Ok(output) => {
             let (errors, warnings) = counts(&output.report);
@@ -185,8 +207,14 @@ pub fn run(args: &BakeMapArgs) -> Done<BakeMapResult> {
                 artifact: None,
                 artifact_bytes: None,
                 artifact_fingerprint: Some(Fingerprint::of_bytes(&output.artifact).to_hex()),
+                dry_run: args.dry_run,
+                would_write: None,
             };
-            if let (false, Some(path)) = (args.check, &args.out) {
+            if args.dry_run {
+                if !args.check {
+                    result.would_write = args.out.as_deref().map(path_text);
+                }
+            } else if let (false, Some(path)) = (args.check, &args.out) {
                 if let Err(error) = write_file(path, &output.artifact) {
                     return Done::failed_with(result, error);
                 }
@@ -209,6 +237,8 @@ pub fn run(args: &BakeMapArgs) -> Done<BakeMapResult> {
                     artifact: None,
                     artifact_bytes: None,
                     artifact_fingerprint: None,
+                    dry_run: args.dry_run,
+                    would_write: None,
                 },
                 CliError::new(
                     codes::BAKE_REJECTED,

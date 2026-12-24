@@ -1,0 +1,1 @@
+(actor.treasury + 1.5) * -2 / (actor.stability - 60) - 7

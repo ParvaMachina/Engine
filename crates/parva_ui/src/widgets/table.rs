@@ -234,18 +234,20 @@ impl Table {
         );
         // Absolutely positioned: the rows never contribute to the viewport's own size, so the
         // pool size cannot feed back into the layout it is sized from.
+        // As wide as the viewport (and never narrower than the columns), so that the row
+        // stripes and the hover reach the edge of the card.
         let list = tree.add_box(
             viewport,
             Style {
                 position: Position::Absolute,
                 inset: taffy::Rect {
                     left: lpa(0.0),
-                    right: auto(),
+                    right: lpa(0.0),
                     top: lpa(0.0),
                     bottom: auto(),
                 },
-                size: Size {
-                    width: px(total_w),
+                min_size: Size {
+                    width: lpa(total_w),
                     height: auto(),
                 },
                 ..flex_column()
@@ -304,6 +306,11 @@ impl Table {
     /// The table's id.
     pub fn id(&self) -> TableId {
         self.id
+    }
+
+    /// Number of columns.
+    pub fn column_count(&self) -> usize {
+        self.titles.len()
     }
 
     /// The card node.
@@ -408,13 +415,39 @@ impl Table {
         }
         self.sort = sort;
         self.view_stale = true;
-        for (index, node) in self.headers.iter().enumerate() {
-            let arrow = match sort {
-                Some((column, true)) if column == index => " \u{2191}",
-                Some((column, false)) if column == index => " \u{2193}",
-                _ => "",
-            };
-            tree.set_text(*node, &format!("{}{arrow}", self.titles[index]));
+        for index in 0..self.headers.len() {
+            self.refresh_header(tree, index);
+        }
+    }
+
+    /// The header text of `column`: its title and the arrow of the sort order.
+    fn header_text(&self, column: usize) -> String {
+        let arrow = match self.sort {
+            Some((sorted, true)) if sorted == column => " \u{2191}",
+            Some((sorted, false)) if sorted == column => " \u{2193}",
+            _ => "",
+        };
+        format!(
+            "{}{arrow}",
+            self.titles.get(column).map_or("", String::as_str)
+        )
+    }
+
+    fn refresh_header(&self, tree: &mut Tree, column: usize) {
+        if let Some(node) = self.headers.get(column) {
+            tree.set_text(*node, &self.header_text(column));
+        }
+    }
+
+    /// Changes the title of `column` (a translated heading after a locale change). The sort
+    /// arrow stays.
+    pub fn set_title(&mut self, tree: &mut Tree, column: usize, title: &str) {
+        let Some(current) = self.titles.get_mut(column) else {
+            return;
+        };
+        if current != title {
+            title.clone_into(current);
+            self.refresh_header(tree, column);
         }
     }
 
@@ -508,8 +541,12 @@ impl Table {
                 self.list,
                 Style {
                     size: Size {
-                        width: px(total_w),
+                        width: auto(),
                         height: px(self.row_h),
+                    },
+                    min_size: Size {
+                        width: lpa(total_w),
+                        height: auto(),
                     },
                     flex_shrink: 0.0,
                     ..flex_row()

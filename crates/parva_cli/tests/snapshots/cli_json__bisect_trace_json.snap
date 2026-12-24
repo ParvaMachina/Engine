@@ -8,6 +8,27 @@ expression: value
   "ok": true,
   "result": {
     "actual_hash": "0x05a4a329f60ec950",
+    "against": null,
+    "changes": null,
+    "changes_truncated": null,
+    "columns": [
+      {
+        "actual_root": "0x12f268837399d72f",
+        "chunks": [
+          {
+            "actual_hash": "0xa9877b467d6fffb6",
+            "chunk": 0,
+            "expected_hash": "0x3aefa6fd5cf2deb4",
+            "row_end": 1,
+            "row_start": 0
+          }
+        ],
+        "chunks_differing": 1,
+        "column": "grants",
+        "expected_root": "0x7bba20e808fff1ea",
+        "table": "ledger"
+      }
+    ],
     "compared_against": "trace",
     "diverged": true,
     "exact": true,
@@ -18,6 +39,8 @@ expression: value
       "version": "0.1.0"
     },
     "hashes_checked": 40,
+    "level": "chunk",
+    "not_reproduced": null,
     "tables": [
       {
         "actual_hash": "0x6b9e4b1457ccb3d7",

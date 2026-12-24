@@ -1,0 +1,5 @@
+error: a `#[history]` column must be authoritative state: sampling a `#[derived]` or `#[save(skip)]` column would make the saved history depend on a value that is not saved
+ --> tests/ui/history_derived.rs:8:5
+  |
+8 |     income: u32,
+  |     ^^^^^^

@@ -2,8 +2,9 @@
 
 use parva_det::Fx;
 use parva_map::{
-    EdgeFlags, Link, MapGraph, MapPos, MapSize, Mobility, Province, ProvinceId, ProvinceKind,
-    shortest_path, travel_time,
+    EdgeFlags, Geography, Link, MapGraph, MapPos, MapSize, Mobility, NavMap, NavOverrides,
+    NavProfile, NavQuery, Passability, Province, ProvinceId, ProvinceKind, find_path,
+    shortest_path, shortest_path_tree, travel_time,
 };
 
 fn province(id: u16, kind: ProvinceKind, x: i32) -> Province {
@@ -205,4 +206,65 @@ fn travel_time_divides_distance_by_speed() {
     );
     assert_eq!(travel_time(Fx::from_int(12), Fx::ZERO), None);
     assert_eq!(travel_time(Fx::from_int(12), Fx::from_int(-1)), None);
+}
+
+/// The weighted layer breaks ties exactly like the plain one: lowest predecessor id, read
+/// from the destination, whatever the profile multiplies costs by.
+#[test]
+fn weighted_ties_follow_the_same_rule_as_plain_ties() {
+    let base = [
+        (1, 2),
+        (1, 3),
+        (2, 4),
+        (2, 5),
+        (3, 4),
+        (3, 5),
+        (4, 6),
+        (5, 6),
+    ];
+    let links: Vec<Link> = base.iter().map(|&(a, b)| link(a, b, 5)).collect();
+    let graph = MapGraph::from_links(land(6), &links).unwrap();
+    let geography = Geography::legacy(&graph);
+    let map = NavMap::new(&graph, &geography);
+    let mut builder = NavProfile::builder();
+    builder.traversal(parva_map::Traversal::Land, 1700);
+    let (profile, pass, overrides) = (builder.build(), Passability::new(), NavOverrides::new());
+    let query = NavQuery::new(&map, &profile, &pass, &overrides);
+
+    let path = find_path(&query, ProvinceId(1), ProvinceId(6)).unwrap();
+    assert_eq!(ids(&path.provinces), vec![1, 2, 4, 6]);
+    assert_eq!(path.cost, 3 * 5 * 1700 * 10);
+    assert_eq!(path.distance, Fx::from_int(15));
+
+    // The tree gives the same route and covers every province, the origin at zero.
+    let tree = shortest_path_tree(&query, ProvinceId(1)).unwrap();
+    assert_eq!(tree.source(), ProvinceId(1));
+    assert_eq!(tree.path_to(ProvinceId(6)), Some(path));
+    assert_eq!(tree.cost_to(ProvinceId(1)), Some(0));
+    assert_eq!(tree.reachable().count(), 6);
+    assert_eq!(tree.cost_to(ProvinceId(99)), None);
+}
+
+#[test]
+fn weighted_paths_do_not_cross_blocked_links_or_unknown_provinces() {
+    let mut blocked = link(1, 2, 3);
+    blocked.flags = EdgeFlags::LAND.union(EdgeFlags::BLOCKED);
+    let graph = MapGraph::from_links(land(3), &[blocked, link(2, 3, 3)]).unwrap();
+    let geography = Geography::legacy(&graph);
+    let map = NavMap::new(&graph, &geography);
+    let (profile, pass, overrides) = (
+        NavProfile::neutral(),
+        Passability::new(),
+        NavOverrides::new(),
+    );
+    let query = NavQuery::new(&map, &profile, &pass, &overrides);
+    assert!(find_path(&query, ProvinceId(1), ProvinceId(3)).is_none());
+    assert!(find_path(&query, ProvinceId(99), ProvinceId(3)).is_none());
+    assert!(shortest_path_tree(&query, ProvinceId(99)).is_none());
+    let reachable: Vec<u16> = shortest_path_tree(&query, ProvinceId(2))
+        .unwrap()
+        .reachable()
+        .map(|(province, _)| province.0)
+        .collect();
+    assert_eq!(reachable, vec![2, 3]);
 }

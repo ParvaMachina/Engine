@@ -6,6 +6,7 @@ use parva_det::Fx;
 
 use crate::ast::{BinOp, Expr, ExprKind, Segment, Span, UnOp};
 use crate::schema::{ColumnRef, Schema, Ty};
+use crate::temporal::ClockField;
 use crate::{Error, ErrorKind};
 
 /// Arithmetic operators of the typed tree.
@@ -19,6 +20,38 @@ pub enum ArithOp {
     Mul,
     /// Saturating division (division by zero is defined by `Fx`).
     Div,
+    /// The smaller operand (`min(a, b)`).
+    Min,
+    /// The larger operand (`max(a, b)`).
+    Max,
+}
+
+/// One-argument number functions of the typed tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathFn {
+    /// `abs(x)`: absolute value, saturating.
+    Abs,
+    /// `floor(x)`: the largest whole number not above `x`.
+    Floor,
+    /// `ceil(x)`: the smallest whole number not below `x`.
+    Ceil,
+    /// `round(x)`: nearest whole number, ties toward positive infinity.
+    Round,
+    /// `sqrt(x)`: square root, zero for negative values.
+    Sqrt,
+}
+
+impl MathFn {
+    /// Source spelling of the function.
+    pub fn name(self) -> &'static str {
+        match self {
+            MathFn::Abs => "abs",
+            MathFn::Floor => "floor",
+            MathFn::Ceil => "ceil",
+            MathFn::Round => "round",
+            MathFn::Sqrt => "sqrt",
+        }
+    }
 }
 
 /// Comparison operators of the typed tree.
@@ -77,7 +110,40 @@ pub enum TKind {
     And(Box<TExpr>, Box<TExpr>),
     /// Short-circuit disjunction.
     Or(Box<TExpr>, Box<TExpr>),
+    /// Number function of one argument.
+    Math(MathFn, Box<TExpr>),
+    /// `if(condition, then, otherwise)`: only the chosen branch is evaluated.
+    If(Box<TExpr>, Box<TExpr>, Box<TExpr>),
+    /// `tick()`, `year()`, `month()` or `day()`.
+    Clock(ClockField),
+    /// `had_event("id", days)` for the row bound to the primary scope.
+    HadEvent {
+        /// The event id as written.
+        id: String,
+        /// Table of the primary scope (scope 0), whose row the history is asked about.
+        table: &'static str,
+        /// Number expression for the window in days.
+        days: Box<TExpr>,
+    },
 }
+
+/// Names of the built-in functions, sorted, for "available: ..." messages.
+const FUNCTIONS: [&str; 14] = [
+    "abs",
+    "ceil",
+    "clamp",
+    "day",
+    "floor",
+    "had_event",
+    "if",
+    "max",
+    "min",
+    "month",
+    "round",
+    "sqrt",
+    "tick",
+    "year",
+];
 
 fn type_error(message: String, span: Span) -> Error {
     Error::new(ErrorKind::Type, message, span)
@@ -200,6 +266,156 @@ fn check_path(segments: &[Segment], schema: &Schema) -> Result<TExpr, Error> {
     Ok(current)
 }
 
+fn syntax_error(message: String, span: Span) -> Error {
+    Error::new(ErrorKind::Syntax, message, span)
+}
+
+fn check_arity(name: &Segment, args: &[Expr], arity: usize, span: Span) -> Result<(), Error> {
+    if args.len() == arity {
+        return Ok(());
+    }
+    let plural = if arity == 1 { "argument" } else { "arguments" };
+    Err(syntax_error(
+        format!(
+            "`{}` takes {arity} {plural}, found {}",
+            name.name,
+            args.len()
+        ),
+        span,
+    ))
+}
+
+/// Checks argument `index` (zero-based) as an `Fx`.
+fn number_arg(
+    name: &Segment,
+    args: &[Expr],
+    index: usize,
+    schema: &Schema,
+) -> Result<TExpr, Error> {
+    let arg = check(&args[index], schema)?;
+    let context = format!("argument {} of `{}`", index + 1, name.name);
+    expect(&arg, Ty::Fx, &context, schema)?;
+    Ok(arg)
+}
+
+fn check_call(name: &Segment, args: &[Expr], span: Span, schema: &Schema) -> Result<TExpr, Error> {
+    let typed = |kind, ty| TExpr { kind, ty, span };
+    match name.name.as_str() {
+        "min" | "max" => {
+            check_arity(name, args, 2, span)?;
+            let lhs = number_arg(name, args, 0, schema)?;
+            let rhs = number_arg(name, args, 1, schema)?;
+            let op = if name.name == "min" {
+                ArithOp::Min
+            } else {
+                ArithOp::Max
+            };
+            Ok(typed(
+                TKind::Arith(op, Box::new(lhs), Box::new(rhs)),
+                Ty::Fx,
+            ))
+        }
+        "clamp" => {
+            check_arity(name, args, 3, span)?;
+            let value = number_arg(name, args, 0, schema)?;
+            let low = number_arg(name, args, 1, schema)?;
+            let high = number_arg(name, args, 2, schema)?;
+            // `clamp(x, lo, hi)` is `min(max(x, lo), hi)`: with `lo > hi` the upper bound wins.
+            // The inner `max` covers only its own operands, so an explanation never shows
+            // the text of the whole call twice with two different values.
+            let inner_span = value.span.to(low.span);
+            let floor = TExpr {
+                kind: TKind::Arith(ArithOp::Max, Box::new(value), Box::new(low)),
+                ty: Ty::Fx,
+                span: inner_span,
+            };
+            Ok(typed(
+                TKind::Arith(ArithOp::Min, Box::new(floor), Box::new(high)),
+                Ty::Fx,
+            ))
+        }
+        "abs" | "floor" | "ceil" | "round" | "sqrt" => {
+            check_arity(name, args, 1, span)?;
+            let operand = number_arg(name, args, 0, schema)?;
+            let function = match name.name.as_str() {
+                "abs" => MathFn::Abs,
+                "floor" => MathFn::Floor,
+                "ceil" => MathFn::Ceil,
+                "round" => MathFn::Round,
+                _ => MathFn::Sqrt,
+            };
+            Ok(typed(TKind::Math(function, Box::new(operand)), Ty::Fx))
+        }
+        "if" => {
+            check_arity(name, args, 3, span)?;
+            let condition = check(&args[0], schema)?;
+            expect(&condition, Ty::Bool, "the condition of `if`", schema)?;
+            let then = check(&args[1], schema)?;
+            let otherwise = check(&args[2], schema)?;
+            if then.ty != otherwise.ty {
+                return Err(type_error(
+                    format!(
+                        "the branches of `if` must have the same type, found {} and {}",
+                        schema.ty_name(then.ty),
+                        schema.ty_name(otherwise.ty)
+                    ),
+                    otherwise.span,
+                ));
+            }
+            let ty = then.ty;
+            Ok(typed(
+                TKind::If(Box::new(condition), Box::new(then), Box::new(otherwise)),
+                ty,
+            ))
+        }
+        "tick" | "year" | "month" | "day" => {
+            check_arity(name, args, 0, span)?;
+            let field = match name.name.as_str() {
+                "tick" => ClockField::Tick,
+                "year" => ClockField::Year,
+                "month" => ClockField::Month,
+                _ => ClockField::Day,
+            };
+            Ok(typed(TKind::Clock(field), Ty::Fx))
+        }
+        "had_event" => {
+            check_arity(name, args, 2, span)?;
+            let ExprKind::Str(id) = &args[0].kind else {
+                return Err(type_error(
+                    "argument 1 of `had_event` must be an event id in quotes".to_string(),
+                    args[0].span,
+                ));
+            };
+            let Some(table) = schema
+                .scope_table(0)
+                .and_then(|table| schema.table(table))
+                .map(|meta| meta.name)
+            else {
+                return Err(type_error(
+                    "`had_event` needs a primary scope, but the schema declares none".to_string(),
+                    name.span,
+                ));
+            };
+            let days = number_arg(name, args, 1, schema)?;
+            Ok(typed(
+                TKind::HadEvent {
+                    id: id.clone(),
+                    table,
+                    days: Box::new(days),
+                },
+                Ty::Bool,
+            ))
+        }
+        other => Err(syntax_error(
+            format!(
+                "unknown function `{other}`; available: {}",
+                FUNCTIONS.join(", ")
+            ),
+            name.span,
+        )),
+    }
+}
+
 /// Type-checks `expr` against `schema`.
 ///
 /// # Errors
@@ -212,6 +428,11 @@ pub fn check(expr: &Expr, schema: &Schema) -> Result<TExpr, Error> {
     match &expr.kind {
         ExprKind::Num(value) => Ok(typed(TKind::Num(*value), Ty::Fx)),
         ExprKind::Bool(value) => Ok(typed(TKind::Bool(*value), Ty::Bool)),
+        ExprKind::Str(_) => Err(type_error(
+            "a string literal is only allowed as the event id of `had_event`".to_string(),
+            span,
+        )),
+        ExprKind::Call { name, args } => check_call(name, args, span, schema),
         ExprKind::Path(segments) => {
             let mut path = check_path(segments, schema)?;
             // Keep the parentheses of `(a.b)` inside the span.

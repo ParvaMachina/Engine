@@ -23,6 +23,8 @@ use parva_mapbake::{BakeError, BakeReport, Severity};
 
 /// File name of the baked artifact inside `<map>/baked`.
 const ARTIFACT_FILE: &str = "sandbox.pmap";
+/// The hand-written geography file inside `<map>/source`.
+const GEOGRAPHY_FILE: &str = "geography.jsonc";
 /// Province count the sandbox map must stay inside (ADR-022).
 const PROVINCES: std::ops::RangeInclusive<u32> = 300..=1000;
 /// Budget for `provinces.png` plus the baked artifact, bytes.
@@ -178,6 +180,17 @@ fn write_source(dir: &Path, files: &emit::SourceFiles) -> Result<(), String> {
     Ok(())
 }
 
+/// `geography.jsonc` is written by hand, not generated: a regeneration bakes the one on disk.
+fn copy_geography(from: &Path, to: &Path) -> Result<(), String> {
+    let source = from.join(GEOGRAPHY_FILE);
+    if !source.exists() {
+        return Ok(());
+    }
+    std::fs::copy(&source, to.join(GEOGRAPHY_FILE))
+        .map(|_| ())
+        .map_err(|error| format!("cannot copy {}: {error}", source.display()))
+}
+
 fn bake(source: &Path) -> Result<parva_mapbake::BakeOutput, String> {
     match parva_mapbake::bake_dir(source) {
         Ok(output) => Ok(output),
@@ -252,6 +265,7 @@ fn check(raw: &Path, map: &Path) -> Result<bool, String> {
     let (curated, files) = curate_raw(raw)?;
     let fresh_source = scratch.0.join("source");
     write_source(&fresh_source, &files)?;
+    copy_geography(&map.join("source"), &fresh_source)?;
     let output = bake(&fresh_source)?;
     print_report(&output.report);
 

@@ -1,0 +1,63 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "explain",
+  "error": null,
+  "ok": true,
+  "result": {
+    "explanation": {
+      "reads": [
+        "region.income"
+      ],
+      "source": "region.income * 2 + 1",
+      "target": "expr",
+      "tree": {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [],
+                "kind": "expr",
+                "text": "region.income",
+                "value": "5"
+              },
+              {
+                "children": [],
+                "kind": "expr",
+                "text": "2",
+                "value": "2"
+              }
+            ],
+            "kind": "expr",
+            "text": "region.income * 2",
+            "value": "10"
+          },
+          {
+            "children": [],
+            "kind": "expr",
+            "text": "1",
+            "value": "1"
+          }
+        ],
+        "kind": "expr",
+        "text": "region.income * 2 + 1",
+        "value": "11"
+      },
+      "value": "11",
+      "value_type": "number"
+    },
+    "state": {
+      "date": null,
+      "end_tick": 10,
+      "file": "<tmp>/run.prva",
+      "game_id": "test-game",
+      "hash": "0x0476d5ac55b0b9fa",
+      "kind": "save",
+      "start_tick": 10,
+      "tick": 10
+    }
+  },
+  "schema_version": 1
+}

@@ -12,6 +12,9 @@ Map rendering: province id raster plus palette, border lines, map modes, labels 
 - Borders are the baked polylines of `parva_map`, drawn as anti-aliased quads, repeated per visible wrap copy. Simplified copies give a level of detail (`FrameStats::lod_level`).
 - `Camera` and picking: pan, zoom about the cursor, horizontal wrap; screen to province answers from the CPU copy of the raster.
 - `LabelLayer`: labels placed in screen space and drawn as glyphs.
+- `MapMode::Debug` colours every province by `ProvinceFacts::value`, whatever its kind (`debug_color`), to look at any per-province number.
+- `export`: draws the whole map or a region at a requested size, independent of the camera and in tiles when the image is larger than one render target. Sizes above `MAX_EXPORT_SIDE` or `MAX_EXPORT_PIXELS` are an error.
+- `MapRenderer::reload_shader` takes changed map and border shaders at run time.
 
 The renderer keeps everything it needs on the CPU and rebuilds its GPU state after a device loss. Offscreen tests need a GPU adapter and skip with a message without one (`PARVA_REQUIRE_GPU=1` makes that an error). Not here yet: curved labels, overlays, fog of war, a 3D surface.
 

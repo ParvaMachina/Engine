@@ -138,3 +138,21 @@ pub fn scratch(name: &str) -> PathBuf {
 pub fn text(path: &Path) -> &str {
     path.to_str().expect("a UTF-8 path")
 }
+
+/// A content layer in which a harvest failure is certain and leads to the peasants' demands.
+pub fn chain_layer(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    std::fs::write(dir.join("layer.jsonc"), r#"{ "namespace": "chain" }"#).expect("written");
+    std::fs::write(
+        dir.join("chain.jsonc"),
+        r#"{ "definitions": [
+  { "op": "patch", "kind": "event", "id": "harvest_failure",
+    "patch": { "chance": "1", "trigger": "actor.treasury > -1000000",
+      "immediate": [ { "op": "trigger_event", "id": "bread_riots", "delay_days": 1 } ] } },
+  { "op": "patch", "kind": "event", "id": "bread_riots",
+    "patch": { "immediate": [ { "op": "trigger_event", "id": "peasant_demands", "delay_days": 1 } ] } }
+] }"#,
+    )
+    .expect("written");
+    dir
+}

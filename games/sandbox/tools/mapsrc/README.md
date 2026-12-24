@@ -1,6 +1,6 @@
 # sandbox_mapsrc
 
-Curation tool for the Sandbox Realm map (ADR-020, ADR-022). It turns Natural Earth admin-1
+Curation tool for the Sandbox Realm map. It turns Natural Earth admin-1
 boundaries into the map source contract of `parva_mapbake` and bakes the committed artifact.
 
 The tool belongs to the game, not to the engine: it is a standalone package with its own
@@ -36,6 +36,8 @@ tools/dev/run.sh cargo run --release --manifest-path $M -- check --raw games/san
 
 - `generate` reads the raw data and writes `map/source/{provinces.png,provinces.jsonc,adjacency_overrides.jsonc}`.
 - `bake` bakes `map/source` into `map/baked/sandbox.pmap` and prints the baker report.
+  `map/source/geography.jsonc` (regions, terrain, typed links) is written by hand; `generate` leaves
+  it alone and `check` bakes the copy on disk.
 - `check` regenerates the source and the artifact in a scratch directory and compares all four files
   with the ones on disk byte for byte (no `git`, no network). It also fails when the province count
   leaves 300..=1000 or `provinces.png` plus `sandbox.pmap` reach 8,000,000 bytes. Exit code 0 means
@@ -69,6 +71,14 @@ prints a `note:` line for every key that had to move.
 
 The baker reports a `MAPBAKE_MULTI_COMPONENT` warning for provinces made of separate regions
 (island groups, exclaves such as East Tyrol). They are real geography, not errors.
+
+## Geography
+
+`map/source/geography.jsonc` puts every province into a region (a macro region per group of
+countries, `waters` for everything that is not land), gives land provinces a terrain (`plains`,
+`hills`, `mountains`) and types some links (`river`, `pass`, `ridge`, `strait`). The game reads the
+`march_permille` attribute as the cost factor of a march and never crosses a `ridge`. It does not
+add or remove a province or a link, so province keys and ids are those of the previous bake.
 
 ## Determinism
 

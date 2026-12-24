@@ -1,0 +1,5 @@
+error: a pair key column is authoritative state and cannot be `#[derived]` or `#[save(skip)]`
+  --> tests/ui/pair_key_derived.rs:10:53
+   |
+10 | #[table(name = "opinion", kind = Pair, key = (from, to))]
+   |                                                     ^^

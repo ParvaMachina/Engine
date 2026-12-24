@@ -13,17 +13,32 @@
 //! effects of one list read the same state: they do not see each other's writes.
 //!
 //! Only canonical columns are writable: derived and `#[save(skip)]` columns are
-//! rejected with [`ErrorKind::NotWritable`].
+//! rejected with [`ErrorKind::NotWritable`]. When the schema declares its
+//! writable columns ([`Schema::writable`]) only those are accepted; a target
+//! outside the declaration is rejected at compile time with the same error kind.
+//!
+//! A third effect starts an event: `trigger_event` ([`EffectSpec::TriggerEvent`])
+//! names an event definition, a delay in days and the row it fires for. It is
+//! not a write, so [`EffectProgram::plan`] leaves it out and
+//! [`EffectProgram::plan_full`] returns it as a [`PlannedEvent`], next to the
+//! writes; the program lists the events it can start
+//! ([`EffectProgram::triggered_events`]), which is how a set of events checks
+//! that its chains lead somewhere.
+//!
+//! [`EffectProgram::explain`] answers "why this write": it shows which branch of
+//! each conditional ran and what every write's value came from.
 
 use std::collections::BTreeSet;
 
 use crate::eval::{Ctx, Value};
+use crate::explain::{BlockKind, ExplainKind, ExplainNode};
 use crate::ir::{self, Program};
-use crate::limits::{MAX_EFFECT_NESTING, MAX_EFFECTS};
+use crate::limits::{MAX_EFFECT_NESTING, MAX_EFFECTS, MAX_STRING_LEN};
 use crate::parser;
 use crate::schema::{ColumnRef, Schema, Ty};
+use crate::trace::Condition;
 use crate::typeck::{self, TKind};
-use crate::{Error, ErrorKind, Span, compile_as, compile_condition};
+use crate::{Error, ErrorKind, Span, compile, compile_as, compile_condition};
 
 /// How a write combines with the current cell value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +66,16 @@ pub enum EffectSpec {
         /// Number expression.
         value: String,
     },
+    /// Starts the event definition `id` after `delay_days`.
+    TriggerEvent {
+        /// Id of the event definition.
+        id: String,
+        /// Days to wait before the event fires (`0`: when the queue is next drained).
+        delay_days: u32,
+        /// Expression for the row the event fires for (its type must be a row);
+        /// `None` is the schema's primary scope, the first one declared.
+        scope: Option<String>,
+    },
     /// Conditional block.
     If {
         /// `Bool` expression.
@@ -76,6 +101,7 @@ pub struct EffectError {
 /// One compiled write.
 #[derive(Clone, Debug)]
 pub struct Write {
+    target: String,
     base: Program,
     column: ColumnRef,
     op: WriteOp,
@@ -88,10 +114,88 @@ impl Write {
         self.column
     }
 
+    /// The target path as written, e.g. `province.owner.treasury`.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
     /// How the value combines with the cell.
     pub fn op(&self) -> WriteOp {
         self.op
     }
+}
+
+/// A compiled `trigger_event`.
+#[derive(Clone, Debug)]
+pub struct TriggerEvent {
+    id: String,
+    delay_days: u32,
+    table: &'static str,
+    scope: Program,
+}
+
+impl TriggerEvent {
+    /// Id of the event definition started.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Days before it fires.
+    pub fn delay_days(&self) -> u32 {
+        self.delay_days
+    }
+
+    /// The table of the row the event fires for.
+    pub fn table(&self) -> &'static str {
+        self.table
+    }
+}
+
+/// An event an effect list asks to start, as [`EffectProgram::triggered_events`]
+/// lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriggeredEvent {
+    /// Id of the event definition.
+    pub id: String,
+    /// Days before it fires.
+    pub delay_days: u32,
+    /// The table of the row it fires for.
+    pub table: &'static str,
+}
+
+/// An event an evaluation asks to start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedEvent {
+    /// Id of the event definition.
+    pub id: String,
+    /// Days to wait before it fires.
+    pub delay_days: u32,
+    /// The table of the row it fires for.
+    pub table: &'static str,
+    /// Slot index of that row.
+    pub row: u32,
+}
+
+/// A `trigger_event` effect of a list, with the way there: what a
+/// [tracer](crate::trace) reads.
+pub(crate) struct EventPath {
+    /// Id of the event it starts.
+    pub(crate) id: String,
+    /// The row it would start it for; `None` when the scope reads as "no row".
+    pub(crate) row: Option<u32>,
+    /// The conditions of the `if`s around it, outermost first.
+    pub(crate) conditions: Vec<Condition>,
+    /// Whether the list asks for it: every condition holds and there is a row.
+    pub(crate) taken: bool,
+}
+
+/// What an effect list asks for: the writes and the events, each in source order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectPlan {
+    /// The writes ([`EffectProgram::plan`] returns only these).
+    pub writes: Vec<PlannedWrite>,
+    /// The events to start; one whose scope reads as "no row" is dropped.
+    pub events: Vec<PlannedEvent>,
 }
 
 /// A compiled effect.
@@ -99,6 +203,8 @@ impl Write {
 pub enum Effect {
     /// A write.
     Write(Write),
+    /// An event to start.
+    TriggerEvent(TriggerEvent),
     /// A conditional block.
     If {
         /// `Bool` program.
@@ -129,6 +235,7 @@ pub struct EffectProgram {
     effects: Vec<Effect>,
     reads: BTreeSet<ColumnRef>,
     writes: BTreeSet<ColumnRef>,
+    triggered: Vec<TriggeredEvent>,
 }
 
 impl EffectProgram {
@@ -148,24 +255,188 @@ impl EffectProgram {
         &self.writes
     }
 
+    /// Every event the list can start, in source order. Conservative: both
+    /// branches of an `if` count.
+    pub fn triggered_events(&self) -> &[TriggeredEvent] {
+        &self.triggered
+    }
+
+    /// Explains the effects against `ctx`: one node per effect, in order. A write
+    /// shows the row its target path leads to and the value expression; a
+    /// conditional shows its condition, the branch that ran and the one that did
+    /// not ([`ExplainKind::NotTaken`]). The root value is the number of writes
+    /// [`plan`](EffectProgram::plan) returns.
+    pub fn explain(&self, ctx: &Ctx<'_>) -> ExplainNode {
+        let planned = i64::try_from(self.plan(ctx).len()).unwrap_or(i64::MAX);
+        ExplainNode::node(
+            ExplainKind::Block(BlockKind::Effects),
+            "effects",
+            Value::Fx(parva_det::Fx::from_int(planned)),
+            explain_list(&self.effects, ctx),
+        )
+    }
+
+    /// Every `trigger_event` effect of the list, both branches of every `if`
+    /// included, in source order. The taken ones are the events of
+    /// [`plan_full`](EffectProgram::plan_full), in its order.
+    pub(crate) fn event_paths(&self, ctx: &Ctx<'_>) -> Vec<EventPath> {
+        let mut out = Vec::new();
+        paths_list(&self.effects, ctx, &mut Vec::new(), &mut out);
+        out
+    }
+
     /// Evaluates the effects against `ctx` and returns the writes they ask for,
     /// in source order. A write whose target path ends in "no row" (an unbound
     /// scope or a `none` relation) is dropped.
     pub fn plan(&self, ctx: &Ctx<'_>) -> Vec<PlannedWrite> {
-        let mut out = Vec::new();
+        self.plan_full(ctx).writes
+    }
+
+    /// Like [`plan`](EffectProgram::plan), and the events the list starts too.
+    pub fn plan_full(&self, ctx: &Ctx<'_>) -> EffectPlan {
+        let mut out = EffectPlan::default();
         plan_list(&self.effects, ctx, &mut out);
         out
     }
 }
 
-fn plan_list(effects: &[Effect], ctx: &Ctx<'_>, out: &mut Vec<PlannedWrite>) {
+fn op_name(op: WriteOp) -> &'static str {
+    match op {
+        WriteOp::Set => "set",
+        WriteOp::Add => "add",
+    }
+}
+
+fn explain_list(effects: &[Effect], ctx: &Ctx<'_>) -> Vec<ExplainNode> {
+    let mut nodes = Vec::with_capacity(effects.len());
     for effect in effects {
         match effect {
+            Effect::Write(write) => {
+                let row = write.base.explain(ctx);
+                let value = write.value.explain(ctx);
+                let dropped = row.value.row().is_none();
+                let text = format!(
+                    "{} {}{}",
+                    op_name(write.op),
+                    write.target,
+                    if dropped { " (dropped: no row)" } else { "" }
+                );
+                nodes.push(ExplainNode::node(
+                    ExplainKind::Block(BlockKind::Write),
+                    text,
+                    value.value,
+                    vec![row, value],
+                ));
+            }
+            Effect::TriggerEvent(event) => {
+                let row = event.scope.explain(ctx);
+                let dropped = row.value.row().is_none();
+                let text = format!(
+                    "trigger_event {} (+{} days){}",
+                    event.id,
+                    event.delay_days,
+                    if dropped { " (dropped: no row)" } else { "" }
+                );
+                nodes.push(ExplainNode::node(
+                    ExplainKind::Block(BlockKind::Write),
+                    text,
+                    row.value,
+                    vec![row],
+                ));
+            }
+            Effect::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let mut tree = condition.explain(ctx);
+                tree.kind = ExplainKind::Condition;
+                let holds = tree.value.bool();
+                let list = |label: &str, effects: &[Effect], taken: bool| {
+                    let mut node = ExplainNode::node(
+                        ExplainKind::Block(BlockKind::Effects),
+                        label,
+                        Value::Bool(taken),
+                        explain_list(effects, ctx),
+                    );
+                    if !taken {
+                        node.kind = ExplainKind::NotTaken;
+                    }
+                    node
+                };
+                let text = format!("if {}", crate::single_line(condition.source()));
+                nodes.push(ExplainNode::node(
+                    ExplainKind::Block(BlockKind::Branch),
+                    text,
+                    Value::Bool(holds),
+                    vec![
+                        tree,
+                        list("then", then, holds),
+                        list("otherwise", otherwise, !holds),
+                    ],
+                ));
+            }
+        }
+    }
+    nodes
+}
+
+fn paths_list(
+    effects: &[Effect],
+    ctx: &Ctx<'_>,
+    way: &mut Vec<Condition>,
+    out: &mut Vec<EventPath>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::Write(_) => {}
+            Effect::TriggerEvent(event) => {
+                let row = event.scope.eval_row(ctx);
+                out.push(EventPath {
+                    id: event.id.clone(),
+                    row,
+                    conditions: way.clone(),
+                    taken: row.is_some() && way.iter().all(Condition::met),
+                });
+            }
+            Effect::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let mut tree = condition.explain(ctx);
+                tree.kind = ExplainKind::Condition;
+                for (expected, branch) in [(true, then), (false, otherwise)] {
+                    way.push(Condition {
+                        expected,
+                        tree: tree.clone(),
+                    });
+                    paths_list(branch, ctx, way, out);
+                    way.pop();
+                }
+            }
+        }
+    }
+}
+
+fn plan_list(effects: &[Effect], ctx: &Ctx<'_>, out: &mut EffectPlan) {
+    for effect in effects {
+        match effect {
+            Effect::TriggerEvent(event) => {
+                if let Some(row) = event.scope.eval_row(ctx) {
+                    out.events.push(PlannedEvent {
+                        id: event.id.clone(),
+                        delay_days: event.delay_days,
+                        table: event.table,
+                        row,
+                    });
+                }
+            }
             Effect::Write(write) => {
                 let Some(row) = write.base.eval_row(ctx) else {
                     continue;
                 };
-                out.push(PlannedWrite {
+                out.writes.push(PlannedWrite {
                     column: write.column,
                     row,
                     op: write.op,
@@ -192,6 +463,7 @@ struct Compiler<'a> {
     schema: &'a Schema,
     reads: BTreeSet<ColumnRef>,
     writes: BTreeSet<ColumnRef>,
+    triggered: Vec<TriggeredEvent>,
     count: usize,
 }
 
@@ -238,6 +510,11 @@ impl Compiler<'_> {
         match spec {
             EffectSpec::Set { target, value } => self.write(WriteOp::Set, target, value, location),
             EffectSpec::Add { target, value } => self.write(WriteOp::Add, target, value, location),
+            EffectSpec::TriggerEvent {
+                id,
+                delay_days,
+                scope,
+            } => self.trigger_event(id, *delay_days, scope.as_deref(), location),
             EffectSpec::If {
                 condition,
                 then,
@@ -267,6 +544,75 @@ impl Compiler<'_> {
                 })
             }
         }
+    }
+
+    fn trigger_event(
+        &mut self,
+        id: &str,
+        delay_days: u32,
+        scope: Option<&str>,
+        location: &str,
+    ) -> Result<Effect, EffectError> {
+        if id.is_empty() || id.len() > MAX_STRING_LEN {
+            return Err(at(
+                location,
+                ".id",
+                Error::new(
+                    ErrorKind::Limit,
+                    format!("an event id is between 1 and {MAX_STRING_LEN} bytes"),
+                    Span {
+                        start: 0,
+                        end: id.len(),
+                    },
+                ),
+            ));
+        }
+        let source = match scope {
+            Some(source) => source,
+            None => self.schema.scope_name(0).ok_or_else(|| {
+                at(
+                    location,
+                    ".scope",
+                    Error::new(
+                        ErrorKind::UnknownScope,
+                        "the schema declares no scope, so `trigger_event` needs a `scope` expression",
+                        Span { start: 0, end: 0 },
+                    ),
+                )
+            })?,
+        };
+        let program =
+            compile(source, self.schema).map_err(|error| at(location, ".scope", error))?;
+        let Ty::Row(table) = program.ty() else {
+            return Err(at(
+                location,
+                ".scope",
+                Error::new(
+                    ErrorKind::Type,
+                    format!(
+                        "the scope of `trigger_event` must be a row, but `{source}` is {}",
+                        self.schema.ty_name(program.ty())
+                    ),
+                    Span {
+                        start: 0,
+                        end: source.len(),
+                    },
+                ),
+            ));
+        };
+        let name = self.schema.table(table).map_or("", |meta| meta.name);
+        self.reads.extend(program.read_set().iter().copied());
+        self.triggered.push(TriggeredEvent {
+            id: id.to_string(),
+            delay_days,
+            table: name,
+        });
+        Ok(Effect::TriggerEvent(TriggerEvent {
+            id: id.to_string(),
+            delay_days,
+            table: name,
+            scope: program,
+        }))
     }
 
     fn write(
@@ -310,6 +656,15 @@ impl Compiler<'_> {
                 )));
             }
         }
+        if !self.schema.is_writable(*column) {
+            return Err(target_err(Error::new(
+                ErrorKind::NotWritable,
+                format!(
+                    "column `{column}` is not declared writable; declare it with `Schema::writable`"
+                ),
+                typed.span,
+            )));
+        }
         if op == WriteOp::Add && typed.ty != Ty::Fx {
             return Err(target_err(Error::new(
                 ErrorKind::Type,
@@ -327,6 +682,7 @@ impl Compiler<'_> {
         self.reads.extend(value_program.read_set().iter().copied());
         self.writes.insert(*column);
         Ok(Effect::Write(Write {
+            target: target.to_string(),
             base: base_program,
             column: *column,
             op,
@@ -351,6 +707,7 @@ pub fn compile_effects(
         schema,
         reads: BTreeSet::new(),
         writes: BTreeSet::new(),
+        triggered: Vec::new(),
         count: 0,
     };
     let effects = compiler.list(specs, "", 0)?;
@@ -358,5 +715,6 @@ pub fn compile_effects(
         effects,
         reads: compiler.reads,
         writes: compiler.writes,
+        triggered: compiler.triggered,
     })
 }

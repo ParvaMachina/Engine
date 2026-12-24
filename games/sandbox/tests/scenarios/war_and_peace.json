@@ -1,0 +1,18 @@
+{
+  "description": "A declaration of war puts both countries at war and costs the aggressor stability; the war ends by itself and leaves a truce.",
+  "seed": 1,
+  "players": ["ita"],
+  "steps": [
+    { "do": "run", "days": 1 },
+    { "do": "declare_war", "country": "ita", "target": "ita", "refused": "war.self" },
+    { "do": "declare_war", "country": "ita", "target": "fra" },
+    { "do": "run", "days": 1 },
+    { "do": "expect_country", "country": "ita", "values": { "at_war": true, "enemy": "fra", "stability": "55" } },
+    { "do": "expect_country", "country": "fra", "values": { "at_war": true, "enemy": "ita" } },
+    { "do": "declare_war", "country": "ita", "target": "esp", "refused": "war.already_at_war" },
+    { "do": "run", "days": 600 },
+    { "do": "expect_country", "country": "ita", "values": { "at_war": false, "enemy": "none" } },
+    { "do": "expect_country", "country": "fra", "values": { "at_war": false, "enemy": "none" } },
+    { "do": "declare_war", "country": "ita", "target": "fra", "refused": "war.truce" }
+  ]
+}

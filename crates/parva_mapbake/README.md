@@ -7,9 +7,18 @@ The offline map baker: turns a map source (an ID raster, definitions and overrid
 
 ## What is in it
 
-- `source`: the source contract and its readers (`provinces.png`, `provinces.jsonc`, `adjacency_overrides.jsonc`).
-- `bake` (`bake()`, `bake_dir`): the pipeline. `borders`: border polyline extraction. `validate`: source and topology checks. `report`: diagnostics and statistics.
-- Baking is deterministic: equal sources give bit-equal artifacts.
+- `source`: the source contract and its readers (`provinces.png`, `provinces.jsonc`, `adjacency_overrides.jsonc`, optional `geography.jsonc`).
+- `bake` (`bake()`, `bake_dir`): the pipeline. `borders`: border polyline extraction. `geography`: the region tree, terrain, typed edges, features and georeference block. `validate`: source and topology checks. `report`: diagnostics and statistics.
+- Baking is deterministic: equal sources give bit-equal artifacts. The baker writes artifact format version 2.
+
+## Geography (`geography.jsonc`)
+
+Optional. Everything is written by key; the baker assigns ids in key order, so the order inside the file does not matter. Lists: `regions` (`key`, optional `parent`), `provinces` (`province` with its leaf `region` and `terrain`), `terrains` and `edge_kinds` (`key` and integer `attrs`), `edges` (a link given an edge kind), `features` (`river`, `strait` or `pass`, made of provinces and links) and `georef` (integer micro-degree origin and pixel size plus a projection label).
+
+- A source without `geography.jsonc` bakes one root region `world` holding every province, which is what a version 1 artifact reads as.
+- When `regions` is declared, every province must name exactly one leaf region, or the bake fails with `MAPBAKE_PROVINCE_WITHOUT_REGION`. A region tree with a cycle fails with `MAPBAKE_REGION_CYCLE`.
+- Typed edges and feature edges must be links of the baked graph (borders or overrides): `MAPBAKE_EDGE_NOT_LINKED`.
+- Terrain and edge-kind attributes are integers; the engine gives no key a meaning.
 
 The baker is a tool, so it may use floats and wall-clock time; the values that reach the simulation (graph distances, border lengths) are integers and ship inside the artifact, which is distributed rather than regenerated on every machine. Diagnostics have `MAPBAKE_*` codes, listed in [docs/error-codes.md](../../docs/error-codes.md#map-baker-diagnostics). From the command line: `parva bake-map`.
 

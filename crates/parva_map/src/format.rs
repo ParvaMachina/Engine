@@ -8,8 +8,15 @@
 //! | 2 | format version ([`FORMAT_VERSION`]) |
 //! | 8 | source hash (XXH64 of the map source, set by the baker) |
 //! | 4 | body length `n` |
-//! | `n` | body: postcard-encoded provinces, graph, borders and LZ4-compressed id raster |
+//! | `n` | body: postcard-encoded provinces, graph, borders and LZ4-compressed id raster, followed (version 2) by the geography |
 //! | 4 | CRC-32 of every preceding byte |
+//!
+//! Version 2 appends the [`Geography`] block (region tree, terrain, typed edges, features,
+//! georeference) to the version 1 body. The writer always writes version 2; the reader accepts
+//! [`OLDEST_READABLE_VERSION`] up to [`FORMAT_VERSION`]. A version 1 artifact reads with
+//! [`Geography::legacy`] (one root region, no terrain, no edge kinds, no georeference) and
+//! decodes to the same graph, borders and raster it always did. Any other version is
+//! rejected with [`FormatError::UnsupportedVersion`].
 //!
 //! [`BakedMap::decode`] treats its input as hostile: every length is bounded by the
 //! input or by [`MAX_PIXELS`], the checksum is verified before the body is parsed,
@@ -20,16 +27,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::border::{BorderError, BorderPolyline, Borders};
 use crate::coord::{MAX_PIXELS, MapPos, MapSize};
+use crate::geography::{Geography, GeographyData, GeographyError};
 use crate::graph::{Edge, GraphError, MapGraph, Province, ProvinceId};
 use crate::raster::{IdRaster, RasterError};
 
 /// The artifact magic.
 pub const MAGIC: [u8; 4] = *b"PMAP";
-/// Current artifact format version.
-pub const FORMAT_VERSION: u16 = 1;
+/// Current artifact format version, the one the writer produces.
+pub const FORMAT_VERSION: u16 = 2;
+/// Oldest artifact format version the reader still accepts.
+pub const OLDEST_READABLE_VERSION: u16 = 1;
 
 const HEADER_LEN: usize = 4 + 2 + 8 + 4;
 const CRC_LEN: usize = 4;
+
+/// Largest magnitude of a coordinate of a province's centre. The difference of two
+/// such coordinates fits `i32` and a squared distance fits `i64`. A baker writes
+/// centres inside the raster, far below this.
+const MAX_CENTER: u32 = (i32::MAX / 2) as u32;
 
 /// Why an artifact could not be read or built.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -41,11 +56,13 @@ pub enum FormatError {
     #[error("not a baked map artifact (bad magic)")]
     BadMagic,
     /// The artifact was written by an incompatible format version.
-    #[error("unsupported artifact format version {found} (this build reads {supported})")]
+    #[error(
+        "unsupported artifact format version {found} (this build reads versions {OLDEST_READABLE_VERSION} to {supported})"
+    )]
     UnsupportedVersion {
         /// Version in the file.
         found: u16,
-        /// Version this build reads.
+        /// Newest version this build reads and the one it writes.
         supported: u16,
     },
     /// Bytes follow the artifact.
@@ -77,12 +94,20 @@ impl From<BorderError> for FormatError {
     }
 }
 
+impl From<GeographyError> for FormatError {
+    fn from(error: GeographyError) -> Self {
+        FormatError::Invalid(error.to_string())
+    }
+}
+
 impl From<RasterError> for FormatError {
     fn from(error: RasterError) -> Self {
         FormatError::Invalid(error.to_string())
     }
 }
 
+/// The version 1 body; version 2 is this followed by [`GeographyData`] (postcard fields are
+/// positional, so the prefix is byte-identical).
 #[derive(Serialize, Deserialize)]
 struct Body {
     width: u32,
@@ -95,24 +120,58 @@ struct Body {
     raster_lz4: Vec<u8>,
 }
 
-/// A baked map: province graph, border polylines and the id raster.
+#[derive(Serialize, Deserialize)]
+struct BodyV2 {
+    base: Body,
+    geography: GeographyData,
+}
+
+/// A baked map: province graph, border polylines, the id raster and the geography.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BakedMap {
     source_hash: u64,
     graph: MapGraph,
     borders: Borders,
     raster: IdRaster,
+    geography: Geography,
 }
 
 impl BakedMap {
     /// Assembles a map and checks that the parts agree with each other: every raster
     /// pixel is a known province, every province covers exactly its recorded pixels,
     /// and every border polyline joins known provinces.
+    ///
+    /// The map gets the [`Geography::legacy`] geography; use [`BakedMap::with_geography`]
+    /// to give it regions, terrain, typed edges, features or a georeference.
     pub fn new(
         source_hash: u64,
         graph: MapGraph,
         borders: Borders,
         raster: IdRaster,
+    ) -> Result<BakedMap, FormatError> {
+        let geography = Geography::legacy(&graph);
+        BakedMap::assemble(source_hash, graph, borders, raster, geography)
+    }
+
+    /// Like [`BakedMap::new`], with the geography given as data. The data is checked against
+    /// the graph: see [`Geography::new`].
+    pub fn with_geography(
+        source_hash: u64,
+        graph: MapGraph,
+        borders: Borders,
+        raster: IdRaster,
+        geography: GeographyData,
+    ) -> Result<BakedMap, FormatError> {
+        let geography = Geography::new(geography, &graph)?;
+        BakedMap::assemble(source_hash, graph, borders, raster, geography)
+    }
+
+    fn assemble(
+        source_hash: u64,
+        graph: MapGraph,
+        borders: Borders,
+        raster: IdRaster,
+        geography: Geography,
     ) -> Result<BakedMap, FormatError> {
         let size = raster.size();
         let mut counts = vec![0u32; usize::from(u16::MAX) + 1];
@@ -135,13 +194,26 @@ impl BakedMap {
                 )));
             }
             let [min_x, min_y, max_x, max_y] = province.aabb;
+            // `x` is unwrapped across the seam, so it may leave the raster on either
+            // side; only a width `max_x - min_x + 1` that does not fit is refused.
             if min_x > max_x
+                || max_x.checked_sub(min_x).is_none_or(|span| span == i32::MAX)
                 || min_y > max_y
                 || min_y < 0
                 || i64::from(max_y) >= i64::from(size.height)
             {
                 return Err(FormatError::Invalid(format!(
                     "province {} has an invalid bounding box",
+                    province.id.0
+                )));
+            }
+            if province
+                .center
+                .iter()
+                .any(|value| value.unsigned_abs() > MAX_CENTER)
+            {
+                return Err(FormatError::Invalid(format!(
+                    "province {} has an invalid centre",
                     province.id.0
                 )));
             }
@@ -164,6 +236,7 @@ impl BakedMap {
             graph,
             borders,
             raster,
+            geography,
         })
     }
 
@@ -187,6 +260,11 @@ impl BakedMap {
         &self.raster
     }
 
+    /// Regions, terrain, typed edges, features and the georeference.
+    pub fn geography(&self) -> &Geography {
+        &self.geography
+    }
+
     /// Raster dimensions.
     pub fn size(&self) -> MapSize {
         self.raster.size()
@@ -197,18 +275,21 @@ impl BakedMap {
         self.raster.pick(pos)
     }
 
-    /// Serialises the map. Equal maps always produce equal bytes.
+    /// Serialises the map as a version 2 artifact. Equal maps always produce equal bytes.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         let size = self.raster.size();
-        let body = Body {
-            width: size.width,
-            height: size.height,
-            provinces: self.graph.provinces().to_vec(),
-            offsets: self.graph.offsets().to_vec(),
-            edges: self.graph.edges().to_vec(),
-            polylines: self.borders.polylines().to_vec(),
-            points: self.borders.points().to_vec(),
-            raster_lz4: lz4_flex::block::compress(&self.raster.to_le_bytes()),
+        let body = BodyV2 {
+            base: Body {
+                width: size.width,
+                height: size.height,
+                provinces: self.graph.provinces().to_vec(),
+                offsets: self.graph.offsets().to_vec(),
+                edges: self.graph.edges().to_vec(),
+                polylines: self.borders.polylines().to_vec(),
+                points: self.borders.points().to_vec(),
+                raster_lz4: lz4_flex::block::compress(&self.raster.to_le_bytes()),
+            },
+            geography: self.geography.data().clone(),
         };
         let body =
             postcard::to_stdvec(&body).map_err(|error| FormatError::Corrupt(error.to_string()))?;
@@ -225,7 +306,7 @@ impl BakedMap {
         Ok(out)
     }
 
-    /// Reads an artifact. Never panics on malformed input.
+    /// Reads a version 1 or version 2 artifact. Never panics on malformed input.
     pub fn decode(bytes: &[u8]) -> Result<BakedMap, FormatError> {
         if bytes.len() < MAGIC.len() {
             return Err(FormatError::Truncated);
@@ -237,7 +318,7 @@ impl BakedMap {
             return Err(FormatError::Truncated);
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != FORMAT_VERSION {
+        if !(OLDEST_READABLE_VERSION..=FORMAT_VERSION).contains(&version) {
             return Err(FormatError::UnsupportedVersion {
                 found: version,
                 supported: FORMAT_VERSION,
@@ -264,8 +345,16 @@ impl BakedMap {
             return Err(FormatError::ChecksumMismatch);
         }
 
-        let (body, rest): (Body, &[u8]) = postcard::take_from_bytes(&covered[HEADER_LEN..])
-            .map_err(|error| FormatError::Corrupt(error.to_string()))?;
+        let corrupt = |error: postcard::Error| FormatError::Corrupt(error.to_string());
+        let (body, geography, rest): (Body, Option<GeographyData>, &[u8]) = if version == 1 {
+            let (body, rest) =
+                postcard::take_from_bytes::<Body>(&covered[HEADER_LEN..]).map_err(corrupt)?;
+            (body, None, rest)
+        } else {
+            let (body, rest) =
+                postcard::take_from_bytes::<BodyV2>(&covered[HEADER_LEN..]).map_err(corrupt)?;
+            (body.base, Some(body.geography), rest)
+        };
         if !rest.is_empty() {
             return Err(FormatError::Corrupt(format!(
                 "{} bytes left over in the body",
@@ -283,6 +372,11 @@ impl BakedMap {
         let raster = IdRaster::from_le_bytes(size, &raster_bytes)?;
         let graph = MapGraph::from_parts(body.provinces, body.offsets, body.edges)?;
         let borders = Borders::new(body.polylines, body.points)?;
-        BakedMap::new(source_hash, graph, borders, raster)
+        match geography {
+            None => BakedMap::new(source_hash, graph, borders, raster),
+            Some(geography) => {
+                BakedMap::with_geography(source_hash, graph, borders, raster, geography)
+            }
+        }
     }
 }

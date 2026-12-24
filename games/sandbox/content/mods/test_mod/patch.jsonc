@@ -1,9 +1,11 @@
-// A test mod: a richer Italy and a harsher harvest failure. It changes two
-// definitions of the base layer and adds nothing, so the base content with and
-// without it differ in exactly these values.
+// A test mod: a richer Italy and a harsher harvest failure, which it patches in
+// the base layer, and one modifier of its own, which the mod's namespace names
+// `test_mod:golden_age`.
 {
   "definitions": [
     { "op": "patch", "kind": "country", "id": "ita", "patch": { "treasury": 500 } },
-    { "op": "patch", "kind": "event", "id": "harvest_failure", "patch": { "chance_permille": 120 } },
+    { "op": "patch", "kind": "event", "id": "harvest_failure", "patch": { "chance": "0.12" } },
+    { "kind": "modifier", "id": "golden_age",
+      "data": { "name": "modifier.golden_age.name", "amount": "0.05", "when": "actor.stability >= 90" } },
   ],
 }

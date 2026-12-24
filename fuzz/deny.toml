@@ -1,0 +1,25 @@
+# cargo-deny configuration of the fuzzing workspace (ADR-019).
+#
+# `fuzz/` is a test tool that is never distributed. It links `libfuzzer-sys`, which carries the
+# NCSA licence (a permissive, BSD-like one) for libFuzzer. That licence is allowed here, for that
+# crate, and nowhere else: the root `deny.toml` does not change. The rest of the allow list is
+# the root's; keep the two in step.
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"

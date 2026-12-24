@@ -51,6 +51,7 @@ pub struct Button {
     node: NodeId,
     label: NodeId,
     action: ActionId,
+    target: Target,
     scale: f32,
     enabled: bool,
     selected: bool,
@@ -83,6 +84,7 @@ impl Button {
             node,
             label,
             action: spec.action,
+            target: Target::Action(spec.action),
             scale,
             enabled: true,
             selected: false,
@@ -105,6 +107,20 @@ impl Button {
     /// The action the button emits.
     pub fn action(&self) -> ActionId {
         self.action
+    }
+
+    /// What a click means. A button built by hand emits [`Target::Action`] with its action id;
+    /// a button of a UI definition points at the definition's action table.
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
+    /// Changes what a click means.
+    pub fn set_target(&mut self, tree: &mut Tree, target: Target) {
+        if self.target != target {
+            self.target = target;
+            self.restyle(tree);
+        }
     }
 
     /// Whether the button reacts to clicks.
@@ -179,7 +195,7 @@ impl Button {
             clip: false,
         };
         let interact = Interact {
-            target: Some(Target::Action(self.action)),
+            target: Some(self.target),
             tooltip: self.tooltip.clone(),
             hoverable: true,
             blocking: true,

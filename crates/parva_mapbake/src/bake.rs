@@ -1,6 +1,6 @@
 //! The baking pipeline: map source in, baked artifact and report out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use parva_det::{ByteSink, CanonWriter, Fx, StableHasher};
@@ -10,8 +10,11 @@ use parva_map::{
 };
 
 use crate::borders::{extract, pair_edge_counts};
+use crate::geography;
 use crate::report::{BakeReport, BakeStats, DiagCode, Diagnostic, Severity};
-use crate::source::{KindDef, LinkKind, MapSource, RasterMode, SourceError};
+use crate::source::{
+    FeatureKindDef, GeographyDef, KindDef, LinkKind, MapSource, RasterMode, RecordDef, SourceError,
+};
 use crate::validate;
 
 /// A successful bake.
@@ -47,6 +50,120 @@ struct HashSink(StableHasher);
 impl ByteSink for HashSink {
     fn write_bytes(&mut self, bytes: &[u8]) {
         self.0.write(bytes);
+    }
+}
+
+fn write_opt<S: ByteSink>(writer: &mut CanonWriter<S>, value: Option<&str>) {
+    match value {
+        Some(text) => writer.write_bool(true).write_str(text),
+        None => writer.write_bool(false),
+    };
+}
+
+fn write_records<S: ByteSink>(writer: &mut CanonWriter<S>, records: &[RecordDef]) {
+    let mut sorted: Vec<&RecordDef> = records.iter().collect();
+    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+    writer.write_len(sorted.len());
+    for record in sorted {
+        writer.write_str(&record.key).write_len(record.attrs.len());
+        for (name, &value) in &record.attrs {
+            writer.write_str(name).write_i64(value);
+        }
+    }
+}
+
+/// Writes the geography of a source in a canonical order. Only called for a source that
+/// declares geography, so every source without it keeps the hash it always had.
+fn write_geography<S: ByteSink>(writer: &mut CanonWriter<S>, def: &GeographyDef) {
+    writer.write_str("parva-map-geography-1");
+    let mut regions: Vec<_> = def
+        .regions
+        .iter()
+        .map(|r| (r.key.as_str(), r.parent.as_deref()))
+        .collect();
+    regions.sort();
+    writer.write_len(regions.len());
+    for (key, parent) in regions {
+        writer.write_str(key);
+        write_opt(writer, parent);
+    }
+    let mut provinces: Vec<_> = def
+        .provinces
+        .iter()
+        .map(|p| {
+            (
+                p.province.as_str(),
+                p.region.as_deref(),
+                p.terrain.as_deref(),
+            )
+        })
+        .collect();
+    provinces.sort();
+    writer.write_len(provinces.len());
+    for (province, region, terrain) in provinces {
+        writer.write_str(province);
+        write_opt(writer, region);
+        write_opt(writer, terrain);
+    }
+    write_records(writer, &def.terrains);
+    write_records(writer, &def.edge_kinds);
+    let pair = |a: &'_ String, b: &'_ String| {
+        if a <= b {
+            (a.clone(), b.clone())
+        } else {
+            (b.clone(), a.clone())
+        }
+    };
+    let mut edges: Vec<_> = def
+        .edges
+        .iter()
+        .map(|e| {
+            let (a, b) = pair(&e.a, &e.b);
+            (a, b, e.kind.clone())
+        })
+        .collect();
+    edges.sort();
+    writer.write_len(edges.len());
+    for (a, b, kind) in edges {
+        writer.write_str(&a).write_str(&b).write_str(&kind);
+    }
+    let mut features: Vec<_> = def.features.iter().collect();
+    features.sort_by(|a, b| a.key.cmp(&b.key));
+    writer.write_len(features.len());
+    for feature in features {
+        writer.write_str(&feature.key).write_u8(match feature.kind {
+            FeatureKindDef::River => 0,
+            FeatureKindDef::Strait => 1,
+            FeatureKindDef::Pass => 2,
+        });
+        let mut members: Vec<&String> = feature.provinces.iter().collect();
+        members.sort();
+        writer.write_len(members.len());
+        for key in members {
+            writer.write_str(key);
+        }
+        let mut edges: Vec<_> = feature.edges.iter().map(|[a, b]| pair(a, b)).collect();
+        edges.sort();
+        writer.write_len(edges.len());
+        for (a, b) in edges {
+            writer.write_str(&a).write_str(&b);
+        }
+    }
+    match &def.georef {
+        Some(georef) => {
+            writer.write_bool(true);
+            for value in georef
+                .origin_microdeg
+                .into_iter()
+                .chain(georef.microdeg_per_px)
+            {
+                writer.write_i64(value);
+            }
+            writer.write_str(&georef.projection);
+        }
+        None => {
+            writer.write_bool(false);
+        }
     }
 }
 
@@ -114,6 +231,9 @@ pub fn source_hash(source: &MapSource) -> u64 {
             .write_u8(kind as u8)
             .write_u32(distance.unwrap_or(0))
             .write_bool(distance.is_some());
+    }
+    if !source.geography.is_empty() {
+        write_geography(&mut writer, &source.geography);
     }
     writer.into_inner().0.finish()
 }
@@ -300,6 +420,7 @@ pub fn bake(source: &MapSource) -> Result<BakeOutput, BakeError> {
     );
 
     diags.extend(validate::overrides(&source.overrides, &by_key));
+    diags.extend(validate::geography(&source.geography, &by_key));
 
     if has_errors(&diags) {
         return Err(reject(diags));
@@ -436,6 +557,12 @@ pub fn bake(source: &MapSource) -> Result<BakeOutput, BakeError> {
             }
         }
     }
+    let link_pairs: BTreeSet<(u16, u16)> = links.keys().copied().collect();
+    diags.extend(validate::geography_edges(
+        &source.geography,
+        &by_key,
+        &link_pairs,
+    ));
     if has_errors(&diags) {
         return Err(reject(diags));
     }
@@ -455,7 +582,8 @@ pub fn bake(source: &MapSource) -> Result<BakeOutput, BakeError> {
     let borders = Borders::new(extracted.polylines, extracted.points).map_err(FormatError::from)?;
     let id_raster = IdRaster::new(size, ids).map_err(FormatError::from)?;
     let hash = source_hash(source);
-    let map = BakedMap::new(hash, graph, borders, id_raster)?;
+    let geography = geography::build(&source.geography, graph.provinces(), &by_key);
+    let map = BakedMap::with_geography(hash, graph, borders, id_raster, geography)?;
     let artifact = map.encode()?;
     if BakedMap::decode(&artifact)? != map {
         return Err(FormatError::Invalid("artifact does not round-trip".to_owned()).into());
@@ -484,6 +612,11 @@ pub fn bake(source: &MapSource) -> Result<BakeOutput, BakeError> {
             polylines: map.borders().polylines().len() as u32,
             polyline_points: map.borders().points().len() as u32,
             unit_edges,
+            regions: map.geography().regions().len() as u32,
+            terrains: map.geography().terrains().len() as u32,
+            edge_kinds: map.geography().edge_kinds().len() as u32,
+            typed_edges: map.geography().data().edge_kind_links.len() as u32,
+            features: map.geography().features().len() as u32,
             source_hash: hash,
             artifact_bytes: artifact.len() as u64,
         }),

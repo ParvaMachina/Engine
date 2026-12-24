@@ -9,6 +9,7 @@ use parva_gfx::{Color, Rect};
 use taffy::{Display, NodeId, Style, TaffyTree, TraversePartialTree};
 
 use crate::input::Interact;
+use crate::rich::RichSpec;
 use crate::style::{TextSpec, Visual};
 
 /// What a node paints besides its box.
@@ -18,6 +19,8 @@ pub enum Content {
     None,
     /// A run of text.
     Text(TextSpec),
+    /// Text with several styles, inline icons and links.
+    Rich(RichSpec),
 }
 
 /// Per-node payload stored in the taffy tree as node context.
@@ -47,6 +50,20 @@ impl NodeData {
             visual,
             content: Content::Text(spec),
             interact: Interact::default(),
+        }
+    }
+
+    /// A rich text node. It is hoverable when the text has links, so that the pointer reaches
+    /// them (the topmost hoverable node under the pointer is the one a link is looked up in).
+    pub fn rich(visual: Visual, spec: RichSpec) -> Self {
+        let interact = Interact {
+            hoverable: spec.has_links(),
+            ..Interact::default()
+        };
+        Self {
+            visual,
+            content: Content::Rich(spec),
+            interact,
         }
     }
 }
@@ -96,6 +113,29 @@ impl Tree {
         spec: TextSpec,
     ) -> NodeId {
         self.add(parent, style, NodeData::text(visual, spec))
+    }
+
+    /// Adds a rich text child at the end of `parent`.
+    pub fn add_rich(
+        &mut self,
+        parent: NodeId,
+        style: Style,
+        visual: Visual,
+        spec: RichSpec,
+    ) -> NodeId {
+        self.add(parent, style, NodeData::rich(visual, spec))
+    }
+
+    /// Moves `node` to position `index` among the children of its parent.
+    pub fn move_child(&mut self, node: NodeId, index: usize) {
+        let Some(parent) = self.parent(node) else {
+            return;
+        };
+        let _ = self.taffy.remove_child(parent, node);
+        let count = self.taffy.child_count(parent);
+        let _ = self
+            .taffy
+            .insert_child_at_index(parent, index.min(count), node);
     }
 
     /// Whether `node` is alive in this tree. A handle to a removed node (a tooltip anchor in a
@@ -259,12 +299,42 @@ impl Tree {
         changed
     }
 
-    /// The text of a text node.
+    /// The text of a text node (the visible text of a rich one).
     pub fn text(&self, node: NodeId) -> Option<&str> {
         match &self.data(node)?.content {
             Content::Text(spec) => Some(&spec.text),
+            Content::Rich(spec) => Some(spec.text()),
             Content::None => None,
         }
+    }
+
+    /// The rich text of a rich text node.
+    pub fn rich(&self, node: NodeId) -> Option<&RichSpec> {
+        match &self.data(node)?.content {
+            Content::Rich(spec) => Some(spec),
+            _ => None,
+        }
+    }
+
+    /// Replaces the rich text of a rich text node. Returns `true` (and marks layout dirty) only
+    /// when it actually changed.
+    pub fn set_rich(&mut self, node: NodeId, spec: RichSpec) -> bool {
+        let changed = match self.taffy.get_node_context_mut(node) {
+            Some(data) if matches!(data.content, Content::Rich(_)) => {
+                if matches!(&data.content, Content::Rich(old) if *old == spec) {
+                    false
+                } else {
+                    data.interact.hoverable = spec.has_links();
+                    data.content = Content::Rich(spec);
+                    true
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            let _ = self.taffy.mark_dirty(node);
+        }
+        changed
     }
 
     /// Changes the colour of a text node (paint only).

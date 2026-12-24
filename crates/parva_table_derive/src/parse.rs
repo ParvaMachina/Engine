@@ -2,8 +2,8 @@
 
 use syn::spanned::Spanned;
 use syn::{
-    Data, DeriveInput, Error, Fields, GenericArgument, Ident, LitStr, PathArguments, Result, Type,
-    Visibility,
+    Data, DeriveInput, Error, Fields, GenericArgument, Ident, LitInt, LitStr, PathArguments,
+    Result, Token, Type, Visibility, parenthesized, parse_quote,
 };
 
 /// Whether rows can be removed.
@@ -11,6 +11,53 @@ use syn::{
 pub(crate) enum Kind {
     Static,
     Dynamic,
+    /// A relation between two rows, unique by its two key columns.
+    Pair,
+}
+
+/// How often a history ring is sampled.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Every {
+    Daily,
+    Monthly,
+    Yearly,
+}
+
+impl Every {
+    pub fn name(self) -> &'static str {
+        match self {
+            Every::Daily => "daily",
+            Every::Monthly => "monthly",
+            Every::Yearly => "yearly",
+        }
+    }
+
+    pub fn variant(self) -> &'static str {
+        match self {
+            Every::Daily => "Daily",
+            Every::Monthly => "Monthly",
+            Every::Yearly => "Yearly",
+        }
+    }
+}
+
+/// `#[history(len = .., every = "..")]` on a declared column.
+#[derive(Clone, Copy)]
+pub(crate) struct HistoryAttr {
+    pub len: u32,
+    pub every: Every,
+}
+
+/// Where a column of the table comes from.
+pub(crate) enum Origin {
+    /// A field of the row struct.
+    Declared { history: Option<HistoryAttr> },
+    /// The ring the derive adds for the history of `source`.
+    History {
+        source: Ident,
+        value_ty: Box<Type>,
+        attr: HistoryAttr,
+    },
 }
 
 pub(crate) struct FieldInput {
@@ -20,6 +67,21 @@ pub(crate) struct FieldInput {
     pub derived: bool,
     /// Part of the canonical state (saved and hashed).
     pub canonical: bool,
+    pub origin: Origin,
+}
+
+impl FieldInput {
+    /// Whether the column is a field of the row struct (not a generated ring).
+    pub fn is_declared(&self) -> bool {
+        matches!(self.origin, Origin::Declared { .. })
+    }
+}
+
+/// The key of a pair table.
+pub(crate) struct PairInput {
+    pub first: Ident,
+    pub second: Ident,
+    pub symmetric: bool,
 }
 
 pub(crate) struct TableInput {
@@ -29,6 +91,8 @@ pub(crate) struct TableInput {
     pub id: Ident,
     pub table: Ident,
     pub kind: Kind,
+    pub pair: Option<PairInput>,
+    /// Every column: the declared ones, then the generated history rings.
     pub fields: Vec<FieldInput>,
 }
 
@@ -82,6 +146,8 @@ pub(crate) fn parse(input: &DeriveInput) -> Result<TableInput> {
     let mut id: Option<Ident> = None;
     let mut table: Option<Ident> = None;
     let mut kind = Kind::Static;
+    let mut key: Option<(Ident, Ident)> = None;
+    let mut symmetric = false;
     let mut seen_table_attr = false;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("table")) {
         seen_table_attr = true;
@@ -99,17 +165,34 @@ pub(crate) fn parse(input: &DeriveInput) -> Result<TableInput> {
                 kind = match value.to_string().as_str() {
                     "Static" => Kind::Static,
                     "Dynamic" => Kind::Dynamic,
+                    "Pair" => Kind::Pair,
                     _ => {
                         return Err(Error::new(
                             value.span(),
-                            "`kind` must be `Static` or `Dynamic`",
+                            "`kind` must be `Static`, `Dynamic` or `Pair`",
                         ));
                     }
                 };
+            } else if meta.path.is_ident("key") {
+                let content;
+                let value = meta.value()?;
+                parenthesized!(content in value);
+                let first: Ident = content.parse()?;
+                content.parse::<Token![,]>()?;
+                let second: Ident = content.parse()?;
+                if content.peek(Token![,]) {
+                    content.parse::<Token![,]>()?;
+                }
+                if !content.is_empty() {
+                    return Err(content.error("a pair key has exactly two columns"));
+                }
+                key = Some((first, second));
+            } else if meta.path.is_ident("symmetric") {
+                symmetric = true;
             } else {
-                return Err(
-                    meta.error("unknown `table` option; expected `name`, `id`, `table` or `kind`")
-                );
+                return Err(meta.error(
+                    "unknown `table` option; expected `name`, `id`, `table`, `kind`, `key` or `symmetric`",
+                ));
             }
             Ok(())
         })?;
@@ -156,6 +239,9 @@ pub(crate) fn parse(input: &DeriveInput) -> Result<TableInput> {
         fields.push(parse_field(ident, field)?);
     }
 
+    let pair = parse_pair(&input.ident, kind, key, symmetric, &fields)?;
+    add_history_rings(&mut fields)?;
+
     Ok(TableInput {
         row,
         vis: input.vis.clone(),
@@ -163,8 +249,111 @@ pub(crate) fn parse(input: &DeriveInput) -> Result<TableInput> {
         id,
         table,
         kind,
+        pair,
         fields,
     })
+}
+
+/// Checks the `key` and `symmetric` options against the table kind and fields.
+fn parse_pair(
+    table: &Ident,
+    kind: Kind,
+    key: Option<(Ident, Ident)>,
+    symmetric: bool,
+    fields: &[FieldInput],
+) -> Result<Option<PairInput>> {
+    if kind != Kind::Pair {
+        if let Some((first, _)) = key {
+            return Err(Error::new(
+                first.span(),
+                "`key` is only valid with `kind = Pair`",
+            ));
+        }
+        if symmetric {
+            return Err(Error::new(
+                table.span(),
+                "`symmetric` is only valid with `kind = Pair`",
+            ));
+        }
+        return Ok(None);
+    }
+    let Some((first, second)) = key else {
+        return Err(Error::new(
+            table.span(),
+            "a pair table needs `key = (first, second)` naming its two key columns",
+        ));
+    };
+    if first == second {
+        return Err(Error::new(
+            second.span(),
+            "the two key columns of a pair must be different columns",
+        ));
+    }
+    for column in [&first, &second] {
+        let Some(field) = fields.iter().find(|field| field.ident == *column) else {
+            return Err(Error::new(
+                column.span(),
+                format!("`{column}` is not a column of this table"),
+            ));
+        };
+        if !field.canonical {
+            return Err(Error::new(
+                column.span(),
+                "a pair key column is authoritative state and cannot be `#[derived]` or `#[save(skip)]`",
+            ));
+        }
+        if matches!(field.origin, Origin::Declared { history: Some(_) }) {
+            return Err(Error::new(
+                column.span(),
+                "a pair key column cannot have a `#[history]`: its value never changes",
+            ));
+        }
+    }
+    Ok(Some(PairInput {
+        first,
+        second,
+        symmetric,
+    }))
+}
+
+/// Appends the `<column>_history` ring of every `#[history]` column.
+fn add_history_rings(fields: &mut Vec<FieldInput>) -> Result<()> {
+    let mut rings = Vec::new();
+    for field in fields.iter() {
+        let Origin::Declared {
+            history: Some(attr),
+        } = field.origin
+        else {
+            continue;
+        };
+        let ident = Ident::new(&format!("{}_history", field.ident), field.ident.span());
+        if fields.iter().any(|other| other.ident == ident) {
+            return Err(Error::new(
+                ident.span(),
+                format!(
+                    "`{ident}` is the name of the history ring of `{}`; rename the column",
+                    field.ident
+                ),
+            ));
+        }
+        let value_ty = Box::new(field.ty.clone());
+        let len = proc_macro2::Literal::usize_unsuffixed(attr.len as usize);
+        let ty: Type = parse_quote!(::parva_sim::Ring<#value_ty, #len>);
+        rings.push(FieldInput {
+            ident,
+            ty,
+            relation: false,
+            derived: false,
+            canonical: true,
+            origin: Origin::History {
+                source: field.ident.clone(),
+                value_ty,
+                attr,
+            },
+        });
+    }
+    fields.extend(rings);
+    Ok(())
 }
 
 fn validate_name(value: &LitStr) -> Result<()> {
@@ -188,6 +377,7 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
     let mut relation = false;
     let mut derived = false;
     let mut skip = false;
+    let mut history: Option<HistoryAttr> = None;
     for attr in &field.attrs {
         if attr.path().is_ident("relation") {
             attr.meta.require_path_only()?;
@@ -195,6 +385,11 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
         } else if attr.path().is_ident("derived") {
             attr.meta.require_path_only()?;
             derived = true;
+        } else if attr.path().is_ident("history") {
+            if history.is_some() {
+                return Err(Error::new(attr.span(), "duplicate `#[history]`"));
+            }
+            history = Some(parse_history(attr)?);
         } else if attr.path().is_ident("save") {
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("skip") {
@@ -212,13 +407,61 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
             "a `#[relation]` column is authoritative state and cannot be `#[derived]` or `#[save(skip)]`",
         ));
     }
+    if history.is_some() && (derived || skip) {
+        return Err(Error::new(
+            ident.span(),
+            "a `#[history]` column must be authoritative state: sampling a `#[derived]` or `#[save(skip)]` column would make the saved history depend on a value that is not saved",
+        ));
+    }
     Ok(FieldInput {
         ident,
         ty: field.ty.clone(),
         relation,
         derived,
         canonical: !(derived || skip),
+        origin: Origin::Declared { history },
     })
+}
+
+fn parse_history(attr: &syn::Attribute) -> Result<HistoryAttr> {
+    let mut len: Option<u32> = None;
+    let mut every: Option<Every> = None;
+    attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("len") {
+            let value: LitInt = meta.value()?.parse()?;
+            let parsed: u32 = value.base10_parse()?;
+            if !(1..=65_535).contains(&parsed) {
+                return Err(Error::new(
+                    value.span(),
+                    "`len` must be between 1 and 65535",
+                ));
+            }
+            len = Some(parsed);
+        } else if meta.path.is_ident("every") {
+            let value: LitStr = meta.value()?.parse()?;
+            every = Some(match value.value().as_str() {
+                "daily" => Every::Daily,
+                "monthly" => Every::Monthly,
+                "yearly" => Every::Yearly,
+                _ => {
+                    return Err(Error::new(
+                        value.span(),
+                        "`every` must be \"daily\", \"monthly\" or \"yearly\"",
+                    ));
+                }
+            });
+        } else {
+            return Err(meta.error("unknown `history` option; expected `len` or `every`"));
+        }
+        Ok(())
+    })?;
+    match (len, every) {
+        (Some(len), Some(every)) => Ok(HistoryAttr { len, every }),
+        _ => Err(Error::new(
+            attr.span(),
+            "`#[history(len = .., every = \"..\")]` needs both `len` and `every`",
+        )),
+    }
 }
 
 /// Rejects forbidden types anywhere inside `ty`.

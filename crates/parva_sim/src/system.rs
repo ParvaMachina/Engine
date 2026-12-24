@@ -8,16 +8,26 @@
 //! - an exclusive system ([`SystemSpec::exclusive`], an [`ExclusiveFn`]) runs after the effects were applied and mutates the
 //!   world through an [`ApplyCtx`].
 //!
-//! Every system declares an [`Access`] (the tables it reads and writes) when it
-//! is registered. The declaration is enforced: a context refuses a table it
-//! was not declared for. A decide system's `writes` are the tables its
-//! *effects* may write. Systems are plain `fn` pointers, so they cannot carry
-//! hidden state outside the world.
+//! Every system declares an [`Access`] (the tables it reads and writes, the
+//! [resources](crate::resource) it uses and the event kinds it may cancel) when
+//! it is registered. The declaration is enforced: a context refuses a table, a
+//! resource or an event kind it was not declared for. A decide system's `writes`
+//! are the tables its *effects* may write. Systems are plain `fn` pointers, so
+//! they cannot carry hidden state outside the world.
+//!
+//! A decide system never changes the world, and it never runs a command: it
+//! asks for one ([`EffectSink::command`]), and the command is validated and
+//! applied at the next tick boundary like any other (ADR-011).
+
+use std::any::Any;
+use std::sync::Arc;
 
 use parva_det::RngStream;
 
 use crate::calendar::{Date, TickInfo};
-use crate::effect::{ApplyCtx, EffectSink};
+use crate::effect::{ApplyCtx, EffectSink, Probe};
+use crate::events::{EventAccessError, EventKind};
+use crate::resource::{Resource, ResourceError};
 use crate::schedule::{Schedule, ScheduleError, Slice};
 use crate::table::Table;
 use crate::world::Snapshot;
@@ -57,6 +67,12 @@ pub enum SystemError {
     /// A table access outside the declaration (a bug in the system).
     #[error(transparent)]
     Table(#[from] TableAccessError),
+    /// A resource access outside the declaration, or of a missing resource.
+    #[error(transparent)]
+    Resource(#[from] ResourceError),
+    /// An event kind used outside the declaration (a bug in the system).
+    #[error(transparent)]
+    EventAccess(#[from] EventAccessError),
     /// Any other failure.
     #[error("{0}")]
     Failed(String),
@@ -74,13 +90,24 @@ pub enum AccessError {
     /// A table is declared both for reading and writing; writing includes reading.
     #[error("table `{0}` is declared for reading and writing; a write includes the read")]
     ReadAndWrite(&'static str),
+    /// A resource is listed twice.
+    #[error("resource `{0}` is declared twice")]
+    DuplicateResource(&'static str),
+    /// An event kind is listed twice.
+    #[error("event kind {0:?} is declared twice")]
+    DuplicateEvent(EventKind),
 }
 
-/// The tables a system reads and writes. A write includes the read.
+/// What a system or handler may touch: the tables it reads and writes (a write
+/// includes the read), the [resources](crate::resource) it uses, and the event
+/// kinds it may cancel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Access {
     reads: Vec<&'static str>,
     writes: Vec<&'static str>,
+    resources: Vec<&'static str>,
+    events: Vec<EventKind>,
+    scheduled: Vec<EventKind>,
 }
 
 impl Access {
@@ -109,6 +136,72 @@ impl Access {
     pub fn write_named(mut self, table: &'static str) -> Access {
         self.writes.push(table);
         self
+    }
+
+    /// Adds the resource of type `R`. Resources are immutable, so they never
+    /// conflict with anything.
+    pub fn resource<R: Resource>(self) -> Access {
+        self.resource_named(R::NAME)
+    }
+
+    /// Adds a resource by name.
+    pub fn resource_named(mut self, name: &'static str) -> Access {
+        self.resources.push(name);
+        self
+    }
+
+    /// Adds the event kinds the system or handler may cancel
+    /// ([`ApplyCtx::cancel_event`]). A context built for a command is not
+    /// restricted.
+    pub fn events(mut self, kinds: &[EventKind]) -> Access {
+        self.events.extend_from_slice(kinds);
+        self
+    }
+
+    /// Declares that the system or handler schedules or publishes events of
+    /// `kinds` ([`ApplyCtx::schedule_event`], [`ApplyCtx::publish`]).
+    ///
+    /// Nothing enforces it: scheduling needs no declaration, and a system that
+    /// declares nothing schedules as before. What reads it is order shuffling
+    /// ([`Sim::set_shuffle`](crate::Sim::set_shuffle)): the event queue is shared
+    /// state (every event's sequence number comes from one counter), so systems
+    /// that declare event access, by this or by [`Access::events`], keep their
+    /// order relative to each other, and with shuffling on a system that touches
+    /// the queue without declaring it is reported by name.
+    pub fn schedules(mut self, kinds: &[EventKind]) -> Access {
+        self.scheduled.extend_from_slice(kinds);
+        self
+    }
+
+    /// Event kinds declared as scheduled.
+    pub fn scheduled_kinds(&self) -> &[EventKind] {
+        &self.scheduled
+    }
+
+    /// Whether the declaration says the system uses the event queue: it may
+    /// cancel ([`Access::events`]) or schedule ([`Access::schedules`]) events.
+    pub fn uses_event_queue(&self) -> bool {
+        !self.events.is_empty() || !self.scheduled.is_empty()
+    }
+
+    /// Resources declared.
+    pub fn resources(&self) -> &[&'static str] {
+        &self.resources
+    }
+
+    /// Event kinds declared.
+    pub fn event_kinds(&self) -> &[EventKind] {
+        &self.events
+    }
+
+    /// Whether the resource `name` may be used.
+    pub fn can_use_resource(&self, name: &str) -> bool {
+        self.resources.contains(&name)
+    }
+
+    /// Whether events of `kind` may be cancelled.
+    pub fn can_cancel_event(&self, kind: EventKind) -> bool {
+        self.events.contains(&kind)
     }
 
     /// Tables declared for reading only.
@@ -151,6 +244,21 @@ impl Access {
                 return Err(AccessError::DuplicateWrite(table));
             }
         }
+        for (index, resource) in self.resources.iter().enumerate() {
+            if self.resources[..index].contains(resource) {
+                return Err(AccessError::DuplicateResource(resource));
+            }
+        }
+        for (index, kind) in self.events.iter().enumerate() {
+            if self.events[..index].contains(kind) {
+                return Err(AccessError::DuplicateEvent(*kind));
+            }
+        }
+        for (index, kind) in self.scheduled.iter().enumerate() {
+            if self.scheduled[..index].contains(kind) {
+                return Err(AccessError::DuplicateEvent(*kind));
+            }
+        }
         Ok(())
     }
 
@@ -179,9 +287,15 @@ pub struct DecideCtx<'a> {
     pub(crate) slice: Slice,
     pub(crate) system: u32,
     pub(crate) seed: u64,
+    pub(crate) probe: Option<&'a Probe>,
 }
 
 impl DecideCtx<'_> {
+    /// The installed [`Probe`], when it is a `T`.
+    pub fn probe<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(self.probe?).downcast().ok()
+    }
+
     /// The table of type `T` as of the start of the tick.
     pub fn table<T: Table>(&self) -> Result<&T, TableAccessError> {
         let name = T::table_meta().name;
@@ -194,6 +308,40 @@ impl DecideCtx<'_> {
         self.snapshot
             .table::<T>()
             .ok_or(TableAccessError::Missing { table: name })
+    }
+
+    /// The resource of type `R` the snapshot carries.
+    pub fn resource<R: Resource>(&self) -> Result<&R, ResourceError> {
+        if !self.access.can_use_resource(R::NAME) {
+            return Err(ResourceError::Undeclared { resource: R::NAME });
+        }
+        self.snapshot
+            .resource::<R>()
+            .ok_or(ResourceError::Missing { resource: R::NAME })
+    }
+
+    /// The raw id of the live row at `slot` of the table called `table`, as of
+    /// the start of the tick; `None` when the slot holds no row.
+    ///
+    /// # Errors
+    ///
+    /// The table must be declared for reading, and must exist in the world.
+    pub fn row_raw(&self, table: &'static str, slot: u32) -> Result<Option<u64>, TableAccessError> {
+        if !self.access.can_read(table) {
+            return Err(TableAccessError::Undeclared {
+                table,
+                mode: AccessMode::Read,
+            });
+        }
+        let any = self
+            .snapshot
+            .as_world()
+            .any_table(table)
+            .ok_or(TableAccessError::Missing { table })?;
+        Ok(match any.slot_info(slot) {
+            Some((generation, true)) => Some((u64::from(generation) << 32) | u64::from(slot)),
+            _ => None,
+        })
     }
 
     /// The tick being processed.

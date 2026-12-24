@@ -1,0 +1,2 @@
+// A test layer: its definitions patch the base game.
+{ "namespace": "chain" }

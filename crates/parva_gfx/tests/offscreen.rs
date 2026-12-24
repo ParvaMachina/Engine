@@ -3,10 +3,12 @@
 //! Without a usable adapter the tests skip with a message; `PARVA_REQUIRE_GPU=1` turns a missing
 //! adapter into a failure. `PARVA_DUMP_DIR=<dir>` writes the rendered scenes as PNG files.
 
+use parva_gfx::capture::{self, Image, Tolerance};
 use parva_gfx::wgpu;
 use parva_gfx::{
     Batcher2d, Color, GfxError, Gpu, GpuConfig, GpuTimer, MeshVertex, OffscreenTarget, PassList,
-    PassTarget, Rect, Resources, ShaderLibrary, ShaderSource, TextureDesc, compile_wgsl,
+    PassTarget, QUAD_SHADER, Rect, Resources, ShaderLibrary, ShaderSource, TextureDesc,
+    compile_wgsl,
 };
 
 const WIDTH: u32 = 96;
@@ -652,4 +654,318 @@ fn ensure_built_keeps_the_report_for_the_next_sync() {
         !resources.sync(&gpu).expect("sync").rebuilt,
         "the report is delivered once"
     );
+}
+
+/// The batcher's own WGSL with the fill colour's red and blue swapped: a red rectangle turns
+/// blue and a blue one red, everything else (glyphs, images, meshes) is untouched.
+fn swapped_quad_shader() -> String {
+    let original = include_str!("../src/shaders/quad.wgsl");
+    let swapped = original.replace(
+        "let fill = vec4<f32>(in.color.rgb * in.color.a, in.color.a);",
+        "let fill = vec4<f32>(in.color.bgr * in.color.a, in.color.a);",
+    );
+    assert_ne!(swapped, original, "the fill line moved; update this test");
+    swapped
+}
+
+#[test]
+fn a_reloaded_shader_draws_the_next_frame_and_a_broken_one_changes_nothing() {
+    let Some(gpu) = gpu_or_skip("a_reloaded_shader_draws_the_next_frame") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    let before = scene.render(&gpu, None).expect("first frame");
+    check_scene(&before);
+
+    // New text: the very next frame shows it.
+    scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, &swapped_quad_shader())
+        .expect("reload");
+    let swapped = scene.render(&gpu, None).expect("frame after reload");
+    expect_pixel(&swapped, 16, 16, [0, 0, 255, 255], "red square is now blue");
+    expect_pixel(&swapped, 44, 20, [255, 0, 0, 255], "blue box is now red");
+    // Parts the edit does not touch stay put.
+    expect_pixel(&swapped, 44, 40, [255, 0, 0, 255], "image texel");
+    expect_pixel(&swapped, 30, 59, [255, 255, 0, 255], "line");
+
+    // Text that does not compile: an error, and the last good shader keeps drawing.
+    let error = scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, "fn main( { not wgsl")
+        .expect_err("broken text");
+    assert!(
+        matches!(&error, GfxError::Shader { label, .. } if label == QUAD_SHADER),
+        "{error:?}"
+    );
+    assert_eq!(scene.render(&gpu, None).expect("frame"), swapped);
+
+    // Text that compiles but cannot make the pipelines (no `fs_quad`): same.
+    let renamed = swapped_quad_shader().replace("fn fs_quad(", "fn fs_quad_renamed(");
+    let error = scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, &renamed)
+        .expect_err("pipelines cannot be built");
+    assert!(matches!(error, GfxError::Shader { .. }), "{error:?}");
+    assert_eq!(scene.render(&gpu, None).expect("frame"), swapped);
+
+    // An unknown name is refused without touching anything.
+    assert!(matches!(
+        scene.batcher.reload_shader(&gpu, "nope", "x"),
+        Err(GfxError::Invalid(_))
+    ));
+
+    // The original text comes back the same way.
+    scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, include_str!("../src/shaders/quad.wgsl"))
+        .expect("reload the original");
+    assert_eq!(scene.render(&gpu, None).expect("frame"), before);
+    assert_eq!(
+        gpu.uncaptured_error_count(),
+        0,
+        "{:?}",
+        gpu.last_uncaptured_error()
+    );
+}
+
+#[test]
+fn a_reloaded_shader_survives_a_device_loss() {
+    let Some(mut gpu) = gpu_or_skip("a_reloaded_shader_survives_a_device_loss") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    scene.render(&gpu, None).expect("first frame");
+    scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, &swapped_quad_shader())
+        .expect("reload");
+    gpu.simulate_loss();
+    gpu.recover(None).expect("recover");
+    scene.resources.sync(&gpu).expect("sync");
+    let after = scene.render(&gpu, None).expect("frame after recovery");
+    expect_pixel(
+        &after,
+        16,
+        16,
+        [0, 0, 255, 255],
+        "still the reloaded shader",
+    );
+}
+
+#[test]
+fn the_library_keeps_the_old_module_when_a_reload_fails() {
+    let Some(gpu) = gpu_or_skip("the_library_keeps_the_old_module_when_a_reload_fails") else {
+        return;
+    };
+    let vertex = |value: f32| {
+        format!(
+            "@vertex fn vs() -> @builtin(position) vec4<f32> {{ return vec4<f32>({value:?}); }}"
+        )
+    };
+    let mut library = ShaderLibrary::new();
+    library.register(
+        "m",
+        ShaderSource::Embedded(
+            "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+        ),
+    );
+    assert!(library.module(&gpu, "m").is_ok());
+
+    library
+        .reload(&gpu, "m", &vertex(1.0))
+        .expect("good reload");
+    assert!(library.module(&gpu, "m").is_ok());
+    assert!(matches!(
+        library.reload(&gpu, "m", "garbage"),
+        Err(GfxError::Shader { .. })
+    ));
+    assert!(library.module(&gpu, "m").is_ok(), "the old module stays");
+    assert!(matches!(
+        library.reload(&gpu, "unknown", &vertex(2.0)),
+        Err(GfxError::Invalid(_))
+    ));
+    // A failing check refuses the reload, too.
+    let refused = library.reload_checked(&gpu, "m", &vertex(3.0), |_| {
+        Err(GfxError::Invalid("no".to_owned()))
+    });
+    assert!(matches!(refused, Err(GfxError::Invalid(_))));
+    assert!(library.module(&gpu, "m").is_ok());
+    assert_eq!(gpu.uncaptured_error_count(), 0);
+}
+
+#[test]
+fn a_captured_frame_matches_the_read_back_and_round_trips_through_png() {
+    let Some(gpu) = gpu_or_skip("a_captured_frame_matches_the_read_back") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    let pixels = scene.render(&gpu, None).expect("frame");
+    let image = capture::read_texture(&gpu, scene.target.texture()).expect("capture");
+    assert_eq!((image.width(), image.height()), (WIDTH, HEIGHT));
+    assert_eq!(image.rgba(), &pixels[..]);
+
+    let mut bytes = Vec::new();
+    capture::encode_png(&image, &mut bytes).expect("encode");
+    let decoded = capture::decode_png(&bytes).expect("decode");
+    assert_eq!(decoded, image);
+    let diff = capture::compare(&image, &decoded, Tolerance::EXACT).expect("compare");
+    assert!(diff.passed && diff.differing == 0);
+}
+
+#[test]
+fn capture_swizzles_bgra_and_refuses_what_it_cannot_read() {
+    let Some(gpu) = gpu_or_skip("capture_swizzles_bgra") else {
+        return;
+    };
+    let make = |format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
+        gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture test"),
+            size: wgpu::Extent3d {
+                width: 5,
+                height: 3,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    // A 5-pixel row is 20 bytes, so the GPU copy pads it; the image must come back unpadded.
+    let bgra = make(
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let view = bgra.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut passes = PassList::new("bgra");
+    passes.pass(
+        "clear",
+        PassTarget::View(&view),
+        Some(Color::rgba(1.0, 0.0, 0.0, 1.0)),
+        |_| {},
+    );
+    passes.submit(&gpu, None).expect("submit");
+    let image = capture::read_texture(&gpu, &bgra).expect("capture");
+    assert_eq!((image.width(), image.height()), (5, 3));
+    for (x, y) in [(0, 0), (4, 2), (2, 1)] {
+        assert_eq!(image.pixel(x, y), Some([255, 0, 0, 255]), "({x}, {y})");
+    }
+
+    let no_copy = make(
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    assert!(matches!(
+        capture::read_texture(&gpu, &no_copy),
+        Err(GfxError::Invalid(_))
+    ));
+    let float = make(
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    assert!(matches!(
+        capture::read_texture(&gpu, &float),
+        Err(GfxError::Invalid(_))
+    ));
+    assert_eq!(gpu.uncaptured_error_count(), 0);
+}
+
+#[test]
+fn a_changed_frame_is_caught_by_the_comparator() {
+    let Some(gpu) = gpu_or_skip("a_changed_frame_is_caught_by_the_comparator") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    let reference: Image = {
+        scene.render(&gpu, None).expect("frame");
+        capture::read_texture(&gpu, scene.target.texture()).expect("capture")
+    };
+    scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, &swapped_quad_shader())
+        .expect("reload");
+    scene.render(&gpu, None).expect("frame");
+    let changed = capture::read_texture(&gpu, scene.target.texture()).expect("capture");
+    let diff = capture::compare(&reference, &changed, Tolerance::DEFAULT).expect("compare");
+    // The red square alone is 16 x 16 pixels, all of them hard.
+    assert!(diff.hard >= 256, "{} hard pixels", diff.hard);
+    assert!(!diff.passed);
+    assert_eq!(diff.diff_image.pixel(16, 16), Some([255, 0, 0, 255]));
+}
+
+#[test]
+fn a_reload_right_after_a_device_loss_still_refuses_a_text_that_cannot_make_the_pipelines() {
+    let Some(mut gpu) = gpu_or_skip("a_reload_right_after_a_device_loss") else {
+        return;
+    };
+    let mut scene = Scene::new(&gpu);
+    scene.render(&gpu, None).expect("first frame");
+    gpu.simulate_loss();
+    gpu.recover(None).expect("recover");
+    // The batcher still holds the state of the old device: no `prepare` has run since.
+    let renamed = swapped_quad_shader().replace("fn fs_mesh(", "fn fs_mesh_renamed(");
+    let error = scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, &renamed)
+        .expect_err("pipelines cannot be built");
+    assert!(matches!(error, GfxError::Shader { .. }), "{error:?}");
+    // The refused text was not kept: the next frame draws the original shader.
+    scene.resources.sync(&gpu).expect("sync");
+    let after = scene.render(&gpu, None).expect("frame after recovery");
+    check_scene(&after);
+    // A good text in the same window is accepted and kept.
+    gpu.simulate_loss();
+    gpu.recover(None).expect("recover again");
+    scene
+        .batcher
+        .reload_shader(&gpu, QUAD_SHADER, &swapped_quad_shader())
+        .expect("reload");
+    scene.resources.sync(&gpu).expect("sync");
+    let swapped = scene.render(&gpu, None).expect("frame");
+    expect_pixel(&swapped, 16, 16, [0, 0, 255, 255], "reloaded shader");
+    assert_eq!(
+        gpu.uncaptured_error_count(),
+        0,
+        "{:?}",
+        gpu.last_uncaptured_error()
+    );
+}
+
+#[test]
+fn a_reload_binds_a_file_entry_to_the_text() {
+    let Some(gpu) = gpu_or_skip("a_reload_binds_a_file_entry_to_the_text") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("parva_gfx-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("m.wgsl");
+    let vertex = |value: f32| {
+        format!(
+            "@vertex fn vs() -> @builtin(position) vec4<f32> {{ return vec4<f32>({value:?}); }}"
+        )
+    };
+    std::fs::write(&path, vertex(0.0)).expect("write");
+    let mut library = ShaderLibrary::new();
+    library.register("m", ShaderSource::File(path.clone()));
+    assert!(library.module(&gpu, "m").is_ok());
+
+    // The text takes over the entry; a file that goes bad afterwards no longer matters...
+    library.reload(&gpu, "m", &vertex(1.0)).expect("reload");
+    std::fs::write(&path, "not wgsl").expect("write");
+    library.invalidate("m");
+    assert!(
+        library.module(&gpu, "m").is_ok(),
+        "built from the reloaded text"
+    );
+    // ...until the entry is registered from the file again.
+    library.register("m", ShaderSource::File(path.clone()));
+    assert!(matches!(
+        library.module(&gpu, "m"),
+        Err(GfxError::Shader { .. })
+    ));
+    std::fs::remove_dir_all(&dir).expect("clean up");
 }

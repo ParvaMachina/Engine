@@ -1,0 +1,103 @@
+// The sandbox's two screens: `main` holds the HUD, the province panel, the notifications and the
+// country table; `popup` (drawn above it) holds the window of an event that waits for a choice.
+// A mod layer patches them like any other content.
+{
+  "definitions": [
+    { "kind": "ui_screen", "id": "main", "data": {
+      "kind": "list", "class": "screen", "children": [
+        { "kind": "panel", "id": "hud", "class": "stack", "children": [
+          { "kind": "list", "class": "status_row", "children": [
+            { "kind": "label", "id": "date", "text": { "key": "hud-date", "args": { "date": "date_text" } } },
+            { "kind": "label", "id": "tick", "class": "secondary", "text": { "key": "hud-tick", "args": { "tick": "tick" } } },
+            { "kind": "label", "id": "hash", "class": "secondary", "text": { "key": "hud-hash", "args": { "hash": "hash_text" } } },
+            { "kind": "label", "id": "playing", "text": { "key": "hud-playing", "args": { "name": "player_name" } } },
+          ] },
+          { "kind": "list", "class": "row", "children": [
+            { "kind": "speed_bar", "id": "speed" },
+            { "kind": "button", "id": "mode_political", "style": { "margin": [8, 0, 0, 0] },
+              "text": { "key": "mode-political" }, "on_click": { "action": "map_mode", "args": { "mode": 0 } } },
+            { "kind": "button", "id": "mode_development",
+              "text": { "key": "mode-development" }, "on_click": { "action": "map_mode", "args": { "mode": 1 } } },
+            { "kind": "button", "id": "mode_debug",
+              "text": { "key": "mode-debug", "args": { "column": "debug_column" } },
+              "on_click": { "action": "map_mode", "args": { "mode": 2 } } },
+          ] },
+          { "kind": "list", "class": "row", "children": [
+            { "kind": "button", "id": "save", "text": { "key": "hud-save" }, "on_click": { "action": "save" } },
+            { "kind": "button", "id": "load", "text": { "key": "hud-load" }, "on_click": { "action": "load" } },
+            { "kind": "button", "id": "language", "text": { "key": "hud-language" }, "on_click": { "action": "switch_language" } },
+          ] },
+          { "kind": "label", "id": "status", "class": "secondary", "style": { "wrap": 740 },
+            "visible": "status_text", "text": { "key": "hud-status", "args": { "status": "status_text" } } },
+        ] },
+
+        { "kind": "list", "class": "body", "children": [
+          { "kind": "list", "class": "left", "children": [
+            { "kind": "panel", "id": "province", "class": "stack", "text": { "key": "province-panel" }, "children": [
+              { "kind": "label", "id": "province_hint", "class": "wrapped", "visible": "no_selection",
+                "text": { "key": "province-hint" } },
+              { "kind": "list", "class": "stack", "visible": "has_selection", "children": [
+                { "kind": "label", "id": "province_title", "class": "heading",
+                  "text": { "key": "province-title", "args": { "title": "province_title" } } },
+                { "kind": "label", "id": "province_line", "class": "wrapped",
+                  "text": { "key": "province-line", "args": {
+                    "kind": "province_kind", "development": "province_development", "population": "province_population" } } },
+                { "kind": "label", "id": "besieged", "class": "wrapped", "visible": "besieger_name",
+                  "text": { "key": "province-besieged", "args": { "name": "besieger_name" } } },
+                { "kind": "label", "id": "owner", "class": "wrapped",
+                  "text": { "key": "province-owner", "args": { "name": "owner_name" } } },
+                { "kind": "list", "class": "stack", "visible": "has_owner", "children": [
+                  { "kind": "label", "id": "treasury", "text": { "key": "country-treasury", "args": { "value": "owner_treasury" } } },
+                  { "kind": "label", "id": "stability", "text": { "key": "country-stability", "args": { "value": "owner_stability" } } },
+                  { "kind": "label", "id": "war", "text": { "key": "country-war", "args": { "atWar": "owner_at_war" } } },
+                  { "kind": "label", "id": "tax_rate", "text": { "key": "tax-rate", "args": { "rate": "owner_tax_percent" } } },
+                  { "kind": "list", "class": "row", "children": [
+                    { "kind": "button", "id": "tax_down", "props": { "width": 130 }, "text": { "key": "tax-down" },
+                      "enabled": "can_tax_down", "on_click": { "action": "set_tax", "args": { "up": 0 } } },
+                    { "kind": "button", "id": "tax_up", "props": { "width": 130 }, "text": { "key": "tax-up" },
+                      "enabled": "can_tax_up", "on_click": { "action": "set_tax", "args": { "up": 1 } } },
+                  ] },
+                  { "kind": "label", "id": "efficiency", "class": "emphasis",
+                    "text": { "key": "tax-efficiency", "args": { "value": "efficiency_text" } } },
+                ] },
+                { "kind": "button", "id": "play_as", "visible": "can_play_as",
+                  "text": { "key": "play-as", "args": { "name": "owner_name" } }, "on_click": { "action": "play_as" } },
+              ] },
+            ] },
+            { "kind": "notification_list", "id": "notifications",
+              "props": { "source": "notifications", "max_rows": 4, "width": 310 } },
+          ] },
+          { "kind": "list", "id": "map_area", "class": "spacer" },
+          { "kind": "panel", "id": "country_panel", "class": "right", "visible": "wide_window",
+            "text": { "key": "countries-title" }, "children": [
+            { "kind": "table", "id": "countries", "style": { "grow": 1, "min_height": 0 },
+              "props": { "source": "countries", "text_size": 12, "columns": [
+                { "title": { "key": "col-country" }, "width": 116 },
+                { "title": { "key": "col-treasury" }, "width": 74 },
+                { "title": { "key": "col-tax" }, "width": 52 },
+                { "title": { "key": "col-stability" }, "width": 74 },
+                { "title": { "key": "col-provinces" }, "width": 62 },
+                { "title": { "key": "col-war" }, "width": 56 },
+              ] } },
+          ] },
+          // In a narrow window: the first columns only, so that the map shows between the panels.
+          { "kind": "panel", "id": "country_panel_narrow", "class": "right_narrow", "visible": "narrow_window",
+            "text": { "key": "countries-title" }, "children": [
+            { "kind": "table", "id": "countries_narrow", "style": { "grow": 1, "min_height": 0 },
+              "props": { "source": "countries", "text_size": 12, "columns": [
+                { "title": { "key": "col-country" }, "width": 104 },
+                { "title": { "key": "col-treasury" }, "width": 72 },
+                { "title": { "key": "col-tax" }, "width": 48 },
+              ] } },
+          ] },
+        ] },
+      ],
+    } },
+
+    { "kind": "ui_screen", "id": "popup", "data": {
+      "kind": "list", "class": "popup", "children": [
+        { "kind": "event_window", "id": "event_window", "props": { "source": "events", "width": 420 } },
+      ],
+    } },
+  ],
+}

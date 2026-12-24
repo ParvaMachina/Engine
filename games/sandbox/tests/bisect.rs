@@ -133,6 +133,23 @@ fn bisect_names_the_first_diverging_tick_and_the_table() {
     let tables = result["tables"].as_array().expect("a table list");
     assert_eq!(tables.len(), 1, "{tables:#?}");
     assert_eq!(tables[0]["table"], "province");
+
+    // Below the table: the column, and the rows of the chunk the fault is in.
+    assert_eq!(result["level"], "chunk");
+    let columns = result["columns"].as_array().expect("a column list");
+    assert_eq!(columns.len(), 1, "{columns:#?}");
+    assert_eq!(columns[0]["table"], "province");
+    assert_eq!(columns[0]["column"], "population");
+    let chunks = columns[0]["chunks"].as_array().expect("a chunk list");
+    assert_eq!(chunks.len(), 1, "{chunks:#?}");
+    let (first, end) = (
+        chunks[0]["row_start"].as_u64().expect("a first row"),
+        chunks[0]["row_end"].as_u64().expect("an end row"),
+    );
+    assert!(
+        first <= u64::from(FAULT_ROW) && u64::from(FAULT_ROW) < end,
+        "the chunk {first}..{end} holds row {FAULT_ROW}"
+    );
 }
 
 #[test]

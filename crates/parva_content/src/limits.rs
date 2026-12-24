@@ -55,8 +55,42 @@ pub const MAX_ANNOTATION_BYTES: u64 = 64 * 1024 * 1024;
 /// Member comparisons and list elements all patches of a build may visit.
 pub const MAX_PATCH_WORK: u64 = 50_000_000;
 
+/// Most templates in one `extends` chain (the template a definition extends
+/// counts as the first).
+pub const MAX_TEMPLATE_DEPTH: usize = 8;
+
+/// Longest layer namespace, in bytes.
+pub const MAX_NAMESPACE_LEN: usize = 24;
+
+/// Bytes of data all definitions that extend templates may hold together,
+/// counted before they are copied (nodes, keys and strings of the whole chain).
+pub const MAX_DERIVED_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Largest cache entry read back, in bytes.
 pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Longest span of days an event may be delayed, repeat or time out in (1000
+/// years), for the day counts of event, recurring-action and `trigger_event`
+/// content.
+pub const MAX_EVENT_DAYS: u32 = 365_000;
+
+/// Most JSON values (objects, arrays and scalars; not keys) in one trigger, checked
+/// before the schema sees it. The rule engine allows 256 nodes per trigger, which
+/// is under 2 000 values; the schema check of a deep, wide and wrong tree costs
+/// memory in proportion to values times depth, so the ceiling comes first.
+pub const MAX_TRIGGER_VALUES: usize = 4096;
+
+/// Most JSON values in one effect list (the rule engine allows 256 effects, under
+/// 2 000 values), checked before the schema sees it.
+pub const MAX_EFFECT_VALUES: usize = 4096;
+
+/// Most JSON values in all the triggers and effect lists of one definition
+/// together, so that many lists within their own ceilings cannot add up.
+pub const MAX_RULE_VALUES: usize = 32_768;
+
+/// Deepest JSON nesting inside one trigger or effect list, counted from its own
+/// root (eight nested blocks need about 26).
+pub const MAX_RULE_DEPTH: usize = 32;
 
 /// Longest virtual path, in bytes.
 pub const MAX_PATH_LEN: usize = 256;
@@ -104,6 +138,18 @@ pub struct Limits {
     pub max_annotation_bytes: u64,
     /// Largest cache entry read back, in bytes.
     pub max_cache_bytes: u64,
+    /// Most templates in one `extends` chain.
+    pub max_template_depth: usize,
+    /// Bytes of data the definitions derived from templates may take together.
+    pub max_derived_bytes: u64,
+    /// Most JSON values in one trigger.
+    pub max_trigger_values: usize,
+    /// Most JSON values in one effect list.
+    pub max_effect_values: usize,
+    /// Most JSON values in all the triggers and effect lists of one definition.
+    pub max_rule_values: usize,
+    /// Deepest JSON nesting inside one trigger or effect list.
+    pub max_rule_depth: usize,
 }
 
 impl Default for Limits {
@@ -126,6 +172,12 @@ impl Default for Limits {
             max_json_path_len: MAX_JSON_PATH_LEN,
             max_annotation_bytes: MAX_ANNOTATION_BYTES,
             max_cache_bytes: MAX_CACHE_BYTES,
+            max_template_depth: MAX_TEMPLATE_DEPTH,
+            max_derived_bytes: MAX_DERIVED_BYTES,
+            max_trigger_values: MAX_TRIGGER_VALUES,
+            max_effect_values: MAX_EFFECT_VALUES,
+            max_rule_values: MAX_RULE_VALUES,
+            max_rule_depth: MAX_RULE_DEPTH,
         }
     }
 }

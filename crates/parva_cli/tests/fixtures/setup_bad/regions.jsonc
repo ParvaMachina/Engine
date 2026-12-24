@@ -1,0 +1,8 @@
+// Content that compiles but that the test game cannot start from: an income above
+// what its setup check accepts.
+{
+  "definitions": [
+    { "kind": "region", "id": "north", "data": { "income": 3, "open": true } },
+    { "kind": "region", "id": "gold_rush", "data": { "income": 5000, "open": true } },
+  ],
+}

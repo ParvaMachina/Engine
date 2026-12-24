@@ -87,17 +87,19 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: rustfmt, clippy
+      # Every test binary runs even after one fails, so a failure does not hide the ones after it.
       - name: Test
         run: |
-          cargo test --all-targets
+          cargo test --all-targets --no-fail-fast
 
   # The sandbox simulation without any presentation crate, and the golden hashes
   # of its century-long run: the same world hash on every operating system
   # (ADR-010, ADR-022). The hash constants live in games/sandbox/tests/golden.rs.
+  # The release package is built and smoke tested here too, on the same three systems.
   sandbox:
     name: sandbox (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -127,9 +129,41 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libfontconfig1-dev pkg-config fonts-dejavu-core
+          dpkg-query -W mesa-vulkan-drivers
       - name: Offscreen smoke (Linux)
         if: runner.os == 'Linux'
         env:
           PARVA_REQUIRE_GPU: "1"
         run: |
-          cargo run --release -p sandbox -- --smoke-offscreen --frames 120
+          cargo run --release -p sandbox -- --smoke-offscreen --frames 240
+      # Frames of the client against the reference pictures of games/sandbox/tests/visual, which
+      # are rendered on lavapipe. The counts of every picture are printed, also when it passes:
+      # the tolerance of the test was set from them.
+      - name: Visual regression (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        id: visual
+        env:
+          PARVA_REQUIRE_GPU: "1"
+        run: |
+          cargo test -p sandbox --test visual -- --nocapture
+      - name: Upload the pictures that differ
+        if: ${{ !cancelled() && steps.visual.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-differences
+          path: target/tmp/visual/
+          if-no-files-found: ignore
+      # The release package of the sandbox (ADR-022), written outside the checkout and tested
+      # from its own files. Nothing is published or uploaded.
+      - name: Package
+        id: package
+        if: ${{ !cancelled() }}
+        run: |
+          cargo xtask package -p sandbox --out "${{ runner.temp }}/sandbox-package"
+      # Without a package there is nothing to test, and a second red step would mislead.
+      - name: Package smoke
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        env:
+          PARVA_REQUIRE_GPU: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: |
+          cargo xtask package-smoke "${{ runner.temp }}/sandbox-package"

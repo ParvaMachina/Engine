@@ -1,0 +1,15 @@
+{
+  "description": "An ordered army walks the map's route and arrives after the days its legs take.",
+  "seed": 1,
+  "players": ["ita"],
+  "steps": [
+    { "do": "run", "days": 1 },
+    { "do": "expect_army", "country": "ita", "army": 0, "values": { "location": "ita_roma", "destination": "none" } },
+    { "do": "move_army", "country": "ita", "army": 0, "province": "ita_roma", "refused": "move.already_there" },
+    { "do": "move_army", "country": "ita", "army": 0, "province": "ita_firenze" },
+    { "do": "run", "days": 1 },
+    { "do": "expect_army", "country": "ita", "army": 0, "values": { "location": "ita_roma", "destination": "ita_firenze" } },
+    { "do": "run", "days": 60 },
+    { "do": "expect_army", "country": "ita", "army": 0, "values": { "location": "ita_firenze", "destination": "none" } }
+  ]
+}

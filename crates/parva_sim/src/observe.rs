@@ -14,12 +14,19 @@
 //! every canonical column at one moment. Comparing two of them says how many
 //! chunks changed between two points in time, which is what a host reports as
 //! the per-tick dirty chunk count.
+//!
+//! [`ChunkIdentities`] answers a different question: which allocations hold the
+//! chunks of a world, and how many bytes each is. Two worlds that share a chunk
+//! share its allocation, so the set of allocations a collection of worlds
+//! (keyframes of a timeline) keeps alive, and what they cost together, can be
+//! counted without comparing a single cell.
 
 use std::collections::BTreeMap;
 
 use crate::column::AnyColumn;
 use crate::reflect::ColumnMeta;
 use crate::visit::TableVisitor;
+use crate::world::World;
 
 /// Where in a system's work a notification is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +169,140 @@ impl TableVisitor for ChunkCollector<'_> {
             .map(|chunk| column.chunk_hash(chunk))
             .collect();
         self.into.columns.insert((self.table, meta.name), hashes);
+    }
+
+    fn scalar(&mut self, _name: &'static str, _value: u64) {}
+}
+
+/// One chunk written since the dirty flags were last cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirtyChunk {
+    /// The table.
+    pub table: &'static str,
+    /// The column (`$generations` and `$links` for the slot allocator).
+    pub column: &'static str,
+    /// The chunk index.
+    pub chunk: usize,
+}
+
+pub(crate) struct DirtyCollector<'a> {
+    table: &'static str,
+    into: &'a mut Vec<DirtyChunk>,
+}
+
+impl<'a> DirtyCollector<'a> {
+    pub(crate) fn new(table: &'static str, into: &'a mut Vec<DirtyChunk>) -> Self {
+        DirtyCollector { table, into }
+    }
+}
+
+impl TableVisitor for DirtyCollector<'_> {
+    fn column(&mut self, meta: &ColumnMeta, column: &dyn AnyColumn) {
+        for chunk in 0..column.chunk_count() {
+            if column.is_dirty(chunk) {
+                self.into.push(DirtyChunk {
+                    table: self.table,
+                    column: meta.name,
+                    chunk,
+                });
+            }
+        }
+    }
+
+    fn scalar(&mut self, _name: &'static str, _value: u64) {}
+}
+
+/// Where one column of a table keeps its cells: the identities of its storage
+/// and of every chunk, with no cell read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ColumnShape {
+    pub(crate) name: &'static str,
+    pub(crate) len: usize,
+    pub(crate) chunk_rows: usize,
+    pub(crate) storage: usize,
+    pub(crate) chunks: Vec<usize>,
+}
+
+/// Collects the [`ColumnShape`] of every canonical column of a table.
+#[derive(Default)]
+pub(crate) struct ShapeCollector {
+    pub(crate) columns: Vec<ColumnShape>,
+}
+
+impl TableVisitor for ShapeCollector {
+    fn column(&mut self, meta: &ColumnMeta, column: &dyn AnyColumn) {
+        self.columns.push(ColumnShape {
+            name: meta.name,
+            len: column.len(),
+            chunk_rows: column.chunk_rows(),
+            storage: column.storage_addr(),
+            chunks: (0..column.chunk_count())
+                .map(|chunk| column.chunk_addr(chunk))
+                .collect(),
+        });
+    }
+
+    fn scalar(&mut self, _name: &'static str, _value: u64) {}
+}
+
+/// The allocations that hold the chunks of a world's canonical columns, and
+/// their sizes.
+///
+/// An identity is meaningful only while something keeps the allocation alive:
+/// the world the value was taken from does, a value alone does not. Compare
+/// identities of worlds that are all still held (a timeline holds its
+/// keyframes), never of one that was dropped, since an allocation address can
+/// be handed out again once it is freed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChunkIdentities {
+    chunks: BTreeMap<usize, usize>,
+}
+
+impl ChunkIdentities {
+    /// The chunks of every canonical column of `world`. A walk over the chunk
+    /// pointers: no cell is read and nothing is copied.
+    pub fn of(world: &World) -> ChunkIdentities {
+        let mut shapes = ChunkIdentities::default();
+        for name in world.table_names() {
+            if let Some(table) = world.any_table(name) {
+                table.visit_dyn(&mut IdentityCollector { into: &mut shapes });
+            }
+        }
+        shapes
+    }
+
+    /// Number of distinct chunk allocations.
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Whether the world has no chunk.
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Bytes the chunks hold, each allocation counted once.
+    pub fn bytes(&self) -> u64 {
+        self.chunks.values().map(|bytes| *bytes as u64).sum()
+    }
+
+    /// `(allocation, bytes)` of every chunk, in allocation order.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.chunks.iter().map(|(addr, bytes)| (*addr, *bytes))
+    }
+}
+
+struct IdentityCollector<'a> {
+    into: &'a mut ChunkIdentities,
+}
+
+impl TableVisitor for IdentityCollector<'_> {
+    fn column(&mut self, _meta: &ColumnMeta, column: &dyn AnyColumn) {
+        for chunk in 0..column.chunk_count() {
+            self.into
+                .chunks
+                .insert(column.chunk_addr(chunk), column.chunk_bytes(chunk));
+        }
     }
 
     fn scalar(&mut self, _name: &'static str, _value: u64) {}

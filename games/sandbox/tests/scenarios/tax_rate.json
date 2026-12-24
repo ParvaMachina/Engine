@@ -1,0 +1,14 @@
+{
+  "description": "A player sets the tax of its country: the rate holds from the next day, and an order that breaks the rules is refused with its reason.",
+  "seed": 1,
+  "players": ["ita"],
+  "steps": [
+    { "do": "run", "days": 1 },
+    { "do": "expect_country", "country": "ita", "values": { "ai": false, "tax_rate": "0.2", "treasury": "208.07" } },
+    { "do": "set_tax_rate", "country": "ita", "rate": "0.9", "refused": "tax.out_of_range" },
+    { "do": "set_tax_rate", "country": "ita", "rate": "0.3", "by": "fra", "refused": "command.not_your_country" },
+    { "do": "set_tax_rate", "country": "ita", "rate": "0.3" },
+    { "do": "run", "days": 1 },
+    { "do": "expect_country", "country": "ita", "values": { "tax_rate": "0.3" } }
+  ]
+}

@@ -37,6 +37,18 @@ pub enum Target {
     Action(ActionId),
     /// A part of a table.
     Table(TableId, TablePart),
+    /// A button of a UI definition: an index into the definition's actions. Emits
+    /// [`DefEvent::Action`].
+    Defined(u32),
+    /// An option of an event window: emits [`DefEvent::EventChoice`].
+    Choice {
+        /// The event instance the window shows.
+        instance: u64,
+        /// Index of the option in the event.
+        option: u32,
+    },
+    /// A row of a notification list: emits [`DefEvent::NotificationActivated`].
+    Notification(u64),
 }
 
 /// How a node reacts to the pointer.
@@ -101,6 +113,39 @@ pub enum UiEvent {
         column: usize,
         /// Ascending order.
         ascending: bool,
+    },
+}
+
+/// What the widgets of a UI definition report. It is a queue of its own
+/// ([`Ui::drain_def_events`](crate::Ui::drain_def_events)) and not more variants of [`UiEvent`],
+/// so code written against the first widget set keeps matching `UiEvent` exhaustively.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefEvent {
+    /// A button built from a UI definition was clicked. `action` is what the application
+    /// registered the action name as; `args` are the integers the definition gave it.
+    Action {
+        /// The registered action.
+        action: ActionId,
+        /// Arguments written in the definition, in name order.
+        args: Vec<(String, i64)>,
+    },
+    /// An option of an event window was chosen.
+    EventChoice {
+        /// The event instance, as the event source reported it.
+        instance: u64,
+        /// Index of the option in that event.
+        option: u32,
+    },
+    /// A row of a notification list was clicked.
+    NotificationActivated {
+        /// The notification's id, as the notification source reported it.
+        id: u64,
+    },
+    /// A link in rich text was clicked and is neither a registered action (that comes back as
+    /// [`UiEvent::Action`]) nor a concept: `target` is the text after `link=`.
+    LinkActivated {
+        /// The link target.
+        target: String,
     },
 }
 

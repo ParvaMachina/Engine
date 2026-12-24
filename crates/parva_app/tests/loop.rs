@@ -14,12 +14,18 @@ use parva_app::{
     Overlay, OverlayCx,
 };
 use parva_gfx::{GfxError, wgpu};
-use parva_host::{HostConfig, Speed};
+use parva_host::{
+    HostConfig, PauseCondition, Speed, Status, Stopwatch, SubmitError, TimelineConfig,
+};
 use parva_map::{
     BakedMap, BorderPolyline, Borders, IdRaster, MapGraph, MapSize, Province, ProvinceId,
     ProvinceKind,
 };
-use parva_sim::{DayCalendar, Sim, SimBuilder, World};
+use parva_sim::{
+    ApplyCtx, ByteReader, CanonWriter, Command, DayCalendar, DecodeError, Denial, Issuer, Sim,
+    SimBuilder, Snapshot, World,
+};
+use parva_text::FamilyChoice;
 use parva_ui::UiEvent;
 
 fn env_is_one(name: &str) -> bool {
@@ -133,17 +139,25 @@ struct Recorder {
     events: Vec<UiEvent>,
     split_passes: bool,
     gpu_times: Vec<parva_gfx::GpuFrameTime>,
+    /// Whether the session the loop started records a timeline.
+    has_timeline: Option<bool>,
+    /// The family of the interface text during the last frame, and whether the machine has the
+    /// family the font test configures.
+    ui_family: Option<(FamilyChoice, bool)>,
 }
 
 impl GameModule for Recorder {
-    fn build(&mut self, _cx: &mut FrameCx<'_>) -> Result<(), AppError> {
+    fn build(&mut self, cx: &mut FrameCx<'_>) -> Result<(), AppError> {
         self.builds += 1;
+        self.has_timeline = Some(cx.host.timeline_info()?.is_some());
         Ok(())
     }
 
     fn update(&mut self, cx: &mut FrameCx<'_>) {
         self.updates += 1;
         self.overlay_failure = cx.overlay_failure.map(str::to_owned);
+        let family = cx.text.ui_family().clone();
+        self.ui_family = Some((family, cx.text.fonts.has_family(CONFIGURED_FAMILY)));
         *cx.split_passes = self.split_passes;
         if Some(cx.frame) == self.exit_at {
             cx.request_exit();
@@ -168,7 +182,16 @@ fn run(
     overlay: Option<Box<dyn Overlay>>,
     frames: u64,
 ) -> Option<parva_app::OffscreenOutcome<Recorder>> {
-    let mut app = App::new(AppConfig::default(), tiny_map(), empty_sim(), module);
+    run_with(AppConfig::default(), module, overlay, frames)
+}
+
+fn run_with(
+    config: AppConfig,
+    module: Recorder,
+    overlay: Option<Box<dyn Overlay>>,
+    frames: u64,
+) -> Option<parva_app::OffscreenOutcome<Recorder>> {
+    let mut app = App::new(config, tiny_map(), empty_sim(), module);
     if let Some(overlay) = overlay {
         app = app.with_overlay(overlay);
     }
@@ -191,6 +214,63 @@ fn run(
         }
         Err(other) => panic!("the offscreen run failed: {other}"),
     }
+}
+
+/// A family of the development container that is not its system UI font.
+const CONFIGURED_FAMILY: &str = "DejaVu Sans Mono";
+
+#[test]
+fn the_interface_is_set_in_the_configured_font_family() {
+    let family_of = |name: Option<&str>| {
+        let config = AppConfig {
+            ui_font_family: name.map(str::to_owned),
+            ..AppConfig::default()
+        };
+        run_with(config, Recorder::default(), None, 1)
+            .map(|outcome| outcome.module.ui_family.expect("a frame ran"))
+    };
+    let Some((family, installed)) = family_of(None) else {
+        return;
+    };
+    assert_eq!(family, FamilyChoice::SystemUi, "the default");
+    let Some((family, _)) = family_of(Some("No Such Family")) else {
+        return;
+    };
+    assert_eq!(
+        family,
+        FamilyChoice::SystemUi,
+        "a name no font has falls back"
+    );
+    if !installed {
+        assert!(
+            !env_is_one("PARVA_REQUIRE_FONTS"),
+            "PARVA_REQUIRE_FONTS=1 but {CONFIGURED_FAMILY} is not installed"
+        );
+        eprintln!("SKIP: {CONFIGURED_FAMILY} is not installed");
+        return;
+    }
+    let Some((family, _)) = family_of(Some(CONFIGURED_FAMILY)) else {
+        return;
+    };
+    assert_eq!(family, FamilyChoice::Named(CONFIGURED_FAMILY.to_owned()));
+}
+
+#[test]
+fn the_session_records_a_timeline_only_when_the_configuration_asks_for_one() {
+    // The default configuration records none.
+    let Some(outcome) = run(Recorder::default(), None, 1) else {
+        return;
+    };
+    assert_eq!(outcome.module.has_timeline, Some(false));
+
+    let config = AppConfig {
+        timeline: Some(TimelineConfig::default()),
+        ..AppConfig::default()
+    };
+    let Some(outcome) = run_with(config, Recorder::default(), None, 1) else {
+        return;
+    };
+    assert_eq!(outcome.module.has_timeline, Some(true));
 }
 
 #[test]
@@ -274,6 +354,31 @@ fn a_module_can_end_the_run_early() {
     };
     assert_eq!(outcome.frames, 5, "frames 0 to 4 were drawn");
     assert_eq!(outcome.module.updates, 5);
+}
+
+#[test]
+fn a_fixed_surface_without_area_or_with_an_overlay_is_refused() {
+    let overlay = || Box::new(Panicky { frames: 0 }) as Box<dyn Overlay>;
+    for (size, overlay, why) in [
+        ((1920, 1080), Some(overlay()), "overlay"),
+        ((0, 0), None, "at least 1 pixel"),
+        ((1920, 0), None, "at least 1 pixel"),
+    ] {
+        let config = AppConfig {
+            surface_size: Some(size),
+            ..AppConfig::default()
+        };
+        let mut app = App::new(config, tiny_map(), empty_sim(), Recorder::default());
+        if let Some(overlay) = overlay {
+            app = app.with_overlay(overlay);
+        }
+        // Refused before a window is opened, so this needs no display.
+        match app.run() {
+            Err(AppError::Module(message)) => assert!(message.contains(why), "{message}"),
+            Err(other) => panic!("{size:?}: {other}"),
+            Ok(_) => panic!("{size:?} started"),
+        }
+    }
 }
 
 /// An overlay that panics on its third frame.
@@ -400,4 +505,118 @@ fn a_session_restarted_around_its_simulation_keeps_the_state_and_counts_restarts
     assert_eq!(host.generation(), 2);
     assert_eq!(host.speed(), Speed::running(100).expect("a speed"));
     assert!(host.latest().tick >= 9);
+}
+
+/// Waits until the session's status is as wanted; it is set on the session's thread.
+fn wait_for(host: &HostHandle, wanted: impl Fn(&Status) -> bool) {
+    for _ in 0..1000 {
+        if wanted(&host.status()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("the status stays {:?}", host.status());
+}
+
+#[test]
+fn a_pause_condition_stays_across_restarts_and_starts_over_for_a_replaced_world() {
+    let speed = Speed::running(100).expect("a speed");
+    let held = |status: &Status| matches!(status, Status::Held(hold) if hold.resume == speed);
+    let config = HostConfig {
+        speed,
+        ..HostConfig::default()
+    };
+    let mut host = HostHandle::spawn(empty_sim(), config).expect("a session");
+    // Something that always waits.
+    host.set_pause_condition(Some(PauseCondition::new(|_, keys| {
+        keys.insert(1);
+    })))
+    .expect("set");
+    wait_for(&host, held);
+
+    // A restart around the same simulation keeps the hold.
+    host.swap(|_| ()).expect("swapped");
+    assert!(held(&host.status()), "{:?}", host.status());
+    assert!(host.speed().is_paused());
+
+    // And what was seen: it does not pause the game again.
+    host.set_speed(speed).expect("set");
+    host.swap(|_| ()).expect("swapped");
+    assert_eq!(host.status(), Status::Running);
+
+    // Another world: what waits in it is new.
+    host.replace(empty_sim()).expect("replaced");
+    assert!(held(&host.status()), "{:?}", host.status());
+    assert_eq!(host.latest().tick, 0, "no tick of it ran");
+
+    host.set_pause_condition(None).expect("removed");
+    wait_for(&host, |status| *status == Status::Paused);
+}
+
+/// A command that does nothing but exist, for the queue tests.
+struct Note;
+
+impl Command for Note {
+    const KIND: &'static str = "test.note";
+
+    fn encode(&self, _out: &mut CanonWriter<Vec<u8>>) {}
+
+    fn decode(_input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Note)
+    }
+
+    fn validate(&self, _view: &Snapshot, _issuer: Issuer) -> Result<(), Denial> {
+        Ok(())
+    }
+
+    fn apply(&self, _ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        Ok(())
+    }
+}
+
+fn sim_with_notes() -> Sim {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder.register_command::<Note>().expect("a command");
+    builder.build(World::new()).expect("a simulation")
+}
+
+#[test]
+fn a_swap_loses_no_command_and_a_stale_sender_is_told_the_session_is_gone() {
+    let mut host = HostHandle::spawn(sim_with_notes(), paused()).expect("a session");
+    let old_view = host.view().clone();
+    for seq in 1..=20 {
+        old_view.submit(Issuer(1), seq, Note).expect("accepted");
+    }
+
+    // The swap answers at once (no waiting for an idle frame) and the simulation it lends holds
+    // every command that was accepted.
+    let started = Stopwatch::start();
+    let pending = host.swap(|sim| sim.pending_commands()).expect("the swap");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(pending, 20);
+    assert_eq!(host.generation(), 1);
+
+    // The old view is closed for good; the handle's own view works.
+    assert_eq!(
+        old_view.submit(Issuer(1), 21, Note),
+        Err(SubmitError::Closed)
+    );
+    host.view()
+        .submit(Issuer(1), 21, Note)
+        .expect("the new session takes commands");
+
+    // The commands run in the new session, at the first tick: 21 of them were accepted.
+    host.step(1).expect("a step");
+    let waited = Stopwatch::start();
+    while host.latest().tick < 1 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(30),
+            "the tick never ran"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let applied = host
+        .swap(|sim| sim.command_log().records().len())
+        .expect("swap");
+    assert_eq!(applied, 21);
 }

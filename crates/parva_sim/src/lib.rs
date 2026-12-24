@@ -12,6 +12,15 @@
 //! - [`World`] / [`Snapshot`]: all tables, and their pointer-copy snapshots;
 //! - [`hash`]: the chunk -> column -> table -> world Merkle hash.
 //!
+//! Storage extensions (all ordinary tables and columns, so they hash, save and
+//! snapshot like the rest):
+//!
+//! - [`PairIndex`]: `kind = Pair` tables, relations keyed by two ids;
+//! - [`Ring`], [`history_systems`]: `#[history]` columns, a column's recent past kept in the state;
+//! - [`Query`], [`World::query`]: a reflection-based query over table names and [`CellValue`]s;
+//! - [`diff()`]: the cells that differ between two worlds, found by descending the Merkle tree;
+//! - [`World::dirty_chunks`], [`AnyColumn::chunk_hash`]: the chunk hashes and dirty flags behind them.
+//!
 //! On top of storage sit the tick and the ways to drive it (ADR-009, ADR-011):
 //!
 //! - [`Sim`] / [`SimBuilder`]: the deterministic tick loop (commands, scheduled
@@ -19,11 +28,46 @@
 //! - [`SystemSpec`], [`Access`], [`Schedule`]: systems with declared read/write
 //!   sets and daily/monthly/yearly frequencies, optionally staggered by entity;
 //! - [`Command`], [`Denial`], [`CommandLog`]: the only way to change state from
-//!   outside, validated twice and replayable;
-//! - [`EventQueue`]: the scheduled-event queue, part of the world state;
+//!   outside, validated twice and replayable; a decide system asks for commands
+//!   too ([`EffectSink::command`]) and they take the same road, one boundary later;
+//! - [`EventQueue`]: the scheduled-event queue, part of the world state; events
+//!   are published ([`ApplyCtx::publish`]), a kind has any number of
+//!   [`Subscriber`]s with optional [`FilterFn`]s, and a kind can declare which
+//!   bytes of its payload are content or row references ([`payload`]);
+//! - [`bus`]: the `event_history` and `pending_choice` tables and the
+//!   [`ChooseOption`] command (a choice is a command);
+//! - [`notify`]: [`Notification`]s, the simulation's output to the presentation,
+//!   which are not state;
+//! - [`Resource`]: shared, immutable game data (compiled content, a map) that
+//!   systems declare and read, carried by the world and its snapshots but not
+//!   part of the state;
 //! - [`Calendar`], [`DayCalendar`], [`Clock`]: the game-provided time mapping;
 //! - [`TickObserver`], [`ChunkHashes`]: read-only observation of the tick (system
 //!   boundaries for a host's timings, chunk changes between two moments).
+//!
+//! A framework of engine tables that games share, none of it present until a game
+//! adds it ([`add_framework_tables`], [`register_processes`]):
+//!
+//! - [`process`]: durations and progression (`process` table, lazy progress, a
+//!   scheduled completion that is planned again when the rate changes) and
+//!   cooldowns (`cooldown` pair table);
+//! - [`group`]: entity groups (`group` table, `group_member` pair table);
+//! - [`template`]: where a row came from (`template_origin` pair table);
+//! - [`preview`]: [`Sim::preview`], what a command would do, run on a copy of the
+//!   world and reported as a diff;
+//! - [`tag`]: [`TableTag`] and [`TaggedRow`], how these tables name a row of any
+//!   table, and [`RowRefColumn`], which declares those references for a save.
+//!
+//! Development tools, in the observer layer around [`Sim`] and never in the world
+//! (the world, its hash and its saves are the same with each on and off):
+//!
+//! - [`attribution`]: who wrote each cell last ([`Sim::last_writer`]);
+//! - [`causality`]: a ring of what every command and event subscriber decided,
+//!   with the whole denial of a refusal ([`CausalityLog`]);
+//! - [`shuffle`]: effects and exclusive systems in a random order that keeps the
+//!   declared conflicts ([`Shuffle`]), to find a dependence the declarations miss;
+//! - [`verify`]: every cache recomputed from scratch and compared ([`Verifiable`]);
+//! - [`Sim::rewind_to`]: back to an earlier state, which a host's timeline seeks with.
 //!
 //! The crate root enforces the determinism rules of ADR-010: no floating-point
 //! arithmetic here, and `clippy.toml` bans `f32`, `f64`, `HashMap`, `HashSet`,
@@ -35,57 +79,122 @@
 extern crate self as parva_sim;
 
 pub mod arena;
+pub mod attribution;
+pub mod bus;
 pub mod calendar;
+pub mod causality;
 pub mod column;
 pub mod command;
+pub mod diff;
 pub mod effect;
 pub mod events;
+pub mod framework;
+pub mod group;
 pub mod hash;
+pub mod history;
 pub mod id;
 pub mod invariant;
 pub mod log;
+pub mod notify;
 pub mod observe;
+pub mod pair;
+pub mod payload;
+pub mod preview;
+pub mod process;
+pub mod query;
 pub mod reflect;
+pub mod resource;
 pub mod restore;
 pub mod schedule;
+pub mod shuffle;
 pub mod system;
 pub mod table;
+pub mod tag;
+pub mod template;
 pub mod tick;
+pub mod verify;
 pub mod visit;
 pub mod world;
 
 pub use arena::{Arena, ArenaError, MAX_SLOTS, Slot};
+pub use attribution::{MAX_ATTRIBUTED_CELLS, Writer};
+pub use bus::{
+    ChooseOption, Chosen, EVENT_NONE_OPTION, EventHistory, EventHistoryId, EventHistoryTable,
+    MAX_CHOICE_OPTIONS, OPTION_COLUMNS, OpenChoice, OptionColumn, OptionEncoding, PendingChoice,
+    PendingChoiceId, PendingChoiceTable, choose_in_history, chosen_layout, close_choice,
+    decode_chosen, encode_chosen, event_history_id, open_choice, pending_choice_id, record_event,
+    row_columns, timeout_layout,
+};
 pub use calendar::{
     Calendar, CalendarError, Clock, Date, Day, DayCalendar, Era, MAX_YEAR, TickInfo,
     UniformCalendar,
+};
+pub use causality::{
+    CausalityLog, CommandDecision, DEFAULT_CAUSALITY_CAPACITY, Decision, DecisionOutcome,
+    DecisionRecord, EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY,
 };
 pub use column::{
     AnyColumn, Cell, Column, ColumnWriter, DEFAULT_CHUNK_SHIFT, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT,
 };
 pub use command::{
-    ByteReader, Command, CommandRegistry, CommandRegistryError, CommandTicket, DecodeError, Denial,
-    DenialValue, DynCommand, Issuer, SubmitError,
+    ByteReader, CONTENT_SWAP_KIND, Command, CommandRegistry, CommandRegistryError, CommandTicket,
+    DecodeError, Denial, DenialValue, DynCommand, ENGINE_ISSUER, Issuer, SubmitError,
+    content_swap_payload, parse_content_swap_payload,
 };
-pub use effect::{ApplyCtx, Effect, EffectSink};
+pub use diff::{CellChange, Change, WorldDiff, diff};
+pub use effect::{ApplyCtx, Effect, EffectSink, Probe, RngCoord};
 pub use events::{
-    EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind, EventQueue,
-    ScheduledEvent,
+    EventAccessError, EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind,
+    EventQueue, FilterFn, ScheduledEvent, Subscriber,
+};
+pub use framework::{add_framework_tables, register_processes};
+pub use group::{
+    Group, GroupId, GroupMember, GroupMemberId, GroupMemberTable, GroupTable, NO_DEF, group_id,
 };
 pub use hash::HashVisitor;
+pub use history::{
+    HistoryEvery, HistorySampler, HistoryTable, MAX_HISTORY_LEN, Ring, history_systems,
+};
 pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
-pub use log::{CommandLog, CommandOutcome, CommandRecord, TickHash, TickHashLog};
-pub use observe::{Boundary, ChunkHashes, Stage, TickObserver};
+pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
+pub use notify::{AnyRowId, Notification, NotificationBatch};
+pub use observe::{Boundary, ChunkHashes, ChunkIdentities, DirtyChunk, Stage, TickObserver};
+pub use pair::{PairError, PairIndex};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
-pub use reflect::{ColumnMeta, Reflect, TableKind, TableMeta};
+pub use payload::{
+    FieldKind, KeyHalf, LayoutError, NO_REFERENCE, PayloadError, PayloadLayout, PayloadSchema,
+    RefMapper, RowColumn, RowTable,
+};
+pub use preview::{DEFAULT_PREVIEW_LIMIT, PreviewEnv, PreviewReport, preview_on};
+pub use process::{
+    Completed, Cooldown, CooldownId, CooldownTable, DonePayload, NO_DUE, Process, ProcessId,
+    ProcessInfo, ProcessSpec, ProcessTable, check_cooldown, completed_layout, cooldown_sweep,
+    done_layout, on_process_completed, on_process_done, process_access, process_id,
+    prune_cooldowns,
+};
+pub use query::{
+    CmpOp, DEFAULT_QUERY_LIMIT, Dir, Filter, MAX_QUERY_LIMIT, Query, QueryError, QueryResult,
+    QueryRow,
+};
+pub use reflect::{
+    CellValue, ColumnMeta, HistoryMeta, PairMeta, Reflect, TableKind, TableMeta, ValueKind,
+};
+pub use resource::{
+    ContentSwap, Resource, ResourceError, ResourceSet, ResourceSetError, SwapError,
+};
 pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
+pub use shuffle::Shuffle;
 pub use system::{
     Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, ExclusiveFn, Phase,
     RegisteredSystem, RegistryError, SystemError, SystemRegistry, SystemSpec, TableAccessError,
 };
 pub use table::{AnyTable, RelationIndex, Table};
-pub use tick::{Sim, SimBuilder, SimConfig, SimError, TickError, TickReport};
+pub use tag::{RawRef, RowRefColumn, TableTag, TagReader, TagSource, TaggedRow};
+pub use template::{TemplateOrigin, TemplateOriginId, TemplateOriginTable};
+pub use tick::{RewindError, Sim, SimBuilder, SimConfig, SimError, TickError, TickReport};
+pub use verify::{CacheMismatch, Verifiable, VerifyFn};
 pub use visit::{CanonDump, TableVisitor, canonical_bytes};
 pub use world::{Snapshot, World, WorldError};

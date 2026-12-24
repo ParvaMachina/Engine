@@ -10,8 +10,34 @@
 //! 9.2 * 10^14 and saturate beyond, which keeps the language to one number type.
 //! `bool` is [`Ty::Bool`]. A relation column is [`Ty::Row`] of its target table.
 //! Any other cell type is not readable by rules.
+//!
+//! # Declarations (design D6)
+//!
+//! What content may write and which modifier keys exist are declared when the
+//! schema is set up, typed and checked against the table metadata:
+//!
+//! ```ignore
+//! let schema = Schema::new(&[CountryTable::table_meta()])?
+//!     .with_scope("actor", "country")?
+//!     .writable::<CountryTable>(&["treasury", "stability"])?
+//!     .modifier_key(ModifierKeyDecl {
+//!         name: "tax",
+//!         target: "country",
+//!         stacking: Stacking::unbounded(),
+//!     })?;
+//! ```
+//!
+//! A schema that never calls [`Schema::writable`] keeps the permissive M1 rule
+//! (any canonical, non-derived column may be written). The first call switches
+//! the whole schema to *declared* mode: [`compile_effects`](crate::compile_effects)
+//! then accepts only the declared columns and rejects everything else with
+//! [`ErrorKind::NotWritable`](crate::ErrorKind::NotWritable).
 
-use parva_sim::{ColumnMeta, TableMeta};
+use std::collections::BTreeSet;
+
+use parva_sim::{ColumnMeta, Reflect, TableMeta};
+
+use crate::modifier::{ModifierKey, Stacking};
 
 /// Index of a table inside a [`Schema`].
 pub type TableIx = u16;
@@ -71,6 +97,63 @@ pub enum SchemaError {
     /// More tables or columns than the index types hold.
     #[error("the schema has too many tables or columns")]
     TooLarge,
+    /// A declaration names a table the schema does not contain.
+    #[error("table `{0}` is not part of the schema")]
+    TableNotInSchema(&'static str),
+    /// A declared writable column does not exist.
+    #[error("table `{table}` has no column `{column}`")]
+    UnknownColumn {
+        /// The table.
+        table: &'static str,
+        /// The missing column.
+        column: &'static str,
+    },
+    /// A declared writable column is derived or `#[save(skip)]`, so a write
+    /// to it would be recomputed or lost.
+    #[error("column `{table}.{column}` is not part of the canonical state and cannot be writable")]
+    NotCanonical {
+        /// The table.
+        table: &'static str,
+        /// The column.
+        column: &'static str,
+    },
+    /// A declared writable column has a type rules cannot read or write.
+    #[error("column `{table}.{column}` has a type rules cannot use, so it cannot be writable")]
+    UnsupportedColumnType {
+        /// The table.
+        table: &'static str,
+        /// The column.
+        column: &'static str,
+    },
+    /// Modifier key names must be plain identifiers.
+    #[error("`{0}` is not a valid modifier key name")]
+    InvalidModifierKeyName(&'static str),
+    /// Two modifier keys share a name.
+    #[error("modifier key `{0}` is declared twice")]
+    DuplicateModifierKey(&'static str),
+    /// A modifier key targets a table the schema does not contain.
+    #[error("modifier key `{key}` targets table `{target}`, which is not in the schema")]
+    UnknownModifierTarget {
+        /// The key.
+        key: &'static str,
+        /// The missing table.
+        target: &'static str,
+    },
+    /// A stacking rule whose lower cap exceeds its upper cap.
+    #[error("modifier key `{0}` has a lower cap above its upper cap")]
+    InvalidStacking(&'static str),
+}
+
+/// Declaration of a modifier key: its name, the table whose rows it applies to
+/// and how contributions to it stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModifierKeyDecl {
+    /// Name content refers to the key by.
+    pub name: &'static str,
+    /// Table the key applies to.
+    pub target: &'static str,
+    /// How contributions combine (caps).
+    pub stacking: Stacking,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +174,9 @@ struct ScopeInfo {
 pub struct Schema {
     tables: Vec<TableInfo>,
     scopes: Vec<ScopeInfo>,
+    writable: BTreeSet<ColumnRef>,
+    declared_writes: bool,
+    keys: Vec<ModifierKeyDecl>,
 }
 
 const KEYWORDS: [&str; 5] = ["and", "or", "not", "true", "false"];
@@ -140,6 +226,9 @@ impl Schema {
         Ok(Schema {
             tables: infos,
             scopes: Vec::new(),
+            writable: BTreeSet::new(),
+            declared_writes: false,
+            keys: Vec::new(),
         })
     }
 
@@ -182,6 +271,151 @@ impl Schema {
             table: index,
         });
         Ok(self)
+    }
+
+    /// Declares which columns of table `T` content may write, switching the
+    /// schema to *declared* mode (see the module documentation). Several calls
+    /// add up; naming a column twice is harmless.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `T` is not part of the schema, when a name is not a column of
+    /// `T`, when a column is derived or `#[save(skip)]` (not canonical), or when
+    /// its type is one rules cannot read.
+    pub fn writable<T: Reflect>(self, columns: &[&'static str]) -> Result<Schema, SchemaError> {
+        self.writable_in(T::table_meta(), columns)
+    }
+
+    fn writable_in(
+        mut self,
+        meta: &'static TableMeta,
+        columns: &[&'static str],
+    ) -> Result<Schema, SchemaError> {
+        let Some(table) = self.table_index(meta.name) else {
+            return Err(SchemaError::TableNotInSchema(meta.name));
+        };
+        let mut declared = Vec::with_capacity(columns.len());
+        for name in columns {
+            let Some((column, ty)) = self.column(table, name) else {
+                return Err(SchemaError::UnknownColumn {
+                    table: meta.name,
+                    column: name,
+                });
+            };
+            if !column.canonical || column.derived {
+                return Err(SchemaError::NotCanonical {
+                    table: meta.name,
+                    column: column.name,
+                });
+            }
+            if ty.is_none() {
+                return Err(SchemaError::UnsupportedColumnType {
+                    table: meta.name,
+                    column: column.name,
+                });
+            }
+            declared.push(ColumnRef {
+                table: meta.name,
+                column: column.name,
+            });
+        }
+        self.declared_writes = true;
+        self.writable.extend(declared);
+        Ok(self)
+    }
+
+    /// Declares a modifier key. Keys get dense [`ModifierKey`] indices in
+    /// declaration order.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an invalid or duplicate name, on a target table the schema does
+    /// not contain and on a stacking rule whose lower cap exceeds its upper cap.
+    pub fn modifier_key(mut self, key: ModifierKeyDecl) -> Result<Schema, SchemaError> {
+        if !is_identifier(key.name) {
+            return Err(SchemaError::InvalidModifierKeyName(key.name));
+        }
+        if self.keys.iter().any(|known| known.name == key.name) {
+            return Err(SchemaError::DuplicateModifierKey(key.name));
+        }
+        if self.table_index(key.target).is_none() {
+            return Err(SchemaError::UnknownModifierTarget {
+                key: key.name,
+                target: key.target,
+            });
+        }
+        if !key.stacking.is_valid() {
+            return Err(SchemaError::InvalidStacking(key.name));
+        }
+        if self.keys.len() >= u32::MAX as usize {
+            return Err(SchemaError::TooLarge);
+        }
+        self.keys.push(key);
+        Ok(self)
+    }
+
+    /// Whether the schema is in declared mode (some [`writable`](Schema::writable)
+    /// call was made).
+    pub fn declares_writes(&self) -> bool {
+        self.declared_writes
+    }
+
+    /// Whether content may write `column`: in declared mode exactly the declared
+    /// columns, otherwise every canonical, non-derived column.
+    pub fn is_writable(&self, column: ColumnRef) -> bool {
+        if self.declared_writes {
+            return self.writable.contains(&column);
+        }
+        let Some(table) = self.table_index(column.table) else {
+            return false;
+        };
+        self.column(table, column.column)
+            .is_some_and(|(meta, ty)| meta.canonical && !meta.derived && ty.is_some())
+    }
+
+    /// The columns content may write, sorted: the declared ones, or in the
+    /// permissive mode every canonical, non-derived column rules can use.
+    pub fn writable_columns(&self) -> Vec<ColumnRef> {
+        if self.declared_writes {
+            return self.writable.iter().copied().collect();
+        }
+        let mut columns = BTreeSet::new();
+        for info in &self.tables {
+            for (column, ty) in info.meta.columns.iter().zip(&info.types) {
+                if column.canonical && !column.derived && ty.is_some() {
+                    columns.insert(ColumnRef {
+                        table: info.meta.name,
+                        column: column.name,
+                    });
+                }
+            }
+        }
+        columns.into_iter().collect()
+    }
+
+    /// The declared modifier keys, in declaration order (the position is the
+    /// [`ModifierKey`] index).
+    pub fn modifier_keys(&self) -> &[ModifierKeyDecl] {
+        &self.keys
+    }
+
+    /// The key called `name`.
+    pub fn modifier_key_id(&self, name: &str) -> Option<ModifierKey> {
+        self.keys
+            .iter()
+            .position(|key| key.name == name)
+            .and_then(|index| u32::try_from(index).ok())
+            .map(ModifierKey)
+    }
+
+    /// The declaration behind `key`.
+    pub fn modifier_key_decl(&self, key: ModifierKey) -> Option<&ModifierKeyDecl> {
+        self.keys.get(key.0 as usize)
+    }
+
+    /// Number of tables.
+    pub fn table_count(&self) -> usize {
+        self.tables.len()
     }
 
     /// Number of declared scopes.

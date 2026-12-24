@@ -13,6 +13,10 @@
 //! are not tables: the **tick counter** and the **scheduled event queue**. Both
 //! are part of the hash and of the canonical bytes, and snapshots carry them
 //! (the queue is shared copy-on-write, like a table).
+//!
+//! A world also carries its [resources](crate::resource): shared, immutable game
+//! data (compiled content, a map) that is **not** state. They are left out of the
+//! hash and of the canonical bytes, and a snapshot carries them by pointer.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,8 +24,10 @@ use std::sync::Arc;
 use parva_det::{CanonWriter, StableHasher};
 
 use crate::events::{EventHandle, EventKind, EventQueue};
-use crate::observe::ChunkHashes;
+use crate::observe::{ChunkHashes, DirtyChunk, DirtyCollector};
+use crate::resource::{Resource, ResourceSet};
 use crate::table::{AnyTable, Table};
+use crate::tag::TableTag;
 use crate::visit::CanonDump;
 
 /// Errors raised when assembling a world.
@@ -30,14 +36,25 @@ pub enum WorldError {
     /// A table with this name is already registered.
     #[error("table `{0}` is already registered")]
     DuplicateTable(&'static str),
+    /// Another table has the same [`TableTag`]: the engine tables that point at
+    /// "a row of some table" could not tell the two apart. Rename one of them.
+    #[error("table `{table}` has the same tag as table `{other}`")]
+    TagCollision {
+        /// The table being registered.
+        table: &'static str,
+        /// The table that already has its tag.
+        other: &'static str,
+    },
 }
 
 /// All simulation tables. See the [module docs](self).
 #[derive(Clone, Default)]
 pub struct World {
     tables: BTreeMap<&'static str, Arc<dyn AnyTable>>,
+    tags: BTreeMap<TableTag, &'static str>,
     tick: u64,
     events: Arc<EventQueue>,
+    resources: Arc<ResourceSet>,
 }
 
 impl std::fmt::Debug for World {
@@ -46,6 +63,7 @@ impl std::fmt::Debug for World {
             .field("tables", &self.tables.keys().collect::<Vec<_>>())
             .field("tick", &self.tick)
             .field("events", &self.events.len())
+            .field("resources", &self.resources)
             .finish()
     }
 }
@@ -62,13 +80,29 @@ impl World {
         if self.tables.contains_key(name) {
             return Err(WorldError::DuplicateTable(name));
         }
+        let tag = TableTag::of(name);
+        if let Some(other) = self.tags.get(&tag) {
+            return Err(WorldError::TagCollision { table: name, other });
+        }
+        self.tags.insert(tag, name);
         self.tables.insert(name, Arc::new(table));
         Ok(())
+    }
+
+    /// The name of the table tagged `tag`, if the world has one.
+    pub fn table_by_tag(&self, tag: TableTag) -> Option<&'static str> {
+        self.tags.get(&tag).copied()
     }
 
     /// Names of the registered tables, in ascending order.
     pub fn table_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.tables.keys().copied()
+    }
+
+    /// The table called `name`, type-erased: reflection, queries and diffs read
+    /// tables through it.
+    pub fn any_table(&self, name: &str) -> Option<&dyn AnyTable> {
+        self.tables.get(name).map(|table| &**table)
     }
 
     /// The table of type `T`.
@@ -106,6 +140,35 @@ impl World {
         self.tick = self.tick.wrapping_add(1);
     }
 
+    /// The resource of type `R`, if the world carries one.
+    pub fn resource<R: Resource>(&self) -> Option<&R> {
+        self.resources.get::<R>()
+    }
+
+    /// `(name, fingerprint)` of every resource, in name order.
+    pub fn resource_fingerprints(&self) -> Vec<(&'static str, [u8; 32])> {
+        self.resources.fingerprints()
+    }
+
+    /// Replaces the resources. A world comes out of a save without any;
+    /// [`SimBuilder::build`](crate::SimBuilder::build) binds the game's.
+    pub(crate) fn bind_resources(&mut self, resources: ResourceSet) {
+        self.resources = Arc::new(resources);
+    }
+
+    /// Replaces the resources `swap` names. A snapshot taken before keeps the
+    /// resources it was taken with: the set is copied when it is shared.
+    pub(crate) fn swap_resources(&mut self, swap: &crate::resource::ContentSwap) {
+        Arc::make_mut(&mut self.resources).apply_swap(swap);
+    }
+
+    pub(crate) fn check_swap(
+        &self,
+        swap: &crate::resource::ContentSwap,
+    ) -> Result<(), crate::resource::SwapError> {
+        self.resources.check_swap(swap)
+    }
+
     /// The scheduled event queue.
     pub fn events(&self) -> &EventQueue {
         &self.events
@@ -128,6 +191,21 @@ impl World {
         Arc::make_mut(&mut self.events).schedule(tick, order_key, kind, payload)
     }
 
+    /// See [`EventQueue::reserve`].
+    pub(crate) fn reserve_event_seqs(&mut self, count: u64) -> u64 {
+        Arc::make_mut(&mut self.events).reserve(count)
+    }
+
+    /// See [`EventQueue::use_reserved`].
+    pub(crate) fn use_reserved_event_seqs(&mut self, start: u64, count: u64) {
+        Arc::make_mut(&mut self.events).use_reserved(start, count);
+    }
+
+    /// See [`EventQueue::end_reservation`].
+    pub(crate) fn end_event_reservation(&mut self) {
+        Arc::make_mut(&mut self.events).end_reservation();
+    }
+
     /// Cancels a queued event; `false` when it already fired or was cancelled.
     pub fn cancel_event(&mut self, handle: EventHandle) -> bool {
         if !self.events.contains(handle) {
@@ -139,6 +217,13 @@ impl World {
     pub(crate) fn pop_due_event(&mut self, now: u64) -> Option<(EventHandle, EventKind, Vec<u8>)> {
         self.events.peek_due(now)?;
         Arc::make_mut(&mut self.events).pop_due(now)
+    }
+
+    /// Removes the first internal-lane command due at or before `now`.
+    pub(crate) fn pop_due_internal(&mut self, now: u64) -> Option<(EventHandle, Vec<u8>)> {
+        let handle = self.events.find_due_of(now, EventKind::INTERNAL_COMMAND)?;
+        let payload = Arc::make_mut(&mut self.events).take(handle)?;
+        Some((handle, payload))
     }
 
     /// Takes a snapshot: a pointer copy that later writes never affect.
@@ -192,6 +277,36 @@ impl World {
         hashes
     }
 
+    /// Every chunk written since the dirty flags were last cleared
+    /// ([`World::clear_dirty`]), in table, column and chunk order. A new column
+    /// starts dirty. Dirty flags are bookkeeping, not state: they are in neither
+    /// the hash nor the canonical bytes.
+    pub fn dirty_chunks(&self) -> Vec<DirtyChunk> {
+        let mut dirty = Vec::new();
+        for (name, table) in &self.tables {
+            table.visit_dyn(&mut DirtyCollector::new(name, &mut dirty));
+        }
+        dirty
+    }
+
+    /// Resets every dirty flag. No chunk is copied, and a table that no flag is
+    /// set on is left shared with any snapshot.
+    pub fn clear_dirty(&mut self) {
+        for (name, slot) in &mut self.tables {
+            let mut dirty = Vec::new();
+            slot.visit_dyn(&mut DirtyCollector::new(name, &mut dirty));
+            if dirty.is_empty() {
+                continue;
+            }
+            if Arc::get_mut(slot).is_none() {
+                *slot = slot.clone_arc();
+            }
+            if let Some(table) = Arc::get_mut(slot) {
+                table.clear_dirty_flags();
+            }
+        }
+    }
+
     /// Canonical bytes of the whole state: what a save is made of.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut writer = CanonWriter::new_vec();
@@ -229,6 +344,11 @@ impl Snapshot {
         self.world.table_names()
     }
 
+    /// The snapshot as a read-only [`World`].
+    pub fn as_world(&self) -> &World {
+        &self.world
+    }
+
     /// The tick the world was at.
     pub fn tick(&self) -> u64 {
         self.world.tick()
@@ -237,6 +357,16 @@ impl Snapshot {
     /// The event queue as it was.
     pub fn events(&self) -> &EventQueue {
         self.world.events()
+    }
+
+    /// The resource of type `R` the world carried when the snapshot was taken.
+    pub fn resource<R: Resource>(&self) -> Option<&R> {
+        self.world.resource::<R>()
+    }
+
+    /// `(name, fingerprint)` of the resources the snapshot carries.
+    pub fn resource_fingerprints(&self) -> Vec<(&'static str, [u8; 32])> {
+        self.world.resource_fingerprints()
     }
 
     /// World hash (see [`World::hash`]).

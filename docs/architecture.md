@@ -14,6 +14,8 @@ This document explains how the engine is put together and why. It is written so 
 
 Crates are arranged in layers. A crate may depend only on crates of its own or a lower layer.
 
+The graph does not draw every direct dependency.
+
 ```mermaid
 graph TD
   det[parva_det] --> sim[parva_sim]
@@ -24,6 +26,8 @@ graph TD
   rules --> content
   sim --> save[parva_save]
   sim --> host[parva_host]
+  save --> host
+  content --> host
   host --> app[parva_app]
   map --> maprender[parva_map_render]
   gfx[parva_gfx] --> maprender
@@ -36,6 +40,12 @@ graph TD
   app --> devtools[parva_devtools]
   map --> mapbake[parva_mapbake]
   sim --> cli[parva_cli]
+  l10n[parva_l10n] --> ui
+  l10n --> app
+  l10n --> cli
+  watch[parva_watch] --> app
+  watch --> cli
+  gfx --> ui
   rules --> cli
   content --> cli
   save --> cli
@@ -53,12 +63,13 @@ graph TD
 | presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | window and input; GPU; text; map drawing; retained UI |
 | 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli` | the client loop; developer tools overlay; the command line library |
 | tool | `parva_mapbake` | offline map baker |
+| shared, outside the layers | `parva_l10n`, `parva_watch` | Fluent localisation; polling file watcher. Closed to layers 0 to 3 |
 | game | `games/sandbox` | the reference game |
 
 The rules for layers 0 to 3 are checked by `cargo xtask check-layers`. The presentation, layer 4 and tool rows of the table are a convention that review enforces; the tool does not look at crates outside its `LAYERS` table. The rules it checks:
 
 - Layers 0 to 3 never reach `wgpu`, `winit`, `egui`, `eframe`, `parley`, `naga`, `fontique` or `swash`, directly or through any chain of dependencies. The check follows the resolved dependency graph, so a transitive route is caught as well as a direct one.
-- A layered crate may depend on workspace crates of the same or a lower layer only. A workspace crate that is not in the layer table at all is also a violation for a layered crate.
+- A layered crate may depend on workspace crates of the same or a lower layer only. A workspace crate that is not in the layer table at all is also a violation for a layered crate, which is what keeps `parva_l10n` (it formats with floats) and `parva_watch` (it reads file times) out of the simulation.
 - A new layer 0 to 3 crate is added to the `LAYERS` table in `xtask/src/main.rs`.
 - `cargo xtask check-headless -p sandbox` builds the game with `--no-default-features` and checks that no presentation crate is reachable through its normal or build dependencies.
 
@@ -92,12 +103,15 @@ Simulation state lives in **column tables**. A row struct that derives `Table` b
 - a table with one column per field, stored in chunked copy-on-write arrays;
 - an implementation of the `Table` and `Reflect` traits: the one canonical traversal that saving and hashing share, and the metadata that the rule language, the inspector and the UI read.
 
-Field attributes: `#[relation]` marks an id of another table (and keeps a reverse index), `#[save(skip)]` leaves a field out of saves and hashes, `#[derived]` marks data recomputed from other state (implies not saved and not hashed). Tables are `Static` (fixed rows) or `Dynamic` (rows can be removed).
+Field attributes: `#[relation]` marks an id of another table (and keeps a reverse index), `#[save(skip)]` leaves a field out of saves and hashes, `#[derived]` marks data recomputed from other state (implies not saved and not hashed), `#[history]` keeps a ring of a column's past values in the state. Tables are `Static` (fixed rows), `Dynamic` (rows can be removed) or `Pair` (a relation between two rows, unique by its two ids).
 
 Because columns are copy-on-write and chunked:
 
 - a **snapshot** is a pointer copy, so readers (the UI, the AI, systems in their Decide phase) never block the simulation;
-- the **world hash** is a Merkle hash (chunk, column, table, world) and is incremental: only chunks that changed are rehashed.
+- the **world hash** is a Merkle hash (chunk, column, table, world) and is incremental: only chunks that changed are rehashed;
+- a **diff** of two worlds descends the same tree and reads only the cells of chunks that differ. Bisection and the action preview use it, and `World::query` reads tables by name through the same reflection.
+
+Data that systems read but never change, such as compiled content and map routes, is a **resource**: carried by the world and its snapshots, but in neither the hash nor a save.
 
 ## Time and the tick
 
@@ -112,6 +126,8 @@ A game provides the calendar (`Calendar`, `DayCalendar`); the basic step is a *t
 
 Any error halts the simulation, because a failed system may have left a half-applied tick.
 
+A system may also ask for a **command** (this is how the AI acts). It waits in the event queue, is validated and applied at the next tick boundary like a command from outside, and is logged with its source; a refused order is a recorded refusal, not a lost effect.
+
 Each system declares the tables it reads and writes (`Access`) and its frequency (`Schedule`: daily, monthly or yearly, optionally *staggered* so that entities are spread over the period instead of all acting on one day). The executor is sequential today; declared accesses and the Decide/Apply split are what a parallel executor will rely on, and they already make the order independent of which system finished first.
 
 ## Commands
@@ -122,12 +138,23 @@ A command is the only way to change the simulation from outside the tick. Player
 - `validate` runs against a snapshot, twice: at submission, to give the UI an answer to "why can't I do this?", and again at the tick boundary against the current state, which is the authority.
 - A refusal is a `Denial`: a localisation key, parameters and a tree of causes. A refused command leaves the state untouched; if `apply` fails after writing, the tick restores the previous state.
 - `(issuer, seq)` is the idempotency key. The engine keeps the highest applied `seq` per issuer and refuses anything not above it, and that mark is part of a save.
+- **Preview** runs the real `validate` and `apply` on a copy of the world and returns the changed cells, so an interface can say what an order would do without a second implementation of the rules.
+
+## Events, choices and processes
+
+An **event** is an entry of the world's queue: a kind, a tick, an order key and bytes. Publishing one is scheduling it for the current tick; a kind can have several subscribers, and each declares what it may touch. A kind can also declare the layout of its payload, which lets a save layer rewrite the content and row references inside queued events.
+
+**Content events** are built on this: triggers, chance or mean time to happen, delays, options, chains and recurring actions are content, compiled by `parva_rules` into a runtime. A choice waits in the `pending_choice` table and is answered by a command; what fired is in the `event_history` table, which rules can ask about. A chain that loops with a fork and no bound is refused when content is built, and a budget of chained firings per tick keeps the rest finite. Notifications for the player are an output of the tick, not state.
+
+**Processes** make time cheap: progress grows by a rate and the completion is a scheduled event, planned again when the rate changes. Cooldowns, groups of rows and template origins are engine tables as well.
 
 ## Rules, modifiers and explanations
 
 `parva_rules` is a small expression language: pure, total and typed. There are no loops, recursion or side effects, `Fx` arithmetic saturates, division by zero is defined, and reading through a missing relation yields the type's default value, so evaluation always terminates and never panics.
 
-Names resolve against the table metadata, so `province.owner.stability` follows the `owner` relation into the `country` table. Compilation produces a flat IR with a static read set (and, for effects, a write set), which makes content analysable before a single tick runs. Every program can also be evaluated in *explain* mode, which records the value of every sub-expression, and modifiers aggregate into a breakdown that names the source of every item. That is what the UI's nested tooltips show.
+Names resolve against the table metadata, so `province.owner.stability` follows the `owner` relation into the `country` table. Compilation produces a flat IR with a static read set (and, for effects, a write set), which makes content analysable before a single tick runs. A game declares which columns content may write. Besides expressions there are triggers, scopes over many rows (`any`, `all`, `count`), chance, and conditions on the calendar and on past events.
+
+Every program can also be evaluated in *explain* mode, which records the value of every sub-expression, including the branch that was not taken. **Modifiers** stack in declared layers (flat, then the sum of increases, then multipliers, then caps) into a breakdown that names the source of every item; **derived attributes** are computed from a base and a modifier key in dependency order; a reactive cache keeps a result until something it read changes, and can verify itself. Breakdowns and explain trees are what the UI's nested tooltips show. Explanations are recomputed, never stored.
 
 ## Content
 
@@ -136,31 +163,48 @@ Content is JSONC in **layers**: a base and any number of mods on top. Each file 
 - Each **kind** of definition is a Rust type that derives `Deserialize` and `JsonSchema`. Its JSON Schema is generated from the type, so the schema and the loader cannot drift apart. `sandbox schema content` prints it.
 - The build either produces an immutable, validated `ContentDb` or a list of diagnostics with stable codes, `file:line:column` and a suggested fix. It never produces a half-valid database.
 - Ids are strings in files and dense indices at run time; references are resolved and checked at build time.
+- A layer's `layer.jsonc` can give it a **namespace** (`my_mod:golden_age`), so that mods do not collide. Definitions can extend **templates**, and a conflict report lists where layers overrode each other.
+- A layer's `ui/` directory is interface and its `l10n/` directory is text; neither is part of the content fingerprint.
 - The layer reader cannot escape its root (`..`, absolute paths and symbolic links are rejected) and every input has a ceiling (`Limits`).
-- The content has a **fingerprint** that is written into every save and replay, so a save made with other content is refused instead of silently misbehaving.
+- The content has a **fingerprint** that is written into every save and replay. A replay of other content is refused. A save of other content is loaded only when every reference it holds (content ids, the table a definition is scoped to, event options) can be followed by id and no queued event stands in the way (an internal command, or a kind that declared no payload layout), and is refused otherwise instead of silently misbehaving (the one reference it may lose is an option chosen in the past: the history forgets it and the load reports that).
 
 ## Saves and replays
 
 A save is a sectioned, versioned container of its own: a header that can be read without touching the world, then one section per table column written straight from the canonical traversal, plus the event queue and the idempotency marks. Sections are compressed (zstd for hand-made saves, lz4 for autosaves) and checksummed. Derived data is never saved. A load verifies every length, checksum, id range and allocator invariant and refuses the whole file on any failure. Writing is atomic (temporary file, flush, rename).
 
-A **replay** records the start (seed, scenario, content and map fingerprints), the command log and the world hash of every tick (or every N-th). `sandbox replay` re-runs it and compares every hash. `sandbox bisect` finds the first tick where a replay and the current build disagree, and with a trace from a reference build (`run --trace-out`) also the first table.
+A **replay** records the start (seed, scenario, content and map fingerprints), the command log and the world hash of every tick (or every N-th). `sandbox replay` re-runs it and compares every hash. `sandbox bisect` finds the first tick where a replay and the current build disagree, with a trace from a reference build (`run --trace-out`) also the tables, columns and rows, and with a second replay (`--against`) the cells.
+
+A save also carries the game's **save schema** and the ids of the content it refers to. An older schema is brought up by the game's chain of **migration** steps, which reshape the raw document before the ordinary strict load; content references are then followed by id. A migration reports every change it made. Replays are not migrated: they demand the content of the recording.
+
+## Looking inside
+
+The same state answers questions from the command line: `inspect`, `query` and `diff` read a save or a replay at a tick; `explain` shows a value's sub-expressions, who wrote a cell last, or what a tick's commands and events decided. In development mode, write attribution, a causality log, order shuffling, cache verification and a seekable timeline are observers around the simulation: the world hash is the same with each on or off.
 
 ## Host and presentation
 
-`parva_host` runs a finished simulation. A `Session` is a host on its own thread, paced by wall time; its `HostView` is what a UI or an AI holds: it submits commands (`Busy` when the queue is full, `Denied` with an explanation when pre-validation refuses) and reads the newest published snapshot without ever blocking the simulation. `run_headless` steps a simulation to a target tick without waiting for a clock, which is what the command line and the tests use. Pacing and metrics are host concerns and never reach the state hash.
+`parva_host` runs a finished simulation. A `Session` is a host on its own thread, paced by wall time; its `HostView` is what a UI or an AI holds: it submits commands (`Busy` when the queue is full, `Denied` with an explanation when pre-validation refuses) and reads the newest published snapshot without ever blocking the simulation. `run_headless` steps a simulation to a target tick without waiting for a clock, which is what the command line and the tests use. Pacing and metrics are host concerns and never reach the state hash. A game may give a host a `PauseCondition`, a read-only rule that names what waits for somebody in a world: the host then pauses itself at the tick something new waits, so that a decision of the player cannot pass by at any speed.
+
+The host also owns what surrounds a run:
+
+- **Configuration and directories.** A typed `config.jsonc` (an unknown key is an error) and the user's config, data, cache and log directories. Nothing in the configuration can change the world hash.
+- **Run mode.** `dev` or `release`, chosen at run time; development tools are refused in release mode.
+- **Autosave and recovery.** Numbered autosaves written atomically from a snapshot on a background thread. A panic or error in a tick halts the simulation without ending the process and writes a crash bundle: a recovery save and a replay that reproduces the failure.
+- **Content swap** (development mode). Changed content goes under a running simulation at a tick boundary; a change that adds, removes or reorders definitions is refused, and broken content leaves the old one in place. The command log records the swap, so replays reproduce it.
 
 The presentation crates are independent of the simulation:
 
-- `parva_platform` wraps `winit` behind the engine's own input event type; `parva_gfx` wraps `wgpu` (resources, pass list, shaders, batchers, device-loss recovery); `parva_text` shapes text with `parley` and keeps a glyph atlas.
-- `parva_map_render` draws the map from the province id raster plus a palette texture. Map modes write the palette, never the raster, so changing the mode or one province's colour is a small upload. Borders are baked polylines with level of detail; the camera wraps horizontally.
-- `parva_ui` is a retained UI on `taffy` with a data layer (snapshot queries, bindings that re-run only when a column they read changed, virtual row sources) that knows nothing about widgets. It never sees the simulation: the game maps simulation values onto its types.
-- `parva_app` ties them together. A game implements `GameModule`; the loop draws one render pass per frame: the map, then the UI, then an optional overlay. `parva_devtools` is such an overlay (an `egui` inspector and profiler), in its own failure domain: if it panics, the loop switches it off and the game continues.
+- `parva_platform` wraps `winit` behind the engine's own input event type; `parva_gfx` wraps `wgpu` (resources, pass list, shaders with reload, batchers, frame capture, device-loss recovery); `parva_text` shapes styled text with `parley` and keeps a glyph atlas.
+- `parva_map_render` draws the map from the province id raster plus a palette texture. Map modes write the palette, never the raster, so changing the mode or one province's colour is a small upload. Borders are baked polylines with level of detail; the camera wraps horizontally. A debug mode colours provinces by any per-province number, and the whole map or a region can be exported as an image independently of the camera.
+- `parva_ui` is a retained UI on `taffy` with a data layer (snapshot queries, bindings that re-run only when a column they read changed, virtual row sources) that knows nothing about widgets. It never sees the simulation: the game maps simulation values onto its types. Screens can be defined as data: widgets, styles, theme colours, bindings and action names.
+- `parva_app` ties them together. A game implements `GameModule`; the loop draws one render pass per frame: the map, then the UI, then an optional overlay. It loads UI definitions and translations through the content pipeline, so mods can change them, and in development mode reloads them and the shaders. `parva_devtools` is such an overlay (an `egui` window with table, event, command, write, rule, timeline, console, text and profile panels), in its own failure domain: if it panics, the loop switches it off and the game continues.
 
 The client never writes the world. It reads published snapshots and sends commands.
 
 ## Maps
 
-A map is authored as a *source*: a province id raster (PNG), a definitions file (`provinces.jsonc`) and optional adjacency overrides. `parva_mapbake` validates the source against a contract, extracts border polylines and the province graph, and writes one binary artifact (`.pmap`). The artifact is committed and distributed; it is not regenerated on every machine, which is what keeps graph distances (integers) identical everywhere. `parva_map` reads it: province graph in compressed-sparse-row form, deterministic shortest paths and travel time, wrap-aware coordinates, and a CPU picking raster.
+A map is authored as a *source*: a province id raster (PNG), a definitions file (`provinces.jsonc`), optional adjacency overrides and optional geography (`geography.jsonc`: a region tree, terrain, link kinds, features and a georeference). `parva_mapbake` validates the source against a contract, extracts border polylines and the province graph, and writes one binary artifact (`.pmap`). The artifact is committed and distributed; it is not regenerated on every machine, which is what keeps graph distances (integers) identical everywhere. `parva_map` reads it: province graph in compressed-sparse-row form, deterministic shortest paths and travel time, wrap-aware coordinates, and a CPU picking raster. The artifact format is version 2; version 1 is still read.
+
+Weighted routes are data too. `nav` combines the map with a mover's integer cost factors, what it may cross and what the game has closed for now; `path_cache` keeps a bounded number of shortest path trees keyed by a digest of those inputs, and returns exactly what a fresh search would.
 
 The sandbox map is derived from Natural Earth; see `games/sandbox/map/ATTRIBUTION.md` and `games/sandbox/tools/mapsrc/README.md`.
 
@@ -170,5 +214,13 @@ The sandbox map is derived from Natural Earth; see `games/sandbox/map/ATTRIBUTIO
 - Snapshot tests (`insta`) for the JSON output of every command.
 - The sandbox's golden tests: a simulated century from two seeds must end in the pinned hash on Linux, macOS and Windows, with checkpoints along the way so a divergence can be placed in time.
 - Save, replay, bisect and command tests run against the real game.
+- Rule tests are content (`sandbox test-rules`), and scenario files play orders against the sandbox and check the results.
+- Fuzz targets cover the save container, replays, baked maps, content and rule expressions (`fuzz/`). CI runs them on a pinned nightly; `cargo test` replays the committed corpus on stable.
+- A visual test compares fixed frames of the sandbox client, drawn on a software Vulkan driver, with reference pictures.
+- `cargo xtask package` and `package-smoke` check that the built game runs from its own files, without the checkout.
 - GPU tests render offscreen on a software rasteriser. They skip with a message when no adapter is found, unless `PARVA_REQUIRE_GPU=1` makes a missing adapter an error (CI sets it for the offscreen smoke run).
 - Tests that need a window (the frame-time measurement, `sandbox --bench`) run on a developer's machine only.
+
+## Frame time
+
+The client's limit is 8 ms of work per frame at 1920 by 1080, interface scale 1, judged by the worst frame of `sandbox --bench`. On an Apple M4 Pro it was met on an external display (worst frame 6.98 ms). It is not met on that machine's built-in display.
