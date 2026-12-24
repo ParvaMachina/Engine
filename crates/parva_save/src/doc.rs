@@ -536,6 +536,7 @@ impl SaveDoc {
             }
         }
         let mut content_ids = BTreeMap::new();
+        let mut listed = 0;
         for entry in &header.sections {
             // The scope tables a save carries are checked against the game's by
             // the loader before it reads a document (which also refuses the
@@ -548,10 +549,9 @@ impl SaveDoc {
             }
             if let Some(kind) = names::content_kind_of(&entry.name) {
                 known.insert(entry.name.clone());
-                content_ids.insert(
-                    kind.to_owned(),
-                    read_content_ids(&reader, &entry.name, limits)?,
-                );
+                let ids = read_content_ids(&reader, &entry.name, limits)?;
+                count_content_ids(&mut listed, ids.len(), limits)?;
+                content_ids.insert(kind.to_owned(), ids);
             }
         }
         if let Some(unknown) = header
@@ -628,7 +628,9 @@ impl SaveDoc {
             codec,
             encode_payload(names::SIM_STATE, &sim_state)?,
         ));
+        let mut listed = 0;
         for (kind, ids) in &self.content_ids {
+            count_content_ids(&mut listed, ids.len(), limits)?;
             sections.push(content_ids_section(kind, ids, codec, limits)?);
         }
         Ok(sections)
@@ -642,10 +644,10 @@ pub(crate) fn content_ids_section(
     codec: Codec,
     limits: &Limits,
 ) -> Result<Section, SaveError> {
-    if ids.len() as u64 > limits.max_rows {
+    if ids.len() as u64 > limits.max_list_names {
         return Err(SaveError::limit(
             format!("ids of content kind `{kind}`"),
-            limits.max_rows,
+            limits.max_list_names,
             ids.len() as u64,
         ));
     }
@@ -653,6 +655,25 @@ pub(crate) fn content_ids_section(
     let bytes = encode_payload(&name, &ids)?;
     check_payload_len(&name, &bytes, limits.max_section_len)?;
     Ok(Section::new(name, codec, bytes))
+}
+
+/// The ids of all content kinds of a save together have a ceiling of their own:
+/// a file may carry any number of `content_ids` sections, and a document and a
+/// dump keep them all. `total` is the count so far, `ids` the next section's.
+pub(crate) fn count_content_ids(
+    total: &mut u64,
+    ids: usize,
+    limits: &Limits,
+) -> Result<(), SaveError> {
+    *total = total.saturating_add(ids as u64);
+    if *total > limits.max_total_names() {
+        return Err(SaveError::limit(
+            "ids of all content kinds",
+            limits.max_total_names(),
+            *total,
+        ));
+    }
+    Ok(())
 }
 
 /// Reads a `content_ids/<kind>` section through the bounded reader.
@@ -665,7 +686,7 @@ pub(crate) fn read_content_ids(
         section,
         limits.max_section_len,
         Some(Count {
-            max: limits.max_rows,
+            max: limits.max_list_names,
             dump_values_each: 1,
         }),
     )?;

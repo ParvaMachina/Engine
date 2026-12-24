@@ -6,6 +6,8 @@
 //! expressions. Placeables become a placeholder character. It never decides whether the FTL is
 //! valid (Fluent does that); on input it does not understand it simply yields less.
 
+use crate::guard::MAX_PLACEABLE_DEPTH;
+
 /// What stands in for a placeable in a pattern's text.
 const PLACEHOLDER: char = '\u{FFFC}';
 
@@ -27,7 +29,12 @@ pub(crate) struct ScannedPattern {
 pub(crate) struct ScannedEntry {
     /// The identifier, `-` prefixed for terms.
     pub(crate) id: String,
+    /// The index the entry starts at.
+    pub(crate) start: usize,
     pub(crate) patterns: Vec<ScannedPattern>,
+    /// The index of the `{` at which the entry nests deeper than
+    /// [`MAX_PLACEABLE_DEPTH`]; the rest of it was not read.
+    pub(crate) too_deep: Option<usize>,
 }
 
 /// Maps character indexes of a source to lines and columns.
@@ -101,11 +108,15 @@ pub(crate) fn scan(chars: &[char]) -> Vec<ScannedEntry> {
                 end,
                 attribute: None,
                 patterns: Vec::new(),
+                depth: 0,
+                too_deep: None,
             };
             scanner.entry();
             entries.push(ScannedEntry {
                 id,
+                start: line_start,
                 patterns: scanner.patterns,
+                too_deep: scanner.too_deep,
             });
             line_start = end + 1;
         } else {
@@ -140,6 +151,9 @@ struct Scanner<'a> {
     end: usize,
     attribute: Option<String>,
     patterns: Vec<ScannedPattern>,
+    /// Placeables open around the cursor.
+    depth: usize,
+    too_deep: Option<usize>,
 }
 
 /// Why a pattern ended.
@@ -187,8 +201,7 @@ impl Scanner<'_> {
             match c {
                 '{' => {
                     let origin = self.pos;
-                    self.pos += 1;
-                    self.placeable();
+                    self.open_placeable();
                     push(&mut text, &mut origins, PLACEHOLDER, origin);
                 }
                 '\n' => {
@@ -269,15 +282,27 @@ impl Scanner<'_> {
         (i < self.end && self.chars[i] == '=').then(|| (name, i + 1))
     }
 
+    /// Consumes the placeable that starts at the cursor, which is at its `{`. Every level
+    /// of recursion passes through here, so it holds the ceiling: past it the rest of the
+    /// entry is left unread.
+    fn open_placeable(&mut self) {
+        if self.depth == MAX_PLACEABLE_DEPTH {
+            self.too_deep = Some(self.pos);
+            self.pos = self.end;
+            return;
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.placeable();
+        self.depth -= 1;
+    }
+
     /// Skips a placeable whose `{` was just consumed; records the variants of a select.
     fn placeable(&mut self) {
         while let Some(c) = self.peek() {
             match c {
                 '"' => self.string_literal(),
-                '{' => {
-                    self.pos += 1;
-                    self.placeable();
-                }
+                '{' => self.open_placeable(),
                 '}' => {
                     self.pos += 1;
                     return;
@@ -335,5 +360,24 @@ impl Scanner<'_> {
                 _ => return,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The guard rejects such a source before the scanner sees it; the scanner
+    /// holds the ceiling on its own too, since it does not stop where Fluent does.
+    #[test]
+    fn the_scanner_stops_at_the_ceiling() {
+        let chars: Vec<char> = format!("a = {}\nb = y\n", "{".repeat(1000))
+            .chars()
+            .collect();
+        let entries = scan(&chars);
+        assert_eq!(entries.len(), 2);
+        // The first `{` past the ceiling.
+        assert_eq!(entries[0].too_deep, Some(4 + MAX_PLACEABLE_DEPTH));
+        assert_eq!(entries[1].too_deep, None);
     }
 }

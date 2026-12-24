@@ -5,18 +5,21 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use fluent_bundle::resolver::ResolverError;
 use fluent_bundle::types::{FluentNumber, FluentNumberOptions};
-use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
+use fluent_bundle::{FluentArgs, FluentBundle, FluentError, FluentResource, FluentValue};
 use parva_det::Fx;
 
 use crate::arg::{Arg, MessageRef};
+use crate::budget::{self, Estimator};
 use crate::casing;
+use crate::guard::{self, Fault, LITERAL_FUNCTION, MAX_PLACEABLE_DEPTH, PatternCost, PatternFacts};
 use crate::locale::fallback_chain;
 use crate::markup;
 use crate::message_id;
 use crate::numbers::{
     ActiveFormat, DigitOptions, NumberFormat, exact_number, fluent_number_formatter, fx_decimal,
-    int_decimal,
+    int_decimal, number_function,
 };
 use crate::scan::{self, LineIndex};
 use crate::{DiagKind, L10nDiag, Locale};
@@ -35,16 +38,53 @@ pub enum MissingMode {
 }
 
 /// What a locale defines for one message key.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct KeyInfo {
     pub(crate) has_value: bool,
     pub(crate) attributes: BTreeSet<String>,
+    origin: Origin,
+}
+
+/// Where the message that is in use was defined.
+#[derive(Clone, Debug)]
+struct Origin {
+    layer: Rc<str>,
+    path: Rc<str>,
+    line: u32,
+    col: u32,
+}
+
+/// Fluent stopped a message at its ceiling of placeables.
+fn over_the_ceiling(errors: &[FluentError]) -> bool {
+    errors.iter().any(|error| {
+        matches!(
+            error,
+            FluentError::ResolverError(ResolverError::TooManyPlaceables)
+        )
+    })
+}
+
+/// Takes a formatted text nobody reads.
+struct Discard;
+
+impl std::fmt::Write for Discard {
+    fn write_str(&mut self, _: &str) -> std::fmt::Result {
+        Ok(())
+    }
 }
 
 struct LocaleData {
     bundle: FluentBundle<FluentResource>,
     number: Rc<NumberFormat>,
     keys: BTreeMap<String, KeyInfo>,
+    /// What the text of each pattern says of its cost, by `id` or `id.attribute`.
+    patterns: BTreeMap<String, PatternCost>,
+    /// The bytes of the longest string literal in a placeable of any source.
+    longest_literal: usize,
+    /// The bytes of the longest pattern of any source.
+    longest_pattern: usize,
+    /// The bytes of the sources.
+    source_bytes: u64,
 }
 
 impl LocaleData {
@@ -53,12 +93,166 @@ impl LocaleData {
         // Isolation marks only matter next to right-to-left text; M2 has none.
         bundle.set_use_isolating(false);
         bundle.set_formatter(Some(fluent_number_formatter));
-        // Registering the builtins into a fresh bundle cannot clash.
-        let _ = bundle.add_builtins();
+        // Registering functions into a fresh bundle cannot clash.
+        let _ = bundle.add_function("NUMBER", number_function);
+        let _ = bundle.add_function(LITERAL_FUNCTION, |positional, _| {
+            positional.first().cloned().unwrap_or(FluentValue::Error)
+        });
         Self {
             bundle,
             number: Rc::new(NumberFormat::new(locale)),
             keys: BTreeMap::new(),
+            patterns: BTreeMap::new(),
+            longest_literal: 0,
+            longest_pattern: 0,
+            source_bytes: 0,
+        }
+    }
+
+    /// Keeps the facts of the entries a source added; `chars` is what is left of it.
+    fn note_patterns(&mut self, found: Vec<PatternFacts>, chars: &[char]) {
+        for PatternFacts {
+            entry,
+            name,
+            mut cost,
+        } in found
+        {
+            // An entry that was taken out is blank by now.
+            if chars.get(entry).is_none_or(|c| c.is_whitespace()) {
+                continue;
+            }
+            // Its value comes first: what an earlier definition had goes with it.
+            if !name.contains('.') {
+                self.patterns.remove(&name);
+                let attributes = format!("{name}.")..format!("{name}/");
+                let gone: Vec<String> = self
+                    .patterns
+                    .range(attributes)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in gone {
+                    self.patterns.remove(&name);
+                }
+            }
+            self.longest_pattern = self.longest_pattern.max(cost.bytes);
+            match self.patterns.get_mut(&name) {
+                // An attribute written twice: Fluent takes the first, so both count.
+                Some(kept) => kept.add(cost),
+                None => {
+                    cost.references.shrink_to_fit();
+                    self.patterns.insert(name, cost);
+                }
+            }
+        }
+    }
+}
+
+/// Reads a source for Fluent: what `guard` found in the text it accepts, and that text
+/// as a resource. `chars` is left blank where an entry was taken out, and `report` is
+/// told why, at which character. `Err` is where the source nests too deeply.
+fn read(
+    chars: &mut [char],
+    mut report: impl FnMut(usize, String),
+) -> Result<(guard::Findings, FluentResource), usize> {
+    let first = guard::inspect(chars)?;
+    let skipped = |fault: Fault| format!("{fault}; the entry is skipped");
+    // Of the faults, only a cut escape stops the parser itself.
+    for &(index, fault) in &first.faults {
+        if fault == Fault::CutEscape {
+            report(index, skipped(fault));
+        }
+    }
+    let cut = first
+        .faults
+        .iter()
+        .any(|(_, fault)| *fault == Fault::CutEscape);
+    first.blank_faulted(chars, |fault| fault == Fault::CutEscape);
+
+    // What is broken is read off the text as written: the rewriting below would hide
+    // an error in a brace, and move the others.
+    let findings = match FluentResource::try_new(chars.iter().collect()) {
+        // Nothing went and there is nothing to rewrite: what was read holds.
+        Ok(resource) if !cut && first.nothing_to_change() => return Ok((first, resource)),
+        Ok(_) if !cut => first,
+        parsed => {
+            drop(first);
+            if let Err((resource, errors)) = parsed {
+                let text = resource.source();
+                let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+                let index = |byte: usize| starts.partition_point(|start| *start < byte);
+                for error in errors {
+                    report(index(error.pos.start), error.to_string());
+                    if let Some(broken) = error.slice {
+                        guard::blank(chars, index(broken.start)..index(broken.end));
+                    }
+                }
+            }
+            // The limits and the costs are read off what is left, so that a broken
+            // line does not count for the entry before it.
+            guard::inspect(chars)?
+        }
+    };
+    for &(index, fault) in &findings.faults {
+        report(index, skipped(fault));
+    }
+    findings.blank_faulted(chars, |_| true);
+    // Only what Fluent accepted is left, so this parses.
+    let resource = match FluentResource::try_new(findings.fluent_source(chars)) {
+        Ok(resource) => resource,
+        Err((resource, errors)) => {
+            for error in errors {
+                report(0, error.to_string());
+            }
+            resource
+        }
+    };
+    Ok((findings, resource))
+}
+
+/// A pattern that may go past the ceiling.
+struct Candidate<'a> {
+    /// What formatting it may take, see [`budget::Estimate`].
+    work: u64,
+    locale: &'a Locale,
+    data: &'a LocaleData,
+    info: &'a KeyInfo,
+    key: &'a str,
+    attribute: Option<&'a str>,
+    name: String,
+}
+
+impl Candidate<'_> {
+    /// Formats it without parameters.
+    fn is_over(&self) -> bool {
+        let Some(message) = self.data.bundle.get_message(self.key) else {
+            return false;
+        };
+        let pattern = match self.attribute {
+            Some(attribute) => message.get_attribute(attribute).map(|found| found.value()),
+            None => message.value(),
+        };
+        let Some(pattern) = pattern else {
+            return false;
+        };
+        let _active = ActiveFormat::enter(Rc::clone(&self.data.number));
+        let mut errors = Vec::new();
+        // `Discard` never fails.
+        let _ = self
+            .data
+            .bundle
+            .write_pattern(&mut Discard, pattern, None, &mut errors);
+        over_the_ceiling(&errors)
+    }
+
+    fn diag(&self, message: String) -> L10nDiag {
+        L10nDiag {
+            kind: DiagKind::Syntax,
+            locale: self.locale.clone(),
+            layer: self.info.origin.layer.to_string(),
+            path: self.info.origin.path.to_string(),
+            line: self.info.origin.line,
+            col: self.info.origin.col,
+            message,
         }
     }
 }
@@ -155,6 +349,14 @@ impl Localization {
     /// A syntax error skips the broken entry and keeps the rest of the source; markup errors
     /// leave the message in place (the renderer shows it unstyled). Both come back as
     /// diagnostics and are also kept for [`Localization::diagnostics`].
+    ///
+    /// A source that nests placeables and calls deeper than [`MAX_PLACEABLE_DEPTH`] adds
+    /// no message at all: it is a syntax diagnostic where the ceiling is crossed. An entry
+    /// longer than [`MAX_ENTRY_BYTES`](crate::MAX_ENTRY_BYTES), with a call of more than
+    /// [`MAX_CALL_ARGUMENTS`](crate::MAX_CALL_ARGUMENTS), with a reference or a call as the
+    /// value of a named argument, with a number of more than 18
+    /// decimals, or with a `\u` escape cut short by a character of more than one byte, is
+    /// left out as a broken one is.
     pub fn add_source(
         &mut self,
         locale: &Locale,
@@ -162,6 +364,7 @@ impl Localization {
         path: &str,
         text: &str,
     ) -> Vec<L10nDiag> {
+        let text_len = text.len() as u64;
         let chars: Vec<char> = text.chars().collect();
         let lines = LineIndex::new(&chars);
         let make = |kind: DiagKind, (line, col): (u32, u32), message: String| L10nDiag {
@@ -174,21 +377,26 @@ impl Localization {
             message,
         };
         let mut diags = Vec::new();
+        let too_deep_message = || {
+            format!("placeables and calls are nested more than {MAX_PLACEABLE_DEPTH} levels deep")
+        };
 
-        let resource = match FluentResource::try_new(text.to_owned()) {
-            Ok(resource) => resource,
-            Err((resource, errors)) => {
-                for error in errors {
-                    let index = text
-                        .get(..error.pos.start)
-                        .map_or(0, |head| head.chars().count());
-                    diags.push(make(
-                        DiagKind::Syntax,
-                        lines.position(index),
-                        error.to_string(),
-                    ));
-                }
-                resource
+        // Before Fluent reads the text: neither a stack overflow nor a panic can be
+        // left to happen (see `guard`).
+        let mut chars = chars;
+        let (findings, resource) = match read(&mut chars, |index, message| {
+            diags.push(make(DiagKind::Syntax, lines.position(index), message));
+        }) {
+            Ok(read) => read,
+            Err(index) => {
+                diags.push(make(
+                    DiagKind::Syntax,
+                    lines.position(index),
+                    format!("{}; the whole file is skipped", too_deep_message()),
+                ));
+                self.diagnostics.extend(diags.iter().cloned());
+                self.version += 1;
+                return diags;
             }
         };
 
@@ -197,16 +405,28 @@ impl Localization {
             .entry(locale.clone())
             .or_insert_with(|| LocaleData::new(locale));
         data.bundle.add_resource_overriding(resource);
+        data.source_bytes += text_len;
+        data.longest_literal = data.longest_literal.max(findings.longest_literal);
+        data.note_patterns(findings.patterns, &chars);
 
         let scanned = scan::scan(&chars);
+        let layer: Rc<str> = Rc::from(layer);
+        let path: Rc<str> = Rc::from(path);
         for entry in &scanned {
             if entry.id.starts_with('-') {
                 continue;
             }
             if let Some(message) = data.bundle.get_message(&entry.id) {
+                let (line, col) = lines.position(entry.start);
                 data.keys.insert(
                     entry.id.clone(),
                     KeyInfo {
+                        origin: Origin {
+                            layer: Rc::clone(&layer),
+                            path: Rc::clone(&path),
+                            line,
+                            col,
+                        },
                         has_value: message.value().is_some(),
                         attributes: message
                             .attributes()
@@ -217,6 +437,14 @@ impl Localization {
             }
         }
         for entry in &scanned {
+            // Only in an entry Fluent refused: the scanner does not stop where it does.
+            if let Some(index) = entry.too_deep {
+                diags.push(make(
+                    DiagKind::Syntax,
+                    lines.position(index),
+                    too_deep_message(),
+                ));
+            }
             for pattern in &entry.patterns {
                 for diag in markup::validate(&pattern.text) {
                     let place = lines.position_of_byte(diag.offset, &pattern.origins);
@@ -240,6 +468,91 @@ impl Localization {
         self.diagnostics.extend(diags.iter().cloned());
         self.version += 1;
         diags
+    }
+
+    /// The messages that go past Fluent's ceiling of 100 placeables when formatted
+    /// without parameters, references and all. One that only goes past it for some
+    /// parameters shows in [`Localization::format_errors`] when it does.
+    ///
+    /// The work is in proportion to the sources: only a message whose text allows it to
+    /// go past the ceiling is formatted, the cheapest first, and when the allowance for
+    /// sources of this size is spent one diagnostic says which were not checked.
+    pub fn over_limit(&self) -> Vec<L10nDiag> {
+        self.check_ceiling().0
+    }
+
+    /// [`Localization::over_limit`], and how many patterns were formatted for it.
+    fn check_ceiling(&self) -> (Vec<L10nDiag>, usize) {
+        let mut candidates = Vec::new();
+        for (locale, data) in &self.locales {
+            let mut estimator =
+                Estimator::new(&data.patterns, data.longest_literal, data.longest_pattern);
+            for (key, info) in &data.keys {
+                let Some(message) = data.bundle.get_message(key) else {
+                    continue;
+                };
+                let value = message.value().map(|_| None);
+                let attributes = message.attributes().map(|found| Some(found.id()));
+                for attribute in value.into_iter().chain(attributes) {
+                    let name = match attribute {
+                        Some(attribute) => format!("{key}.{attribute}"),
+                        None => key.clone(),
+                    };
+                    let estimate = estimator.of(&name);
+                    if estimate.placeables > budget::CEILING {
+                        candidates.push(Candidate {
+                            work: estimate.work,
+                            locale,
+                            data,
+                            info,
+                            key,
+                            attribute,
+                            name,
+                        });
+                    }
+                }
+            }
+        }
+
+        let bytes = self.locales.values().map(|data| data.source_bytes).sum();
+        let mut left = budget::allowance(bytes);
+        let mut cheapest: Vec<usize> = (0..candidates.len()).collect();
+        cheapest.sort_by_key(|at| candidates[*at].work);
+        let mut over = BTreeSet::new();
+        let mut checked = 0;
+        for &at in &cheapest {
+            let candidate = &candidates[at];
+            let Some(rest) = left.checked_sub(candidate.work) else {
+                break;
+            };
+            left = rest;
+            checked += 1;
+            if candidate.is_over() {
+                over.insert(at);
+            }
+        }
+        let mut diags: Vec<L10nDiag> = over
+            .iter()
+            .map(|&at| {
+                let candidate = &candidates[at];
+                candidate.diag(format!(
+                    "`{}` has more than 100 placeables with what it refers to when formatted \
+                     without parameters; it is then not shown",
+                    candidate.name
+                ))
+            })
+            .collect();
+        if let Some(&first) = cheapest[checked..].iter().min() {
+            let candidate = &candidates[first];
+            diags.push(candidate.diag(format!(
+                "the ceiling of 100 placeables was not checked for {} patterns, `{}` among \
+                 them: they ask for more work than sources of this size are given (a \
+                 message that leads back to itself counts as the most costly)",
+                cheapest.len() - checked,
+                candidate.name
+            )));
+        }
+        (diags, checked)
     }
 
     /// Drops every source and diagnostic, keeping the locale settings. Add the sources again
@@ -444,6 +757,23 @@ impl Localization {
                 .bundle
                 .format_pattern(pattern, Some(&fluent_args), &mut errors)
                 .into_owned();
+            if over_the_ceiling(&errors) {
+                // What Fluent wrote is cut off somewhere: the message counts as one this
+                // locale does not have.
+                if record {
+                    let id = message_id(key);
+                    let at = data.keys.get(id.as_ref()).map_or_else(String::new, |info| {
+                        let origin = &info.origin;
+                        format!(
+                            " ({}:{}:{}, layer {})",
+                            origin.path, origin.line, origin.col, origin.layer
+                        )
+                    });
+                    let error = format!("{}{at}", ResolverError::TooManyPlaceables);
+                    self.note_format_error(locale, key, attribute, error);
+                }
+                continue;
+            }
             if record {
                 for error in &errors {
                     self.note_format_error(locale, key, attribute, error.to_string());
@@ -576,5 +906,75 @@ fn number_value(data: &LocaleData, decimal: &fixed_decimal::Decimal) -> FluentVa
         None => FluentValue::String(Cow::Owned(
             data.number.format(decimal.clone(), &DigitOptions::plain()),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    /// A chain of `links` messages, each passing a long one to a call many times, and
+    /// `heads` messages that lead to it.
+    fn chain(links: usize, heads: usize) -> Localization {
+        // One message over the ceiling that costs next to nothing, after all the others.
+        let small = format!("y = y\nz = {}\n", "{ y }".repeat(101));
+        let mut text = format!("t = {}\n", "x".repeat(16 * 1024 - 4));
+        for at in 0..links {
+            let next = if at + 1 == links {
+                "t".to_owned()
+            } else {
+                format!("m{}", at + 1)
+            };
+            let _ = writeln!(text, "m{at} = {{ NUMBER({}{next}) }}", "t,".repeat(31));
+        }
+        for at in 0..heads {
+            let _ = writeln!(text, "h{at} = {{ m0 }}");
+        }
+        let en = Locale::parse("en").unwrap();
+        let mut l10n = Localization::new(en.clone(), &[]);
+        assert_eq!(l10n.add_source(&en, "mod", "x.ftl", &text), []);
+        if links > 98 {
+            assert_eq!(l10n.add_source(&en, "mod", "z.ftl", &small), []);
+        }
+        l10n
+    }
+
+    #[test]
+    fn what_cannot_reach_the_ceiling_is_not_formatted() {
+        // 99 placeables from the head on: over two thousand heads took half a minute.
+        let (diags, checked) = chain(98, 2000).check_ceiling();
+        assert_eq!((diags, checked), (vec![], 0));
+    }
+
+    #[test]
+    fn the_check_of_the_ceiling_has_an_allowance() {
+        // 101 placeables from a head on: each costs some 50 MB to format.
+        let (diags, checked) = chain(100, 100).check_ceiling();
+        assert!((4..16).contains(&checked), "{checked}");
+        assert_eq!(diags.len(), checked + 1, "{diags:?}");
+        // The cheap one is found whatever the costly ones take.
+        assert!(
+            diags.iter().any(|diag| diag.message.starts_with("`z` has")),
+            "{diags:?}"
+        );
+        let last = &diags[checked].message;
+        assert!(last.contains("was not checked"), "{last}");
+        let unchecked = format!("{} patterns", 101 - checked);
+        assert!(last.contains(&unchecked), "{last}");
+    }
+
+    #[test]
+    fn a_reference_that_leads_back_costs_what_the_sources_can_hold() {
+        // A mistake many messages refer to, in short texts: all of them are checked.
+        let mut text = "c = { c }\n".to_owned();
+        for at in 0..100 {
+            let _ = writeln!(text, "h{at} = {{ c }}");
+        }
+        let en = Locale::parse("en").unwrap();
+        let mut l10n = Localization::new(en.clone(), &[]);
+        assert_eq!(l10n.add_source(&en, "mod", "x.ftl", &text), []);
+        assert_eq!(l10n.check_ceiling(), (vec![], 101));
     }
 }

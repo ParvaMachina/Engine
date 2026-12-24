@@ -177,6 +177,64 @@ fn inconsistent_parts_are_rejected() {
     ));
 }
 
+/// Consumers take the width of a bounding box in `i32` and the squared distance of
+/// two centres in `i64`. Values that do not fit are refused when the map is read; an
+/// `x` that only leaves the raster, as that of a province on the seam does, is not.
+#[test]
+fn coordinates_that_would_overflow_are_refused() {
+    let map = sample();
+    let with = |change: &dyn Fn(&mut Province)| {
+        let mut provinces = map.graph().provinces().to_vec();
+        change(&mut provinces[0]);
+        let graph = MapGraph::from_parts(
+            provinces,
+            map.graph().offsets().to_vec(),
+            map.graph().edges().to_vec(),
+        )
+        .unwrap();
+        BakedMap::new(0, graph, map.borders().clone(), map.raster().clone())
+    };
+
+    for aabb in [
+        [i32::MIN, 0, i32::MAX, 1],
+        [-1, 0, i32::MAX - 1, 1],
+        [i32::MIN, 0, 0, 1],
+        [0, 0, i32::MAX, 1],
+    ] {
+        let error = with(&|province| province.aabb = aabb).unwrap_err();
+        assert!(
+            error.to_string().contains("bounding box"),
+            "{aabb:?}: {error}"
+        );
+        // The same through the bytes of an artifact.
+        let graph = {
+            let mut provinces = map.graph().provinces().to_vec();
+            provinces[0].aabb = aabb;
+            MapGraph::from_parts(
+                provinces,
+                map.graph().offsets().to_vec(),
+                map.graph().edges().to_vec(),
+            )
+            .unwrap()
+        };
+        let bytes = common::forge_parts(&graph, map.borders(), map.raster());
+        assert!(matches!(
+            BakedMap::decode(&bytes),
+            Err(FormatError::Invalid(_))
+        ));
+    }
+    for center in [[i32::MIN, 0], [i32::MAX, 0], [0, i32::MIN], [0, 1 << 30]] {
+        let error = with(&|province| province.center = center).unwrap_err();
+        assert!(error.to_string().contains("centre"), "{center:?}: {error}");
+    }
+
+    // Unwrapped across the seam, on either side.
+    for aabb in [[-3, 0, 2, 1], [4, 0, 9, 1], [-6, 0, 11, 1]] {
+        let read = with(&|province| province.aabb = aabb).unwrap();
+        assert_eq!(BakedMap::decode(&read.encode().unwrap()).unwrap(), read);
+    }
+}
+
 #[test]
 fn version_one_artifacts_still_read_with_default_geography() {
     let map = common::plain_map();

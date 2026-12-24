@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::Codec;
-use crate::container::{Container, Count, SectionReader};
+use crate::container::{Container, Count, Lists, SectionReader};
 use crate::error::SaveError;
 use crate::limits::Limits;
 use crate::migrate::{MigrationOp, MigrationStep};
@@ -63,6 +63,7 @@ pub(crate) fn scope_sections(
             });
     }
     let mut sections = Vec::new();
+    let mut listed = 0;
     for (kind, columns) in by_kind {
         let name = names::scope_tables(&kind);
         if columns.len() as u64 > u64::from(limits.max_sections) {
@@ -72,11 +73,33 @@ pub(crate) fn scope_sections(
                 columns.len() as u64,
             ));
         }
+        count_scope_tables(&mut listed, &columns, limits)?;
         let bytes = encode_payload(&name, &columns)?;
         check_payload_len(&name, &bytes, limits.max_section_len)?;
         sections.push(Section::new(name, codec, bytes));
     }
     Ok(sections)
+}
+
+/// The tables of all `scope_tables` sections of a save together have the ceiling
+/// of one: a file may carry any number of them, and a dump keeps them all.
+/// `total` is the count so far, `columns` the next section's.
+pub(crate) fn count_scope_tables(
+    total: &mut u64,
+    columns: &[ScopeColumn],
+    limits: &Limits,
+) -> Result<(), SaveError> {
+    *total = columns.iter().fold(*total, |total, column| {
+        total.saturating_add(column.tables.len() as u64)
+    });
+    if *total > limits.max_total_names() {
+        return Err(SaveError::limit(
+            "scope tables of all content kinds",
+            limits.max_total_names(),
+            *total,
+        ));
+    }
+    Ok(())
 }
 
 /// Reads a `scope_tables/<kind>` section through the bounded reader.
@@ -85,13 +108,17 @@ pub(crate) fn read_scope_columns(
     section: &str,
     limits: &Limits,
 ) -> Result<Vec<ScopeColumn>, SaveError> {
-    let columns: Vec<ScopeColumn> = reader.postcard(
+    let columns: Vec<ScopeColumn> = reader.decode_lists(
         section,
         limits.max_section_len,
-        Some(Count {
+        Count {
             max: u64::from(limits.max_sections),
             dump_values_each: 2,
-        }),
+        },
+        Lists {
+            strings_before: 1,
+            max_total: limits.max_total_names(),
+        },
     )?;
     let mut seen = BTreeSet::new();
     if columns

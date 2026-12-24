@@ -222,6 +222,16 @@ pub(crate) struct Count {
     pub(crate) dump_values_each: u64,
 }
 
+/// The lists of strings inside the elements of a `postcard` `Vec`: the ceiling on
+/// the outer list says nothing about them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lists {
+    /// Strings each element holds before its list.
+    pub(crate) strings_before: u8,
+    /// Most strings all the lists may declare together.
+    pub(crate) max_total: u64,
+}
+
 /// Payload bytes that cost one dump value (a byte string becomes a longer
 /// JSON string, a cell becomes a `Value`).
 const DUMP_BYTES_PER_VALUE: u64 = 16;
@@ -306,8 +316,32 @@ impl SectionReader<'_> {
         count: Option<Count>,
     ) -> Result<T, SaveError> {
         let bytes = self.bytes(name, max_len)?;
+        self.decode(name, &bytes, count)
+    }
+
+    /// As [`SectionReader::postcard`], for a payload whose elements hold lists:
+    /// what the lists declare together is held to its ceiling before anything
+    /// is deserialised.
+    pub(crate) fn decode_lists<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        max_len: u64,
+        count: Count,
+        lists: Lists,
+    ) -> Result<T, SaveError> {
+        let bytes = self.bytes(name, max_len)?;
+        check_lists(name, &bytes, count.max, lists)?;
+        self.decode(name, &bytes, Some(count))
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        count: Option<Count>,
+    ) -> Result<T, SaveError> {
         if let Some(count) = count {
-            let declared = leading_count(name, &bytes)?;
+            let declared = leading_count(name, bytes)?;
             if declared > count.max {
                 return Err(SaveError::limit(
                     format!("elements in section `{name}`"),
@@ -318,7 +352,7 @@ impl SectionReader<'_> {
             self.charge(declared.saturating_mul(count.dump_values_each))?;
         }
         let (value, rest) =
-            postcard::take_from_bytes(&bytes).map_err(|error| SaveError::malformed(name, error))?;
+            postcard::take_from_bytes(bytes).map_err(|error| SaveError::malformed(name, error))?;
         if !rest.is_empty() {
             return Err(SaveError::malformed(
                 name,
@@ -347,6 +381,52 @@ impl SectionReader<'_> {
     pub fn charge_bytes(&self, bytes: u64) -> Result<(), SaveError> {
         self.charge(bytes.div_ceil(DUMP_BYTES_PER_VALUE))
     }
+}
+
+/// Walks a `Vec` of elements that end in a `Vec<String>`, allocating nothing, and
+/// refuses it when the inner lists declare more than `lists.max_total` strings
+/// together. An outer count above `max_elements` is left to the caller's check.
+fn check_lists(
+    section: &str,
+    bytes: &[u8],
+    max_elements: u64,
+    lists: Lists,
+) -> Result<(), SaveError> {
+    fn take<'a, T: serde::Deserialize<'a>>(
+        section: &str,
+        rest: &mut &'a [u8],
+    ) -> Result<T, SaveError> {
+        let (value, after) = postcard::take_from_bytes(rest)
+            .map_err(|error| SaveError::malformed(section, error))?;
+        *rest = after;
+        Ok(value)
+    }
+    let mut rest = bytes;
+    let elements: u64 = take(section, &mut rest)?;
+    if elements > max_elements {
+        return Ok(());
+    }
+    let mut total = 0u64;
+    for _ in 0..elements {
+        // Skipped as bytes (the same encoding): whether they are UTF-8 is the
+        // deserialiser's to say.
+        for _ in 0..lists.strings_before {
+            take::<&[u8]>(section, &mut rest)?;
+        }
+        let declared: u64 = take(section, &mut rest)?;
+        total = total.saturating_add(declared);
+        if total > lists.max_total {
+            return Err(SaveError::limit(
+                format!("elements in the lists of section `{section}`"),
+                lists.max_total,
+                total,
+            ));
+        }
+        for _ in 0..declared {
+            take::<&[u8]>(section, &mut rest)?;
+        }
+    }
+    Ok(())
 }
 
 /// The element count a postcard `Vec` payload starts with (a LEB128 varint),

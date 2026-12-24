@@ -16,7 +16,8 @@ pub enum L10nError {
 /// Which check produced a [`L10nDiag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagKind {
-    /// The FTL source does not parse; Fluent skipped the broken entry and loaded the rest.
+    /// The FTL source does not parse, or goes past a limit: the broken entry or message is
+    /// not used, and the rest is.
     Syntax,
     /// A message uses the rich-text tags wrongly (see the `markup` module).
     Markup,

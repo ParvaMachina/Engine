@@ -12,12 +12,12 @@ use serde_json::{Map, Value, json};
 
 use crate::cell::{CellType, Scalar};
 use crate::container::{Container, Count, VALUES_PER_COLUMN, VALUES_PER_EVENT};
-use crate::doc::read_content_ids;
+use crate::doc::{count_content_ids, read_content_ids};
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::limits::Limits;
 use crate::replay::{ReplayOutcome, ReplayStart, decode_replay_with};
-use crate::scope::read_scope_columns;
+use crate::scope::{count_scope_tables, read_scope_columns};
 use crate::section::names;
 use crate::state::{TableMetaPayload, check_shape, decode_events, read_sim_state};
 
@@ -80,7 +80,9 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
             }),
         )?;
         // Everything the file claims is checked against the limits before any
-        // section is inflated or any JSON value is built.
+        // section is inflated or any JSON value is built. A table has two
+        // scalars; a file that lists more pays for them, table after table.
+        reader.charge((meta.scalars.len() as u64).saturating_sub(2))?;
         let mut slot_count = None;
         for column in &meta.columns {
             check_shape(table, column, &mut slot_count, container.limits())?;
@@ -158,8 +160,10 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
         .collect();
     if !kinds.is_empty() {
         let mut content_ids = Map::new();
+        let mut listed = 0;
         for (kind, section) in kinds {
             let ids = read_content_ids(&reader, section, container.limits())?;
+            count_content_ids(&mut listed, ids.len(), container.limits())?;
             reader.charge_bytes(ids.iter().map(|id| id.len() as u64).sum())?;
             content_ids.insert(kind.to_owned(), json!(ids));
         }
@@ -174,8 +178,10 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
         .collect();
     if !scopes.is_empty() {
         let mut scope_tables = Map::new();
+        let mut listed = 0;
         for (kind, section) in scopes {
             let columns = read_scope_columns(&reader, section, container.limits())?;
+            count_scope_tables(&mut listed, &columns, container.limits())?;
             reader.charge(
                 columns
                     .iter()

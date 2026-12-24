@@ -40,6 +40,7 @@ expression: value
     },
     "hashes_checked": 40,
     "level": "chunk",
+    "not_reproduced": null,
     "tables": [
       {
         "actual_hash": "0x6b9e4b1457ccb3d7",

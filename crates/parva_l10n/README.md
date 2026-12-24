@@ -12,6 +12,15 @@ Localization: Fluent messages, locale fallback, locale-aware number formatting a
   `format`, `format_attr` and `format_markup` never fail: a message nobody has shows its key (or `⟦key⟧` in
   development mode) and is listed once by `missing()`. Sources are added per locale and content layer with
   `add_source(locale, layer, path, text)`; later layers override earlier ones, and the crate reads no files.
+- No translation source makes Fluent overflow or panic: what would (too deep a nesting, a `\u` escape cut
+  short, a number with more than 18 decimals) is reported and left out, `{{ x }}` and a select on a literal are
+  handed to Fluent in an equivalent spelling, and a message past 100 placeables shows as a missing one does
+  (`over_limit()` lists those that do so when formatted without parameters; its work is in proportion to the
+  sources, and it says what it could not check).
+- What one formatting can ask for is held to about 50 MB. Fluent holds the arguments of a call together and
+  does not count them against its ceiling, so an entry holds at most 16 KiB (`MAX_ENTRY_BYTES`), a call at most
+  32 arguments, those of the calls inside it included (`MAX_CALL_ARGUMENTS`), and the value of a named argument
+  is a string or a number. An entry that breaks one of these is reported and left out.
 - `Arg`: the parameters a message takes: `Int`, `Fx` (exact, no float on the way to the digits), `Text`,
   `Key` (a nested localized name, depth limit 4) and `Date` (spelled out by `calendar-month-<n>` and
   `date-long` messages; ICU date formatting is not used).

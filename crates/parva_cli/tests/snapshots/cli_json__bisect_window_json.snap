@@ -23,6 +23,7 @@ expression: value
     },
     "hashes_checked": 4,
     "level": "tick",
+    "not_reproduced": null,
     "tables": null,
     "tick": 40,
     "window_start": 31

@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use parva_cli::codes::{self, CATALOGUE};
 use parva_cli::{Game, Io, OutputCommand, SimStart, exit, output_schema, run_game, run_tools};
 use parva_content::{DiskSource, Vfs};
-use parva_save::{Replay, ReplayStart, SaveIdentity, SaveOptions, write_replay_file};
+use parva_save::{
+    Limits, Replay, ReplayStart, SaveIdentity, SaveOptions, read_replay_file, write_replay_file,
+};
 use parva_sim::Issuer;
 use serde_json::Value;
 
@@ -2227,6 +2229,126 @@ fn the_new_commands_print_for_people() {
     );
 }
 
+// --- bisect --against a replay that does not reproduce itself ----------------------
+
+/// Writes a copy of `replay` whose recorded hash of `tick` is another one: a
+/// recording this build does not reproduce from there on.
+fn damaged_replay(replay: &Path, tick: u64, to: PathBuf) -> PathBuf {
+    let mut recorded = read_replay_file(replay, &Limits::default()).unwrap();
+    let entry = recorded
+        .tick_hashes
+        .iter_mut()
+        .find(|(at, _)| *at == tick)
+        .unwrap();
+    entry.1 ^= 1;
+    write_replay_file(&to, &recorded, &SaveOptions::default()).unwrap();
+    to
+}
+
+fn bisect_against(replay: &Path, other: &Path) -> Value {
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(replay),
+            "--against",
+            p(other),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    envelope(&out, OutputCommand::Bisect)["result"].clone()
+}
+
+#[test]
+fn bisect_against_says_which_replay_does_not_reproduce_itself() {
+    let dir = scratch("bisect_unreproduced");
+    let (replay, _) = recorded_run(&dir, &[]);
+    let damaged = damaged_replay(&replay, 50, dir.join("damaged.prvr"));
+
+    // Both as recorded: nothing to say.
+    let result = bisect_against(&replay, &replay);
+    assert_eq!(result["not_reproduced"], serde_json::json!([]));
+
+    // Played here, the two agree at every tick; only the recording differs.
+    for (first, second) in [(&replay, &damaged), (&damaged, &replay)] {
+        let result = bisect_against(first, second);
+        assert_eq!(result["diverged"], false, "{result}");
+        assert_eq!(result["hashes_checked"], 100);
+        let found = result["not_reproduced"].as_array().unwrap();
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0]["file"], p(&damaged));
+        assert_eq!(found[0]["tick"], 50);
+        assert_eq!(found[0]["window_start"], 50);
+        assert_ne!(found[0]["recorded_hash"], found[0]["actual_hash"]);
+        assert!(found[0]["error"].is_null());
+    }
+
+    // Both damaged, the first replay first.
+    let other = damaged_replay(&replay, 7, dir.join("other.prvr"));
+    let result = bisect_against(&damaged, &other);
+    assert_eq!(result["not_reproduced"][0]["tick"], 50);
+    assert_eq!(result["not_reproduced"][1]["tick"], 7);
+
+    let out = game(&clean(), &["bisect", p(&replay), "--against", p(&damaged)]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("no divergence"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains(&format!(
+            "warning: {} does not reproduce its own recording: first differing hash at tick 50 (",
+            p(&damaged)
+        )),
+        "{}",
+        out.stdout
+    );
+
+    // Without `--against` there is nothing to list.
+    let out = game(&clean(), &["bisect", p(&replay), "--format", "json"]);
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert!(value["result"]["not_reproduced"].is_null());
+}
+
+/// The comparison of the two replays ends at their first difference; each one is
+/// still checked against its own hashes to its end.
+#[test]
+fn bisect_against_checks_each_replay_past_the_first_difference() {
+    let dir = scratch("bisect_unreproduced_tail");
+    let (replay, _) = recorded_run(&dir, &["--hash-interval", "10"]);
+    let tweaked = dir.join("tweaked.prvr");
+    let out = game(
+        &clean(),
+        &[
+            "run",
+            "--ticks",
+            "100",
+            "--seed",
+            SEED,
+            "--scenario",
+            "tweaked",
+            "--hash-interval",
+            "10",
+            "--replay-out",
+            p(&tweaked),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let damaged = damaged_replay(&tweaked, 70, dir.join("damaged.prvr"));
+
+    let result = bisect_against(&replay, &damaged);
+    assert_eq!(result["diverged"], true);
+    assert_eq!(result["tick"], 0);
+    assert_eq!(result["level"], "cell");
+    let found = result["not_reproduced"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0]["file"], p(&damaged));
+    assert_eq!(found[0]["tick"], 70);
+    // Sparse hashes: the last one that matched was at tick 60.
+    assert_eq!(found[0]["window_start"], 61);
+}
+
 // --- bisect below the tick ----------------------------------------------------------
 
 #[test]
@@ -3947,6 +4069,65 @@ fn validate_checks_the_translations_of_the_layers() {
         "{value}"
     );
     assert!(found.contains(&"l10n.syntax".to_owned()), "{value}");
+}
+
+#[test]
+fn validate_reports_a_translation_nested_too_deeply() {
+    let dir = scratch("translations_deep");
+    let layer = label_layer(&dir);
+    std::fs::create_dir_all(layer.join("l10n")).unwrap();
+    std::fs::write(
+        layer.join("l10n/en.ftl"),
+        format!("harvest-title = Harvest\nextra = {}\n", "{".repeat(20)),
+    )
+    .unwrap();
+    let args = ["validate", "--content", p(&layer)];
+    let (code, value) = json_of(&scoped(), OutputCommand::Validate, &args);
+    assert_eq!(code, 4, "{value}");
+    let found = value["result"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "l10n.syntax")
+        .unwrap_or_else(|| panic!("{value}"));
+    assert_eq!(found["line"], 2, "{value}");
+    assert!(
+        found["file"].as_str().unwrap().ends_with("en.ftl"),
+        "{value}"
+    );
+    assert!(
+        found["message"].as_str().unwrap().contains("nested"),
+        "{value}"
+    );
+}
+
+#[test]
+fn validate_reports_a_translation_past_the_placeable_ceiling() {
+    let dir = scratch("translations_over");
+    let layer = label_layer(&dir);
+    std::fs::create_dir_all(layer.join("l10n")).unwrap();
+    std::fs::write(
+        layer.join("l10n/en.ftl"),
+        format!(
+            "harvest-title = Harvest\nx = x\nbig = {}\nextra = {{{{ big }}}}\n",
+            "{x}".repeat(101)
+        ),
+    )
+    .unwrap();
+    let args = ["validate", "--content", p(&layer)];
+    let (code, value) = json_of(&scoped(), OutputCommand::Validate, &args);
+    assert_eq!(code, 4, "{value}");
+    let found: Vec<_> = value["result"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "l10n.syntax")
+        .map(|diagnostic| (diagnostic["line"].clone(), diagnostic["message"].clone()))
+        .collect();
+    assert_eq!(found.len(), 2, "{value}");
+    assert_eq!(found[0].0, 3, "{value}");
+    assert_eq!(found[1].0, 4, "{value}");
+    assert!(found[1].1.as_str().unwrap().contains("`extra`"), "{value}");
 }
 
 #[test]

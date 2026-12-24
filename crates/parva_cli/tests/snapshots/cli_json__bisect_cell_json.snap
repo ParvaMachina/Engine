@@ -39,6 +39,7 @@ expression: value
     },
     "hashes_checked": 0,
     "level": "cell",
+    "not_reproduced": [],
     "tables": [
       {
         "actual_hash": "0xe08544f233afddb7",

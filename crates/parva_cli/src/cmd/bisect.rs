@@ -15,7 +15,11 @@
 //!   so the rows are a range, not a row.
 //! - **a second replay** (`--against`): both replays are played here, tick by
 //!   tick, so the reference's cells exist too. The answer is the first tick, the
-//!   tables, and the cells that differ: table, row, column and both values.
+//!   tables, and the cells that differ: table, row, column and both values. The
+//!   two are compared as this build plays them, so each is also checked against
+//!   its own hashes: one that this build does not reproduce is named, with the
+//!   first tick whose hash differs, since it is then no reference for the run
+//!   that recorded it.
 //!
 //! A replay with content swaps is played with its swaps. Finding a divergence
 //! is the command's result, so it exits `0`; `diverged: false` says the run
@@ -26,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use parva_save::ReplayStart;
-use parva_sim::{Sim, diff};
+use parva_sim::{Sim, TickReport, diff};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -34,7 +38,7 @@ use super::columns::{ColumnDiff, ColumnHashes, ReferenceColumns};
 use super::diff::ChangeOut;
 use super::playback::Player;
 use super::replay::{Prepared, prepare};
-use super::run::{TRACE_FORMAT, Trace, TraceTick};
+use super::run::{MAX_TICKS, TRACE_FORMAT, Trace, TraceTick};
 use super::state::check_playable;
 use super::{ContentArgs, GameInfo, hash, path_text, read_file};
 use crate::codes;
@@ -90,6 +94,28 @@ pub struct TableDiff {
     pub actual_hash: Option<String>,
 }
 
+/// With `--against`: a replay that this build does not play the way it was
+/// recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct NotReproduced {
+    /// The replay file.
+    pub file: String,
+    /// The first recorded tick whose hash differs, or the tick that could not be
+    /// played.
+    pub tick: u64,
+    /// First tick that can be the divergence: the tick after the last matching
+    /// hash. Equals `tick` when the replay keeps a hash of every tick.
+    pub window_start: u64,
+    /// The hash the replay recorded for `tick`; `null` when `tick` could not be
+    /// played.
+    pub recorded_hash: Option<String>,
+    /// This build's hash at `tick`; `null` when `tick` could not be played.
+    pub actual_hash: Option<String>,
+    /// Why `tick` could not be played, after the comparison had ended; `null`
+    /// for a differing hash.
+    pub error: Option<String>,
+}
+
 /// Result of `bisect`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BisectResult {
@@ -130,10 +156,51 @@ pub struct BisectResult {
     pub changes_truncated: Option<bool>,
     /// Hashes compared before the divergence (or in all, when none).
     pub hashes_checked: u64,
+    /// With `--against`: the replays that do not reproduce their own recorded
+    /// hashes, the first one first; empty when both do. `null` otherwise.
+    pub not_reproduced: Option<Vec<NotReproduced>>,
 }
 
 impl Render for BisectResult {
     fn text(&self) -> String {
+        let mut text = self.comparison_text();
+        for replay in self.not_reproduced.iter().flatten() {
+            text.push('\n');
+            text.push_str(&replay.text());
+        }
+        text
+    }
+}
+
+impl NotReproduced {
+    fn text(&self) -> String {
+        let how = match &self.error {
+            Some(error) => format!("tick {} could not be played: {error}", self.tick),
+            None => {
+                let mut how = format!(
+                    "first differing hash at tick {} (recorded {}, got {})",
+                    self.tick,
+                    self.recorded_hash.as_deref().unwrap_or("-"),
+                    self.actual_hash.as_deref().unwrap_or("-")
+                );
+                if self.window_start < self.tick {
+                    how.push_str(&format!(
+                        "; the run can have diverged from tick {} on",
+                        self.window_start
+                    ));
+                }
+                how
+            }
+        };
+        format!(
+            "warning: {} does not reproduce its own recording: {how}",
+            self.file
+        )
+    }
+}
+
+impl BisectResult {
+    fn comparison_text(&self) -> String {
         if !self.diverged {
             return format!(
                 "{}: no divergence ({} hashes compared against {})",
@@ -317,6 +384,7 @@ fn clean_result(
         changes: None,
         changes_truncated: None,
         hashes_checked: checked,
+        not_reproduced: None,
     }
 }
 
@@ -494,7 +562,91 @@ fn against_hashes(
     ))
 }
 
-/// Plays two replays side by side and compares their worlds after every tick.
+/// A replay being played next to another, and what is known about whether this
+/// build plays it the way it was recorded.
+struct Checked<'a> {
+    player: Player<'a>,
+    file: String,
+    /// Recorded hashes compared so far: the index of the next one.
+    next_hash: usize,
+    last_match: Option<u64>,
+    mismatch: Option<NotReproduced>,
+}
+
+impl<'a> Checked<'a> {
+    fn new(game: &'a dyn Game, prepared: Prepared, file: &Path) -> Checked<'a> {
+        Checked {
+            player: Player::new(game, prepared),
+            file: path_text(file),
+            next_hash: 0,
+            last_match: None,
+            mismatch: None,
+        }
+    }
+
+    /// Plays the next tick and, until a first one differs, compares its hash with
+    /// the one the replay recorded for it.
+    fn step(&mut self) -> Result<TickReport, CliError> {
+        let tick = self.player.sim.tick();
+        let report = self.player.step()?;
+        let replay = &self.player.replay;
+        if self.mismatch.is_none()
+            && let Some(&(recorded_tick, recorded)) = replay.tick_hashes.get(self.next_hash)
+            && recorded_tick == tick
+        {
+            self.next_hash += 1;
+            if recorded == report.hash {
+                self.last_match = Some(tick);
+            } else {
+                self.mismatch = Some(NotReproduced {
+                    recorded_hash: Some(hash(recorded)),
+                    actual_hash: Some(hash(report.hash)),
+                    ..self.not_reproduced(tick)
+                });
+            }
+        }
+        Ok(report)
+    }
+
+    fn not_reproduced(&self, tick: u64) -> NotReproduced {
+        NotReproduced {
+            file: self.file.clone(),
+            tick,
+            window_start: self
+                .last_match
+                .map_or(self.player.replay.start_tick, |tick| tick + 1),
+            recorded_hash: None,
+            actual_hash: None,
+            error: None,
+        }
+    }
+
+    /// Plays on, past where the comparison of the two replays ended, to the last
+    /// recorded hash (at most [`MAX_TICKS`] from the start). A tick that cannot be
+    /// played does not undo the comparison: the replay is then one this build
+    /// does not reproduce.
+    fn finish(mut self) -> Option<NotReproduced> {
+        let replay = &self.player.replay;
+        let end = replay
+            .tick_hashes
+            .last()
+            .map_or(replay.start_tick, |&(tick, _)| tick.saturating_add(1))
+            .min(replay.start_tick.saturating_add(MAX_TICKS));
+        while self.mismatch.is_none() && self.player.sim.tick() < end {
+            let tick = self.player.sim.tick();
+            if let Err(error) = self.step() {
+                self.mismatch = Some(NotReproduced {
+                    error: Some(error.message),
+                    ..self.not_reproduced(tick)
+                });
+            }
+        }
+        self.mismatch
+    }
+}
+
+/// Plays two replays side by side and compares their worlds after every tick,
+/// then each one to its end against its own hashes.
 fn against(
     game: &dyn Game,
     args: &BisectArgs,
@@ -526,10 +678,11 @@ fn against(
         end_tick,
         "the shorter of the two replays is not one a command can play to its end",
     )?;
-    let mut mine = Player::new(game, first);
-    let mut reference = Player::new(game, second);
+    let mut mine = Checked::new(game, first, &args.file);
+    let mut reference = Checked::new(game, second, other);
 
     let mut checked = 0u64;
+    let mut result = None;
     for tick in start_tick..end_tick {
         let actual = mine.step()?;
         let expected = reference.step()?;
@@ -537,8 +690,9 @@ fn against(
         if actual.hash == expected.hash {
             continue;
         }
-        let found = diff(reference.sim.world(), mine.sim.world(), args.limit);
-        let tables = diff_tables(&table_hashes(&reference.sim), &mine.sim);
+        let (ours, theirs) = (&mine.player.sim, &reference.player.sim);
+        let found = diff(theirs.world(), ours.world(), args.limit);
+        let tables = diff_tables(&table_hashes(theirs), ours);
         let changes: Vec<ChangeOut> = found.changes.iter().map(ChangeOut::of).collect();
         let level = if found.cells().next().is_some() {
             "cell"
@@ -547,7 +701,7 @@ fn against(
         } else {
             "table"
         };
-        return Ok(BisectResult {
+        result = Some(BisectResult {
             diverged: true,
             tick: Some(tick),
             window_start: Some(tick),
@@ -561,6 +715,15 @@ fn against(
             hashes_checked: checked - 1,
             ..clean_result(game, args, "replay".to_owned(), 0)
         });
+        break;
     }
-    Ok(clean_result(game, args, "replay".to_owned(), checked))
+    Ok(BisectResult {
+        not_reproduced: Some(
+            [mine.finish(), reference.finish()]
+                .into_iter()
+                .flatten()
+                .collect(),
+        ),
+        ..result.unwrap_or_else(|| clean_result(game, args, "replay".to_owned(), checked))
+    })
 }

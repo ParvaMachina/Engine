@@ -66,10 +66,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use parva_sim::{
     EVENT_NONE_OPTION, MAX_CHOICE_OPTIONS, OPTION_COLUMNS, OptionColumn, OptionEncoding, RefMapper,
 };
-use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error, SeqAccess, Visitor};
 
 use crate::codec::Codec;
-use crate::container::{Container, Count, SectionReader};
+use crate::container::{Container, Count, Lists, SectionReader};
 use crate::doc::{ALIVE_LINK, DocTable, SaveDoc, read_content_ids};
 use crate::error::SaveError;
 use crate::limits::Limits;
@@ -113,6 +113,15 @@ pub(crate) fn option_sections(
             continue;
         };
         let name = option_section(&kind);
+        // The reader's ceiling on the options of all the definitions together.
+        let options: u64 = lists.iter().map(|list| list.len() as u64).sum();
+        if options > limits.max_total_option_names() {
+            return Err(SaveError::limit(
+                format!("options of content kind `{kind}`"),
+                limits.max_total_option_names(),
+                options,
+            ));
+        }
         let bytes = encode_payload(&name, &lists)?;
         check_payload_len(&name, &bytes, limits.max_section_len)?;
         sections.push(Section::new(name, codec, bytes));
@@ -139,33 +148,148 @@ fn current_options<'a>(
     Ok(Some(lists))
 }
 
-/// The option ids of one definition, read no further than a choice can hold: the
-/// ceiling has to stop the reading, not judge what was already read, or a small
-/// compressed section of empty ids takes memory without bound.
-struct OptionList(Vec<String>);
+/// The option ids of every definition of a kind, as a save holds them. A file of
+/// a few bytes can list millions, so they share one buffer: an id costs its text
+/// and four bytes, not an allocation of its own.
+#[derive(Default)]
+struct SavedOptions {
+    /// Every id, one after the other.
+    text: String,
+    /// Where each id ends in `text`.
+    ends: Vec<u32>,
+    /// Where the ids of each definition end in `ends`.
+    lists: Vec<u32>,
+}
 
-impl<'de> Deserialize<'de> for OptionList {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<OptionList, D::Error> {
-        struct ListVisitor;
-        impl<'de> Visitor<'de> for ListVisitor {
-            type Value = OptionList;
+impl SavedOptions {
+    /// The number of definitions.
+    fn len(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// The option ids of the definition at `def`.
+    fn get(&self, def: usize) -> Option<OptionList<'_>> {
+        let end = *self.lists.get(def)? as usize;
+        let start = def
+            .checked_sub(1)
+            .and_then(|before| self.lists.get(before))
+            .map_or(0, |start| *start as usize);
+        Some(OptionList {
+            options: self,
+            start,
+            end,
+        })
+    }
+
+    fn id(&self, at: usize) -> &str {
+        let start = at
+            .checked_sub(1)
+            .map_or(0, |before| self.ends[before] as usize);
+        &self.text[start..self.ends[at] as usize]
+    }
+}
+
+/// The option ids of one definition in [`SavedOptions`].
+#[derive(Clone, Copy)]
+struct OptionList<'a> {
+    options: &'a SavedOptions,
+    start: usize,
+    end: usize,
+}
+
+impl<'a> OptionList<'a> {
+    fn len(self) -> usize {
+        self.end - self.start
+    }
+
+    fn get(self, at: usize) -> Option<&'a str> {
+        (at < self.len()).then(|| self.options.id(self.start + at))
+    }
+
+    fn ids(self) -> impl Iterator<Item = &'a str> {
+        (self.start..self.end).map(move |at| self.options.id(at))
+    }
+}
+
+/// An offset into [`SavedOptions`].
+fn offset<E: Error>(at: usize) -> Result<u32, E> {
+    u32::try_from(at).map_err(|_| E::custom("the option ids are too long"))
+}
+
+impl<'de> Deserialize<'de> for SavedOptions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<SavedOptions, D::Error> {
+        struct Lists;
+        impl<'de> Visitor<'de> for Lists {
+            type Value = SavedOptions;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the option ids of every definition")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SavedOptions, A::Error> {
+                let mut options = SavedOptions::default();
+                while seq.next_element_seed(List(&mut options))?.is_some() {
+                    let end = offset(options.ends.len())?;
+                    options.lists.push(end);
+                }
+                Ok(options)
+            }
+        }
+
+        // One definition's list, read no further than a choice can hold: the
+        // ceiling has to stop the reading, not judge what was already read.
+        struct List<'a>(&'a mut SavedOptions);
+        impl<'de> DeserializeSeed<'de> for List<'_> {
+            type Value = ();
+
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+                deserializer.deserialize_seq(self)
+            }
+        }
+        impl<'de> Visitor<'de> for List<'_> {
+            type Value = ();
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(f, "at most {MAX_CHOICE_OPTIONS} option ids")
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<OptionList, A::Error> {
-                let mut list = Vec::new();
-                while let Some(id) = seq.next_element::<String>()? {
-                    if list.len() == MAX_CHOICE_OPTIONS {
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                let mut read = 0;
+                while seq.next_element_seed(Id(self.0))?.is_some() {
+                    if read == MAX_CHOICE_OPTIONS {
                         return Err(Error::custom("a definition has too many options"));
                     }
-                    list.push(id);
+                    read += 1;
                 }
-                Ok(OptionList(list))
+                Ok(())
             }
         }
-        deserializer.deserialize_seq(ListVisitor)
+
+        // One id, appended to the buffer without a `String` of its own.
+        struct Id<'a>(&'a mut SavedOptions);
+        impl<'de> DeserializeSeed<'de> for Id<'_> {
+            type Value = ();
+
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+                deserializer.deserialize_str(self)
+            }
+        }
+        impl<'de> Visitor<'de> for Id<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an option id")
+            }
+
+            fn visit_str<E: Error>(self, id: &str) -> Result<(), E> {
+                self.0.text.push_str(id);
+                let end = offset(self.0.text.len())?;
+                self.0.ends.push(end);
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(Lists)
     }
 }
 
@@ -176,25 +300,31 @@ fn read_option_ids(
     section: &str,
     ids: usize,
     limits: &Limits,
-) -> Result<Vec<Vec<String>>, SaveError> {
-    let lists: Vec<OptionList> = reader.postcard(
+) -> Result<SavedOptions, SaveError> {
+    let lists: SavedOptions = reader.decode_lists(
         section,
         limits.max_section_len,
-        Some(Count {
+        Count {
             max: ids as u64,
             dump_values_each: 1,
-        }),
+        },
+        Lists {
+            strings_before: 0,
+            max_total: limits.max_total_option_names(),
+        },
     )?;
-    let lists: Vec<Vec<String>> = lists.into_iter().map(|list| list.0).collect();
     if lists.len() != ids {
         return Err(SaveError::malformed(
             section,
             "it does not have one option list for every id of the kind",
         ));
     }
-    for list in &lists {
+    for def in 0..lists.len() {
         let mut seen = BTreeSet::new();
-        if list.iter().any(|id| !seen.insert(id.as_str())) {
+        if lists
+            .get(def)
+            .is_some_and(|list| list.ids().any(|id| !seen.insert(id)))
+        {
             return Err(SaveError::malformed(
                 section,
                 "a definition lists an option twice",
@@ -441,7 +571,7 @@ impl std::fmt::Display for OptionRefusal {
 /// The options of one content kind, in the save and now.
 struct OptionRemap {
     /// The option ids of each saved content index.
-    saved: Vec<Vec<String>>,
+    saved: SavedOptions,
     /// Current position of each saved option, per saved content index; `None`
     /// for a definition that is gone (its own reference is refused).
     mapping: Vec<Option<Vec<Option<u32>>>>,
@@ -919,15 +1049,15 @@ fn option_remap(
         return Ok(None);
     };
     let mut identity = true;
-    let mapped = saved
-        .iter()
+    let mapped = (0..saved.len())
         .zip(mapping)
-        .map(|(options, def)| {
+        .map(|(at, def)| {
+            let options = saved.get(at)?;
             let now = current.get(usize::try_from((*def)?).ok()?)?;
-            identity &= now == options;
+            identity &= now.iter().map(String::as_str).eq(options.ids());
             Some(
                 options
-                    .iter()
+                    .ids()
                     .map(|option| {
                         let at = now.iter().position(|other| other == option)?;
                         u32::try_from(at).ok()

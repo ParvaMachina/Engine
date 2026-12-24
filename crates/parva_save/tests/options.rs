@@ -416,6 +416,11 @@ fn with_options(lists: &[Vec<String>]) -> Vec<u8> {
 
 /// The save with its option id section replaced by `raw`.
 fn with_option_bytes(raw: Vec<u8>) -> Vec<u8> {
+    with_section(SECTION, raw)
+}
+
+/// The save with the section `name` replaced by `raw`.
+fn with_section(name: &str, raw: Vec<u8>) -> Vec<u8> {
     let limits = Limits::default();
     let container = Container::parse(save(), ContainerKind::Save, &limits).unwrap();
     let mut header = container.header().clone();
@@ -423,7 +428,7 @@ fn with_option_bytes(raw: Vec<u8>) -> Vec<u8> {
         .sections
         .iter()
         .map(|entry| {
-            let payload = if entry.name == SECTION {
+            let payload = if entry.name == name {
                 raw.clone()
             } else {
                 container.reader().bytes(&entry.name, u64::MAX).unwrap()
@@ -461,6 +466,222 @@ fn a_damaged_option_table_is_refused() {
     .unwrap_err();
     assert!(
         matches!(&error, SaveError::ContentRefOutOfRange { kind, len: 1, .. } if kind == "event option"),
+        "{error}"
+    );
+}
+
+/// The lists of one section share a ceiling, for options and scope tables alike
+/// (32 and 8 times `max_list_names`): each list being short does not bound them
+/// together.
+#[test]
+fn the_lists_of_a_section_have_a_ceiling_together() {
+    let limits = Limits {
+        max_list_names: 2,
+        ..Limits::default()
+    };
+    let expect = Expect {
+        content_fingerprint: Some(SAME),
+        ..Expect::default()
+    };
+    let load = |bytes| load_save(bytes, &registry(OLD, true), &expect, &limits);
+    load(save()).unwrap();
+
+    // Two lists, each within what a choice can hold, 65 options together.
+    let numbered = |count: usize| (0..count).map(|at| at.to_string()).collect::<Vec<_>>();
+    let error = load(with_options(&[numbered(40), numbered(25)]))
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(error, SaveError::LimitExceeded { limit: 64, .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains(SECTION), "{error}");
+
+    let scopes: Vec<(String, Vec<String>)> = vec![("z".to_owned(), owned(&["country"; 17]))];
+    let error = load(with_section(
+        "scope_tables/event",
+        postcard::to_allocvec(&scopes).unwrap(),
+    ))
+    .map(|_| ())
+    .unwrap_err();
+    assert!(
+        matches!(error, SaveError::LimitExceeded { limit: 16, .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("scope_tables/event"), "{error}");
+}
+
+#[test]
+fn the_default_ceiling_covers_option_lists() {
+    // One list that declares 8,388,609 names: refused on the count alone.
+    let claim = vec![2, 0x81, 0x80, 0x80, 0x04];
+    let expect = Expect {
+        content_fingerprint: Some(SAME),
+        ..Expect::default()
+    };
+    let error = load_save(
+        with_option_bytes(claim),
+        &registry(OLD, true),
+        &expect,
+        &Limits::default(),
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SaveError::LimitExceeded {
+                limit: 8_388_608,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// A save of [`world`] under `registry`, with `max_list_names` as the ceiling.
+fn written(registry: &TableRegistry, max_list_names: u64) -> Result<(), SaveError> {
+    encode_snapshot(
+        &world(false).snapshot(),
+        &SimResume::default(),
+        &identity(),
+        registry,
+        &SaveOptions {
+            limits: Limits {
+                max_list_names,
+                ..Limits::default()
+            },
+            ..SaveOptions::default()
+        },
+    )
+    .map(|_| ())
+}
+
+fn refused_to_write(registry: &TableRegistry, max_list_names: u64, what: &str) {
+    let error = written(registry, max_list_names).unwrap_err();
+    assert!(
+        matches!(error, SaveError::LimitExceeded { .. }),
+        "{what}: {error}"
+    );
+    assert!(error.to_string().contains(what), "{error}");
+}
+
+/// What the reader would refuse is not written.
+#[test]
+fn lists_over_their_ceiling_together_are_not_written() {
+    // Two ids, and 80 options in their two lists.
+    let mut many = registry(OLD, false);
+    let numbered: Vec<String> = (0..40).map(|at| at.to_string()).collect();
+    many.set_option_ids("event", vec![numbered.clone(), numbered])
+        .unwrap();
+    written(&many, 3).unwrap();
+    refused_to_write(&many, 2, "options of content kind");
+    refused_to_write(&many, 1, "ids of content kind");
+
+    // Nine declarations of two tables each.
+    let mut declared = registry(OLD, false);
+    let mut handlers = EventHandlers::new();
+    for at in 0..6 {
+        handlers
+            .add(
+                EventHandler::new(EventKind(1000 + at), "scoped", Access::new(), noop)
+                    .with_payload(chosen_layout("event", vec!["country"; 2])),
+            )
+            .unwrap();
+    }
+    declared.declare_event_payloads(&handlers).unwrap();
+    written(&declared, 3).unwrap();
+    refused_to_write(&declared, 2, "scope tables of all content kinds");
+
+    // Two content kinds, neither over that ceiling by itself: six names and twelve.
+    let mut two = registry(OLD, false);
+    let mut handlers = EventHandlers::new();
+    for at in 0..6 {
+        handlers
+            .add(
+                EventHandler::new(EventKind(1000 + at), "scoped", Access::new(), noop)
+                    .with_payload(chosen_layout("other", vec!["country"; 2])),
+            )
+            .unwrap();
+    }
+    two.set_content_ids("other", owned(&["a", "b"]), BTreeMap::new())
+        .unwrap()
+        .declare_event_payloads(&handlers)
+        .unwrap();
+    written(&two, 3).unwrap();
+    refused_to_write(&two, 2, "scope tables of all content kinds");
+
+    // Nine content kinds of two ids each, over the ceiling of all of them.
+    let mut kinds = registry(OLD, false);
+    for at in 0..8 {
+        let kind = format!("k{at}");
+        kinds.declare_content_kind(&kind).unwrap();
+        kinds
+            .set_content_ids(&kind, owned(&["a", "b"]), BTreeMap::new())
+            .unwrap();
+    }
+    written(&kinds, 3).unwrap();
+    refused_to_write(&kinds, 2, "ids of all content kinds");
+}
+
+/// As many definitions as the content loader takes, with everything a save lists
+/// for them: the ids, a table under each of the engine's four declarations and two
+/// options each. It is written, loaded and dumped under the default ceilings; one
+/// definition more is not written.
+#[test]
+fn a_save_of_the_largest_content_is_written_and_loaded() {
+    const DEFINITIONS: usize = 262_144;
+    let registry = |definitions: usize| {
+        let scope_tables = vec!["country"; definitions];
+        let mut handlers = EventHandlers::new();
+        // The two payload layouts of the engine's events that name a scope row.
+        for kind in [EventKind::FIRE, EventKind::CHOICE_CHOSEN] {
+            handlers
+                .add(
+                    EventHandler::new(kind, "scoped", Access::new(), noop)
+                        .with_payload(chosen_layout("event", scope_tables.clone())),
+                )
+                .unwrap();
+        }
+        for column in row_columns("event", scope_tables) {
+            handlers.declare_row_column(column).unwrap();
+        }
+        let ids = (0..definitions).map(|at| format!("e{at}")).collect();
+        let mut options = vec![owned(&["a", "b"]); definitions];
+        options[0] = owned(&["a", "b", "c"]);
+        options[1] = owned(&["x", "y"]);
+        let mut registry = TableRegistry::new();
+        registry
+            .register::<CountryTable>()
+            .unwrap()
+            .register::<EventHistoryTable>()
+            .unwrap()
+            .register::<PendingChoiceTable>()
+            .unwrap()
+            .set_content_ids("event", ids, BTreeMap::new())
+            .unwrap()
+            .declare_event_payloads(&handlers)
+            .unwrap()
+            .set_option_ids("event", options)
+            .unwrap();
+        registry
+    };
+    let largest = registry(DEFINITIONS);
+    let bytes = encode(&world(false), &largest).unwrap();
+    let expect = Expect {
+        content_fingerprint: Some(SAME),
+        ..Expect::default()
+    };
+    load_save(bytes.clone(), &largest, &expect, &Limits::default()).unwrap();
+    let dumped = parva_save::dump_json(bytes, &Limits::default()).unwrap();
+    assert_eq!(
+        dumped["content_ids"]["event"].as_array().unwrap().len(),
+        DEFINITIONS
+    );
+
+    let error = encode(&world(false), &registry(DEFINITIONS + 1)).unwrap_err();
+    assert!(
+        matches!(error, SaveError::LimitExceeded { limit: 262_144, .. }),
         "{error}"
     );
 }

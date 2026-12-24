@@ -19,6 +19,7 @@
 //! exactly those again. A replay without internal commands has no `derived`
 //! section and is byte for byte what it was before the lane existed.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use parva_sim::{
@@ -419,8 +420,9 @@ pub(crate) fn decode_replay_with(
         reader.postcard(
             REPLAY_DERIVED,
             limits.max_section_len,
+            // Both lanes share the record ceiling.
             Some(Count {
-                max: limits.max_records,
+                max: limits.max_records.saturating_sub(commands.len() as u64),
                 dump_values_each: VALUES_PER_COMMAND,
             }),
         )?
@@ -595,19 +597,16 @@ fn check_swaps(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
         }
         previous = swap.tick;
     }
+    // Sets, not scans: both lists come from the file and may hold `max_records`
+    // entries each.
+    let wanted: BTreeSet<[u8; 32]> = replay.swaps.iter().map(|swap| swap.fingerprint).collect();
+    let mut seen = BTreeSet::new();
     let mut total = 0u64;
     for (index, content) in replay.contents.iter().enumerate() {
-        if replay.contents[..index]
-            .iter()
-            .any(|earlier| earlier.fingerprint == content.fingerprint)
-        {
+        if !seen.insert(content.fingerprint) {
             return Err(bad(format!("content {index} is embedded twice")));
         }
-        if !replay
-            .swaps
-            .iter()
-            .any(|swap| swap.fingerprint == content.fingerprint)
-        {
+        if !wanted.contains(&content.fingerprint) {
             return Err(bad(format!("content {index} belongs to no content swap")));
         }
         total = total.saturating_add(content.bundle.len() as u64);

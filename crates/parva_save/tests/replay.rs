@@ -1012,6 +1012,53 @@ fn malformed_swap_lanes_are_refused_when_written_and_when_read() {
     }
 }
 
+/// Both lists come from the file, so checking one against the other must not
+/// cost their product: that took minutes at this length. The deadline is far above
+/// what the check needs and far below what a scan per entry would.
+#[test]
+fn many_content_swaps_are_checked_in_reasonable_time() {
+    const COUNT: u64 = 200_000;
+    let mut replay = recorded_with_swaps();
+    let fingerprint = |index: u64| {
+        let mut bytes = [0u8; 32];
+        bytes[24..].copy_from_slice(&index.to_be_bytes());
+        bytes
+    };
+    replay.swaps = (0..COUNT)
+        .map(|index| ReplaySwap {
+            tick: replay.end_tick,
+            fingerprint: fingerprint(index),
+        })
+        .collect();
+    // In reverse, so that a scan of the swaps would not find an entry early.
+    replay.contents = (0..COUNT)
+        .rev()
+        .map(|index| ReplayContent {
+            fingerprint: fingerprint(index),
+            bundle: Vec::new(),
+        })
+        .collect();
+
+    let (done, deadline) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let options = SaveOptions::default();
+        let bytes = encode_replay(&replay, &options).unwrap();
+        let read = decode_replay(bytes, &Limits::default()).unwrap();
+        assert!(read == replay);
+        // A repeat at the very end is still found.
+        replay.contents.push(replay.contents[0].clone());
+        let error = encode_replay(&replay, &options).unwrap_err();
+        done.send(error.to_string()).unwrap();
+    });
+    let error = deadline
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the swap checks finish in time");
+    assert!(
+        error.contains(&format!("content {COUNT} is embedded twice")),
+        "{error}"
+    );
+}
+
 #[test]
 fn an_embedded_bundle_over_the_ceiling_is_refused() {
     let mut replay = recorded_with_swaps();

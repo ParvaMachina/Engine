@@ -18,13 +18,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use fixed_decimal::{Decimal, SignedRoundingMode, UnsignedRoundingMode};
-use fluent_bundle::FluentValue;
 use fluent_bundle::types::{FluentNumber, FluentNumberStyle};
+use fluent_bundle::{FluentArgs, FluentValue, builtins};
 use icu_decimal::options::{DecimalFormatterOptions, GroupingStrategy};
 use icu_decimal::{DecimalFormatter, DecimalFormatterPreferences};
 use parva_det::Fx;
 
 use crate::Locale;
+use crate::guard::MAX_DECIMALS;
 
 /// The decimal formatters of one locale.
 pub(crate) struct NumberFormat {
@@ -126,6 +127,25 @@ impl Drop for ActiveFormat {
         let previous = self.previous.take();
         ACTIVE.with(|active| *active.borrow_mut() = previous);
     }
+}
+
+/// Fluent's `NUMBER()` with its digit options held to what Fluent can take: past
+/// [`MAX_DECIMALS`] plural selection overflows, and Fluent's own text allocates what
+/// the option asks for.
+pub(crate) fn number_function<'a>(
+    positional: &[FluentValue<'a>],
+    named: &FluentArgs,
+) -> FluentValue<'a> {
+    let mut value = builtins::NUMBER(positional, named);
+    if let FluentValue::Number(number) = &mut value {
+        let options = &mut number.options;
+        let held = |digits: Option<usize>, most: usize| digits.map(|digits| digits.min(most));
+        options.minimum_fraction_digits = held(options.minimum_fraction_digits, MAX_DECIMALS);
+        options.maximum_fraction_digits = held(options.maximum_fraction_digits, MAX_DECIMALS);
+        // The most that means anything for a number.
+        options.minimum_integer_digits = held(options.minimum_integer_digits, 21);
+    }
+    value
 }
 
 /// The function installed with `FluentBundle::set_formatter`.

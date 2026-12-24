@@ -18,6 +18,13 @@
 //! * [`markup`] is the tag language translators use for bold, colour, icons and links; the
 //!   grammar is defined and checked here so that the UI and `validate` agree.
 //! * [`check`] compares a locale with the base locale and validates syntax and markup.
+//! * No source ends the process. One whose placeables and calls nest deeper than
+//!   [`MAX_PLACEABLE_DEPTH`] is reported and skipped whole (the Fluent parser is
+//!   recursive); a message past Fluent's ceiling of 100 placeables shows as a missing
+//!   one does, and is listed by [`Localization::format_errors`] with its position. An
+//!   entry over [`MAX_ENTRY_BYTES`], a call over [`MAX_CALL_ARGUMENTS`] or a named
+//!   argument that is not a string or a number is left out, which holds what one
+//!   formatting can ask for to about 50 MB.
 //! * A content text key is dotted and a Fluent id cannot be: [`message_id`] turns the
 //!   dots into hyphens, and every lookup applies it.
 //!
@@ -29,9 +36,11 @@
 //! [`Localization::add_source`] in layer order.
 
 mod arg;
+mod budget;
 pub mod casing;
 mod check;
 mod error;
+mod guard;
 mod locale;
 mod localization;
 pub mod markup;
@@ -42,6 +51,7 @@ mod text_key;
 pub use arg::{Arg, DateParts, MessageRef};
 pub use check::{Report, check};
 pub use error::{DiagKind, L10nDiag, L10nError};
+pub use guard::{MAX_CALL_ARGUMENTS, MAX_ENTRY_BYTES, MAX_PLACEABLE_DEPTH};
 pub use locale::Locale;
 pub use localization::{Localization, MissingMode};
 pub use text_key::message_id;

@@ -286,6 +286,7 @@ pub(crate) fn read(layers: &[ContentLayer], base_tag: &str) -> Translations {
         diagnostics.extend(found.iter().map(source_finding));
         locales.insert(source.locale.clone());
     }
+    diagnostics.extend(all.over_limit().iter().map(source_finding));
     let base_names = check(&all, &Localization::new(base.clone(), &[]), &[]).missing_in_other;
 
     for locale in locales.iter().filter(|locale| **locale != base) {

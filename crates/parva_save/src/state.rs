@@ -58,7 +58,7 @@ use crate::codec::Codec;
 use crate::container::{
     Container, Count, SectionReader, VALUES_PER_COLUMN, VALUES_PER_MARK, encode_container,
 };
-use crate::doc::{DocTable, content_ids_section, read_content_ids};
+use crate::doc::{DocTable, content_ids_section, count_content_ids, read_content_ids};
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::limits::Limits;
@@ -278,8 +278,10 @@ pub fn encode_snapshot(
     check_sim_state(&sim_state, &options.limits)?;
     let sim_state = encode_payload(names::SIM_STATE, &sim_state)?;
     sections.push(Section::new(names::SIM_STATE, codec, sim_state));
+    let mut listed = 0;
     for kind in registry.content_kinds() {
         let ids = &registry.kind_ids(kind)?.ids;
+        count_content_ids(&mut listed, ids.len(), &options.limits)?;
         sections.push(content_ids_section(kind, ids, codec, &options.limits)?);
     }
     sections.extend(scope_sections(registry, codec, &options.limits)?);

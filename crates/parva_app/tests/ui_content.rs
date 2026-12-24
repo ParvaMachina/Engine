@@ -853,6 +853,41 @@ fn translations_load_in_layer_order_and_a_syntax_error_has_a_position() {
     assert_eq!(turkish.format("two", &[]), "Mod two");
 }
 
+/// The path of a start and of a hot reload: a file that nests past the ceiling of
+/// `parva_l10n` is a diagnostic, and the load goes on without it.
+#[test]
+fn a_translation_file_nested_too_deeply_is_reported_and_skipped() {
+    let mut base = MemorySource::new();
+    base.insert_file("en/a.ftl", "one = Base one\n")
+        .expect("path");
+    let mut l10n = english();
+    FtlLayers::new(vec![FtlLayer::new("base", base.clone())])
+        .load_into(&mut l10n)
+        .expect("loads");
+    let version = l10n.version();
+
+    let mut top = MemorySource::new();
+    let deep = format!("one = Mod one\ntwo = {}\n", "{".repeat(20));
+    top.insert_file("en/deep.ftl", deep).expect("path");
+    top.insert_file("en/fine.ftl", "three = Mod three\n")
+        .expect("path");
+    let load = FtlLayers::new(vec![FtlLayer::new("base", base), FtlLayer::new("mod", top)])
+        .load_into(&mut l10n)
+        .expect("loads");
+    assert!(l10n.version() > version);
+    assert_eq!(l10n.format("one", &[]), "Base one");
+    assert_eq!(l10n.format("three", &[]), "Mod three");
+    let [diagnostic] = &load.diagnostics[..] else {
+        panic!("{:?}", load.diagnostics);
+    };
+    assert_eq!(
+        (diagnostic.layer.as_str(), diagnostic.path.as_str()),
+        ("mod", "en/deep.ftl")
+    );
+    assert_eq!(diagnostic.line, 2);
+    assert!(diagnostic.message.contains("nested"), "{diagnostic}");
+}
+
 #[test]
 fn translations_over_a_ceiling_are_refused_and_the_old_messages_stay() {
     let mut good = MemorySource::new();

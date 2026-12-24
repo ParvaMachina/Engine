@@ -41,6 +41,11 @@ pub const OLDEST_READABLE_VERSION: u16 = 1;
 const HEADER_LEN: usize = 4 + 2 + 8 + 4;
 const CRC_LEN: usize = 4;
 
+/// Largest magnitude of a coordinate of a province's centre. The difference of two
+/// such coordinates fits `i32` and a squared distance fits `i64`. A baker writes
+/// centres inside the raster, far below this.
+const MAX_CENTER: u32 = (i32::MAX / 2) as u32;
+
 /// Why an artifact could not be read or built.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
@@ -189,13 +194,26 @@ impl BakedMap {
                 )));
             }
             let [min_x, min_y, max_x, max_y] = province.aabb;
+            // `x` is unwrapped across the seam, so it may leave the raster on either
+            // side; only a width `max_x - min_x + 1` that does not fit is refused.
             if min_x > max_x
+                || max_x.checked_sub(min_x).is_none_or(|span| span == i32::MAX)
                 || min_y > max_y
                 || min_y < 0
                 || i64::from(max_y) >= i64::from(size.height)
             {
                 return Err(FormatError::Invalid(format!(
                     "province {} has an invalid bounding box",
+                    province.id.0
+                )));
+            }
+            if province
+                .center
+                .iter()
+                .any(|value| value.unsigned_abs() > MAX_CENTER)
+            {
+                return Err(FormatError::Invalid(format!(
+                    "province {} has an invalid centre",
                     province.id.0
                 )));
             }

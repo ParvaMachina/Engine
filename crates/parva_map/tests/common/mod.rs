@@ -80,16 +80,30 @@ struct BodyV2<'a> {
 /// Artifact bytes for `map`'s graph, borders and raster. `geography` `None` writes a
 /// version 1 artifact; `Some` writes version 2 with exactly that data, valid or not.
 pub fn forge(map: &BakedMap, geography: Option<&GeographyData>) -> Vec<u8> {
-    let size = map.size();
+    let parts = (map.graph(), map.borders(), map.raster());
+    forge_from(parts, map.source_hash(), geography)
+}
+
+/// A version 1 artifact of parts no [`BakedMap`] would accept.
+pub fn forge_parts(graph: &MapGraph, borders: &Borders, raster: &IdRaster) -> Vec<u8> {
+    forge_from((graph, borders, raster), 0, None)
+}
+
+fn forge_from(
+    (graph, borders, raster): (&MapGraph, &Borders, &IdRaster),
+    source_hash: u64,
+    geography: Option<&GeographyData>,
+) -> Vec<u8> {
+    let size = raster.size();
     let base = Body {
         width: size.width,
         height: size.height,
-        provinces: map.graph().provinces().to_vec(),
-        offsets: map.graph().offsets().to_vec(),
-        edges: map.graph().edges().to_vec(),
-        polylines: map.borders().polylines().to_vec(),
-        points: map.borders().points().to_vec(),
-        raster_lz4: lz4_flex::block::compress(&map.raster().to_le_bytes()),
+        provinces: graph.provinces().to_vec(),
+        offsets: graph.offsets().to_vec(),
+        edges: graph.edges().to_vec(),
+        polylines: borders.polylines().to_vec(),
+        points: borders.points().to_vec(),
+        raster_lz4: lz4_flex::block::compress(&raster.to_le_bytes()),
     };
     let (version, body) = match geography {
         None => (1u16, postcard::to_stdvec(&base).unwrap()),
@@ -101,7 +115,7 @@ pub fn forge(map: &BakedMap, geography: Option<&GeographyData>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"PMAP");
     out.extend_from_slice(&version.to_le_bytes());
-    out.extend_from_slice(&map.source_hash().to_le_bytes());
+    out.extend_from_slice(&source_hash.to_le_bytes());
     out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
     out.extend_from_slice(&body);
     let crc = crc32fast::hash(&out);
