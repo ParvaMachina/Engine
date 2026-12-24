@@ -9,9 +9,11 @@
 //! - `check-headless -p <package>`: verifies that the package, built with
 //!   `--no-default-features`, does not reach any forbidden presentation crate
 //!   through its normal or build dependencies (ADR-022, criterion 5).
-//! - `package` and `package-smoke`: the M2 release archive and its smoke test (ADR-022). The
-//!   commands are registered here; until the packaging phase implements them they report
-//!   that and fail, so no script can mistake them for a passing check.
+//! - `package -p sandbox --out <dir>` and `package-smoke <dir> [--require-gpu]`: the release
+//!   package of the reference game and the test that it runs from its own files (ADR-022). See
+//!   the [`package`] module.
+
+mod package;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::{Command, ExitCode};
@@ -51,8 +53,8 @@ fn main() -> ExitCode {
     match args.next().as_deref() {
         Some("check-layers") => check_layers(),
         Some("check-headless") => check_headless(args),
-        Some("package") => not_implemented("package"),
-        Some("package-smoke") => not_implemented("package-smoke"),
+        Some("package") => package::package(args),
+        Some("package-smoke") => package::package_smoke(args),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`");
             usage()
@@ -64,16 +66,9 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("usage: cargo xtask check-layers");
     eprintln!("       cargo xtask check-headless -p <package>");
-    eprintln!("       cargo xtask package           (not implemented yet)");
-    eprintln!("       cargo xtask package-smoke     (not implemented yet)");
+    eprintln!("       cargo xtask package -p sandbox --out <directory>");
+    eprintln!("       cargo xtask package-smoke <directory> [--require-gpu]");
     ExitCode::from(2)
-}
-
-/// A registered command whose body arrives in a later phase. It fails loudly: a packaging step
-/// that exits 0 without producing an archive would be worse than a missing command.
-fn not_implemented(command: &str) -> ExitCode {
-    eprintln!("{command}: not implemented yet (release packaging is added in the packaging phase)");
-    ExitCode::FAILURE
 }
 
 fn check_layers() -> ExitCode {

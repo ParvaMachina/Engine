@@ -194,10 +194,15 @@ impl ContentReload {
 ///
 /// Fails when the watcher cannot start.
 pub fn shader_reload(mode: Mode) -> Result<Option<ShaderReload>, String> {
-    if mode != Mode::Dev {
+    // A packaged build has no checkout to watch, and must not name the one it was built in.
+    #[cfg(not(feature = "packaged"))]
+    let checkout = Some(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(feature = "packaged")]
+    let checkout: Option<&str> = None;
+    let Some(checkout) = checkout.filter(|_| mode == Mode::Dev) else {
         return Ok(None);
-    }
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
+    };
+    let crates = Path::new(checkout).join("../../crates");
     let files: Vec<(ShaderTarget, PathBuf)> = [
         (ShaderTarget::Quad, "parva_gfx/src/shaders/quad.wgsl"),
         (ShaderTarget::Map, "parva_map_render/src/shaders/map.wgsl"),

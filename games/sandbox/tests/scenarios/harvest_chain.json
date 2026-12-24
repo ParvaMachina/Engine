@@ -1,0 +1,21 @@
+{
+  "description": "A harvest failure leads to bread riots and to the peasants' demands; a player who suppresses them faces an uprising three months later.",
+  "seed": 1,
+  "content": ["content/base", "tests/scenarios/layers/certain_harvest_failure"],
+  "players": ["ita"],
+  "steps": [
+    { "do": "run", "days": 10 },
+    { "do": "expect_event", "country": "ita", "event": "harvest_failure", "times": 1 },
+    { "do": "expect_event", "country": "ita", "event": "bread_riots", "times": 1 },
+    { "do": "expect_event", "country": "ita", "event": "peasant_demands", "times": 1 },
+    { "do": "expect_choices", "country": "ita", "waiting": 1 },
+    { "do": "choose", "country": "ita", "option": 1, "by": "fra", "refused": "choice.not_owner" },
+    { "do": "choose", "country": "ita", "option": 1 },
+    { "do": "run", "days": 1 },
+    { "do": "expect_choices", "country": "ita", "waiting": 0 },
+    { "do": "expect_event", "country": "ita", "event": "peasant_demands", "option": 1, "times": 1 },
+    { "do": "expect_event", "country": "ita", "event": "uprising", "times": 0 },
+    { "do": "run", "days": 120 },
+    { "do": "expect_event", "country": "ita", "event": "uprising", "times": 1 }
+  ]
+}

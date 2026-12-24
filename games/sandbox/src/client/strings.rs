@@ -6,7 +6,7 @@
 //! layers. Which message names a definition is what its data declares (`name`, `title`,
 //! `description`, `label`), so a namespaced mod names its own messages.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use parva_app::{FtlLayer, FtlLayers};
 use parva_content::ContentDb;
@@ -24,7 +24,7 @@ pub const LOCALES: [&str; 2] = ["en", "tr"];
 
 /// The directory of the built-in UI layer: `ui/` and the client's `l10n/` live below it.
 pub fn builtin_layer() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("content")
+    crate::data_dir().join("content")
 }
 
 /// The index of `locale` in [`LOCALES`], if the sandbox ships it.

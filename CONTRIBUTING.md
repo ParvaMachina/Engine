@@ -64,7 +64,30 @@ cargo run --release -p sandbox -- --smoke-offscreen --frames 240
 
 The last command is the offscreen smoke run of the windowed client. CI runs it on Linux only, with `PARVA_REQUIRE_GPU=1` (a missing GPU adapter is then an error instead of a skip). It exits `3` and prints `SKIPPED` when there is no adapter and the variable is not set.
 
+```bash
+cargo test -p sandbox --test visual -- --nocapture
+```
+
+The visual regression test draws fixed frames of the client and compares them with the pictures in `games/sandbox/tests/visual/`. CI runs it on Linux only, with `PARVA_REQUIRE_GPU=1`, and uploads the pictures that differ as the `visual-differences` artifact. The references are rendered on lavapipe: on another adapter, or without one, the test prints `SKIP` (an error with `PARVA_REQUIRE_GPU=1`, and when it was asked to write the references), and on other operating systems it is not built. See [Changing the interface](#changing-the-interface).
+
+```bash
+cargo xtask package -p sandbox --out /tmp/sandbox-package
+cargo xtask package-smoke /tmp/sandbox-package
+```
+
+`package` builds the release binary and writes it, with the content it reads and the licence files, into a new or empty directory. `package-smoke` checks that the files are those of the checkout, looks for paths of the build machine in them and runs the binary from a copy of the package in a temporary directory. The release binary of a package is built with the `packaged` feature of `sandbox`, which makes the game read its content beside the executable instead of from the checkout; leave the feature off for tests (so no `--all-features`). CI runs both on Linux, macOS and Windows. On Linux the client also draws offscreen from the package (skipped without a GPU adapter; CI sets `PARVA_REQUIRE_GPU=1` there, which makes a missing adapter an error). Nothing is published, and a package is not ready to be distributed: the licence texts of the third-party crates linked into the binary are not in it.
+
+The scenario tests (`games/sandbox/tests/scenarios.rs`, one JSON file per scenario beside it) and the replay of the committed fuzz corpus are part of `cargo test --all-targets`. Fuzzing itself runs in its own workflow (`.github/workflows/fuzz.yml`) on a pinned nightly with `cargo-fuzz`; the workflow holds the pinned versions and the commands.
+
 `cargo deny check` also queries the advisory database and needs network access. Offline, run `cargo deny check licenses bans sources` instead.
+
+## Changing the interface
+
+A change of the panels, texts, map colours or of what the HUD shows (the world hash among it) changes reference pictures. Render them again on lavapipe, look at every picture, and commit them with the change:
+
+```bash
+tools/dev/run.sh sh -c 'PARVA_UPDATE_VISUAL=1 cargo test -p sandbox --test visual'
+```
 
 ## Where to Read Next
 

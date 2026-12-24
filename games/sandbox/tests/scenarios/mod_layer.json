@@ -1,0 +1,11 @@
+{
+  "description": "A mod layer over the base game changes what a new world starts with.",
+  "seed": 1,
+  "content": ["content/base", "content/mods/test_mod"],
+  "steps": [
+    { "do": "expect_country", "country": "ita", "values": { "treasury": "500", "ai": true } },
+    { "do": "expect_country", "country": "fra", "values": { "treasury": "200" } },
+    { "do": "run", "days": 365 },
+    { "do": "expect_country", "country": "ita", "values": { "stability": { "at_least": "0", "at_most": "100" } } }
+  ]
+}

@@ -13,6 +13,8 @@ default = ["client"]
 # Headless configuration marker. The simulation module and the command line are always
 # built, so `--no-default-features` is the headless build; `sim` names it explicitly.
 sim = []
+# The build `cargo xtask package` makes: the game reads its files beside the executable.
+packaged = []
 # Windowed client; pulls in every presentation crate.
 client = [
     "sim",

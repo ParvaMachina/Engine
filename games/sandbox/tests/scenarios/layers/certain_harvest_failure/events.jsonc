@@ -1,0 +1,11 @@
+// A harvest failure that certainly happens, and whose riots lead to the peasants' demands within
+// two days, so that a scenario (and a reference picture) can reach the choice at a known date.
+{
+  "definitions": [
+    { "op": "patch", "kind": "event", "id": "harvest_failure",
+      "patch": { "chance": "1", "trigger": "actor.treasury > -1000000",
+        "immediate": [ { "op": "trigger_event", "id": "bread_riots", "delay_days": 1 } ] } },
+    { "op": "patch", "kind": "event", "id": "bread_riots",
+      "patch": { "immediate": [ { "op": "trigger_event", "id": "peasant_demands", "delay_days": 1 } ] } },
+  ],
+}

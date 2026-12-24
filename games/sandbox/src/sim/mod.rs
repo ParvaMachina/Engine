@@ -12,8 +12,6 @@
 
 #![deny(clippy::float_arithmetic)]
 
-use std::path::PathBuf;
-
 use parva_cli::game::{SetupFinding, set_content_ids};
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
@@ -347,7 +345,7 @@ impl Game for SandboxGame {
     fn default_content_layers(&self) -> Vec<ContentLayer> {
         vec![ContentLayer {
             name: "base".to_owned(),
-            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("content/base"),
+            path: crate::data_dir().join("content/base"),
         }]
     }
 
