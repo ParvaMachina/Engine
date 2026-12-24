@@ -44,6 +44,11 @@ impl CommandPort {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// The last number handed out, or what [`CommandPort::raise_above`] raised it to.
+    pub fn last_seq(&self) -> u64 {
+        self.next.load(Ordering::Relaxed).saturating_sub(1)
+    }
+
     /// Makes sure only numbers above `seen` are handed out from now on.
     pub fn raise_above(&self, seen: u64) {
         self.next
@@ -359,6 +364,7 @@ mod tests {
         assert_eq!(port.next_seq(), 11);
         port.raise_above(3);
         assert_eq!(port.next_seq(), 12);
+        assert_eq!(port.last_seq(), 12);
     }
 
     #[test]

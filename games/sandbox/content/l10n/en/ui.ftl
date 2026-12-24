@@ -89,12 +89,25 @@ tooltip-stage-flat = Flat: base plus flat sources = { $value }
 tooltip-stage-increase = Increases: times { $factor } = { $value }
 tooltip-stage-multiply = Multipliers: = { $value }
 tooltip-stage-capped = Held within the limits: { $value }
+rule-line = { $expr }: { $value }
+rule-yes = yes
+rule-no = no
+rule-and = and
+rule-or = or
+rule-not = not
+rule-negated = not { $what }
+rule-actor-stability = Stability
+rule-actor-treasury = Treasury
+rule-actor-tax_rate = Tax rate
+rule-actor-at_war = At war
+rule-actor-capital-development = Capital development
+rule-actor-capital-population = Capital population
 tooltip-condition = Condition
 tooltip-amount = Amount
 
 ## Event window
 event-deadline = Answer by { $date }, or "{ $option }" is taken.
-event-answered = Your choice was sent; it applies when the game runs on.
+event-held = The game is paused for this; it goes on when you answer.
 
 ## Notifications
 notice-fired = { $date }: { $event } ({ $country })
@@ -112,6 +125,9 @@ notice-content-changed = { $count ->
 }
 notice-options-forgotten = Options that no longer exist were forgotten from past events: { $options }
 notice-swap = Content reloaded.
+notice-swap-recovered = The content loads again; the game runs it as it was.
+notice-ui-recovered = The UI definition loads again.
+notice-l10n-recovered = The translations load again.
 notice-swap-restart = A definition or an event option was added, removed or reordered ({ $kinds }): restart the game to apply it (swap.needs_restart).
 notice-swap-failed = The content could not be reloaded: { $reason }
 notice-ui-failed = The UI definition could not be reloaded: { $reason }
@@ -122,6 +138,7 @@ save-failed-orders = the simulation failed while applying orders: { $error }
 failure-with-more = { $first } (and { $count } more; see the log)
 
 ## Status line
+status-event-paused = Paused: { $event } needs your answer
 status-tax-queued = Tax of { $name } set to { $rate } (applies at the next tick)
 status-no-player = There is no country to act for
 status-select-owner = Select a province that has an owner first

@@ -5,7 +5,11 @@
 //! a client that draws 60 frames a second misses most of them. So the history is derived from state
 //! instead: the rows of `event_history` that are new since the last look, and the pending choices
 //! that appeared or went. Only `event.chain_dropped`, which is no state, is read from the
-//! publications (and may be missed when the game runs fast).
+//! publications (and may be missed when the game runs fast). A choice of the player cannot pass
+//! unseen: the host stops the game at the tick it opens (see [`event_pause`](super::event_pause)).
+//!
+//! When the world goes back (the timeline, a loaded game), the notifications of what has not
+//! happened yet in that world are taken out.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -47,6 +51,28 @@ impl Tone {
     }
 }
 
+/// Something that stays wrong until its files are put right again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Problem {
+    /// The content did not reload.
+    Content,
+    /// The UI definition did not reload.
+    Interface,
+    /// The translations did not reload.
+    Translations,
+}
+
+impl Problem {
+    /// The message that says it loads again.
+    pub fn recovered_key(self) -> &'static str {
+        match self {
+            Problem::Content => "notice-swap-recovered",
+            Problem::Interface => "notice-ui-recovered",
+            Problem::Translations => "notice-l10n-recovered",
+        }
+    }
+}
+
 /// What a notification says; its text is made when it is shown, in the current language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -63,7 +89,9 @@ pub enum NoticeKind {
     Waiting {
         /// The definition.
         event: String,
-        /// When.
+        /// The pending choice, as its raw row id.
+        choice: u64,
+        /// When the event happened.
         tick: u64,
     },
     /// A choice of the player was made (by them, or by the deadline).
@@ -79,9 +107,25 @@ pub enum NoticeKind {
     Dropped {
         /// The definition that was not queued.
         event: String,
+        /// When it was told.
+        tick: u64,
     },
     /// Something the client has to tell (a save, a reload).
     Client(Status),
+}
+
+impl NoticeKind {
+    /// The day of the world it tells of; `None` for what the client did, which stays true
+    /// whatever the world does.
+    fn tick(&self) -> Option<u64> {
+        match self {
+            NoticeKind::Fired { tick, .. }
+            | NoticeKind::Waiting { tick, .. }
+            | NoticeKind::Resolved { tick, .. }
+            | NoticeKind::Dropped { tick, .. } => Some(*tick),
+            NoticeKind::Client(_) => None,
+        }
+    }
 }
 
 /// One notification.
@@ -100,8 +144,16 @@ pub struct Notice {
 struct Seen {
     player: CountryId,
     history_seq: u64,
-    /// The pending choices of the player: raw id to (definition index, history sequence).
-    pending: BTreeMap<u64, (u32, u64)>,
+    /// The pending choices of the player: raw id to their definition and history row.
+    pending: BTreeMap<u64, Pending>,
+    tick: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    def: u32,
+    seq: u64,
+    /// When the event happened.
     tick: u64,
 }
 
@@ -113,6 +165,7 @@ pub struct NoticeLog {
     seen: Option<Seen>,
     publication: Option<u64>,
     version: u64,
+    replaced: bool,
 }
 
 impl NoticeLog {
@@ -126,8 +179,8 @@ impl NoticeLog {
         self.notices.iter()
     }
 
-    /// Adds a notification.
-    pub fn push(&mut self, tone: Tone, kind: NoticeKind) {
+    /// Adds a notification and returns its id.
+    pub fn push(&mut self, tone: Tone, kind: NoticeKind) -> u64 {
         self.next_id += 1;
         self.version += 1;
         self.notices.push_back(Notice {
@@ -138,15 +191,66 @@ impl NoticeLog {
         if self.notices.len() > KEPT {
             self.notices.pop_front();
         }
+        self.next_id
+    }
+
+    /// Takes the notification `id` out; `false` when it is no longer kept.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.notices.len();
+        self.notices.retain(|notice| notice.id != id);
+        let removed = self.notices.len() != before;
+        if removed {
+            self.version += 1;
+        }
+        removed
+    }
+
+    /// Shows the notification that `choice` waits as settled (the player answered it).
+    pub fn answered(&mut self, choice: u64) {
+        self.set_waiting_tone(choice, Tone::Plain);
+    }
+
+    /// Shows the notification that `choice` waits as open again (the answer was not taken).
+    pub fn reopened(&mut self, choice: u64) {
+        self.set_waiting_tone(choice, Tone::Urgent);
+    }
+
+    fn set_waiting_tone(&mut self, raw: u64, tone: Tone) {
+        for notice in &mut self.notices {
+            if matches!(notice.kind, NoticeKind::Waiting { choice, .. } if choice == raw)
+                && notice.tone != tone
+            {
+                notice.tone = tone;
+                self.version += 1;
+            }
+        }
     }
 
     /// The world was replaced (a loaded game): what was in it is not news.
     pub fn world_replaced(&mut self) {
         self.seen = None;
+        self.replaced = true;
+    }
+
+    /// Takes out what has not happened yet in a world that is at `tick`.
+    fn forget_after(&mut self, tick: u64) {
+        let before = self.notices.len();
+        self.notices
+            .retain(|notice| notice.kind.tick().is_none_or(|at| at <= tick));
+        if self.notices.len() != before {
+            self.version += 1;
+        }
     }
 
     /// Adds what happened to `player` since the last call.
     pub fn observe(&mut self, published: &Published, player: CountryId, events: &EventSet) {
+        let went_back = self
+            .seen
+            .as_ref()
+            .is_some_and(|seen| published.tick < seen.tick);
+        if std::mem::take(&mut self.replaced) || went_back {
+            self.forget_after(published.tick);
+        }
         self.observe_publication(published, player, events);
         let snapshot = &published.snapshot;
         if self
@@ -163,13 +267,20 @@ impl NoticeLog {
             return;
         };
         let issuer = issuer_of(player).0;
-        let waiting: BTreeMap<u64, (u32, u64)> = pending
+        let waiting: BTreeMap<u64, Pending> = pending
             .ids()
             .filter_map(|id| pending.get(id).map(|choice| (id, choice)))
             .filter(|(_, choice)| choice.owner == issuer)
             .filter_map(|(id, choice)| {
                 let row = history.get(choice.history)?;
-                Some((id.to_raw(), (choice.def, row.seq)))
+                Some((
+                    id.to_raw(),
+                    Pending {
+                        def: choice.def,
+                        seq: row.seq,
+                        tick: row.tick,
+                    },
+                ))
             })
             .collect();
         let previous = self
@@ -183,7 +294,7 @@ impl NoticeLog {
             .iter()
             .flat_map(|seen| &seen.pending)
             .filter(|(raw, _)| !waiting.contains_key(raw))
-            .map(|(_, (_, seq))| *seq)
+            .map(|(_, choice)| choice.seq)
             .collect();
         let mut newest = 0;
         let mut rows = Vec::new();
@@ -219,16 +330,16 @@ impl NoticeLog {
                     );
                 }
             }
-            // Choices that were made.
-            for (raw, (def, seq)) in &previous.pending {
+            for (raw, choice) in &previous.pending {
                 if waiting.contains_key(raw) {
                     continue;
                 }
+                self.answered(*raw);
                 let taken = rows
                     .iter()
-                    .find(|row| row.seq == *seq)
+                    .find(|row| row.seq == choice.seq)
                     .filter(|row| row.option != EVENT_NONE_OPTION);
-                if let (Some(def), Some(row)) = (events.get(*def), taken)
+                if let (Some(def), Some(row)) = (events.get(choice.def), taken)
                     && let Some(option) = usize::try_from(row.option)
                         .ok()
                         .and_then(|index| def.options().get(index))
@@ -245,18 +356,22 @@ impl NoticeLog {
             }
         }
         // New choices to make (also those a loaded game brought with it).
-        for (raw, (def, _)) in &waiting {
+        for (raw, choice) in &waiting {
             let known = previous
                 .as_ref()
                 .is_some_and(|seen| seen.pending.contains_key(raw));
-            if !known && let Some(def) = events.get(*def) {
-                self.push(
-                    Tone::Urgent,
-                    NoticeKind::Waiting {
-                        event: def.id().to_owned(),
-                        tick: published.tick,
-                    },
-                );
+            if !known && let Some(def) = events.get(choice.def) {
+                let kind = NoticeKind::Waiting {
+                    event: def.id().to_owned(),
+                    choice: *raw,
+                    tick: choice.tick,
+                };
+                // Already told before the world went back to when it still waited.
+                if self.notices.iter().any(|notice| notice.kind == kind) {
+                    self.reopened(*raw);
+                } else {
+                    self.push(Tone::Urgent, kind);
+                }
             }
         }
         self.seen = Some(Seen {
@@ -290,7 +405,8 @@ impl NoticeLog {
                 _ => None,
             });
             if let Some(event) = event {
-                self.push(Tone::Urgent, NoticeKind::Dropped { event });
+                let tick = published.tick;
+                self.push(Tone::Urgent, NoticeKind::Dropped { event, tick });
             }
         }
     }
@@ -344,7 +460,7 @@ fn render(kind: &NoticeKind, l10n: &Localization, db: &ContentDb, snapshot: &Sna
                 ("country", Arg::Text(country_name(l10n, db, *country))),
             ],
         ),
-        NoticeKind::Waiting { event, tick } => l10n.format(
+        NoticeKind::Waiting { event, tick, .. } => l10n.format(
             "notice-choice",
             &[
                 ("date", date(*tick)),
@@ -366,7 +482,7 @@ fn render(kind: &NoticeKind, l10n: &Localization, db: &ContentDb, snapshot: &Sna
                 ),
             ],
         ),
-        NoticeKind::Dropped { event } => l10n.format(
+        NoticeKind::Dropped { event, .. } => l10n.format(
             "notice-dropped",
             &[("event", Arg::Text(event_title(event)))],
         ),

@@ -35,6 +35,11 @@
 //! it. With [`Host::enable_recovery`] the host writes that as a crash bundle
 //! (see [`recovery`](crate::recovery)) the moment a tick fails.
 //!
+//! # Pausing for the player
+//!
+//! A host with a [`PauseCondition`] ([`Host::set_pause_condition`]) pauses itself at the tick
+//! something new waits in the world, and runs none after it; see [`pause`](crate::pause).
+//!
 //! # Saving
 //!
 //! With a [`SaveContext`] ([`Host::set_save_context`]) a host writes files:
@@ -74,6 +79,7 @@ use crate::build_id::BuildId;
 use crate::config::EngineConfig;
 use crate::dirs::UserDirs;
 use crate::mode::{Mode, ModeError};
+use crate::pause::{Hold, PauseCondition, PauseMemory};
 use crate::persist::{PersistError, SaveContext};
 use crate::recovery::{self, Boundary, CrashBundle, RecoveryConfig};
 
@@ -204,6 +210,9 @@ pub enum Status {
     Paused,
     /// Running ticks at the configured speed.
     Running,
+    /// Paused by the host itself because something new waits ([`PauseCondition`]); setting
+    /// the speed ends it.
+    Held(Hold),
     /// Stopped by an error; see [`HaltReason`].
     Halted(HaltReason),
 }
@@ -289,9 +298,11 @@ impl HostView {
     }
 
     /// The speed the host is set to: what [`Host::set_speed`] or [`Session::set_speed`] asked for
-    /// last, or [`Speed::Paused`] once a seek has landed, since a seek pauses the host. A halted
-    /// host keeps the speed it was set to. A [`Session::set_speed`] shows here as soon as it
-    /// returns; a seek shows when the thread has carried it out.
+    /// last, or [`Speed::Paused`] once a seek has landed or the host has held itself
+    /// ([`Status::Held`]), since both pause the host. A halted host keeps the speed it was set
+    /// to. A [`Session::set_speed`] shows here as soon as it returns, while [`HostView::status`]
+    /// may still say [`Status::Held`] until the thread has carried it out; a seek and a hold show
+    /// when the thread has carried them out.
     pub fn speed(&self) -> Speed {
         **self.shared.speed.load()
     }
@@ -377,6 +388,8 @@ pub struct Host {
     pub(crate) mode: Mode,
     pub(crate) swaps: SwapLog,
     pub(crate) build_id: Option<String>,
+    pause: Option<PauseCondition>,
+    pause_memory: PauseMemory,
 }
 
 /// Crash bundles: their settings and the last complete boundary to recover from.
@@ -477,6 +490,8 @@ impl Host {
             mode: Mode::for_build(),
             swaps: SwapLog::default(),
             build_id: None,
+            pause: None,
+            pause_memory: PauseMemory::default(),
         })
     }
 
@@ -572,6 +587,98 @@ impl Host {
         Ok(())
     }
 
+    /// Sets or removes the rule the host pauses itself by (see [`pause`](crate::pause)).
+    /// `memory` is what a host before this one remembered around the same simulation
+    /// ([`Host::pause_memory`]), or empty for a simulation that is new to the caller. When the
+    /// host runs and something waits that `memory` has not seen, it pauses at once, before
+    /// another tick.
+    pub fn set_pause_condition(&mut self, condition: Option<PauseCondition>, memory: PauseMemory) {
+        self.pause = condition;
+        let was_held = matches!(**self.shared.status.load(), Status::Held(_));
+        self.pause_memory = if self.pause.is_some() {
+            memory
+        } else {
+            PauseMemory::default()
+        };
+        if self.is_halted() {
+            return;
+        }
+        match &self.pause_memory.hold {
+            Some(hold) if self.pacer.speed().is_paused() => {
+                self.set_status(Status::Held(hold.clone()));
+            }
+            _ => {
+                self.pause_memory.hold = None;
+                if was_held {
+                    self.set_status(Status::Paused);
+                }
+            }
+        }
+        let running = !self.pacer.speed().is_paused();
+        let new = self.look();
+        if running {
+            self.hold_for(new);
+        }
+    }
+
+    /// What the host remembers of its [`PauseCondition`]; empty without one.
+    pub fn pause_memory(&self) -> &PauseMemory {
+        &self.pause_memory
+    }
+
+    /// Asks the pause condition what waits now, remembers it and returns what was not there at
+    /// the last look. A condition that panics is removed.
+    fn look(&mut self) -> Vec<u64> {
+        let Some(condition) = &self.pause else {
+            return Vec::new();
+        };
+        match catch_unwind(AssertUnwindSafe(|| condition.waiting(self.sim.world()))) {
+            Ok(waiting) => {
+                let new = waiting
+                    .difference(&self.pause_memory.seen)
+                    .copied()
+                    .collect();
+                self.pause_memory.seen = waiting;
+                new
+            }
+            Err(payload) => {
+                let message = panic_message(payload.as_ref());
+                tracing::error!(%message, "the pause condition panicked and is removed");
+                self.pause = None;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Pauses the host for `new`, when there is something in it. `true` when it did.
+    fn hold_for(&mut self, new: Vec<u64>) -> bool {
+        if new.is_empty() {
+            return false;
+        }
+        let speed = self.pacer.speed();
+        // A hold that is still in force keeps its speed to go back to, and its first tick.
+        let hold = match self.pause_memory.hold.take() {
+            Some(mut hold) => {
+                hold.keys.extend(new);
+                hold.keys.sort_unstable();
+                hold.keys.dedup();
+                hold
+            }
+            None => Hold {
+                tick: self.sim.tick(),
+                keys: new,
+                resume: speed,
+            },
+        };
+        tracing::info!(tick = self.sim.tick(), "the host pauses: something waits");
+        self.pause_memory.hold = Some(hold.clone());
+        self.steps_pending = 0;
+        self.pacer.set_speed(Speed::Paused);
+        self.shared.speed.store(Arc::new(Speed::Paused));
+        self.set_status(Status::Held(hold));
+        true
+    }
+
     /// The timeline, when one is running.
     pub fn timeline(&self) -> Option<&Timeline> {
         self.timeline.as_ref()
@@ -605,6 +712,9 @@ impl Host {
                 self.pacer.set_speed(Speed::Paused);
                 self.shared.speed.store(Arc::new(Speed::Paused));
                 self.set_status(Status::Paused);
+                // What waits at the tick reached is not news when the game runs on from it.
+                self.pause_memory.hold = None;
+                self.look();
                 self.metrics.prime_publication(&self.sim.snapshot());
                 self.publish();
                 let tick = self.sim.tick();
@@ -665,6 +775,7 @@ impl Host {
 
     /// Sets the speed. A halted host stays halted.
     pub fn set_speed(&mut self, speed: Speed) {
+        self.pause_memory.hold = None;
         self.pacer.set_speed(speed);
         self.shared.speed.store(Arc::new(speed));
         if !self.is_halted() {
@@ -673,6 +784,28 @@ impl Host {
             } else {
                 Status::Running
             });
+        }
+    }
+
+    /// Sets the speed as somebody asks for it who was last shown the hold `shown` (`None`: was
+    /// shown none). That is [`Host::set_speed`], unless a hold is in force that they have not
+    /// seen (of another tick or other keys): then the hold stands, and the host stays paused
+    /// with `speed` as the one the hold goes back to. So a key pressed at a game that still
+    /// looks as running cannot run past what the host stopped for.
+    pub fn request_speed(&mut self, speed: Speed, shown: Option<&Hold>) {
+        let unseen = self.pause_memory.hold.as_ref().is_some_and(|hold| {
+            self.pacer.speed().is_paused() && !shown.is_some_and(|shown| hold.same_as(shown))
+        });
+        if !unseen || self.is_halted() {
+            self.set_speed(speed);
+            return;
+        }
+        if let Some(mut hold) = self.pause_memory.hold.take() {
+            hold.resume = speed;
+            self.pause_memory.hold = Some(hold.clone());
+            // A `Session` may have stored the requested speed already.
+            self.shared.speed.store(Arc::new(Speed::Paused));
+            self.set_status(Status::Held(hold));
         }
     }
 
@@ -990,6 +1123,10 @@ impl Host {
             } else {
                 self.pacer.consume(1);
             }
+            let new = self.look();
+            if self.hold_for(new) {
+                break;
+            }
         }
     }
 
@@ -1060,6 +1197,7 @@ impl Host {
     fn halt(&mut self, reason: HaltReason) {
         self.halted.store(true, Ordering::Release);
         self.steps_pending = 0;
+        self.pause_memory.hold = None;
         self.set_status(Status::Halted(reason));
     }
 
@@ -1188,10 +1326,12 @@ const SWAP_RESULTS_KEPT: usize = 32;
 enum Control {
     SwapContent(SwapJob),
     SetSpeed(Speed),
+    RequestSpeed(Speed, Option<Hold>),
     Step(u64),
     Seek(u64),
     Inspect(InspectJob),
     InjectFault(FaultPlan),
+    PauseCondition(Option<PauseCondition>),
     Save(PathBuf),
     Stop { save_exit: bool },
 }
@@ -1204,6 +1344,9 @@ pub struct Stopped {
     /// What became of the exit save, when one was asked for
     /// ([`Session::exit`]).
     pub exit_save: Option<Result<PathBuf, PersistError>>,
+    /// What the host remembered of its pause condition ([`Host::pause_memory`]), for a host
+    /// that takes its place around the same simulation.
+    pub pause: PauseMemory,
 }
 
 /// A [`Host`] on its own thread, paced by wall time.
@@ -1280,6 +1423,33 @@ impl Session {
             self.view.shared.speed.store(before);
             HostError::Closed
         })
+    }
+
+    /// Sets the speed as somebody asks for it who was last shown the hold `shown`; a hold they
+    /// have not seen stands (see [`Host::request_speed`]). What [`HostView::speed`] reads right
+    /// after is the request, or still paused when such a hold is in force already.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Closed`] when the thread is gone.
+    pub fn request_speed(&self, speed: Speed, shown: Option<Hold>) -> Result<(), HostError> {
+        let unseen = matches!(
+            &**self.view.shared.status.load(),
+            Status::Held(hold) if !shown.as_ref().is_some_and(|shown| hold.same_as(shown))
+        ) && self.view.shared.speed.load().is_paused();
+        let before = if unseen {
+            None
+        } else {
+            Some(self.view.shared.speed.swap(Arc::new(speed)))
+        };
+        self.control
+            .send(Control::RequestSpeed(speed, shown))
+            .map_err(|_| {
+                if let Some(before) = before {
+                    self.view.shared.speed.store(before);
+                }
+                HostError::Closed
+            })
     }
 
     /// Pauses: no ticks run on their own.
@@ -1394,6 +1564,19 @@ impl Session {
             .map_err(|_| HostError::Closed)
     }
 
+    /// Sets or removes the pause condition of the session's host (see
+    /// [`Host::set_pause_condition`]), forgetting what an earlier one had seen. A host that is to
+    /// remember is set up with [`Host::set_pause_condition`] before [`Session::spawn_host`].
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Closed`] when the thread is gone.
+    pub fn set_pause_condition(&self, condition: Option<PauseCondition>) -> Result<(), HostError> {
+        self.control
+            .send(Control::PauseCondition(condition))
+            .map_err(|_| HostError::Closed)
+    }
+
     /// Schedules a failure in the session's host (see [`Host::inject_fault`]).
     pub fn inject_fault(&self, plan: FaultPlan) -> Result<(), HostError> {
         self.control
@@ -1423,6 +1606,16 @@ impl Session {
     /// the close answers [`SubmitError::Closed`] (see [`Host::into_sim`]).
     pub fn stop(self) -> Result<Sim, HostError> {
         self.finish(false).map(|stopped| stopped.sim)
+    }
+
+    /// Stops the thread as [`Session::stop`] does, and returns with the simulation what a host
+    /// that goes on with it has to know ([`Stopped::pause`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::stop`].
+    pub fn stop_for_restart(self) -> Result<Stopped, HostError> {
+        self.finish(false)
     }
 
     /// Stops the thread as [`Session::stop`] does, after it has written the exit
@@ -1480,9 +1673,11 @@ fn run_thread(mut host: Host, inbox: &Receiver<Control>) -> Stopped {
     if let Some(Err(error)) = &exit_save {
         tracing::error!(%error, "the exit save failed");
     }
+    let pause = host.pause_memory().clone();
     Stopped {
         sim: host.into_sim(),
         exit_save,
+        pause,
     }
 }
 
@@ -1496,6 +1691,7 @@ enum Flow {
 fn apply(host: &mut Host, message: Control) -> Flow {
     match message {
         Control::SetSpeed(speed) => host.set_speed(speed),
+        Control::RequestSpeed(speed, shown) => host.request_speed(speed, shown.as_ref()),
         Control::Step(ticks) => host.step(ticks),
         Control::Seek(tick) => {
             let outcome = host.seek(tick);
@@ -1507,6 +1703,9 @@ fn apply(host: &mut Host, message: Control) -> Flow {
         }
         Control::Inspect(job) => (job.0)(&*host),
         Control::InjectFault(plan) => host.inject_fault(plan),
+        Control::PauseCondition(condition) => {
+            host.set_pause_condition(condition, PauseMemory::default());
+        }
         Control::SwapContent(job) => {
             let outcome = host.swap_content_with(job.request, job.commit);
             if let Err(error) = &outcome {

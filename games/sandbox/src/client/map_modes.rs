@@ -7,11 +7,16 @@
 //! table, read through the simulation's reflection.
 
 use parva_devtools::column_numbers;
-use parva_map::ProvinceId;
+use parva_map::{ProvinceId, ProvinceKind};
 use parva_map_render::{MapMode, MapRenderError, MapRenderer, ProvinceFacts};
 use parva_sim::Snapshot;
 
 use crate::sim::tables::ProvinceTable;
+
+/// The colour of land nothing crosses, in every mode: a dark neutral, close to the sea and the
+/// unowned land around it. The only such province of the sandbox is the map's edge, a strip the
+/// world wraps at, which is no feature to draw the eye.
+pub const IMPASSABLE_COLOR: [u8; 4] = [46, 58, 74, 255];
 
 /// The value that gets the high end of the development ramp: development 15, in tenths.
 pub const DEVELOPMENT_RAMP_MAX: u32 = 150;
@@ -67,6 +72,11 @@ pub fn owner_key(owner: crate::sim::tables::CountryId) -> u32 {
     }
 }
 
+/// The value the debug mode draws: that of the column, or the neutral zero for impassable land.
+fn debug_value(impassable: Option<&bool>, value: u32) -> u32 {
+    if impassable == Some(&true) { 0 } else { value }
+}
+
 /// Development as the ramp's value: tenths, so slow growth shows.
 pub fn development_value(development: parva_det::Fx) -> u32 {
     u32::try_from((development.raw() / 1000).max(0)).unwrap_or(u32::MAX)
@@ -75,6 +85,8 @@ pub fn development_value(development: parva_det::Fx) -> u32 {
 /// What the renderer was last told, and the column versions that produced it.
 pub struct FactsCache {
     ids: Vec<ProvinceId>,
+    /// By row: land nothing crosses, which the debug mode leaves neutral too.
+    impassable: Vec<bool>,
     facts: Vec<Option<ProvinceFacts>>,
     seen: Option<(u64, u64)>,
 }
@@ -90,9 +102,17 @@ impl FactsCache {
             .iter()
             .map(|province| province.id)
             .collect();
+        let impassable = renderer
+            .map()
+            .graph()
+            .provinces()
+            .iter()
+            .map(|province| province.kind == ProvinceKind::Impassable)
+            .collect();
         FactsCache {
             facts: vec![None; ids.len()],
             ids,
+            impassable,
             seen: None,
         }
     }
@@ -171,8 +191,9 @@ impl FactsCache {
             }
         };
         let updates = numbers.into_iter().filter_map(|(slot, value)| {
-            let id = *self.ids.get(usize::try_from(slot).ok()?)?;
-            Some((id, value))
+            let row = usize::try_from(slot).ok()?;
+            let id = *self.ids.get(row)?;
+            Some((id, debug_value(self.impassable.get(row), value)))
         });
         let changed = renderer.update_values(updates)?;
         self.seen = Some(seen);
@@ -182,8 +203,35 @@ impl FactsCache {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+
     use parva_det::Fx;
+    use parva_map_render::{ModeColors, province_color};
+
+    use super::*;
+
+    #[test]
+    fn impassable_land_is_neutral_in_every_mode() {
+        let colors = ModeColors {
+            impassable: IMPASSABLE_COLOR,
+            ..ModeColors::default()
+        };
+        let facts = |value| ProvinceFacts { owner: 0, value };
+        for mode in [ModeKind::Political, ModeKind::Development] {
+            let color = province_color(
+                mode.map_mode(),
+                ProvinceKind::Impassable,
+                facts(9),
+                &colors,
+                &BTreeMap::new(),
+            );
+            assert_eq!(color, IMPASSABLE_COLOR);
+        }
+        // Darker than the unowned land beside it and close to the sea.
+        assert!(IMPASSABLE_COLOR[..3].iter().all(|channel| *channel < 100));
+        assert_eq!(debug_value(Some(&true), 2), 0);
+        assert_eq!(debug_value(Some(&false), 2), 2);
+    }
 
     #[test]
     fn development_is_shown_in_tenths() {

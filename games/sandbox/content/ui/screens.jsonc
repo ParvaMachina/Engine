@@ -67,8 +67,9 @@
             { "kind": "notification_list", "id": "notifications",
               "props": { "source": "notifications", "max_rows": 4, "width": 310 } },
           ] },
-          { "kind": "list", "class": "spacer" },
-          { "kind": "panel", "id": "country_panel", "class": "right", "text": { "key": "countries-title" }, "children": [
+          { "kind": "list", "id": "map_area", "class": "spacer" },
+          { "kind": "panel", "id": "country_panel", "class": "right", "visible": "wide_window",
+            "text": { "key": "countries-title" }, "children": [
             { "kind": "table", "id": "countries", "style": { "grow": 1, "min_height": 0 },
               "props": { "source": "countries", "text_size": 12, "columns": [
                 { "title": { "key": "col-country" }, "width": 116 },
@@ -77,6 +78,16 @@
                 { "title": { "key": "col-stability" }, "width": 74 },
                 { "title": { "key": "col-provinces" }, "width": 62 },
                 { "title": { "key": "col-war" }, "width": 56 },
+              ] } },
+          ] },
+          // In a narrow window: the first columns only, so that the map shows between the panels.
+          { "kind": "panel", "id": "country_panel_narrow", "class": "right_narrow", "visible": "narrow_window",
+            "text": { "key": "countries-title" }, "children": [
+            { "kind": "table", "id": "countries_narrow", "style": { "grow": 1, "min_height": 0 },
+              "props": { "source": "countries", "text_size": 12, "columns": [
+                { "title": { "key": "col-country" }, "width": 104 },
+                { "title": { "key": "col-treasury" }, "width": 72 },
+                { "title": { "key": "col-tax" }, "width": 48 },
               ] } },
           ] },
         ] },

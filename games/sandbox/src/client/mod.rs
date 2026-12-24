@@ -30,6 +30,7 @@
 pub mod bench;
 pub mod commands;
 pub mod devtools;
+pub mod event_pause;
 pub mod explain;
 pub mod map_modes;
 pub mod notices;
@@ -43,7 +44,7 @@ pub mod strings;
 pub mod view;
 pub mod widgets;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -55,27 +56,32 @@ use parva_app::{
 use parva_cli::{DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::{ContentDb, DiskSource, Vfs};
 use parva_devtools::{Inspector, InspectorConfig, InspectorStats};
-use parva_host::{HostConfig, Mode, Published, Speed, TimelineConfig};
+use parva_host::{Hold, HostConfig, Mode, Published, Speed, Status as HostStatus, TimelineConfig};
 use parva_l10n::{Arg, MessageRef};
 use parva_map::{BakedMap, ProvinceId};
+use parva_map_render::{MapTheme, ModeColors};
 use parva_platform::{Key, WindowConfig};
 use parva_rules::event::EventRuntime;
-use parva_sim::{Sim, Snapshot};
+use parva_sim::{PendingChoiceTable, RowId, Sim, Snapshot};
 use parva_ui::{ActionId, DefEvent, SpeedRequest, SpeedState, UiEvent};
 
 use self::commands::{
     Attempt, CommandPort, Status, failure_status, submit_choice, submit_controller, submit_tax,
 };
-use self::map_modes::{DEBUG_COLUMNS, FactsCache, ModeKind};
-use self::notices::{NoticeKind, NoticeLog, Tone};
+use self::event_pause::{AfterAnswer, EventPause};
+use self::map_modes::{DEBUG_COLUMNS, FactsCache, IMPASSABLE_COLOR, ModeKind};
+use self::notices::{NoticeKind, NoticeLog, Problem, Tone};
 use self::panels::{
     ACTION_LANGUAGE, ACTION_LOAD, ACTION_MAP_MODE, ACTION_PLAY_AS, ACTION_SAVE, ACTION_SET_TAX,
     Frame, Panels,
 };
 use self::reload::{ContentReload, ContentReloaded};
+use self::save::OwnOrder;
 use self::sources::SpeedRow;
+use self::strings::event_title_arg;
 use self::widgets::{ACTION_SPEED, SPEED_LEVELS};
 use crate::SandboxGame;
+use crate::sim::commands::issuer_of;
 use crate::sim::map::baked_map;
 use crate::sim::setup::pack_tag;
 use crate::sim::tables::{CountryId, CountryTable, ProvinceId as ProvinceRow, ProvinceTable};
@@ -88,6 +94,14 @@ pub const DEFAULT_SAVE_FILE: &str = "sandbox.prvs";
 
 /// The country the player starts as.
 const DEFAULT_PLAYER: &str = "ita";
+
+/// Below this window width, in logical pixels, the country table shows its first columns only,
+/// so that some of the map stays in view between the panels.
+pub const NARROW_WIDTH: f32 = 1000.0;
+
+/// The narrowest strip of map between the panels that a province is centred in, in logical
+/// pixels.
+const MIN_MAP_AREA: f32 = 40.0;
 
 /// The family of the panels' text: the fonts of [`UI_FONTS`], so that the panels look the same
 /// on every machine.
@@ -189,7 +203,7 @@ diagnostic switches of --bench (each makes the verdict INVALID):
   --bench-split-passes  draw the map and the UI in two passes and time each
   --bench-gpu-filler N  after each frame, N untimed extra map passes keep the GPU busy
   --bench-no-vsync  present without waiting for the display
-  --no-devtools     leave the developer tools off (F12 toggles them in a window)
+  --no-devtools     leave the developer tools out (otherwise F12 opens them in a window)
 the command line commands (run, validate, replay, bisect, schema, bench) are unchanged";
 
 /// Whether the arguments (without the program name) ask for the client rather than the command
@@ -406,6 +420,13 @@ pub fn app_config(title: &str, logical_size: (f64, f64)) -> AppConfig {
             ..HostConfig::default()
         },
         ui_font_family: Some(UI_FONT_FAMILY.to_owned()),
+        theme: MapTheme {
+            modes: ModeColors {
+                impassable: IMPASSABLE_COLOR,
+                ..ModeColors::default()
+            },
+            ..MapTheme::default()
+        },
         ..AppConfig::default()
     }
 }
@@ -418,7 +439,8 @@ pub type DeveloperTools = (
     devtools::SharedStrings,
 );
 
-/// The developer tools for the sandbox; or why they are off.
+/// The developer tools for the sandbox, open or closed at the start (F12 toggles them); or why
+/// they are off.
 ///
 /// # Errors
 ///
@@ -428,12 +450,16 @@ pub fn developer_tools(
     db: &ContentDb,
     layers: Vec<PathBuf>,
     countries: &[u32],
+    start_visible: bool,
 ) -> Result<DeveloperTools, String> {
     let strings = devtools::SharedStrings::default();
     let content = devtools::ToolContent::new(db.clone(), layers);
     let names = devtools::SandboxNames::new(&content, countries)?;
     let inspector = Inspector::new(
-        &InspectorConfig::default(),
+        &InspectorConfig {
+            start_visible,
+            ..InspectorConfig::default()
+        },
         Box::new(devtools::SandboxTables),
         Box::new(devtools::SandboxEdits::new(
             Arc::clone(&port),
@@ -465,11 +491,22 @@ pub fn main(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    init_logging();
     match options.mode {
         ClientMode::Play => play(&options),
         ClientMode::SmokeOffscreen => smoke::main(&options),
         ClientMode::Bench => bench::main(&options),
     }
+}
+
+/// Sends warnings and errors to stderr: a notification that says "see the log" means there. The
+/// command line commands set up their own logging and do not come through here.
+fn init_logging() {
+    // A second call in the same process finds the first subscriber installed; that is fine.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 fn play(options: &ClientOptions) -> ExitCode {
@@ -507,6 +544,7 @@ fn play(options: &ClientOptions) -> ExitCode {
             &game.db,
             text_layers(options),
             &game.country_tags(),
+            false,
         ) {
             Ok((tools, _, strings)) => {
                 client.share_strings(strings);
@@ -582,8 +620,22 @@ pub struct SandboxClient {
     level: u8,
     status: Option<Status>,
     notices: NoticeLog,
-    /// Choices the player answered that the simulation has not taken yet.
-    answered: BTreeSet<u64>,
+    /// The waiting choices of the player and the answers on their way.
+    pause: EventPause,
+    /// Whether the host is to stop the game for a choice of the player.
+    stops_for_choices: bool,
+    /// Whether the host was given the rule it stops by.
+    condition_given: bool,
+    /// Whether the game is stopped for a choice and goes on when it is answered.
+    held: bool,
+    /// The hold of the host as the last frame showed it.
+    shown_hold: Option<Hold>,
+    /// The status that says why the client paused.
+    pause_status: Option<Status>,
+    /// What is wrong with the files, with the notification that says so.
+    problems: BTreeMap<Problem, (u64, Status)>,
+    /// The order that says who plays, when the client gave it on its own.
+    own_order: Option<OwnOrder>,
     seen_generation: u64,
     reload: Option<ContentReload>,
     strings: Option<devtools::SharedStrings>,
@@ -615,7 +667,14 @@ impl SandboxClient {
             level: 2,
             status: None,
             notices: NoticeLog::default(),
-            answered: BTreeSet::new(),
+            pause: EventPause::default(),
+            stops_for_choices: true,
+            condition_given: false,
+            held: false,
+            shown_hold: None,
+            pause_status: None,
+            problems: BTreeMap::new(),
+            own_order: None,
             seen_generation: 0,
             reload: None,
             strings: None,
@@ -663,6 +722,25 @@ impl SandboxClient {
     /// The panels.
     pub fn panels(&self) -> &Panels {
         &self.panels
+    }
+
+    /// Never stop the game for a choice from now on (the measurement, whose scene must keep
+    /// running).
+    pub fn keep_running_through_choices(&mut self, cx: &mut FrameCx<'_>) {
+        self.stops_for_choices = false;
+        if let Err(error) = cx.host.set_pause_condition(None) {
+            tracing::warn!(%error, "the game still stops for choices");
+        }
+    }
+
+    /// Whether the game is stopped for a choice of the player and goes on when it is answered.
+    pub fn holds_for_choice(&self) -> bool {
+        self.held
+    }
+
+    /// The province the panel shows.
+    pub fn selected(&self) -> Option<ProvinceId> {
+        self.selected
     }
 
     /// The content in use (it changes with a content reload).
@@ -714,6 +792,16 @@ impl SandboxClient {
         };
         let viewport = cx.camera_viewport();
         cx.camera.look_at(x, y, viewport);
+        // The middle of the window may lie under a panel: centre in the strip between them.
+        let area = cx.ui.node_by_id("map_area").map(|node| cx.ui.rect(node));
+        if let Some(area) = area
+            && area.w >= MIN_MAP_AREA * cx.scale
+        {
+            let dx = f64::from(area.x + area.w / 2.0) - viewport.width / 2.0;
+            let dy = f64::from(area.y + area.h / 2.0) - viewport.height / 2.0;
+            let scale = cx.camera.scale;
+            cx.camera.look_at(x - dx / scale, y - dy / scale, viewport);
+        }
     }
 
     /// Plays `id`: the simulation is told that the player orders it and answers its choices, and
@@ -735,14 +823,22 @@ impl SandboxClient {
         // The order to the previous country may still wait, so this one may still read as the
         // player's when it was the player's a moment ago.
         if by_ai || previous.is_some() {
-            self.order_controller(cx, id, false);
+            let tick = published.tick;
+            let sent = self.order_controller(cx, id, false);
+            // Without a previous country this order is the client's, not the player's.
+            self.own_order = (sent && previous.is_none()).then(|| OwnOrder {
+                tick,
+                seq: self.port.last_seq(),
+            });
         }
     }
 
-    fn order_controller(&mut self, cx: &mut FrameCx<'_>, country: CountryId, ai: bool) {
-        if let Err(attempt) = submit_controller(cx.host.view(), &self.port, country, ai) {
+    fn order_controller(&mut self, cx: &mut FrameCx<'_>, country: CountryId, ai: bool) -> bool {
+        let sent = submit_controller(cx.host.view(), &self.port, country, ai);
+        if let Err(attempt) = &sent {
             self.status = Some(attempt.status().clone());
         }
+        sent.is_ok()
     }
 
     /// The country a world is played as: the one it says a player orders, or the default one.
@@ -829,7 +925,13 @@ impl SandboxClient {
     fn apply_speed(&mut self, cx: &mut FrameCx<'_>, request: SpeedRequest) {
         let speed = match request {
             SpeedRequest::TogglePause => {
-                if cx.host.speed().is_paused() {
+                // What the player sees: a stop that no frame has shown yet looks like the game
+                // it stopped.
+                let paused = match host_hold(cx).filter(|hold| !self.shows(hold)) {
+                    Some(unseen) => unseen.resume.is_paused(),
+                    None => cx.host.speed().is_paused(),
+                };
+                if paused {
                     level_speed(self.level)
                 } else {
                     Speed::Paused
@@ -840,11 +942,91 @@ impl SandboxClient {
                 level_speed(self.level)
             }
         };
-        if let Err(error) = cx.host.set_speed(speed) {
+        self.clear_pause_status();
+        self.set_speed(cx, speed);
+    }
+
+    /// Whether the last frame showed the stop `hold` stands for.
+    fn shows(&self, hold: &Hold) -> bool {
+        self.shown_hold
+            .as_ref()
+            .is_some_and(|shown| hold.same_as(shown))
+    }
+
+    /// Asks the host for `speed` for the player. A stop they have not been shown stands (see
+    /// [`parva_host::Host::request_speed`]).
+    fn set_speed(&mut self, cx: &mut FrameCx<'_>, speed: Speed) {
+        if let Err(error) = cx.host.request_speed(speed, self.shown_hold.clone()) {
             self.status = Some(Status::message(
                 "status-speed-failed",
                 vec![("reason", Arg::Text(error.to_string()))],
             ));
+        }
+    }
+
+    fn clear_pause_status(&mut self) {
+        if let Some(status) = self.pause_status.take()
+            && self.status.as_ref() == Some(&status)
+        {
+            self.status = None;
+        }
+    }
+
+    /// Says why the host stopped the game (see [`event_pause`]), and keeps the answered choices
+    /// apart from the open ones.
+    fn watch_choices(&mut self, cx: &mut FrameCx<'_>, published: &Published) {
+        let mut waiting = BTreeSet::new();
+        if let Some(player) = self.player
+            && let Some(pending) = published.snapshot.table::<PendingChoiceTable>()
+        {
+            let issuer = issuer_of(player).0;
+            waiting.extend(
+                pending
+                    .ids()
+                    .filter(|id| {
+                        pending
+                            .get(*id)
+                            .is_some_and(|choice| choice.owner == issuer)
+                    })
+                    .map(RowId::to_raw),
+            );
+        }
+        for choice in self.pause.observe(published.tick, waiting.clone()) {
+            self.notices.reopened(choice);
+        }
+        let hold = host_hold(cx);
+        // The host says it holds before it publishes the tick: the frame shows the stop once
+        // its snapshot has that tick.
+        self.shown_hold = hold.clone().filter(|hold| published.tick >= hold.tick);
+        waiting.retain(|choice| !self.pause.answered().contains_key(choice));
+        // What the host stopped for, or else what still waits of it.
+        let cause = hold.as_ref().and_then(|hold| {
+            hold.keys
+                .iter()
+                .find(|key| waiting.contains(key))
+                .or_else(|| waiting.first())
+                .copied()
+        });
+        self.held = cause.is_some() && hold.is_some_and(|hold| !hold.resume.is_paused());
+        let title = cause.and_then(|cause| {
+            let pending = published.snapshot.table::<PendingChoiceTable>()?;
+            let choice = pending
+                .ids()
+                .find(|id| id.to_raw() == cause)
+                .and_then(|id| pending.get(id))?;
+            let events = published.snapshot.resource::<EventRuntime>()?;
+            let event = events.set().get(choice.def)?;
+            Some(event_title_arg(self.panels.l10n(), &self.db, event.id()))
+        });
+        let Some(title) = title else {
+            self.clear_pause_status();
+            return;
+        };
+        let status = Status::message("status-event-paused", vec![("event", title)]);
+        // Said once: what the player does after it may take the status line.
+        if self.pause_status.as_ref() != Some(&status) {
+            self.pause_status = Some(status.clone());
+            self.status = Some(status);
         }
     }
 
@@ -867,7 +1049,8 @@ impl SandboxClient {
 
     /// Saves the game to the save file.
     pub fn save(&mut self, cx: &mut FrameCx<'_>) -> Result<save::SaveReport, save::SaveError> {
-        let result = save::save_game(cx.host, &self.db, &self.save_path);
+        let own = self.own_order.map(|order| (order, self.port.as_ref()));
+        let result = save::save_game(cx.host, &self.db, &self.save_path, own);
         match &result {
             Ok(report) => {
                 let status = Status::message("notice-saved", self.file_args(report));
@@ -889,7 +1072,11 @@ impl SandboxClient {
             Ok(outcome) => {
                 // The loaded world says who plays; what was pending before is gone.
                 self.player = None;
-                self.answered.clear();
+                self.own_order = None;
+                self.pause.world_replaced();
+                self.held = false;
+                self.shown_hold = None;
+                self.clear_pause_status();
                 self.notices.world_replaced();
                 // The load first, so that what it has to warn about is the newest.
                 let status = Status::message("notice-loaded", self.file_args(&outcome.report));
@@ -929,9 +1116,26 @@ impl SandboxClient {
             return;
         };
         let option = u16::try_from(option).unwrap_or(u16::MAX);
+        let held = host_hold(cx).map(|hold| hold.resume);
         match submit_choice(cx.host.view(), &self.port, player, instance, option) {
             Ok(()) => {
-                self.answered.insert(instance);
+                self.notices.answered(instance);
+                match self
+                    .pause
+                    .answer(instance, held, cx.host.speed().is_paused())
+                {
+                    AfterAnswer::Resume(speed) => {
+                        self.clear_pause_status();
+                        self.set_speed(cx, speed);
+                    }
+                    // Commands apply at a tick boundary, and a paused game has none.
+                    AfterAnswer::Step => {
+                        if let Err(error) = cx.host.step(1) {
+                            tracing::warn!(%error, "the answer waits until the game runs");
+                        }
+                    }
+                    AfterAnswer::Nothing => {}
+                }
             }
             Err(attempt) => {
                 let published = cx.host.latest();
@@ -1001,9 +1205,37 @@ impl SandboxClient {
         }
     }
 
+    /// Tells that something does not reload, in place of what was said about it before.
+    fn report_problem(&mut self, problem: Problem, status: Status) {
+        self.clear_problem(problem);
+        let id = self
+            .notices
+            .push(Tone::Urgent, NoticeKind::Client(status.clone()));
+        self.status = Some(status.clone());
+        self.problems.insert(problem, (id, status));
+    }
+
+    /// Takes back what was said about `problem`; `false` when there was none.
+    fn clear_problem(&mut self, problem: Problem) -> bool {
+        let Some((id, status)) = self.problems.remove(&problem) else {
+            return false;
+        };
+        self.notices.remove(id);
+        if self.status.as_ref() == Some(&status) {
+            self.status = None;
+        }
+        true
+    }
+
     fn reload_changes(&mut self, cx: &mut FrameCx<'_>) {
-        for failure in self.panels.poll_dev(cx.ui) {
-            self.tell(Tone::Urgent, failure);
+        let poll = self.panels.poll_dev(cx.ui);
+        for problem in poll.reloaded {
+            if self.clear_problem(problem) {
+                self.tell(Tone::Good, Status::plain(problem.recovered_key()));
+            }
+        }
+        for (problem, status) in poll.failures {
+            self.report_problem(problem, status);
         }
         let Some(reload) = &mut self.reload else {
             return;
@@ -1012,18 +1244,23 @@ impl SandboxClient {
             None => {}
             Some(ContentReloaded::Swapped(db)) => {
                 self.db = db;
+                self.clear_problem(Problem::Content);
                 self.tell(Tone::Good, Status::plain("notice-swap"));
+            }
+            Some(ContentReloaded::Recovered) => {
+                self.clear_problem(Problem::Content);
+                self.tell(Tone::Good, Status::plain(Problem::Content.recovered_key()));
             }
             Some(ContentReloaded::NeedsRestart(kinds)) => {
                 let kinds = Arg::Text(kinds.join(", "));
-                self.tell(
-                    Tone::Urgent,
+                self.report_problem(
+                    Problem::Content,
                     Status::message("notice-swap-restart", vec![("kinds", kinds)]),
                 );
             }
             Some(ContentReloaded::Failed(why)) => {
-                self.tell(
-                    Tone::Urgent,
+                self.report_problem(
+                    Problem::Content,
                     failure_status("notice-swap-failed", why.first, why.more),
                 );
             }
@@ -1043,6 +1280,7 @@ impl SandboxClient {
         {
             self.notices.observe(published, player, events.set());
         }
+        self.watch_choices(cx, published);
         let Some(facts) = &mut self.facts else {
             return;
         };
@@ -1087,11 +1325,21 @@ impl SandboxClient {
             },
             status: overlay_failure.as_ref().or(self.status.as_ref()),
             notices: &self.notices,
-            answered: &self.answered,
+            answered: self.pause.answered(),
+            held: self.held,
+            narrow: cx.viewport.0 as f32 / cx.scale < NARROW_WIDTH,
         };
         for event in self.panels.update(cx.ui, &frame) {
             self.handle_def_event(cx, event);
         }
+    }
+}
+
+/// The hold of a host that stopped by itself and has not been given a speed since.
+fn host_hold(cx: &FrameCx<'_>) -> Option<Hold> {
+    match cx.host.status() {
+        HostStatus::Held(hold) if cx.host.speed().is_paused() => Some(hold),
+        _ => None,
     }
 }
 
@@ -1140,6 +1388,11 @@ impl GameModule for SandboxClient {
             None => self.facts = Some(FactsCache::new(cx.map)),
         }
         self.panels.build(cx.ui).map_err(AppError::Module)?;
+        if self.stops_for_choices && !self.condition_given {
+            cx.host
+                .set_pause_condition(Some(event_pause::pause_condition()))?;
+            self.condition_given = true;
+        }
         cx.map.set_mode(self.mode.map_mode());
         cx.map.select(self.selected);
         Ok(())

@@ -17,14 +17,14 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{SEED, base_db, country, new_sim};
+use common::{SEED, base_db, chain_layer, country, new_sim};
 use parva_app::{App, AppError, FrameCx, HostHandle, OffscreenOptions};
 use parva_content::ContentDb;
 use parva_det::Fx;
@@ -441,9 +441,16 @@ fn the_tax_explanation_lists_every_modifier_with_its_source() {
         .iter()
         .find_map(|line| line.nested.as_deref())
         .expect("a nested explanation");
+    // The condition reads in words and signs, with the values it compared.
+    let lines: Vec<&str> = nested.lines.iter().map(|line| line.text.as_str()).collect();
+    assert!(lines.contains(&"Stability ≥ 70: no"), "{lines:?}");
+    assert!(lines.contains(&"Stability: 60"), "{lines:?}");
+    // No source text, and no line that only repeats a number of the rule.
     assert!(
-        nested.lines.iter().any(|line| line.text.contains('=')),
-        "{nested:?}"
+        !lines
+            .iter()
+            .any(|line| line.contains("actor.") || line.contains(">=") || *line == "70: 70"),
+        "{lines:?}"
     );
 }
 
@@ -472,7 +479,7 @@ fn a_saved_game_loads_with_the_hash_the_hud_showed() {
         )
         .expect("the order is accepted");
 
-    let saved = save::save_game(&mut host, &db, &file).expect("the game saves");
+    let saved = save::save_game(&mut host, &db, &file, None).expect("the game saves");
     assert!(file.exists());
     // The order was still on its way to the simulation: the save applied it (one tick) rather than
     // losing it.
@@ -546,7 +553,7 @@ fn commands_given_after_a_load_are_not_taken_for_old_ones() {
         .expect("accepted");
     host.step(1).expect("a step request");
     wait_for_tick_after(&host, 0);
-    save::save_game(&mut host, &db, &file).expect("the game saves");
+    save::save_game(&mut host, &db, &file, None).expect("the game saves");
 
     // A new client starts counting from one again; after the load it must count above the mark.
     let fresh = CommandPort::new();
@@ -620,7 +627,7 @@ fn the_province_panel_changes_only_when_what_it_shows_does() {
     assert!(panels.missing_text_keys().is_empty());
 
     let notices = NoticeLog::default();
-    let answered = BTreeSet::new();
+    let answered = BTreeMap::new();
     let update = |panels: &mut Panels, ui: &mut Ui| {
         let frame = Frame {
             db: &db,
@@ -638,6 +645,8 @@ fn the_province_panel_changes_only_when_what_it_shows_does() {
             status: None,
             notices: &notices,
             answered: &answered,
+            held: false,
+            narrow: false,
         };
         panels.update(ui, &frame);
         ui.layout(&mut Fixed);
@@ -763,6 +772,29 @@ fn the_notifications_tell_every_event_and_choice_of_the_player_once() {
     assert_eq!(fired, unchosen);
     assert!(waiting > 0, "a choice came up in three years");
     assert_eq!(resolved + pending, waiting);
+}
+
+/// The source of a rule reads in words and signs, in the order of the language.
+#[test]
+fn rule_expressions_read_in_the_language_shown() {
+    let mut panels = Panels::new(0, &base_layers()).expect("the panels");
+    let source = "actor.capital.development > 4 and not actor.at_war";
+    assert_eq!(
+        explain::readable_expression(panels.l10n(), source),
+        "Capital development > 4 and not At war"
+    );
+    assert_eq!(
+        explain::readable_expression(
+            panels.l10n(),
+            "actor.treasury >= 1000 or actor.unknown != 1"
+        ),
+        "Treasury ≥ 1,000 or actor.unknown ≠ 1"
+    );
+    panels.switch_language();
+    assert_eq!(
+        explain::readable_expression(panels.l10n(), source),
+        "Başkent gelişmişliği > 4 ve Savaşta değil"
+    );
 }
 
 /// Whether the row `scope` of `table` is `player`'s: the country itself or a province it owns.
@@ -1021,10 +1053,19 @@ fn run_steps(
             }
             let mut shown = shown.borrow_mut();
             shown.texts = all_texts(cx.ui);
-            shown.panels = ["hud", "province", "country_panel", "countries"]
-                .into_iter()
-                .filter_map(|id| cx.ui.node_by_id(id).map(|node| (id, cx.ui.rect(node))))
-                .collect();
+            shown.panels = [
+                "hud",
+                "province",
+                "country_panel",
+                "countries",
+                "country_panel_narrow",
+                "countries_narrow",
+            ]
+            .into_iter()
+            .filter_map(|id| cx.ui.node_by_id(id).map(|node| (id, cx.ui.rect(node))))
+            // A hidden variant has no size.
+            .filter(|(_, rect)| rect.w > 0.0 || rect.h > 0.0)
+            .collect();
             shown.tooltip_depth = cx.ui.tooltips().depth();
             shown.node_of_mod =
                 sandbox::client::panels::find_text(cx.ui, "mod_note", "Added by a mod layer")
@@ -1108,24 +1149,6 @@ fn hover_node(id: &'static str) -> Step {
     })
 }
 
-/// A content layer in which a harvest failure is certain and leads to the peasants' demands.
-fn chain_layer(name: &str) -> PathBuf {
-    let dir = common::scratch(name);
-    std::fs::write(dir.join("layer.jsonc"), r#"{ "namespace": "chain" }"#).expect("written");
-    std::fs::write(
-        dir.join("chain.jsonc"),
-        r#"{ "definitions": [
-  { "op": "patch", "kind": "event", "id": "harvest_failure",
-    "patch": { "chance": "1", "trigger": "actor.treasury > -1000000",
-      "immediate": [ { "op": "trigger_event", "id": "bread_riots", "delay_days": 1 } ] } },
-  { "op": "patch", "kind": "event", "id": "bread_riots",
-    "patch": { "immediate": [ { "op": "trigger_event", "id": "peasant_demands", "delay_days": 1 } ] } }
-] }"#,
-    )
-    .expect("written");
-    dir
-}
-
 /// Runs the game until the player is asked.
 fn run_until_asked() -> Step {
     let mut target = 0;
@@ -1175,7 +1198,23 @@ fn the_panels_read_in_both_languages() {
         )
         .expect("an adapter");
         assert!(shown.texts.contains(wanted), "{}", shown.texts);
-        assert_eq!(shown.panels.len(), 4, "{:?}", shown.panels);
+        let ids: Vec<&str> = shown.panels.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            [
+                "hud",
+                "province",
+                "country_panel_narrow",
+                "countries_narrow"
+            ],
+            "{locale}"
+        );
+        // Some of the map shows between the two panels.
+        let (province, countries) = (shown.panels[1].1, shown.panels[2].1);
+        assert!(
+            countries.x - (province.x + province.w) >= 200.0,
+            "{locale}: {province:?} {countries:?}"
+        );
         for (id, rect) in &shown.panels {
             assert!(
                 rect.x >= 0.0
@@ -1440,6 +1479,17 @@ fn a_change_of_the_interface_of_a_content_layer_swaps_nothing() {
         }
         other => panic!("{other:?}"),
     }
+
+    // The files are put back to what the game runs: the failure is over.
+    for file in ["more.jsonc", "other.jsonc"] {
+        std::fs::remove_file(dir.join(file)).expect("removed");
+    }
+    let recovered = look(&mut reload);
+    assert!(
+        matches!(recovered, Some(ContentReloaded::Recovered)),
+        "{recovered:?}"
+    );
+    assert!(look(&mut reload).is_none(), "told once");
 }
 
 /// The files the game ships hold the family the client's configuration names: on a machine with

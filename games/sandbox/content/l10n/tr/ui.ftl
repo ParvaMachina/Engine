@@ -89,12 +89,25 @@ tooltip-stage-flat = Düz toplam: taban ve düz kaynaklar = { $value }
 tooltip-stage-increase = Artışlar: { $factor } ile çarpılır = { $value }
 tooltip-stage-multiply = Çarpanlar: = { $value }
 tooltip-stage-capped = Sınırlar içinde tutulur: { $value }
+rule-line = { $expr }: { $value }
+rule-yes = evet
+rule-no = hayır
+rule-and = ve
+rule-or = veya
+rule-not = değil
+rule-negated = { $what } değil
+rule-actor-stability = İstikrar
+rule-actor-treasury = Hazine
+rule-actor-tax_rate = Vergi oranı
+rule-actor-at_war = Savaşta
+rule-actor-capital-development = Başkent gelişmişliği
+rule-actor-capital-population = Başkent nüfusu
 tooltip-condition = Koşul
 tooltip-amount = Miktar
 
 ## Olay penceresi
 event-deadline = { $date } tarihine kadar yanıtlayın, yoksa "{ $option }" seçilir.
-event-answered = Seçiminiz gönderildi; oyun ilerleyince uygulanır.
+event-held = Oyun bunun için duraklatıldı; yanıtlayınca sürer.
 
 ## Bildirimler
 notice-fired = { $date }: { $event } ({ $country })
@@ -111,6 +124,9 @@ notice-content-changed = { $count ->
 }
 notice-options-forgotten = Artık olmayan seçenekler geçmiş olaylardan silindi: { $options }
 notice-swap = İçerik yeniden yüklendi.
+notice-swap-recovered = İçerik artık hatasız yükleniyor; oyun eski hâliyle sürüyor.
+notice-ui-recovered = UI tanımı artık hatasız yükleniyor.
+notice-l10n-recovered = Çeviriler artık hatasız yükleniyor.
 notice-swap-restart = Bir tanım ya da olay seçeneği eklendi, kaldırıldı ya da yeri değişti ({ $kinds }): uygulamak için oyunu yeniden başlatın (swap.needs_restart).
 notice-swap-failed = İçerik yeniden yüklenemedi: { $reason }
 notice-ui-failed = UI tanımı yeniden yüklenemedi: { $reason }
@@ -121,6 +137,7 @@ save-failed-orders = emirler uygulanırken simülasyon hata verdi: { $error }
 failure-with-more = { $first } ({ $count } sorun daha var; günlüğe bakın)
 
 ## Durum satırı
+status-event-paused = Duraklatıldı: { $event } yanıtınızı bekliyor
 status-tax-queued = { $name } vergisi { $rate } olarak ayarlandı (sonraki günde uygulanır)
 status-no-player = Adına hareket edilecek bir ülke yok
 status-select-owner = Önce sahibi olan bir eyalet seçin

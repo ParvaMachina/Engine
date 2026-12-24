@@ -14,7 +14,9 @@ use parva_app::{
     Overlay, OverlayCx,
 };
 use parva_gfx::{GfxError, wgpu};
-use parva_host::{HostConfig, Speed, Stopwatch, SubmitError, TimelineConfig};
+use parva_host::{
+    HostConfig, PauseCondition, Speed, Status, Stopwatch, SubmitError, TimelineConfig,
+};
 use parva_map::{
     BakedMap, BorderPolyline, Borders, IdRaster, MapGraph, MapSize, Province, ProvinceId,
     ProvinceKind,
@@ -503,6 +505,52 @@ fn a_session_restarted_around_its_simulation_keeps_the_state_and_counts_restarts
     assert_eq!(host.generation(), 2);
     assert_eq!(host.speed(), Speed::running(100).expect("a speed"));
     assert!(host.latest().tick >= 9);
+}
+
+/// Waits until the session's status is as wanted; it is set on the session's thread.
+fn wait_for(host: &HostHandle, wanted: impl Fn(&Status) -> bool) {
+    for _ in 0..1000 {
+        if wanted(&host.status()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("the status stays {:?}", host.status());
+}
+
+#[test]
+fn a_pause_condition_stays_across_restarts_and_starts_over_for_a_replaced_world() {
+    let speed = Speed::running(100).expect("a speed");
+    let held = |status: &Status| matches!(status, Status::Held(hold) if hold.resume == speed);
+    let config = HostConfig {
+        speed,
+        ..HostConfig::default()
+    };
+    let mut host = HostHandle::spawn(empty_sim(), config).expect("a session");
+    // Something that always waits.
+    host.set_pause_condition(Some(PauseCondition::new(|_, keys| {
+        keys.insert(1);
+    })))
+    .expect("set");
+    wait_for(&host, held);
+
+    // A restart around the same simulation keeps the hold.
+    host.swap(|_| ()).expect("swapped");
+    assert!(held(&host.status()), "{:?}", host.status());
+    assert!(host.speed().is_paused());
+
+    // And what was seen: it does not pause the game again.
+    host.set_speed(speed).expect("set");
+    host.swap(|_| ()).expect("swapped");
+    assert_eq!(host.status(), Status::Running);
+
+    // Another world: what waits in it is new.
+    host.replace(empty_sim()).expect("replaced");
+    assert!(held(&host.status()), "{:?}", host.status());
+    assert_eq!(host.latest().tick, 0, "no tick of it ran");
+
+    host.set_pause_condition(None).expect("removed");
+    wait_for(&host, |status| *status == Status::Paused);
 }
 
 /// A command that does nothing but exist, for the queue tests.

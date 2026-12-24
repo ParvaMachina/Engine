@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use parva_app::{FtlLayer, FtlLayers};
 use parva_content::ContentDb;
 use parva_det::Fx;
-use parva_l10n::{Arg, DateParts, Locale, Localization, MissingMode};
+use parva_l10n::{Arg, DateParts, Locale, Localization, MessageRef, MissingMode};
 use parva_rules::ModifierSource;
 
 use super::numbers::{province_title, sentence};
@@ -162,6 +162,17 @@ fn event_key(db: &ContentDb, id: &str, part: EventText<'_>) -> Option<String> {
     };
     key.map(str::to_owned)
         .or_else(|| (part == EventText::Body).then(|| format!("event.{id}.body")))
+}
+
+/// The title of the event `id` as a message argument, so that it reads in the language shown
+/// when it is rendered.
+pub fn event_title_arg(l10n: &Localization, db: &ContentDb, id: &str) -> Arg {
+    event_key(db, id, EventText::Title)
+        .filter(|key| l10n.has_message(key))
+        .map_or_else(
+            || Arg::Text(sentence(id)),
+            |key| Arg::Key(MessageRef::new(key)),
+        )
 }
 
 /// The text `part` of the event `id`; its id (or the option's) as a sentence when the definition

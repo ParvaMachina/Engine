@@ -233,6 +233,9 @@ impl<M: GameModule> Core<M> {
         if (scale - self.engine.scale).abs() < f32::EPSILON {
             return Ok(());
         }
+        // The camera counts physical pixels per map pixel: the same map stays in view. The
+        // bounds are applied by the resize that follows, against the new size.
+        rescale_camera(&mut self.engine.camera, self.engine.scale, scale);
         self.engine.scale = scale;
         let (width, height) = self.engine.viewport;
         self.engine.ui = Ui::new(width as f32, height as f32, scale);
@@ -665,5 +668,37 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         text.clone()
     } else {
         "a panic with a non-text payload".to_owned()
+    }
+}
+
+/// Keeps the map as large in the window, in logical pixels, when the display scale changes from
+/// `from` to `to`.
+fn rescale_camera(camera: &mut Camera, from: f32, to: f32) {
+    camera.scale *= f64::from(to) / f64::from(from);
+}
+
+#[cfg(test)]
+mod tests {
+    use parva_map::MapSize;
+
+    use super::*;
+
+    #[test]
+    fn a_change_of_display_scale_and_back_leaves_the_zoom_as_it_was() {
+        let mut camera = Camera::new(MapSize {
+            width: 2000,
+            height: 1000,
+        });
+        let small = Viewport::new(1280, 800);
+        camera.fit(small);
+        camera.zoom_center(3.0, small);
+        let zoom = camera.scale;
+
+        rescale_camera(&mut camera, 1.0, 2.0);
+        camera.normalize(Viewport::new(2560, 1600));
+        assert!((camera.scale - zoom * 2.0).abs() < 1e-9);
+        rescale_camera(&mut camera, 2.0, 1.0);
+        camera.normalize(small);
+        assert!((camera.scale - zoom).abs() < 1e-9);
     }
 }

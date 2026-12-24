@@ -24,6 +24,7 @@ client = [
     "dep:parva_platform",
     "dep:parva_text",
     "dep:parva_ui",
+    "dep:tracing-subscriber",
 ]
 
 [dependencies]
@@ -41,6 +42,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 parva_app = { workspace = true, optional = true }
 parva_devtools = { workspace = true, optional = true }
 parva_gfx = { workspace = true, optional = true }

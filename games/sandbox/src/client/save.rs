@@ -4,7 +4,12 @@
 //! simulation, and starts it again around the same state. A save needs a simulation with no
 //! command waiting for its tick boundary; when the player gave an order while the game was
 //! paused, the simulation is stepped one tick at a time until the order has been applied, and the
-//! report says how many ticks that took. A load builds a new simulation around the restored world
+//! report says how many ticks that took.
+//!
+//! One order is not the player's: the client itself says who plays when a world does not
+//! ([`OwnOrder`]). While that is all that waits, the world is saved as it stands, without a day
+//! passing; the order stays queued in the running game, and a game loaded from the file is given
+//! it again. A load builds a new simulation around the restored world
 //! and replaces the session's.
 //!
 //! The hash in the report is the world hash at the save's tick: it is what the HUD shows after a
@@ -18,7 +23,7 @@ use parva_content::ContentDb;
 use parva_l10n::{Arg, MessageRef};
 use parva_save::{
     Expect, Limits, ManifestEntry, SaveIdentity, SaveOptions, SimResume, encode_sim,
-    load_save_file, write_save_file,
+    encode_snapshot, load_save_file, write_save_file,
 };
 use parva_sim::Sim;
 
@@ -37,6 +42,23 @@ pub struct SaveReport {
     pub hash: u64,
     /// Ticks stepped to apply waiting commands (a save only).
     pub flushed_ticks: u32,
+}
+
+/// The order the client gave on its own to say which country the player plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnOrder {
+    /// The tick it was given at.
+    pub tick: u64,
+    /// Its sequence number.
+    pub seq: u64,
+}
+
+impl OwnOrder {
+    /// Whether this order is all that waits in `sim`: no tick ran since it was given, `port`
+    /// handed out no number after it, and one command waits.
+    fn is_all_that_waits(self, sim: &Sim, port: &CommandPort) -> bool {
+        sim.pending_commands() == 1 && sim.tick() == self.tick && port.last_seq() == self.seq
+    }
 }
 
 /// What a load changed to bring a save made with other content up to date.
@@ -113,9 +135,14 @@ impl std::fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
-fn write_save(sim: &mut Sim, db: &ContentDb, path: &Path) -> Result<SaveReport, SaveError> {
+fn write_save(
+    sim: &mut Sim,
+    db: &ContentDb,
+    path: &Path,
+    own_order_only: bool,
+) -> Result<SaveReport, SaveError> {
     let mut flushed = 0;
-    while sim.pending_commands() > 0 {
+    while !own_order_only && sim.pending_commands() > 0 {
         if flushed == MAX_FLUSH_TICKS {
             return Err(SaveError::Busy);
         }
@@ -126,8 +153,20 @@ fn write_save(sim: &mut Sim, db: &ContentDb, path: &Path) -> Result<SaveReport, 
     let registry = SandboxGame
         .content_registry(db)
         .map_err(|error| SaveError::Other(error.to_string()))?;
-    let bytes = encode_sim(sim, &identity(db), &registry, &SaveOptions::default())
-        .map_err(|error| SaveError::Other(error.to_string()))?;
+    let options = SaveOptions::default();
+    let bytes = if own_order_only {
+        // The waiting order is no part of the world, and the load gives it again.
+        encode_snapshot(
+            &sim.snapshot(),
+            &SimResume::of(sim),
+            &identity(db),
+            &registry,
+            &options,
+        )
+    } else {
+        encode_sim(sim, &identity(db), &registry, &options)
+    }
+    .map_err(|error| SaveError::Other(error.to_string()))?;
     write_save_file(path, &bytes)
         .map_err(|error| SaveError::Other(format!("{}: {error}", path.display())))?;
     Ok(SaveReport {
@@ -137,7 +176,8 @@ fn write_save(sim: &mut Sim, db: &ContentDb, path: &Path) -> Result<SaveReport, 
     })
 }
 
-/// Saves the running game to `path`.
+/// Saves the running game to `path`. `own` is the client's own order when it may still wait, with
+/// the port it was numbered by.
 ///
 /// # Errors
 ///
@@ -147,9 +187,13 @@ pub fn save_game(
     host: &mut HostHandle,
     db: &ContentDb,
     path: &Path,
+    own: Option<(OwnOrder, &CommandPort)>,
 ) -> Result<SaveReport, SaveError> {
-    host.swap(|sim| write_save(sim, db, path))
-        .map_err(|error| SaveError::Other(error.to_string()))?
+    host.swap(|sim| {
+        let own_order_only = own.is_some_and(|(order, port)| order.is_all_that_waits(sim, port));
+        write_save(sim, db, path, own_order_only)
+    })
+    .map_err(|error| SaveError::Other(error.to_string()))?
 }
 
 /// Loads the game saved at `path` and starts it in place of the running one.

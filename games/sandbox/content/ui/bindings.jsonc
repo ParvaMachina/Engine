@@ -23,6 +23,8 @@
     { "kind": "ui_binding", "id": "can_play_as", "data": { "expr": "ui.has_owner and not ui.is_player" } },
     { "kind": "ui_binding", "id": "can_tax_down", "data": { "expr": "ui.can_tax_down" } },
     { "kind": "ui_binding", "id": "can_tax_up", "data": { "expr": "ui.can_tax_up" } },
+    { "kind": "ui_binding", "id": "wide_window", "data": { "expr": "not ui.narrow" } },
+    { "kind": "ui_binding", "id": "narrow_window", "data": { "expr": "ui.narrow" } },
 
     { "kind": "ui_binding", "id": "province_kind", "data": { "expr": "province.kind" } },
     { "kind": "ui_binding", "id": "province_development", "data": { "expr": "province.development" } },

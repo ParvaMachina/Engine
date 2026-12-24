@@ -1,5 +1,8 @@
 //! The notification list: the latest entries of the notification history, newest first.
 //!
+//! Only whole entries are shown: a list with less room than its entries need keeps the newest
+//! ones that fit and leaves the rest out, instead of cutting one in half.
+//!
 //! The list reads a [`NotificationSource`](crate::resolve::NotificationSource) (the history is
 //! the event log's sibling: one versioned source, no side channel) and rebuilds its rows only
 //! when the source's version changes. A click on a row emits
@@ -16,7 +19,9 @@ use crate::localize::parse_markup;
 use crate::registry::{Built, Driver, WidgetCx};
 use crate::resolve::{SourceKind, SourceRef};
 use crate::rich::RichSpec;
-use crate::style::{Visual, all_sides, border_width, flex_column, flex_row, gap, pal, px, sides};
+use crate::style::{
+    Visual, all_sides, border_width, flex_column, flex_row, gap, lpa, pal, px, sides,
+};
 use crate::tree::{Content, NodeData};
 
 /// Design constants in logical pixels.
@@ -48,14 +53,25 @@ pub(crate) fn build(cx: &mut WidgetCx<'_>) -> Result<Built, String> {
     let mut style = cx.placement.clone();
     style.flex_direction = flex_column().flex_direction;
     style.gap = gap(0.0, 4.0 * scale);
+    // Entries that do not fit wrap into a further column, which lies outside the list and is
+    // clipped away (painting and pointer hits honour the clip).
+    style.flex_wrap = taffy::FlexWrap::Wrap;
+    style.align_content = taffy::AlignContent::FLEX_START;
+    if style.min_size.height == taffy::style_helpers::auto() {
+        style.min_size.height = lpa(0.0);
+    }
     let unset: taffy::Dimension = taffy::style_helpers::auto();
     if style.size.width == unset {
         style.size.width = px(width * scale);
     }
-    let node = cx
-        .ui
-        .tree_mut()
-        .add_box(cx.parent, style, Visual::default());
+    let node = cx.ui.tree_mut().add_box(
+        cx.parent,
+        style,
+        Visual {
+            clip: true,
+            ..Visual::default()
+        },
+    );
     Ok(Built {
         driver: Some(Box::new(NotificationList {
             node,
@@ -115,6 +131,11 @@ impl Driver for NotificationList {
                         ROW_PADDING_Y * scale,
                     ),
                     border: all_sides(border),
+                    size: taffy::Size {
+                        width: taffy::style_helpers::percent(1.0),
+                        height: taffy::style_helpers::auto(),
+                    },
+                    flex_shrink: 0.0,
                     ..flex_row()
                 },
                 NodeData {

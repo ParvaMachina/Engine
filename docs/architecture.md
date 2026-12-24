@@ -147,7 +147,7 @@ A **replay** records the start (seed, scenario, content and map fingerprints), t
 
 ## Host and presentation
 
-`parva_host` runs a finished simulation. A `Session` is a host on its own thread, paced by wall time; its `HostView` is what a UI or an AI holds: it submits commands (`Busy` when the queue is full, `Denied` with an explanation when pre-validation refuses) and reads the newest published snapshot without ever blocking the simulation. `run_headless` steps a simulation to a target tick without waiting for a clock, which is what the command line and the tests use. Pacing and metrics are host concerns and never reach the state hash.
+`parva_host` runs a finished simulation. A `Session` is a host on its own thread, paced by wall time; its `HostView` is what a UI or an AI holds: it submits commands (`Busy` when the queue is full, `Denied` with an explanation when pre-validation refuses) and reads the newest published snapshot without ever blocking the simulation. `run_headless` steps a simulation to a target tick without waiting for a clock, which is what the command line and the tests use. Pacing and metrics are host concerns and never reach the state hash. A game may give a host a `PauseCondition`, a read-only rule that names what waits for somebody in a world: the host then pauses itself at the tick something new waits, so that a decision of the player cannot pass by at any speed.
 
 The presentation crates are independent of the simulation:
 

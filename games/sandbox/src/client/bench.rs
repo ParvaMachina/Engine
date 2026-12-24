@@ -566,7 +566,9 @@ impl BenchScript {
                 .filter(|province| province.kind == parva_map::ProvinceKind::Land)
                 .map(|province| province.id)
                 .collect();
-            // Snapshots keep arriving and the map keeps repainting while the frames are timed.
+            // Snapshots keep arriving and the map keeps repainting while the frames are timed:
+            // a choice that comes up opens its window, and the game runs on.
+            client.keep_running_through_choices(cx);
             let _ = cx.host.set_speed(level_speed(4));
         }
 

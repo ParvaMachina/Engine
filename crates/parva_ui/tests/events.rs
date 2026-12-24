@@ -288,3 +288,57 @@ fn unknown_sources_are_definition_errors() {
     assert_eq!(errors.len(), 3);
     assert_eq!(errors.iter().map(|e| e.line).collect::<Vec<_>>(), [2, 3, 4]);
 }
+
+#[test]
+fn a_list_too_short_for_every_row_shows_whole_rows_only() {
+    let mut ui = Ui::new(800.0, 600.0, 1.0);
+    let resolver = Resolver::default();
+    let text = r#"{ "screens": { "main": { "kind": "list", "children": [
+        { "kind": "notification_list", "id": "news", "props": { "source": "history", "max_rows": 8, "width": 300 },
+          "style": { "height": 70 } }
+    ] } } }"#;
+    ui.reload_definition(
+        &[DefSource {
+            file: "short.json",
+            text,
+        }],
+        &resolver,
+    )
+    .expect("loads");
+    let mut f = Fixture {
+        ui,
+        resolver,
+        world: World::default(),
+        l10n: l10n(false),
+    };
+    for id in 1..=6 {
+        f.world
+            .notifications
+            .push(note(id, &format!("Event {id}"), "accent"));
+    }
+    f.world.notifications_version = 1;
+    f.frame();
+    let list = f.ui.node_by_id("news").expect("list");
+    let bounds = f.ui.rect(list);
+    let mut shown = 0;
+    for row in f.children(list) {
+        let rect = f.ui.rect(row);
+        let inside =
+            rect.x >= bounds.x && rect.y >= bounds.y && rect.x + rect.w <= bounds.x + bounds.w;
+        if inside {
+            assert!(
+                rect.y + rect.h <= bounds.y + bounds.h,
+                "cut at the bottom: {rect:?} in {bounds:?}"
+            );
+            shown += 1;
+        } else {
+            assert!(
+                rect.x >= bounds.x + bounds.w,
+                "half shown: {rect:?} in {bounds:?}"
+            );
+        }
+    }
+    assert!((1..6).contains(&shown), "{shown} of 6 in {bounds:?}");
+    let newest = f.children(list)[0];
+    assert!(f.ui.rect(newest).y >= bounds.y && f.ui.rect(newest).x == bounds.x);
+}

@@ -7,7 +7,7 @@
 //! and widget kinds the definition names, and adds what a definition cannot express (the nested
 //! explanation tooltips and the pressed look of the chosen map mode).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,7 +30,7 @@ use parva_ui::{
 use super::commands::{Status, TaxGate, failure_status, why_not_title};
 use super::explain::breakdown_tooltip;
 use super::map_modes::{DEBUG_COLUMNS, ModeKind};
-use super::notices::NoticeLog;
+use super::notices::{NoticeLog, Problem};
 use super::sources::{SpeedRow, digest};
 use super::strings::{
     self, EventText, builtin_layer, country_name, date_text, event_text, province_name,
@@ -268,7 +268,20 @@ pub struct Frame<'a> {
     /// The notifications.
     pub notices: &'a NoticeLog,
     /// The choices the player already answered that the simulation has not taken yet.
-    pub answered: &'a BTreeSet<u64>,
+    pub answered: &'a BTreeMap<u64, u64>,
+    /// Whether the client holds the game paused until the waiting choices are answered.
+    pub held: bool,
+    /// Whether the window is too narrow for the whole country table.
+    pub narrow: bool,
+}
+
+/// What a look for development changes of the panels' files found.
+#[derive(Debug, Default)]
+pub struct UiPoll {
+    /// What did not reload, and why.
+    pub failures: Vec<(Problem, Status)>,
+    /// What reloaded.
+    pub reloaded: Vec<Problem>,
 }
 
 /// The definition, the messages and what they read.
@@ -364,23 +377,33 @@ impl Panels {
 
     /// Applies the development changes of the definition and the translations on disk and says
     /// what failed, if something did.
-    pub fn poll_dev(&mut self, ui: &mut Ui) -> Vec<Status> {
+    pub fn poll_dev(&mut self, ui: &mut Ui) -> UiPoll {
         let reload = self.pipeline.poll_dev(ui, &mut self.l10n);
-        let mut failures = Vec::new();
-        if let Some(Err(error)) = reload.ui {
-            tracing::warn!("the UI definition was not reloaded: {error}");
-            let (first, more) = first_ui_problem(&error);
-            failures.push(failure_status("notice-ui-failed", first, more));
-        }
-        if let Some(Err(issues)) = reload.l10n {
-            for issue in &issues {
-                tracing::warn!("the translations were not reloaded: {issue}");
+        let mut poll = UiPoll::default();
+        match reload.ui {
+            Some(Ok(_)) => poll.reloaded.push(Problem::Interface),
+            Some(Err(error)) => {
+                tracing::warn!("the UI definition was not reloaded: {error}");
+                let (first, more) = first_ui_problem(&error);
+                let status = failure_status("notice-ui-failed", first, more);
+                poll.failures.push((Problem::Interface, status));
             }
-            let first = issues.first().map(ToString::to_string).unwrap_or_default();
-            let more = issues.len().saturating_sub(1);
-            failures.push(failure_status("notice-l10n-failed", first, more));
+            None => {}
         }
-        failures
+        match reload.l10n {
+            Some(Ok(_)) => poll.reloaded.push(Problem::Translations),
+            Some(Err(issues)) => {
+                for issue in &issues {
+                    tracing::warn!("the translations were not reloaded: {issue}");
+                }
+                let first = issues.first().map(ToString::to_string).unwrap_or_default();
+                let more = issues.len().saturating_sub(1);
+                let status = failure_status("notice-l10n-failed", first, more);
+                poll.failures.push((Problem::Translations, status));
+            }
+            None => {}
+        }
+        poll
     }
 
     /// The index of the language in use in [`strings::LOCALES`].
@@ -462,10 +485,11 @@ impl Panels {
             .ids()
             .filter_map(|id| pending.get(id).map(|choice| (id, choice)))
             .filter(|(_, choice)| choice.owner == issuer)
+            // An answered choice leaves the window at once, before the simulation takes it.
+            .filter(|(id, _)| !frame.answered.contains_key(&id.to_raw()))
             .filter_map(|(id, choice)| {
                 let def = runtime.set().get(choice.def)?;
                 let instance = id.to_raw();
-                let answered = frame.answered.contains(&instance);
                 let args = [("country", Arg::Text(country.clone()))];
                 let options: Vec<EventOptionView> = def
                     .options()
@@ -479,7 +503,7 @@ impl Panels {
                             EventText::Option(option.id()),
                             &args,
                         ),
-                        enabled: !answered && choice.options & (1 << index.min(63)) != 0,
+                        enabled: choice.options & (1 << index.min(63)) != 0,
                         tooltip: None,
                     })
                     .collect();
@@ -487,17 +511,16 @@ impl Panels {
                     .ok()
                     .and_then(|index| options.get(index))
                     .map_or_else(String::new, |option| option.text.clone());
-                let footer = if answered {
-                    text(l10n, "event-answered")
-                } else {
-                    l10n.format(
-                        "event-deadline",
-                        &[
-                            ("date", Arg::Text(date_text(l10n, choice.deadline))),
-                            ("option", Arg::Text(fallback)),
-                        ],
-                    )
-                };
+                let mut footer = l10n.format(
+                    "event-deadline",
+                    &[
+                        ("date", Arg::Text(date_text(l10n, choice.deadline))),
+                        ("option", Arg::Text(fallback)),
+                    ],
+                );
+                if frame.held {
+                    footer = format!("{}\n{footer}", text(l10n, "event-held"));
+                }
                 Some(EventView {
                     instance,
                     title: event_text(l10n, frame.db, def.id(), EventText::Title, &args),
@@ -662,6 +685,7 @@ impl Panels {
         state.set_flag("is_player", is_player);
         state.set_flag("can_tax_down", can_tax_down);
         state.set_flag("can_tax_up", can_tax_up);
+        state.set_flag("narrow", frame.narrow);
 
         match selected_row {
             Some(row) => {

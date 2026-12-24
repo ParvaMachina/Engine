@@ -234,18 +234,20 @@ impl Table {
         );
         // Absolutely positioned: the rows never contribute to the viewport's own size, so the
         // pool size cannot feed back into the layout it is sized from.
+        // As wide as the viewport (and never narrower than the columns), so that the row
+        // stripes and the hover reach the edge of the card.
         let list = tree.add_box(
             viewport,
             Style {
                 position: Position::Absolute,
                 inset: taffy::Rect {
                     left: lpa(0.0),
-                    right: auto(),
+                    right: lpa(0.0),
                     top: lpa(0.0),
                     bottom: auto(),
                 },
-                size: Size {
-                    width: px(total_w),
+                min_size: Size {
+                    width: lpa(total_w),
                     height: auto(),
                 },
                 ..flex_column()
@@ -539,8 +541,12 @@ impl Table {
                 self.list,
                 Style {
                     size: Size {
-                        width: px(total_w),
+                        width: auto(),
                         height: px(self.row_h),
+                    },
+                    min_size: Size {
+                        width: lpa(total_w),
+                        height: auto(),
                     },
                     flex_shrink: 0.0,
                     ..flex_row()

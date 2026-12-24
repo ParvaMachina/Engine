@@ -45,6 +45,7 @@ static UI_TABLE_META: TableMeta = TableMeta {
         column("is_player", "bool"),
         column("can_tax_down", "bool"),
         column("can_tax_up", "bool"),
+        column("narrow", "bool"),
         column("tick", "Fx"),
         column("text_revision", "Fx"),
     ],

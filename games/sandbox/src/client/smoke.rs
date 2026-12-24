@@ -14,7 +14,8 @@
 //! 6. swap the content: a layer of the run makes a harvest failure certain, so the event chain
 //!    starts, and the running game takes it without a restart;
 //! 7. run until the peasants' demands wait for the player: the event window shows them, a click
-//!    on an option answers, and the notifications tell what happened;
+//!    on an option answers and closes it (the paused game runs the one tick that applies the
+//!    answer), and the notifications tell what happened;
 //! 8. load the save made before the swap: the player is told the content changed.
 //!
 //! After the last frame the picture is checked: the map filled the target with more than the
@@ -165,7 +166,6 @@ enum Phase {
     Swapping { at: u64 },
     Chain { at: u64, start: u64, target: u64 },
     Asked { at: u64 },
-    Answered { at: u64, tick: u64 },
     Resolved { at: u64 },
     OldLoaded { at: u64 },
     Done,
@@ -596,35 +596,13 @@ impl SmokeScript {
                     Some(node) => {
                         let rect = cx.ui.rect(node);
                         click(cx, rect);
-                        self.phase = Phase::Answered {
-                            at: frame,
-                            tick: published.tick,
-                        };
+                        self.phase = Phase::Resolved { at: frame };
                     }
                     None => {
                         self.check("an option can be clicked", false, "no option in the window");
                         self.phase = Phase::Done;
                     }
                 }
-            }
-            Phase::Answered { at, tick } => {
-                if frame < at + 3 {
-                    return;
-                }
-                let window = texts_under(cx.ui, "event_window");
-                let sent = text(client.panels().l10n(), "event-answered");
-                self.check(
-                    "a click on an option sends the choice",
-                    window.contains(&sent),
-                    first_lines(&window, 4),
-                );
-                let stepped = cx.host.step(1).is_ok();
-                self.check(
-                    "the host takes the step that applies the choice",
-                    stepped,
-                    format!("step(1) from day {tick}"),
-                );
-                self.phase = Phase::Resolved { at: frame };
             }
             Phase::Resolved { at } => {
                 let l10n = client.panels().l10n();
@@ -642,7 +620,8 @@ impl SmokeScript {
                 let closed = client.panels().pending_events().is_empty();
                 if (told && closed) || frame > at + WAIT_FRAMES {
                     self.check(
-                        "the choice applies and a notification tells the outcome",
+                        "a click on an option closes the window, the choice applies in the paused \
+                         game and a notification tells the outcome",
                         told && closed,
                         notices.last().cloned().unwrap_or_default(),
                     );
@@ -925,7 +904,14 @@ pub fn run(options: &ClientOptions) -> Result<SmokeReport, SmokeError> {
     let mut tools = None;
     let mut inspector_note = None;
     if options.devtools {
-        match developer_tools(Arc::clone(&port), &game.db, text_layers(options), &tags) {
+        // Open, so that the run checks what they draw.
+        match developer_tools(
+            Arc::clone(&port),
+            &game.db,
+            text_layers(options),
+            &tags,
+            true,
+        ) {
             Ok((overlay, stats, strings)) => {
                 client.share_strings(strings);
                 tools = Some((overlay, stats));

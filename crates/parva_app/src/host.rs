@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use parva_host::{
-    Host, HostConfig, HostError, HostView, MetricsSnapshot, Published, Session, Speed, Status,
-    TimelineConfig, TimelineStats,
+    Hold, Host, HostConfig, HostError, HostView, MetricsSnapshot, PauseCondition, PauseMemory,
+    Published, Session, Speed, Status, TimelineConfig, TimelineStats,
 };
 use parva_sim::Sim;
 
@@ -24,6 +24,7 @@ pub struct HostHandle {
     view: HostView,
     config: HostConfig,
     timeline: Option<TimelineConfig>,
+    pause: Option<PauseCondition>,
     generation: u64,
 }
 
@@ -53,13 +54,14 @@ impl HostHandle {
         config: HostConfig,
         timeline: Option<TimelineConfig>,
     ) -> Result<HostHandle, AppError> {
-        let session = start(sim, &config, timeline)?;
+        let session = start(sim, &config, timeline, None, PauseMemory::default())?;
         let view = session.view().clone();
         Ok(HostHandle {
             session: Some(session),
             view,
             config,
             timeline,
+            pause: None,
             generation: 0,
         })
     }
@@ -91,7 +93,8 @@ impl HostHandle {
     }
 
     /// The speed the session is set to ([`HostView::speed`]): the last one asked for, or
-    /// [`Speed::Paused`] once a seek has landed. A restart of the session keeps it.
+    /// [`Speed::Paused`] once a seek has landed or the host has held itself. A restart of the
+    /// session keeps it.
     pub fn speed(&self) -> Speed {
         self.view.speed()
     }
@@ -180,6 +183,18 @@ impl HostHandle {
         Ok(())
     }
 
+    /// Sets the speed as the player asks for it, who was last shown the hold `shown`; a hold
+    /// they have not seen stands ([`Host::request_speed`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is gone.
+    pub fn request_speed(&mut self, speed: Speed, shown: Option<Hold>) -> Result<(), AppError> {
+        let session = self.session.as_ref().ok_or(HostError::Closed)?;
+        session.request_speed(speed, shown)?;
+        Ok(())
+    }
+
     /// Runs `ticks` more ticks whatever the speed.
     ///
     /// # Errors
@@ -188,6 +203,24 @@ impl HostHandle {
     pub fn step(&self, ticks: u64) -> Result<(), AppError> {
         let session = self.session.as_ref().ok_or(HostError::Closed)?;
         session.step(ticks)?;
+        Ok(())
+    }
+
+    /// Sets or removes the rule by which the host pauses itself when something new waits in the
+    /// world ([`parva_host::pause`]). It stays across restarts of the session:
+    /// [`HostHandle::swap`] also keeps what the host had seen and a hold in force, and
+    /// [`HostHandle::replace`] starts over, so that a loaded game pauses for what waits in it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is gone.
+    pub fn set_pause_condition(
+        &mut self,
+        condition: Option<PauseCondition>,
+    ) -> Result<(), AppError> {
+        self.pause.clone_from(&condition);
+        let session = self.session.as_ref().ok_or(HostError::Closed)?;
+        session.set_pause_condition(condition)?;
         Ok(())
     }
 
@@ -206,9 +239,10 @@ impl HostHandle {
     /// handle is then dead: [`HostHandle::is_alive`] is false.
     pub fn swap<R>(&mut self, f: impl FnOnce(&mut Sim) -> R) -> Result<R, AppError> {
         let session = self.session.take().ok_or(HostError::Closed)?;
-        let mut sim = session.stop()?;
+        let stopped = session.stop_for_restart()?;
+        let mut sim = stopped.sim;
         let result = f(&mut sim);
-        self.restart(sim)?;
+        self.restart(sim, stopped.pause)?;
         Ok(result)
     }
 
@@ -222,14 +256,14 @@ impl HostHandle {
             // The old simulation is discarded; a thread that died has nothing to give back.
             let _ = session.stop();
         }
-        self.restart(sim)
+        self.restart(sim, PauseMemory::default())
     }
 
-    fn restart(&mut self, sim: Sim) -> Result<(), AppError> {
+    fn restart(&mut self, sim: Sim, memory: PauseMemory) -> Result<(), AppError> {
         // The old thread has applied everything that was asked of it before it stopped, so this is
-        // the speed it ended at: paused after a seek.
+        // the speed it ended at: paused after a seek or a hold.
         self.config.speed = self.view.speed();
-        let session = start(sim, &self.config, self.timeline)?;
+        let session = start(sim, &self.config, self.timeline, self.pause.clone(), memory)?;
         self.view = session.view().clone();
         self.session = Some(session);
         self.generation += 1;
@@ -237,15 +271,20 @@ impl HostHandle {
     }
 }
 
-/// A session around `sim`, with a timeline when one is asked for.
+/// A session around `sim`, with a timeline and a pause condition when they are asked for.
 fn start(
     sim: Sim,
     config: &HostConfig,
     timeline: Option<TimelineConfig>,
+    pause: Option<PauseCondition>,
+    memory: PauseMemory,
 ) -> Result<Session, HostError> {
     let mut host = Host::new(sim, config.clone())?;
     if let Some(timeline) = timeline {
         host.enable_timeline(timeline)?;
+    }
+    if pause.is_some() {
+        host.set_pause_condition(pause, memory);
     }
     Session::spawn_host(host)
 }

@@ -16,6 +16,8 @@
     { "kind": "ui_style", "id": "spacer", "data": { "grow": 1, "shrink": 1, "min_width": 0 } },
     { "kind": "ui_style", "id": "right",
       "data": { "direction": "column", "width": 472, "shrink": 1, "min_width": 0, "min_height": 0 } },
+    { "kind": "ui_style", "id": "right_narrow",
+      "data": { "direction": "column", "width": 260, "shrink": 0, "min_height": 0 } },
     { "kind": "ui_style", "id": "wrapped", "data": { "wrap": 284 } },
     { "kind": "ui_style", "id": "heading", "data": { "text_size": 16, "bold": true } },
     { "kind": "ui_style", "id": "secondary", "data": { "text_color": "muted" } },

@@ -23,6 +23,10 @@
 //!   numbered autosaves, the exit save and the background saves, all through
 //!   `parva_save` and a [`SaveContext`].
 //!
+//! - A game may give a host a [`PauseCondition`], a read-only look at the world: at the tick
+//!   something new waits in it (a decision of the player), the host pauses itself and says why
+//!   ([`pause`]).
+//!
 //! - [`FaultPlan`] (a development tool) makes a chosen tick fail on purpose, so
 //!   the paths that follow a halt can be tested against any game.
 //!
@@ -66,6 +70,7 @@ mod json;
 pub mod logfile;
 pub mod metrics;
 pub mod mode;
+pub mod pause;
 pub mod persist;
 pub mod publish;
 pub mod queue;
@@ -96,6 +101,7 @@ pub use metrics::{
     SystemTimings, TimeStats,
 };
 pub use mode::{Mode, ModeError};
+pub use pause::{Hold, PauseCondition, PauseMemory};
 pub use persist::{PersistError, SaveContext};
 pub use publish::{Published, SnapshotReader};
 pub use queue::{CommandSender, Receipt, Refusal, SubmitError};

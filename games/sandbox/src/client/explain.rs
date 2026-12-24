@@ -10,10 +10,11 @@
 use parva_content::ContentDb;
 use parva_det::Fx;
 use parva_l10n::{Arg, Localization};
-use parva_rules::{Breakdown, Contribution, ExplainNode, Layer};
+use parva_rules::{Breakdown, Contribution, ExplainNode, Layer, Value};
 use parva_sim::Snapshot;
 use parva_ui::{TooltipContent, TooltipLine};
 
+use super::numbers::parse_fx;
 use super::strings::{modifier_name, number, signed_percent, text};
 use crate::sim::systems::tax_efficiency;
 use crate::sim::tables::CountryId;
@@ -69,8 +70,111 @@ pub fn stage_lines(l10n: &Localization, breakdown: &Breakdown) -> Vec<String> {
     lines
 }
 
-fn expression_lines(node: &ExplainNode) -> Vec<String> {
-    node.render().lines().map(str::to_owned).collect()
+/// Whether `node` is a number or a truth value written out, which explains itself.
+fn is_literal(node: &ExplainNode) -> bool {
+    node.children.is_empty() && matches!(node.text.trim(), "true" | "false")
+        || node.children.is_empty() && parse_fx(&node.text).is_some()
+}
+
+/// The source text of an expression for a reader: the values it reads by name, the operators as
+/// signs and the numbers in the digits of the language. What has no translation stays as it is
+/// written.
+pub fn readable_expression(l10n: &Localization, source: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let mut out = String::new();
+    let mut rest = source.trim();
+    while let Some(first) = rest.chars().next() {
+        if first.is_whitespace() {
+            out.push(' ');
+            rest = rest.trim_start();
+        } else if word(first) {
+            let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(end);
+            rest = tail;
+            // A negated value reads in the word order of the language.
+            let operand = (token == "not")
+                .then(|| tail.trim_start())
+                .and_then(|after| {
+                    let end = after.find(|c| !word(c)).unwrap_or(after.len());
+                    (end > 0).then(|| after.split_at(end))
+                });
+            match operand {
+                Some((operand, tail)) => {
+                    let what = Arg::Text(readable_word(l10n, operand));
+                    out.push_str(&l10n.format("rule-negated", &[("what", what)]));
+                    rest = tail;
+                }
+                None => out.push_str(&readable_word(l10n, token)),
+            }
+        } else if first == '"' {
+            let end = rest[1..].find('"').map_or(rest.len(), |at| at + 2);
+            let (token, tail) = rest.split_at(end);
+            out.push_str(token);
+            rest = tail;
+        } else {
+            let signs = [(">=", "≥"), ("<=", "≤"), ("!=", "≠"), ("==", "=")];
+            match signs.iter().find(|(ascii, _)| rest.starts_with(ascii)) {
+                Some((ascii, sign)) => {
+                    out.push_str(sign);
+                    rest = &rest[ascii.len()..];
+                }
+                None => {
+                    out.push(first);
+                    rest = &rest[first.len_utf8()..];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn readable_word(l10n: &Localization, token: &str) -> String {
+    if token.starts_with(|c: char| c.is_ascii_digit()) {
+        return parse_fx(token).map_or_else(|| token.to_owned(), |value| number(l10n, value, 4));
+    }
+    let key = match token {
+        "and" | "or" | "not" => format!("rule-{token}"),
+        "true" => "rule-yes".to_owned(),
+        "false" => "rule-no".to_owned(),
+        _ => format!("rule-{}", token.replace('.', "-")),
+    };
+    if l10n.has_message(&key) {
+        text(l10n, &key)
+    } else {
+        token.to_owned()
+    }
+}
+
+fn readable_value(l10n: &Localization, value: &Value) -> String {
+    match value {
+        Value::Fx(number_value) => number(l10n, *number_value, 4),
+        Value::Bool(true) => text(l10n, "rule-yes"),
+        Value::Bool(false) => text(l10n, "rule-no"),
+        other => other.to_string(),
+    }
+}
+
+/// `node` and what it is made of, one line each with its depth. Numbers written in the rule are
+/// not repeated under the expression that holds them.
+fn expression_lines(
+    l10n: &Localization,
+    node: &ExplainNode,
+    depth: u8,
+    lines: &mut Vec<(u8, String)>,
+) {
+    let line = l10n.format(
+        "rule-line",
+        &[
+            ("expr", Arg::Text(readable_expression(l10n, &node.text))),
+            ("value", Arg::Text(readable_value(l10n, &node.value))),
+        ],
+    );
+    lines.push((depth, line));
+    for child in &node.children {
+        if !is_literal(child) {
+            expression_lines(l10n, child, depth.saturating_add(1), lines);
+        }
+    }
 }
 
 /// The second level of a source: its condition and its amount, each as a rendered explanation.
@@ -79,21 +183,26 @@ fn source_detail(
     db: &ContentDb,
     item: &Contribution,
 ) -> Option<TooltipContent> {
-    if item.condition.is_none() && item.amount_explain.is_none() {
+    // A fixed amount is on the source's own line already.
+    let amount = item
+        .amount_explain
+        .as_ref()
+        .filter(|node| !is_literal(node));
+    let condition = item.condition.as_ref();
+    if condition.is_none() && amount.is_none() {
         return None;
     }
     let mut content = TooltipContent::titled(modifier_name(l10n, db, item.source));
-    let parts = [
-        ("tooltip-condition", &item.condition),
-        ("tooltip-amount", &item.amount_explain),
-    ];
+    let parts = [("tooltip-condition", condition), ("tooltip-amount", amount)];
     for (heading, node) in parts {
         let Some(node) = node else { continue };
         content = content.with_line(TooltipLine::plain(text(l10n, heading)));
-        for line in expression_lines(node) {
+        let mut lines = Vec::new();
+        expression_lines(l10n, node, 1, &mut lines);
+        for (indent, line) in lines {
             content = content.with_line(TooltipLine {
                 text: line,
-                indent: 1,
+                indent,
                 nested: None,
             });
         }

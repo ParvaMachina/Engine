@@ -31,6 +31,8 @@ pub enum ContentReloaded {
     NeedsRestart(Vec<String>),
     /// The content did not build or could not be swapped; the reason.
     Failed(Failure),
+    /// The files are back at the content the game runs, after a change that was not applied.
+    Recovered,
 }
 
 /// Why a change could not be applied, short enough for the panels: the first problem and how
@@ -78,6 +80,8 @@ pub struct ContentReload {
     live: LiveContent,
     watch: DevWatch,
     layers: Vec<(String, PathBuf)>,
+    /// Whether the last change of the files was not applied.
+    pending_problem: bool,
 }
 
 impl ContentReload {
@@ -107,6 +111,7 @@ impl ContentReload {
             live: LiveContent::new(db.clone(), HISTORY),
             watch,
             layers,
+            pending_problem: false,
         }))
     }
 
@@ -116,9 +121,18 @@ impl ContentReload {
         if changes.iter().all(|change| self.is_interface(&change.path)) {
             return None;
         }
-        match self.apply(host) {
+        let reloaded = match self.apply(host) {
             Ok(reloaded) => reloaded,
             Err(why) => Some(ContentReloaded::Failed(why)),
+        };
+        let had_problem = self.pending_problem;
+        self.pending_problem = matches!(
+            reloaded,
+            Some(ContentReloaded::Failed(_) | ContentReloaded::NeedsRestart(_))
+        );
+        match reloaded {
+            None if had_problem => Some(ContentReloaded::Recovered),
+            reloaded => reloaded,
         }
     }
 
