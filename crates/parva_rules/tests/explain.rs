@@ -479,6 +479,32 @@ fn an_unfired_any_lists_every_alternative() {
 }
 
 #[test]
+fn a_failed_and_names_the_operands_that_were_false() {
+    let data = world();
+    let scopes = scopes();
+    let ctx = ctx(&data, &scopes);
+    let unmet = |source: &str| {
+        let tree = compiled(&cond(source)).explain(&ctx);
+        assert_eq!(tree.value, Value::Bool(false), "{source}");
+        texts(&tree.unmet())
+    };
+    // The treasury is 120.5.
+    assert_eq!(
+        unmet("actor.treasury > 100 and actor.treasury > 500"),
+        ["actor.treasury > 500"]
+    );
+    assert_eq!(
+        unmet("actor.treasury > 900 and actor.treasury > 100 and actor.treasury > 500"),
+        ["actor.treasury > 900", "actor.treasury > 500"]
+    );
+    // An `or` failed as a whole, alone or under an `and`.
+    assert_eq!(
+        unmet("actor.treasury > 100 and (actor.treasury > 500 or actor.treasury > 900)"),
+        ["(actor.treasury > 500 or actor.treasury > 900)"]
+    );
+}
+
+#[test]
 fn a_not_that_failed_is_the_unmet_node() {
     let data = world();
     let scopes = scopes();

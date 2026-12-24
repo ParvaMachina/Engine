@@ -142,7 +142,7 @@ pub use command::{
     content_swap_payload, parse_content_swap_payload,
 };
 pub use diff::{CellChange, Change, WorldDiff, diff};
-pub use effect::{ApplyCtx, Effect, EffectSink, RngCoord};
+pub use effect::{ApplyCtx, Effect, EffectSink, Probe, RngCoord};
 pub use events::{
     EventAccessError, EventError, EventFn, EventHandle, EventHandler, EventHandlers, EventKind,
     EventQueue, FilterFn, ScheduledEvent, Subscriber,

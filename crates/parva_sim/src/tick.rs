@@ -55,6 +55,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use parva_det::RngStream;
+
 use crate::attribution::{Attribution, Writer};
 use crate::bus::EventHistoryTable;
 use crate::calendar::{Calendar, CalendarError, Clock, Date, Day, TickInfo};
@@ -66,7 +68,7 @@ use crate::command::{
     CommandTicket, Denial, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer, SubmitError,
     content_swap_payload,
 };
-use crate::effect::{ApplyCtx, EffectSink, Origin, Outputs, PendingCommand, PendingEffect};
+use crate::effect::{ApplyCtx, EffectSink, Origin, Outputs, PendingCommand, PendingEffect, Probe};
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
@@ -74,7 +76,7 @@ use crate::notify::{Notes, NotificationBatch};
 use crate::observe::{Boundary, Observers, Stage, TickObserver};
 use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, SwapError};
 use crate::schedule::Slice;
-use crate::shuffle::{Shuffle, shuffle_effects, shuffle_exclusive};
+use crate::shuffle::{Shuffle, entity_order, row_allocators, shuffle_effects, shuffle_exclusive};
 use crate::system::{
     DecideCtx, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn, SystemRegistry,
     SystemSpec,
@@ -467,6 +469,7 @@ impl SimBuilder {
             attribution: Attribution::default(),
             causality: None,
             shuffle: None,
+            probe: None,
             verification: self.verification,
         })
     }
@@ -490,6 +493,7 @@ pub struct Sim {
     attribution: Attribution,
     causality: Option<CausalityLog>,
     shuffle: Option<Shuffle>,
+    probe: Option<Probe>,
     verification: Verification,
 }
 
@@ -653,6 +657,13 @@ impl Sim {
     /// Switches [order shuffling](crate::shuffle) on or off (`None`).
     pub fn set_shuffle(&mut self, shuffle: Option<Shuffle>) {
         self.shuffle = shuffle;
+    }
+
+    /// Installs a [`Probe`] (or takes it away) that the systems, effects,
+    /// handlers and commands of the next ticks may report to. It changes nothing
+    /// of what they do.
+    pub fn set_probe(&mut self, probe: Option<Probe>) {
+        self.probe = probe;
     }
 
     /// The order shuffling in force.
@@ -1158,6 +1169,7 @@ impl Sim {
                         Outputs {
                             notes: &mut raised,
                             history_capacity: self.config.event_history_capacity,
+                            probe: self.probe.as_ref(),
                         },
                         self.config.seed,
                         origin,
@@ -1259,6 +1271,7 @@ impl Sim {
                     Outputs {
                         notes: &mut self.notes,
                         history_capacity: self.config.event_history_capacity,
+                        probe: self.probe.as_ref(),
                     },
                     self.config.seed,
                     Origin::event(handle.seq, index),
@@ -1340,6 +1353,7 @@ impl Sim {
                     slice: *slice,
                     system: system.id(),
                     seed: self.config.seed,
+                    probe: self.probe.as_ref(),
                 };
                 let mut sink = EffectSink::new(system.id());
                 self.observers
@@ -1364,52 +1378,42 @@ impl Sim {
         if let Some(shuffle) = self.shuffle {
             pending = shuffle_effects(&shuffle, info.tick, &self.systems, pending);
         }
-        // Effects of one system are contiguous: report each run as one stage.
-        let mut open: Option<(u32, &'static str)> = None;
         // While shuffling: the queue as of the end of the last stage.
         let mut queue_mark = self.shuffle.map(|_| self.world.events().state_hash());
-        for effect in &pending {
-            let Some(system) = self.systems.get(effect.system) else {
+        // With entity shuffling: where the entity orders are drawn from.
+        let mut entities = self
+            .shuffle
+            .filter(|shuffle| shuffle.entities)
+            .map(|shuffle| shuffle.entity_stream(info.tick));
+        // Effects of one system are contiguous: each run is one stage.
+        for run in pending.chunk_by(|a, b| a.system == b.system) {
+            let Some(system) = run.first().and_then(|first| self.systems.get(first.system)) else {
                 continue;
             };
-            if open.map(|(id, _)| id) != Some(system.id()) {
-                if let Some((id, name)) = open {
-                    self.observers
-                        .system(id, name, Stage::Effects, Boundary::End);
-                    self.attribution
-                        .mark(&self.world, info.tick, Writer::Effects { system: id });
-                    check_event_access(&mut queue_mark, &self.world, &self.systems, id, info.tick)?;
-                }
-                open = Some((system.id(), system.name()));
-                self.observers
-                    .system(system.id(), system.name(), Stage::Effects, Boundary::Begin);
-            }
-            let mut ctx = ApplyCtx::new(
-                &mut self.world,
-                Some(system.access()),
+            let (id, name) = (system.id(), system.name());
+            self.observers
+                .system(id, name, Stage::Effects, Boundary::Begin);
+            let stage = EffectStage {
+                handlers: &self.handlers,
+                config: &self.config,
                 info,
-                &self.handlers,
-                Outputs {
-                    notes: &mut self.notes,
-                    history_capacity: self.config.event_history_capacity,
-                },
-                self.config.seed,
-                Origin::system(system.id()),
-            );
-            let applied = effect.effect.apply(&mut ctx);
-            if let Err(source) = applied {
-                self.observers
-                    .system(system.id(), system.name(), Stage::Effects, Boundary::End);
-                return Err(TickError::System {
-                    name: system.name(),
-                    source,
-                });
-            }
-            report.effects_applied += 1;
-        }
-        if let Some((id, name)) = open {
+                system,
+            };
+            let outputs = Outputs {
+                notes: &mut self.notes,
+                history_capacity: self.config.event_history_capacity,
+                probe: self.probe.as_ref(),
+            };
+            let applied = match entities.as_mut() {
+                Some(rng) => stage.apply_shuffled(&mut self.world, outputs, run, rng),
+                None => stage.apply(&mut self.world, outputs, run),
+            };
             self.observers
                 .system(id, name, Stage::Effects, Boundary::End);
+            applied.map_err(|source| TickError::System { name, source })?;
+            report.effects_applied = report
+                .effects_applied
+                .saturating_add(u32::try_from(run.len()).unwrap_or(u32::MAX));
             self.attribution
                 .mark(&self.world, info.tick, Writer::Effects { system: id });
             check_event_access(&mut queue_mark, &self.world, &self.systems, id, info.tick)?;
@@ -1441,6 +1445,7 @@ impl Sim {
                 Outputs {
                     notes: &mut self.notes,
                     history_capacity: self.config.event_history_capacity,
+                    probe: self.probe.as_ref(),
                 },
                 self.config.seed,
                 Origin::system(system.id()),
@@ -1528,6 +1533,133 @@ impl Sim {
             );
         }
         Ok(())
+    }
+}
+
+/// What the effects of one entity take from the allocators the engine hands out
+/// in order.
+#[derive(Clone, Copy, Default)]
+struct Taken {
+    /// Event sequence numbers.
+    events: u64,
+    /// Whether a row was taken or freed.
+    rows: bool,
+}
+
+/// What the effects of one system are applied with.
+struct EffectStage<'a> {
+    handlers: &'a EventHandlers,
+    config: &'a SimConfig,
+    info: &'a TickInfo,
+    system: &'a RegisteredSystem,
+}
+
+impl EffectStage<'_> {
+    /// Applies `effects`, in the order given, with the system's declared access.
+    fn apply(
+        &self,
+        world: &mut World,
+        outputs: Outputs<'_>,
+        effects: &[PendingEffect],
+    ) -> Result<(), SystemError> {
+        for effect in effects {
+            let mut ctx = ApplyCtx::new(
+                world,
+                Some(self.system.access()),
+                self.info,
+                self.handlers,
+                Outputs {
+                    notes: &mut *outputs.notes,
+                    history_capacity: outputs.history_capacity,
+                    probe: outputs.probe,
+                },
+                self.config.seed,
+                Origin::system(self.system.id()),
+            );
+            effect.effect.apply(&mut ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the effects of one system with its entities in an order drawn from
+    /// `rng`, giving every entity what entity order would have given it from the
+    /// engine's allocators (see [`shuffle`](crate::shuffle)).
+    fn apply_shuffled(
+        &self,
+        world: &mut World,
+        outputs: Outputs<'_>,
+        run: &[PendingEffect],
+        rng: &mut RngStream,
+    ) -> Result<(), SystemError> {
+        let blocks: Vec<&[PendingEffect]> = run.chunk_by(|a, b| a.entity == b.entity).collect();
+        if blocks.len() < 2 {
+            return self.apply(world, outputs, run);
+        }
+        let taken = self.trial(world, &blocks);
+
+        let pinned: Vec<bool> = taken.iter().map(|taken| taken.rows).collect();
+        let total: u64 = taken.iter().map(|taken| taken.events).sum();
+        // Where each block's sequence numbers start, in entity order.
+        let starts: Vec<u64> = if total == 0 {
+            Vec::new()
+        } else {
+            taken
+                .iter()
+                .scan(world.reserve_event_seqs(total), |next, taken| {
+                    let start = *next;
+                    *next = next.wrapping_add(taken.events);
+                    Some(start)
+                })
+                .collect()
+        };
+        let mut result = Ok(());
+        for block in entity_order(&pinned, rng) {
+            if let Some(start) = starts.get(block) {
+                world.use_reserved_event_seqs(*start, taken[block].events);
+            }
+            result = self.apply(
+                world,
+                Outputs {
+                    notes: &mut *outputs.notes,
+                    history_capacity: outputs.history_capacity,
+                    probe: outputs.probe,
+                },
+                blocks[block],
+            );
+            if result.is_err() {
+                break;
+            }
+        }
+        if total != 0 {
+            world.end_event_reservation();
+        }
+        result
+    }
+
+    /// Applies the blocks in entity order to a copy of `world` that is thrown
+    /// away, and reports what each takes. No probe hears of it.
+    fn trial(&self, world: &World, blocks: &[&[PendingEffect]]) -> Vec<Taken> {
+        let mut taken = vec![Taken::default(); blocks.len()];
+        let mut trial = world.clone();
+        let mut discarded = Notes::new(self.config.max_notifications);
+        let mut rows = row_allocators(&trial, self.system.access());
+        for (block, taken) in blocks.iter().zip(&mut taken) {
+            let events = trial.events().next_seq();
+            let outputs = Outputs {
+                notes: &mut discarded,
+                history_capacity: self.config.event_history_capacity,
+                probe: None,
+            };
+            // A failing effect ends the trial: the real run reports it.
+            if self.apply(&mut trial, outputs, block).is_err() {
+                break;
+            }
+            taken.events = trial.events().next_seq().wrapping_sub(events);
+            let now = row_allocators(&trial, self.system.access());
+            taken.rows = now != rows;
+            rows = now;
+        }
+        taken
     }
 }
 

@@ -12,12 +12,13 @@ use parva_rules::event::{
     OccurrenceSpec, RecurringSpec, compile_events, event_age_days, fire_layout,
 };
 use parva_rules::{
-    ColumnRef, DataSource, EffectSpec, Moment, PlannedWrite, Schema, TriggerSpec, Value, WriteOp,
+    Cause, ColumnRef, Condition, DataSource, Dropped, EffectSpec, EventTracer, Moment,
+    PlannedWrite, Schema, StarterKind, Traced, TriggerSpec, Value, Watch, WriteOp,
 };
 use parva_sim::{
-    ApplyCtx, ChooseOption, CommandSource, DayCalendar, DecideCtx, DenialValue, EventHistoryTable,
-    EventKind, Fx, Issuer, PayloadSchema, PendingChoiceTable, RefMapper, Reflect, Sim, SimBuilder,
-    SystemError, Table, World,
+    Access, ApplyCtx, ChooseOption, CommandSource, DayCalendar, DecideCtx, DenialValue,
+    EventHistoryTable, EventKind, Fx, Issuer, PayloadSchema, PendingChoiceTable, RefMapper,
+    Reflect, Schedule, Sim, SimBuilder, SystemError, SystemSpec, Table, World,
 };
 
 #[derive(Table)]
@@ -1036,6 +1037,185 @@ fn a_budget_of_zero_drops_chains_but_not_what_the_pulse_draws() {
     assert!(notes.iter().any(|key| key == "event.fired"));
     assert!(notes.iter().any(|key| key == "event.chain_dropped"));
     assert_eq!(realm(&sim, 0).1, Fx::from_int(90));
+}
+
+// --- tracing ------------------------------------------------------------------------------
+
+/// Plays `ticks` ticks with a tracer on the last one that watches `event` for
+/// realm 0, and checks that the run is the run without it.
+fn traced(events: &[EventSpec], recurring: &[RecurringSpec], ticks: u64, event: &str) -> Traced {
+    let mut plain = sim(events, recurring);
+    plain.run_until(ticks).unwrap();
+    let watch = Watch {
+        event: event.into(),
+        slot: 0,
+    };
+    let tracer = Arc::new(EventTracer::new(ticks - 1, Some(watch)));
+    let mut sim = sim(events, recurring);
+    sim.set_probe(Some(tracer.clone()));
+    sim.run_until(ticks).unwrap();
+    assert_eq!(sim.hash_log().entries(), plain.hash_log().entries());
+    assert_eq!(sim.world().hash(), plain.world().hash());
+    tracer.traced()
+}
+
+#[test]
+fn a_tracer_says_which_recurring_action_asked_for_an_event_or_why_it_did_not() {
+    let relief = EventSpec {
+        triggered_only: true,
+        ..EventSpec::new("relief", "actor")
+    };
+    let weekly = |trigger: &str| {
+        [RecurringSpec {
+            id: "aid".into(),
+            scope: "actor".into(),
+            every_days: 7,
+            offset_days: 0,
+            trigger: when(trigger),
+            effects: vec![
+                add("actor.gold", "0"),
+                EffectSpec::If {
+                    condition: "actor.stability < 50".into(),
+                    then: vec![chain("relief", 1)],
+                    otherwise: vec![],
+                },
+            ],
+        }]
+    };
+    let events = std::slice::from_ref(&relief);
+
+    // The action's trigger does not hold: nothing runs, and the tracer says so.
+    let held_back = traced(events, &weekly("actor.gold > 1000"), 3, "relief");
+    let [run] = held_back.starters.as_slice() else {
+        panic!("one starter: {held_back:?}");
+    };
+    assert_eq!(run.starter.kind, StarterKind::Recurring);
+    assert!(!run.started);
+    assert!(!run.conditions[0].met(), "{run:?}");
+    assert!(held_back.last_firing.is_none());
+
+    // It holds: the way to the event is the trigger, then the `if`.
+    let started = traced(events, &weekly("actor.gold > 10"), 3, "relief");
+    let [run] = started.starters.as_slice() else {
+        panic!("one starter: {started:?}");
+    };
+    assert!(run.started);
+    assert_eq!(run.tick, 0);
+    assert!(run.conditions.len() == 2 && run.conditions.iter().all(Condition::met));
+    let firing = started.last_firing.expect("relief came due");
+    assert_eq!((firing.tick, firing.dropped), (1, None));
+    assert!(matches!(&firing.cause, Cause::Chain(Some(by)) if by.starter.id == "aid"));
+}
+
+#[test]
+fn a_recurring_trigger_is_shown_with_the_values_it_was_decided_on() {
+    let relief = EventSpec {
+        triggered_only: true,
+        ..EventSpec::new("relief", "actor")
+    };
+    let action = |id: &str, effect: EffectSpec| RecurringSpec {
+        id: id.into(),
+        scope: "actor".into(),
+        every_days: 7,
+        offset_days: 0,
+        trigger: when("actor.gold > 50"),
+        effects: vec![effect],
+    };
+    // Both decide on 100 gold; the first has spent it when the second applies.
+    let recurring = [
+        action("a_spend", add("actor.gold", "-80")),
+        action("b_ask", chain("relief", 1)),
+    ];
+    let events = std::slice::from_ref(&relief);
+    for ticks in [1, 3] {
+        let seen = traced(events, &recurring, ticks, "relief");
+        let [run] = seen.starters.as_slice() else {
+            panic!("one starter: {seen:?}");
+        };
+        assert!(run.started);
+        let [trigger] = run.conditions.as_slice() else {
+            panic!("the trigger alone: {run:?}");
+        };
+        assert!(trigger.met(), "{run:?}");
+        assert_eq!(
+            trigger.tree.children[0].value,
+            Value::Fx(Fx::from_int(100)),
+            "{run:?}"
+        );
+    }
+}
+
+/// Removes the first realm on the second day.
+fn raze(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    if ctx.tick() == 1 {
+        let realms = ctx.table_mut::<RealmTable>()?;
+        let first = realms.ids().find(|id| id.index() == 0);
+        if let Some(first) = first {
+            realms.remove(first);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tracer_says_that_the_row_of_a_queued_event_was_gone() {
+    // Drawn at tick 0, due at tick 3, and the realm goes at tick 1.
+    let events = [EventSpec {
+        trigger: when("actor.stability < 50"),
+        delay_days: 3,
+        ..EventSpec::new("late", "actor")
+    }];
+    let watch = Watch {
+        event: "late".into(),
+        slot: 0,
+    };
+    let tracer = Arc::new(EventTracer::new(3, Some(watch)));
+    let mut builder = builder(&events, &[], 1).0;
+    builder
+        .add_system(SystemSpec::exclusive(
+            "raze",
+            Schedule::daily(),
+            Access::new().write::<RealmTable>(),
+            raze,
+        ))
+        .unwrap();
+    let mut sim = builder.build(world()).unwrap();
+    sim.set_probe(Some(tracer.clone()));
+    sim.run_until(4).unwrap();
+    let seen = tracer.traced();
+    let [firing] = seen.firings.as_slice() else {
+        panic!("one firing: {seen:?}");
+    };
+    assert_eq!(firing.dropped, Some(Dropped::RowGone));
+    assert_eq!(firing.evaluation, None);
+    assert!(matches!(&firing.cause, Cause::Pulse(Some(_))));
+}
+
+#[test]
+fn a_tracer_says_that_an_event_was_dropped_when_it_came_due() {
+    // Drawn at tick 0, due at tick 3; the trigger stops holding on the way.
+    let events = [EventSpec {
+        trigger: when("actor.stability < 50"),
+        delay_days: 3,
+        ..EventSpec::new("late", "actor")
+    }];
+    let recurring = [RecurringSpec {
+        id: "heal".into(),
+        scope: "actor".into(),
+        every_days: 100,
+        offset_days: 1,
+        trigger: None,
+        effects: vec![add("actor.stability", "30")],
+    }];
+    let seen = traced(&events, &recurring, 4, "late");
+    let [firing] = seen.firings.as_slice() else {
+        panic!("one firing: {seen:?}");
+    };
+    assert_eq!(firing.dropped, Some(Dropped::NotAllowed));
+    assert!(!firing.evaluation.as_ref().expect("evaluated").holds());
+    assert!(matches!(&firing.cause, Cause::Pulse(Some(draw)) if draw.evaluation.holds()));
+    let standing = seen.standing.expect("the standing");
+    assert!(!standing.evaluation.holds());
 }
 
 // --- order shuffling --------------------------------------------------------------------

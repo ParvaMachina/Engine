@@ -1,6 +1,6 @@
-//! `explain`: why a value is what it is.
+//! `explain`: why a value is what it is, and why an event did or did not happen.
 //!
-//! Three questions, one per run:
+//! Four questions, one per run:
 //!
 //! - `--expr <EXPR>`: the value of a rule-language expression, with the value
 //!   of every sub-expression (the branch of an `if` that was not taken
@@ -11,19 +11,29 @@
 //!   Needs a replay: the replay is played with write attribution on.
 //! - `--decisions`: what every command and event subscriber of the last tick
 //!   played decided, with the reason a refused command was refused and the
-//!   random coordinates of its draws. Needs a replay, played with the causality
-//!   log on.
+//!   random coordinates of its draws; for a content event also its id, its
+//!   trigger with every value and what started it. Needs a replay, played with
+//!   the causality log on.
+//! - `--event <ID> --scope <TABLE=SLOT>`: what the event's trigger says for that
+//!   row, which conditions do not hold, when it was last drawn for and came due,
+//!   and what can start it. Needs a replay.
 //!
 //! Explanations are recomputed from the state and the log, never stored; the
-//! observers a replay is played with never change its hashes.
+//! observers a replay is played with never change its hashes. The conditions of
+//! content events are evaluated on the state the engine evaluated them on, in
+//! the middle of their tick ([`parva_rules::trace`]).
 
 use clap::{ArgGroup, Args};
-use parva_rules::{Ctx, ExplainKind, ExplainNode, Ty, Value, compile};
-use parva_sim::{CommandSource, Decision, DecisionOutcome, Denial, DenialValue, Sim, Writer};
+use parva_rules::event::EventRuntime;
+use parva_rules::{Ctx, ExplainKind, ExplainNode, Firing, Ty, Value, Watch, compile};
+use parva_sim::{
+    CommandSource, Decision, DecisionOutcome, Denial, DenialValue, EventKind, Sim, Writer,
+};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::cells::{CellOut, WorldData, rule_schema};
+use super::explain_events::{self, EventStandingOut, FiringExplanationOut};
 use super::query::{expression_error, rejected};
 use super::state::{Observers, State, StateArgs, StateInfo, needs_replay};
 use crate::codes;
@@ -32,7 +42,10 @@ use crate::output::{CliError, Done, Render};
 
 /// Arguments of `explain`.
 #[derive(Args, Clone, Debug)]
-#[command(group(ArgGroup::new("target").required(true).multiple(false).args(["expr", "cell", "decisions"])))]
+#[command(
+    group(ArgGroup::new("target").required(true).multiple(false).args(["expr", "cell", "decisions", "event"])),
+    group(ArgGroup::new("scoped").multiple(false).args(["expr", "event"]))
+)]
 pub struct ExplainArgs {
     /// The state to explain.
     #[command(flatten)]
@@ -41,8 +54,9 @@ pub struct ExplainArgs {
     #[arg(long, value_name = "EXPR")]
     pub expr: Option<String>,
     /// With `--expr`: bind a scope to a row, `NAME=SLOT` (the scope is named
-    /// like its table; repeat for more).
-    #[arg(long = "scope", value_name = "NAME=SLOT", requires = "expr")]
+    /// like its table; repeat for more). With `--event`: the one row asked
+    /// about, `TABLE=SLOT`.
+    #[arg(long = "scope", value_name = "NAME=SLOT", requires = "scoped")]
     pub scopes: Vec<String>,
     /// Explain this cell, `TABLE:ROW:COLUMN`: its value and what wrote it last.
     #[arg(long, value_name = "TABLE:ROW:COLUMN")]
@@ -50,6 +64,10 @@ pub struct ExplainArgs {
     /// Explain what the commands and events of the last tick played decided.
     #[arg(long)]
     pub decisions: bool,
+    /// Explain why this content event did or did not happen for the row of
+    /// `--scope`.
+    #[arg(long, value_name = "ID", requires = "scopes")]
+    pub event: Option<String>,
 }
 
 /// A node of an explanation tree.
@@ -66,7 +84,7 @@ pub struct ExplainOut {
     pub children: Vec<ExplainOut>,
 }
 
-fn kind_name(kind: ExplainKind) -> &'static str {
+pub(crate) fn kind_name(kind: ExplainKind) -> &'static str {
     match kind {
         ExplainKind::Expr => "expr",
         ExplainKind::Total => "total",
@@ -82,7 +100,7 @@ fn kind_name(kind: ExplainKind) -> &'static str {
 }
 
 impl ExplainOut {
-    fn of(node: &ExplainNode) -> ExplainOut {
+    pub(crate) fn of(node: &ExplainNode) -> ExplainOut {
         ExplainOut {
             kind: kind_name(node.kind).to_owned(),
             text: node.text.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -91,7 +109,7 @@ impl ExplainOut {
         }
     }
 
-    fn render(&self, depth: usize, out: &mut String) {
+    pub(crate) fn render(&self, depth: usize, out: &mut String) {
         out.push_str(&"  ".repeat(depth));
         out.push_str(&format!("{} = {}\n", self.text, self.value));
         for child in &self.children {
@@ -241,6 +259,8 @@ pub struct RngOut {
 pub struct FiringOut {
     /// The event definition, as its content index.
     pub def: u32,
+    /// Its content id; absent when the content has no such event.
+    pub event: Option<String>,
     /// The row it fired for (`index:generation`).
     pub scope: String,
     /// The option chosen; `4294967295` for none.
@@ -292,6 +312,9 @@ pub enum DecisionOut {
         fired: Vec<FiringOut>,
         /// Where its draws come from.
         rng: RngOut,
+        /// For the subscriber that fires content events: why this one fired or
+        /// did not.
+        content_event: Option<Box<FiringExplanationOut>>,
     },
 }
 
@@ -340,6 +363,8 @@ pub enum Explanation {
         /// The decisions, in the order they were made.
         decisions: Vec<DecisionOut>,
     },
+    /// Why a content event did or did not happen for one row.
+    Event(Box<EventStandingOut>),
 }
 
 /// Result of `explain`.
@@ -427,14 +452,27 @@ impl Render for ExplainResult {
                             event_seq,
                             handler,
                             fired,
+                            content_event,
                             ..
-                        } => text.push_str(&format!(
-                            "\nevent {event_kind} #{event_seq} handled by {handler}, {} row(s) fired",
-                            fired.len()
-                        )),
+                        } => {
+                            text.push_str(&format!(
+                                "\nevent {event_kind} #{event_seq} handled by {handler}, {} row(s) fired",
+                                fired.len()
+                            ));
+                            if let Some(explanation) = content_event {
+                                text.push('\n');
+                                explanation.render(1, &mut text);
+                                text.truncate(text.trim_end().len());
+                            }
+                        }
                     }
                 }
                 text
+            }
+            Explanation::Event(standing) => {
+                let mut text = String::new();
+                standing.render(&mut text);
+                text.trim_end().to_owned()
             }
         }
     }
@@ -449,20 +487,102 @@ pub fn run(game: &dyn Game, args: &ExplainArgs) -> Done<ExplainResult> {
 }
 
 fn execute(game: &dyn Game, args: &ExplainArgs) -> Result<ExplainResult, CliError> {
+    let watched = args
+        .event
+        .as_ref()
+        .map(|event| watched_row(event, &args.scopes))
+        .transpose()?;
     let observers = Observers {
         attribution: args.cell.is_some(),
         causality: args.decisions,
+        events: (args.decisions || watched.is_some())
+            .then(|| watched.as_ref().map(|(watch, _)| watch.clone())),
     };
     let state = State::load(game, &args.state, observers)?;
-    let explanation = match (&args.expr, &args.cell) {
-        (Some(source), _) => explain_expression(&state, source, &args.scopes)?,
-        (None, Some(cell)) => explain_cell(&state, cell)?,
-        (None, None) => explain_decisions(&state)?,
+    let explanation = match (&args.expr, &args.cell, &watched) {
+        (Some(source), _, _) => explain_expression(&state, source, &args.scopes)?,
+        (None, Some(cell), _) => explain_cell(&state, cell)?,
+        (None, None, Some((watch, table))) => explain_event(&state, watch, table)?,
+        (None, None, None) => explain_decisions(&state)?,
     };
     Ok(ExplainResult {
         state: state.info(),
         explanation,
     })
+}
+
+/// The event and row `--event` and `--scope` name, with the table of `--scope`.
+fn watched_row(event: &str, scopes: &[String]) -> Result<(Watch, String), CliError> {
+    let usage = |message: String| CliError::new(codes::USAGE_INVALID, message);
+    let [scope] = scopes else {
+        return Err(usage("--event takes exactly one --scope".to_owned()));
+    };
+    let malformed = || usage(format!("--scope `{scope}` is not NAME=SLOT"));
+    let (table, slot) = scope.split_once('=').ok_or_else(malformed)?;
+    let slot: u32 = slot.trim().parse().map_err(|_| malformed())?;
+    let watch = Watch {
+        event: event.to_owned(),
+        slot,
+    };
+    Ok((watch, table.trim().to_owned()))
+}
+
+/// The tick whose decisions a replayed state explains: the last one played.
+fn decided_tick(state: &State, sim: &Sim) -> Result<u64, CliError> {
+    let Some(decided_tick) = sim.tick().checked_sub(1) else {
+        return Err(CliError::new(
+            codes::STATE_TICK_RANGE,
+            format!(
+                "{}: no tick has been played yet, so nothing was decided",
+                state.file.display()
+            ),
+        ));
+    };
+    if state.span.0 > decided_tick {
+        return Err(CliError::new(
+            codes::STATE_TICK_RANGE,
+            format!(
+                "{}: the state is at the start of the replay (tick {}); play it at least one tick with --tick",
+                state.file.display(),
+                state.span.0
+            ),
+        ));
+    }
+    Ok(decided_tick)
+}
+
+fn explain_event(state: &State, watch: &Watch, table: &str) -> Result<Explanation, CliError> {
+    let Some(sim) = state.sim() else {
+        return Err(needs_replay(state, "--event"));
+    };
+    let decided_tick = decided_tick(state, sim)?;
+    let runtime = sim.world().resource::<EventRuntime>();
+    let def = explain_events::definition(runtime, &watch.event)?;
+    if def.table() != table {
+        return Err(CliError::new(
+            codes::QUERY_REJECTED,
+            format!(
+                "--scope `{table}={}`: event `{}` is scoped to the rows of `{}`",
+                watch.slot,
+                watch.event,
+                def.table()
+            ),
+        ));
+    }
+    let (Some(runtime), Some(tracer)) = (runtime, state.tracer()) else {
+        return Err(CliError::new(
+            codes::INTERNAL,
+            "the event tracer was not installed".to_owned(),
+        ));
+    };
+    let standing = explain_events::standing(
+        runtime.set(),
+        def,
+        watch.slot,
+        decided_tick,
+        &tracer.traced(),
+    )?;
+    Ok(Explanation::Event(Box::new(standing)))
 }
 
 fn explain_expression(
@@ -604,25 +724,15 @@ fn explain_decisions(state: &State) -> Result<Explanation, CliError> {
             "the causality log was not switched on".to_owned(),
         ));
     };
-    let Some(decided_tick) = sim.tick().checked_sub(1) else {
-        return Err(CliError::new(
-            codes::STATE_TICK_RANGE,
-            format!(
-                "{}: no tick has been played yet, so nothing was decided",
-                state.file.display()
-            ),
-        ));
-    };
-    if state.span.0 > decided_tick {
-        return Err(CliError::new(
-            codes::STATE_TICK_RANGE,
-            format!(
-                "{}: the state is at the start of the replay (tick {}); play it at least one tick with --tick",
-                state.file.display(),
-                state.span.0
-            ),
-        ));
-    }
+    let decided_tick = decided_tick(state, sim)?;
+    let set = sim
+        .world()
+        .resource::<EventRuntime>()
+        .map(EventRuntime::set);
+    let firings: Vec<Firing> = state
+        .tracer()
+        .map(|tracer| tracer.traced().firings)
+        .unwrap_or_default();
     let decisions = log
         .at_tick(decided_tick)
         .map(|record| match &record.decision {
@@ -665,6 +775,9 @@ fn explain_decisions(state: &State) -> Result<Explanation, CliError> {
                     .iter()
                     .map(|firing| FiringOut {
                         def: firing.def,
+                        event: set
+                            .and_then(|set| set.get(firing.def))
+                            .map(|def| def.id().to_owned()),
                         scope: super::cells::id_text(firing.scope),
                         option: firing.option,
                     })
@@ -674,6 +787,12 @@ fn explain_decisions(state: &State) -> Result<Explanation, CliError> {
                     salt: super::hash(event.rng.salt),
                     calls: event.rng_calls,
                 },
+                content_event: firings
+                    .iter()
+                    .find(|firing| {
+                        event.kind == EventKind::FIRE && firing.event_seq == event.event_seq
+                    })
+                    .map(|firing| Box::new(FiringExplanationOut::of(firing))),
             },
         })
         .collect();

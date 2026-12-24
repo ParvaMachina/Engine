@@ -65,6 +65,7 @@ pub mod parser;
 pub mod schema;
 pub mod scope;
 pub mod temporal;
+pub mod trace;
 pub mod trigger;
 pub mod typeck;
 pub mod vocab;
@@ -95,6 +96,10 @@ pub use modifier::{
 pub use schema::{ColumnRef, ModifierKeyDecl, Schema, SchemaError, TableIx, Ty};
 pub use scope::{Quantifier, ScopeScan, ScopeScanSpec, ScopeSwitch, ScopeSwitchSpec};
 pub use temporal::{ClockField, Moment};
+pub use trace::{
+    Cause, Condition, Draw, Dropped, Evaluation, EventTracer, Firing, Standing, Starter,
+    StarterKind, StarterRun, Traced, Watch,
+};
 pub use trigger::{Trigger, TriggerOutcome, TriggerSpec, compile_trigger};
 pub use vocab::{Vocabulary, vocabulary};
 

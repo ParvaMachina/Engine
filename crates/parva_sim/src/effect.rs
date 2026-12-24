@@ -18,7 +18,9 @@
 //! boundary, in the engine's **internal lane**, after the commands that came from
 //! outside, validated and applied exactly like theirs and logged with its source.
 
+use std::any::Any;
 use std::cell::Cell;
+use std::sync::Arc;
 
 use parva_det::RngStream;
 use parva_det::rng::mix64;
@@ -52,11 +54,23 @@ fn event_salt(seq: u64) -> u64 {
     mix64(seq ^ EVENT_SALT_TAG)
 }
 
-/// What a context writes besides the world: the notification buffer, and the
-/// ceiling of the event history.
+/// What a development tool hands the game code of a running simulation
+/// ([`Sim::set_probe`](crate::Sim::set_probe)) to report to, so that the tool can
+/// see a decision **at the moment it is taken**, on the state it was taken on.
+/// The code asks for its own type ([`ApplyCtx::probe`],
+/// [`DecideCtx::probe`](crate::DecideCtx::probe)) and does nothing when there is
+/// none.
+///
+/// A probe is not state and must not change what the code does: it is in neither
+/// the hash nor a save, and a run with one is the run without one.
+pub type Probe = Arc<dyn Any + Send + Sync>;
+
+/// What a context writes besides the world: the notification buffer, the
+/// ceiling of the event history and the installed probe.
 pub(crate) struct Outputs<'a> {
     pub(crate) notes: &'a mut Notes,
     pub(crate) history_capacity: u32,
+    pub(crate) probe: Option<&'a Probe>,
 }
 
 /// Where the random draws of a command, an event subscriber or a system come
@@ -88,6 +102,7 @@ pub(crate) struct Origin {
     stream: u32,
     salt: u64,
     issuer: Option<Issuer>,
+    event_seq: Option<u64>,
 }
 
 impl Origin {
@@ -105,6 +120,7 @@ impl Origin {
             stream: id,
             salt: 0,
             issuer: None,
+            event_seq: None,
         }
     }
 
@@ -114,6 +130,7 @@ impl Origin {
             stream: COMMAND_STREAM,
             salt: command_salt(issuer, seq),
             issuer: Some(issuer),
+            event_seq: None,
         }
     }
 
@@ -126,6 +143,7 @@ impl Origin {
             stream: COMMAND_STREAM,
             salt: mix64(command_salt(issuer, seq) ^ INTERNAL_SALT_TAG),
             issuer: Some(issuer),
+            event_seq: None,
         }
     }
 
@@ -143,12 +161,17 @@ impl Origin {
             stream: EVENT_STREAM,
             salt,
             issuer: None,
+            event_seq: Some(seq),
         }
     }
 }
 
 /// A change a decide system asks for. Applied later, in a deterministic order,
 /// with the emitting system's declared write access.
+///
+/// What an effect does must go through its context: with entity
+/// [shuffling](crate::shuffle) on, it is applied once to a throwaway copy of the
+/// world before it is applied for real.
 pub trait Effect: Send + 'static {
     /// Applies the change. It sees the state left by the effects before it.
     fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError>;
@@ -265,6 +288,8 @@ pub struct ApplyCtx<'a> {
     stream: u32,
     salt: u64,
     issuer: Option<Issuer>,
+    event_seq: Option<u64>,
+    probe: Option<&'a Probe>,
     /// How many times [`ApplyCtx::rng`] was called: an observation (the action
     /// preview reports it), never state.
     rng_calls: Cell<u32>,
@@ -291,6 +316,8 @@ impl<'a> ApplyCtx<'a> {
             stream: origin.stream,
             salt: origin.salt,
             issuer: origin.issuer,
+            event_seq: origin.event_seq,
+            probe: outputs.probe,
             rng_calls: Cell::new(0),
         }
     }
@@ -359,6 +386,17 @@ impl<'a> ApplyCtx<'a> {
     /// Who issued the command being applied; `None` outside commands.
     pub fn issuer(&self) -> Option<Issuer> {
         self.issuer
+    }
+
+    /// The sequence number of the event being handled; `None` outside event
+    /// handlers.
+    pub fn event_seq(&self) -> Option<u64> {
+        self.event_seq
+    }
+
+    /// The installed [`Probe`], when it is a `T`.
+    pub fn probe<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(self.probe?).downcast().ok()
     }
 
     /// Random stream for `(this tick, the running system, entity, purpose)`.

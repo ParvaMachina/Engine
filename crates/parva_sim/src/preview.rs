@@ -112,6 +112,7 @@ fn run_on_copy<C: Command>(
             Outputs {
                 notes: &mut notes,
                 history_capacity: env.config.event_history_capacity,
+                probe: None,
             },
             env.config.seed,
             Origin::command(issuer, PREVIEW_SEQ),

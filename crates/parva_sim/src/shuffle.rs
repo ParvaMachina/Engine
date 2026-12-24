@@ -13,7 +13,19 @@
 //!   it was, drawn from the shuffle seed and the tick, so a run is repeatable;
 //! - with [`Shuffle::entities`] the entities inside one system's effect group are
 //!   permuted too. That is stronger: it also asks whether the effects of two
-//!   entities of one system commute, which the declarations cannot promise;
+//!   entities of one system commute, which the declarations cannot promise. What
+//!   the engine itself hands out in order stays what it is in entity order, for
+//!   no game can make that commute: an event an entity schedules gets the same
+//!   sequence number, and the entities that take or free a table row keep their
+//!   order among themselves (the row ids are state), while everything else moves
+//!   around them. To know which entity takes what, the group is first applied in
+//!   entity order to a throwaway copy of the world, so an effect must keep
+//!   nothing outside the [`ApplyCtx`](crate::ApplyCtx) it is given. **A
+//!   dependence among the entities that take or free rows is therefore not
+//!   found**: they are never run in another order, so a green run says nothing
+//!   about them (say, several effects that each remove a row and read a counter
+//!   the others write). A dependence between one of them and an entity that
+//!   takes no row still shows;
 //! - the random streams of a system are keyed by its registration index, not by
 //!   its position, so the order does not change what any system draws;
 //! - an event is the exception to "declared accesses say it all": the queue hands
@@ -38,8 +50,12 @@
 
 use parva_det::RngStream;
 
+use crate::column::AnyColumn;
 use crate::effect::PendingEffect;
-use crate::system::{RegisteredSystem, SystemRegistry};
+use crate::reflect::ColumnMeta;
+use crate::system::{Access, RegisteredSystem, SystemRegistry};
+use crate::visit::TableVisitor;
+use crate::world::World;
 
 /// Tags that keep the shuffle's random streams of the stages apart.
 const EFFECT_GROUPS: u32 = 1;
@@ -52,7 +68,9 @@ pub struct Shuffle {
     /// The seed the orders are drawn from. Not the world seed, and not part of
     /// any hash: change it to try another order.
     pub seed: u64,
-    /// Also permute the entities inside one system's effects.
+    /// Also permute the entities inside one system's effects (the engine's own
+    /// allocations keep what entity order gives them, see the [module
+    /// docs](self)).
     pub entities: bool,
 }
 
@@ -75,6 +93,12 @@ impl Shuffle {
 
     fn stream(&self, tick: u64, stage: u32) -> RngStream {
         RngStream::new(self.seed, tick, stage, 0, 0)
+    }
+
+    /// The stream the entity orders of one tick are drawn from, system after
+    /// system in the order their effects are applied.
+    pub(crate) fn entity_stream(&self, tick: u64) -> RngStream {
+        self.stream(tick, EFFECT_ENTITIES)
     }
 }
 
@@ -130,8 +154,9 @@ fn bound(rng: &mut RngStream, len: usize) -> usize {
     usize::try_from(rng.next_below(len as u64)).unwrap_or(0)
 }
 
-/// Reorders the effects, given sorted by `(system, entity, seq)`, as `shuffle`
-/// says. The effects of one system stay together.
+/// Reorders the effects, given sorted by `(system, entity, seq)`, system by
+/// system as `shuffle` says. The effects of one system stay together, in entity
+/// order: [`entity_order`] permutes them when they are applied.
 pub(crate) fn shuffle_effects(
     shuffle: &Shuffle,
     tick: u64,
@@ -161,39 +186,58 @@ pub(crate) fn shuffle_effects(
     let order = linear_extension(runs.len(), conflicts, &mut rng);
 
     let mut slots: Vec<Option<Vec<PendingEffect>>> = runs.into_iter().map(Some).collect();
-    let mut entity_rng = shuffle.stream(tick, EFFECT_ENTITIES);
     let mut out = Vec::new();
     for index in order {
-        let Some(run) = slots[index].take() else {
-            continue;
-        };
-        if shuffle.entities {
-            out.extend(shuffle_entities(run, &mut entity_rng));
-        } else {
-            out.extend(run);
-        }
+        out.extend(slots[index].take().into_iter().flatten());
     }
     out
 }
 
-/// Permutes the blocks of consecutive effects that share an entity, keeping the
-/// order inside each block.
-fn shuffle_entities(run: Vec<PendingEffect>, rng: &mut RngStream) -> Vec<PendingEffect> {
-    let mut blocks: Vec<Vec<PendingEffect>> = Vec::new();
-    for effect in run {
-        match blocks.last_mut() {
-            Some(block) if block.first().map(|first| first.entity) == Some(effect.entity) => {
-                block.push(effect);
-            }
-            _ => blocks.push(vec![effect]),
+/// A random order of the entity blocks of one system, `pinned.len()` of them,
+/// in which the pinned ones keep their order among themselves.
+pub(crate) fn entity_order(pinned: &[bool], rng: &mut RngStream) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..pinned.len()).collect();
+    // Fisher-Yates, then the pinned blocks take the places they drew in their
+    // own order.
+    for at in (1..order.len()).rev() {
+        let with = bound(rng, at + 1);
+        order.swap(at, with);
+    }
+    let mut in_order = (0..pinned.len()).filter(|block| pinned[*block]);
+    for block in &mut order {
+        if pinned[*block] {
+            *block = in_order.next().unwrap_or(*block);
         }
     }
-    // Fisher-Yates over the blocks.
-    for at in (1..blocks.len()).rev() {
-        let with = bound(rng, at + 1);
-        blocks.swap(at, with);
+    order
+}
+
+/// The allocator columns and scalars of every table `access` may write: they
+/// change exactly when a row is taken or freed.
+pub(crate) fn row_allocators(world: &World, access: &Access) -> Vec<u64> {
+    let mut seen = Allocators(Vec::new());
+    for name in world.table_names().filter(|name| access.can_write(name)) {
+        if let Some(table) = world.any_table(name) {
+            table.visit_dyn(&mut seen);
+        }
     }
-    blocks.into_iter().flatten().collect()
+    seen.0
+}
+
+struct Allocators(Vec<u64>);
+
+impl TableVisitor for Allocators {
+    fn column(&mut self, meta: &ColumnMeta, column: &dyn AnyColumn) {
+        // `$` starts no column of a game: these are the allocator's.
+        if meta.name.starts_with('$') {
+            self.0.push(column.len() as u64);
+            self.0.push(column.root_hash());
+        }
+    }
+
+    fn scalar(&mut self, _name: &'static str, value: u64) {
+        self.0.push(value);
+    }
 }
 
 /// Reorders the exclusive systems due this tick, given in registration order.

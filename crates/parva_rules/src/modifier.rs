@@ -572,6 +572,7 @@ impl Breakdown {
             text: "base".to_string(),
             value: Value::Fx(self.base),
             children: Vec::new(),
+            conjunction: false,
         });
         for item in &self.items {
             let mut label = format!("source {}:{}", item.source.kind, item.source.id);
@@ -594,6 +595,7 @@ impl Breakdown {
                 text,
                 value: Value::Fx(item.applied()),
                 children: nested,
+                conjunction: false,
             });
         }
         if !self.is_plain() {
@@ -607,6 +609,7 @@ impl Breakdown {
             ),
             value: Value::Fx(self.total),
             children,
+            conjunction: false,
         }
     }
 
@@ -617,6 +620,7 @@ impl Breakdown {
             text,
             value: Value::Fx(value),
             children: Vec::new(),
+            conjunction: false,
         };
         let has = |layer: Layer| {
             self.items

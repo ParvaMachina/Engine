@@ -13,9 +13,10 @@
 //! ([`Limits`]) and the kind is told from the magic bytes, not from the name.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::Args;
-use parva_rules::Moment;
+use parva_rules::{EventTracer, Moment, Watch};
 use parva_save::{Expect, Limits, load_save};
 use parva_sim::{Sim, World};
 use schemars::JsonSchema;
@@ -69,12 +70,14 @@ impl SourceKind {
 
 /// Which development observers a replay is played with. They never change the
 /// world, its hash or its saves.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Observers {
     /// Record who wrote every cell last.
     pub(crate) attribution: bool,
     /// Record what every command and event subscriber decided.
     pub(crate) causality: bool,
+    /// Trace the content events of the last tick played, and the watched one.
+    pub(crate) events: Option<Option<Watch>>,
 }
 
 /// What a state holds: the world of a save, or the simulation a replay was played in.
@@ -94,6 +97,8 @@ pub(crate) struct State {
     pub(crate) span: (u64, u64),
     /// The game and the content the state belongs to, as the file says.
     pub(crate) game_id: String,
+    /// What followed the content events while a replay was played.
+    tracer: Option<Arc<EventTracer>>,
 }
 
 /// The magic of a save file.
@@ -134,6 +139,11 @@ impl State {
                 day: date.day,
             },
         )
+    }
+
+    /// The event tracer the replay was played with, if it was asked for.
+    pub(crate) fn tracer(&self) -> Option<&EventTracer> {
+        self.tracer.as_deref()
     }
 
     /// The tick of the state.
@@ -221,6 +231,7 @@ impl State {
             held: Held::World(Box::new(save.world)),
             span: (at, at),
             game_id: save.header.game_id,
+            tracer: None,
         })
     }
 
@@ -251,6 +262,12 @@ impl State {
                 .sim
                 .set_causality(Some(parva_sim::DEFAULT_CAUSALITY_CAPACITY));
         }
+        let tracer = observers
+            .events
+            .map(|watch| Arc::new(EventTracer::new(target.saturating_sub(1), watch)));
+        if let Some(tracer) = &tracer {
+            player.sim.set_probe(Some(tracer.clone()));
+        }
         player.play_to(target)?;
         Ok(State {
             kind: SourceKind::Replay,
@@ -258,6 +275,7 @@ impl State {
             held: Held::Sim(Box::new(player.sim)),
             span: (start, end),
             game_id: game.id().to_owned(),
+            tracer,
         })
     }
 

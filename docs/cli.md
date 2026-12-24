@@ -80,7 +80,7 @@ Development flags work in `dev` mode only; in `release` mode they exit `2` with 
 
 | Development option | Meaning |
 |---|---|
-| `--shuffle-order <SEED[:entities]>` | Run the systems of each tick in an order drawn from `SEED` (with `:entities`, also the entities inside effects). A system that uses the event queue without declaring it exits `1` with `sim.undeclared_event_access`. |
+| `--shuffle-order <SEED[:entities]>` | Run the systems of each tick in an order drawn from `SEED` (with `:entities`, also the entities inside effects). Events get the sequence numbers entity order would give them, and entities whose effects add or remove rows keep their order among themselves, because row ids are state. So this mode cannot find a dependence among the entities that add or remove rows: a run with the same hash says nothing about them. A system that uses the event queue without declaring it exits `1` with `sim.undeclared_event_access`. |
 | `--verify-caches` | Recompute every derived cache after every tick; a cache that disagrees exits `1` with `sim.cache_mismatch`. |
 | `--watch-content` | Watch the content layers and swap changed content into the running simulation at a tick boundary; `result.watch` lists the swaps and the refused changes (the run keeps its content). The replay records the swaps. |
 | `--ticks-per-second <N>` | With `--watch-content`: run at most `N` ticks per second (1 to 10000), so that content can be edited while the run goes on. |
@@ -225,7 +225,7 @@ Two states with the same hash are `identical: true` with an empty `changes`. Dif
 
 ### `sandbox explain <FILE>`
 
-Explains why a value is what it is. Exactly one of:
+Explains why a value is what it is, and why a content event did or did not happen. Exactly one of:
 
 | Option | Meaning |
 |---|---|
@@ -234,6 +234,16 @@ Explains why a value is what it is. Exactly one of:
 | `--decisions` | What every command and event subscriber of the last tick played decided: the outcome of each command with the reason a refused one was refused (the key, its parameters and its causes), and the random coordinates of the draws. Needs a replay, which is played with the causality log on. `--tick T` lists the decisions of tick `T-1`. |
 
 The state is chosen as for `inspect`. `--cell` and `--decisions` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
+
+| Option | Meaning |
+|---|---|
+| `--event <ID> --scope <TABLE=SLOT>` | Why the content event `ID` did or did not happen for one row of the table it is scoped to: `now`, what its trigger says in the tick asked about, with every value and the conditions that did not hold (`unmet`; of a condition written `a and b`, the operands that were false); `probability`; `last_draw`, the last pulse that weighed it for the row; `last_firing`, the last time it came due; and `starters`, every option, `immediate` list and recurring action that can start it, with the last time each ran towards the row, the option chosen and the conditions on the way (`tick` is absent for one that did not). Needs a replay; `--tick T` asks about tick `T-1`. An unknown event, another table or a slot without a row exits `2` with `query.rejected`. |
+
+With `--decisions`, the decision of the subscriber that fires content events carries `content_event`: the event's id, the row, `origin` (`pulse` or `chain`), whether it fired and why not (`dropped`: `row_gone`, `chain_budget` or `not_allowed`), the trigger and the history when it came due (`evaluation`, absent for `row_gone`), and either the `draw` that queued it or `started_by`, the event, option or recurring action that did, with its conditions.
+
+The decision for an event the content no longer has carries no `content_event`.
+
+The conditions of events are evaluated during the replay, on the state the engine evaluated them on (the trigger of a recurring action on the state it was decided on, the `if`s of an effect list on the state the list was applied to). That is in the middle of a tick, so the values can differ from those `--expr` reports for the state at the end of it. A draw or a start that happened before the first tick of the replay is not seen (`draw` or `started_by` is absent).
 
 ### `sandbox test-rules <PATH>...`
 

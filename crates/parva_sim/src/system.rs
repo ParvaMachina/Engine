@@ -19,10 +19,13 @@
 //! asks for one ([`EffectSink::command`]), and the command is validated and
 //! applied at the next tick boundary like any other (ADR-011).
 
+use std::any::Any;
+use std::sync::Arc;
+
 use parva_det::RngStream;
 
 use crate::calendar::{Date, TickInfo};
-use crate::effect::{ApplyCtx, EffectSink};
+use crate::effect::{ApplyCtx, EffectSink, Probe};
 use crate::events::{EventAccessError, EventKind};
 use crate::resource::{Resource, ResourceError};
 use crate::schedule::{Schedule, ScheduleError, Slice};
@@ -284,9 +287,15 @@ pub struct DecideCtx<'a> {
     pub(crate) slice: Slice,
     pub(crate) system: u32,
     pub(crate) seed: u64,
+    pub(crate) probe: Option<&'a Probe>,
 }
 
 impl DecideCtx<'_> {
+    /// The installed [`Probe`], when it is a `T`.
+    pub fn probe<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(self.probe?).downcast().ok()
+    }
+
     /// The table of type `T` as of the start of the tick.
     pub fn table<T: Table>(&self) -> Result<&T, TableAccessError> {
         let name = T::table_meta().name;
@@ -309,6 +318,30 @@ impl DecideCtx<'_> {
         self.snapshot
             .resource::<R>()
             .ok_or(ResourceError::Missing { resource: R::NAME })
+    }
+
+    /// The raw id of the live row at `slot` of the table called `table`, as of
+    /// the start of the tick; `None` when the slot holds no row.
+    ///
+    /// # Errors
+    ///
+    /// The table must be declared for reading, and must exist in the world.
+    pub fn row_raw(&self, table: &'static str, slot: u32) -> Result<Option<u64>, TableAccessError> {
+        if !self.access.can_read(table) {
+            return Err(TableAccessError::Undeclared {
+                table,
+                mode: AccessMode::Read,
+            });
+        }
+        let any = self
+            .snapshot
+            .as_world()
+            .any_table(table)
+            .ok_or(TableAccessError::Missing { table })?;
+        Ok(match any.slot_info(slot) {
+            Some((generation, true)) => Some((u64::from(generation) << 32) | u64::from(slot)),
+            _ => None,
+        })
     }
 
     /// The tick being processed.

@@ -63,18 +63,23 @@ use std::sync::Arc;
 use parva_det::{CanonWriter, Fx};
 use parva_sim::{
     Access, ApplyCtx, ByteReader, ChooseOption, DecideCtx, DecodeError, DenialValue, Effect,
-    EffectSink, EventHandler, EventHistoryTable, EventKind, FieldKind, Issuer, KeyHalf,
-    Notification, OpenChoice, PayloadLayout, PendingChoiceTable, Resource, RowId, RowTable,
-    Schedule, SimBuilder, SimError, SystemError, SystemSpec, choose_in_history, close_choice,
-    decode_chosen, event_history_id, open_choice, pending_choice_id, record_event,
+    EffectSink, EventHandle, EventHandler, EventHistoryTable, EventKind, FieldKind, Issuer,
+    KeyHalf, Notification, OpenChoice, PayloadLayout, PendingChoiceTable, Resource, RowId,
+    RowTable, Schedule, SimBuilder, SimError, SystemError, SystemSpec, choose_in_history,
+    close_choice, decode_chosen, event_history_id, open_choice, pending_choice_id, record_event,
 };
 
 use crate::chance::{Chance, Probability, roll};
-use crate::effect::{EffectProgram, EffectSpec, PlannedEvent, compile_effects};
+use crate::effect::{EffectProgram, EffectSpec, EventPath, PlannedEvent, compile_effects};
 use crate::eval::{Ctx, DataSource};
+use crate::explain::ExplainNode;
 use crate::ir::Program;
 use crate::limits::MAX_WEIGHTED_OPTIONS;
 use crate::schema::{Schema, Ty};
+use crate::trace::{
+    Cause, Condition, Draw, Dropped, Evaluation, EventTracer, Firing, Standing, Starter,
+    StarterKind, StarterRun,
+};
 use crate::trigger::{Trigger, TriggerSpec, compile_trigger};
 use crate::{Error, LocatedError, PlannedWrite, compile_as};
 
@@ -367,6 +372,22 @@ impl EventDef {
             .is_none_or(|trigger| trigger.eval(ctx))
     }
 
+    /// The trigger's explanation tree ([`Trigger::explain`]); `None` for an
+    /// event without a trigger.
+    pub fn explain_trigger(&self, ctx: &Ctx<'_>) -> Option<ExplainNode> {
+        self.trigger.as_ref().map(|trigger| trigger.explain(ctx))
+    }
+
+    /// Whether it fires at most once per row.
+    pub fn is_once(&self) -> bool {
+        self.once
+    }
+
+    /// Days after a firing during which it cannot fire again for the same row.
+    pub fn cooldown_days(&self) -> u32 {
+        self.cooldown_days
+    }
+
     /// Whether `once` and `cooldown_days` allow the event for row `slot`, by the
     /// history the data source reports.
     pub fn history_allows(&self, ctx: &Ctx<'_>, slot: u32) -> bool {
@@ -479,6 +500,11 @@ impl RecurringDef {
         self.trigger
             .as_ref()
             .is_none_or(|trigger| trigger.eval(ctx))
+    }
+
+    /// The trigger's explanation tree; `None` for an action without a trigger.
+    pub fn explain_trigger(&self, ctx: &Ctx<'_>) -> Option<ExplainNode> {
+        self.trigger.as_ref().map(|trigger| trigger.explain(ctx))
     }
 
     /// The effects.
@@ -1376,7 +1402,7 @@ fn queue_fire(
     def: &EventDef,
     scope: u64,
     origin: u8,
-) -> Result<(), SystemError> {
+) -> Result<EventHandle, SystemError> {
     let due = ctx.tick().saturating_add(u64::from(def.delay_days));
     ctx.schedule_event(
         due,
@@ -1388,8 +1414,80 @@ fn queue_fire(
             origin,
         }
         .encode(),
-    )?;
-    Ok(())
+    )
+}
+
+/// What a tracer is told about an effect list that runs: taken before its writes
+/// apply, so that the conditions have the values the list saw.
+struct ListTrace {
+    tracer: Arc<EventTracer>,
+    /// The run without what is per started event.
+    run: StarterRun,
+    paths: Vec<EventPath>,
+}
+
+impl ListTrace {
+    /// The trace of `program`, run for `row` by `starter`; `None` without a
+    /// tracer and for a list that starts nothing.
+    fn of(
+        ctx: &ApplyCtx<'_>,
+        program: &EffectProgram,
+        rules: &Ctx<'_>,
+        starter: Starter,
+        row: (&'static str, u64),
+        chosen: Option<String>,
+    ) -> Option<ListTrace> {
+        if program.triggered_events().is_empty() {
+            return None;
+        }
+        let tracer = ctx.probe::<EventTracer>()?;
+        Some(ListTrace {
+            tracer,
+            run: StarterRun {
+                starter,
+                tick: ctx.tick(),
+                row,
+                chosen,
+                conditions: Vec::new(),
+                started: false,
+            },
+            paths: program.event_paths(rules),
+        })
+    }
+
+    /// The list's run as it concerns the watched event: the way that started
+    /// it, else the first way there. `ran` is false for a list that was not run
+    /// (an option not taken).
+    fn watch(&self, ran: bool) {
+        let Some(watch) = self.tracer.watch() else {
+            return;
+        };
+        let concerns = |path: &&EventPath| path.id == watch.event && path.row == Some(watch.slot);
+        let Some(path) = self
+            .paths
+            .iter()
+            .filter(concerns)
+            .find(|path| path.taken)
+            .or_else(|| self.paths.iter().find(concerns))
+        else {
+            return;
+        };
+        self.tracer.starter_ran(StarterRun {
+            conditions: path.conditions.clone(),
+            started: ran && path.taken,
+            ..self.run.clone()
+        });
+    }
+
+    /// The run that asked for the `index`-th planned event.
+    fn cause(&self, index: usize) -> Option<StarterRun> {
+        let path = self.paths.iter().filter(|path| path.taken).nth(index)?;
+        Some(StarterRun {
+            conditions: path.conditions.clone(),
+            started: true,
+            ..self.run.clone()
+        })
+    }
 }
 
 /// Starts the events the rules asked for.
@@ -1397,8 +1495,9 @@ fn start_chains(
     ctx: &mut ApplyCtx<'_>,
     runtime: &EventRuntime,
     events: &[PlannedEvent],
+    trace: Option<&ListTrace>,
 ) -> Result<(), SystemError> {
-    for planned in events {
+    for (position, planned) in events.iter().enumerate() {
         let Some(def) = runtime
             .set()
             .index_of(&planned.id)
@@ -1414,7 +1513,7 @@ fn start_chains(
             .tick()
             .saturating_add(u64::from(planned.delay_days))
             .saturating_add(u64::from(def.delay_days));
-        ctx.schedule_event(
+        let handle = ctx.schedule_event(
             due,
             u64::from(def.index),
             EventKind::FIRE,
@@ -1425,8 +1524,52 @@ fn start_chains(
             }
             .encode(),
         )?;
+        if let Some(trace) = trace {
+            trace.tracer.queued_chain(handle.seq, trace.cause(position));
+        }
     }
     Ok(())
+}
+
+/// Tells a tracer, if there is one, that the queued event being handled came
+/// due for `row`: the state it came due on, and why it did not happen.
+fn trace_due(
+    ctx: &ApplyCtx<'_>,
+    runtime: &EventRuntime,
+    def: &EventDef,
+    fire: &Fire,
+    dropped: Option<Dropped>,
+) {
+    let (Some(tracer), Some(event_seq)) = (ctx.probe::<EventTracer>(), ctx.event_seq()) else {
+        return;
+    };
+    let slot = slot_of(fire.scope);
+    let watched = tracer.watches(runtime.set(), def.index, slot);
+    if !tracer.keeps(ctx.tick(), watched) {
+        tracer.forget(event_seq);
+        return;
+    }
+    // The slot of a row that is gone says nothing about that row.
+    let evaluation = (dropped != Some(Dropped::RowGone)).then(|| {
+        let source = (runtime.binding().apply_source)(ctx);
+        let scopes = def.bind(slot);
+        Evaluation::of(def, &Ctx::new(&*source, &scopes), slot, ctx.tick())
+    });
+    let chained = fire.origin == ORIGIN_CHAIN;
+    tracer.came_due(
+        Firing {
+            tick: ctx.tick(),
+            event_seq,
+            event: def.id.clone(),
+            row: (def.table, fire.scope),
+            // The tracer knows who queued it.
+            cause: Cause::Pulse(None),
+            evaluation,
+            dropped,
+        },
+        chained,
+        watched,
+    );
 }
 
 fn notification(key: &str, def: &EventDef, scope: u64) -> Notification {
@@ -1472,16 +1615,18 @@ fn fire(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
     let slot = slot_of(fire.scope);
     // The row may have gone while the event was queued.
     if ctx.row_raw(def.table, slot)? != Some(fire.scope) {
+        trace_due(ctx, &runtime, def, &fire, Some(Dropped::RowGone));
         return Ok(());
     }
     if fire.origin == ORIGIN_CHAIN && chain_budget_spent(ctx, &runtime)? {
+        trace_due(ctx, &runtime, def, &fire, Some(Dropped::ChainBudget));
         ctx.notify(notification("event.chain_dropped", def, fire.scope).param(
             "budget",
             DenialValue::Int(i64::from(runtime.config().chain_fire_budget)),
         ));
         return Ok(());
     }
-    let (plan, available) = {
+    let (plan, available, trace) = {
         let source = (runtime.binding().apply_source)(ctx);
         let scopes = def.bind(slot);
         let rules = Ctx::new(&*source, &scopes);
@@ -1494,15 +1639,34 @@ fn fire(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
             def.history_allows(&rules, slot)
         };
         if !allowed {
+            trace_due(ctx, &runtime, def, &fire, Some(Dropped::NotAllowed));
             return Ok(());
         }
+        // Before anything is written: the state the event came due on.
+        trace_due(ctx, &runtime, def, &fire, None);
+        let trace = ListTrace::of(
+            ctx,
+            &def.immediate,
+            &rules,
+            Starter {
+                kind: StarterKind::Immediate,
+                id: def.id.clone(),
+                option: None,
+            },
+            (def.table, fire.scope),
+            None,
+        );
         (
             def.immediate.plan_full(&rules),
             def.available_options(&rules),
+            trace,
         )
     };
     (runtime.binding().apply_writes)(ctx, &plan.writes)?;
-    start_chains(ctx, &runtime, &plan.events)?;
+    if let Some(trace) = &trace {
+        trace.watch(true);
+    }
+    start_chains(ctx, &runtime, &plan.events, trace.as_ref())?;
     let history = record_event(ctx, def.index, fire.scope, None)?;
 
     if def.options.is_empty() || available == 0 {
@@ -1587,13 +1751,37 @@ fn resolve(
     if ctx.row_raw(def.table, slot)? != Some(scope) {
         return Ok(());
     }
-    let plan = {
+    let (plan, trace) = {
         let source = (runtime.binding().apply_source)(ctx);
         let scopes = def.bind(slot);
-        chosen.effects.plan_full(&Ctx::new(&*source, &scopes))
+        let rules = Ctx::new(&*source, &scopes);
+        let trace_of = |option: &EventOption| {
+            ListTrace::of(
+                ctx,
+                &option.effects,
+                &rules,
+                Starter {
+                    kind: StarterKind::Option,
+                    id: def.id.clone(),
+                    option: Some(option.id.clone()),
+                },
+                (def.table, scope),
+                Some(chosen.id.clone()),
+            )
+        };
+        // The options not taken could have started events too.
+        for option in def.options.iter().filter(|option| option.id != chosen.id) {
+            if let Some(trace) = trace_of(option) {
+                trace.watch(false);
+            }
+        }
+        (chosen.effects.plan_full(&rules), trace_of(chosen))
     };
     (runtime.binding().apply_writes)(ctx, &plan.writes)?;
-    start_chains(ctx, runtime, &plan.events)?;
+    if let Some(trace) = &trace {
+        trace.watch(true);
+    }
+    start_chains(ctx, runtime, &plan.events, trace.as_ref())?;
     choose_in_history(ctx, event_history_id(history), option)?;
     ctx.notify(
         notification("event.resolved", def, scope)
@@ -1647,7 +1835,11 @@ impl Effect for QueuePulse {
         let Some(raw) = ctx.row_raw(def.table, self.slot)? else {
             return Ok(());
         };
-        queue_fire(ctx, def, raw, ORIGIN_PULSE)
+        let handle = queue_fire(ctx, def, raw, ORIGIN_PULSE)?;
+        if let Some(tracer) = ctx.probe::<EventTracer>() {
+            tracer.queued_draw(def.index, self.slot, handle.seq);
+        }
+        Ok(())
     }
 }
 
@@ -1656,6 +1848,10 @@ fn pulse(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     let runtime = ctx.resource::<EventRuntime>()?;
     let source = (runtime.binding().decide_source)(ctx);
     let config = runtime.config();
+    let tracer = ctx.probe::<EventTracer>();
+    if let Some(tracer) = tracer.as_ref().filter(|tracer| tracer.tick() == ctx.tick()) {
+        trace_standing(tracer, runtime, &*source, ctx.tick());
+    }
     for def in runtime.set().events() {
         if def.is_triggered_only() {
             continue;
@@ -1666,12 +1862,33 @@ fn pulse(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
             }
             let scopes = def.bind(slot);
             let rules = Ctx::new(&*source, &scopes);
+            let watched = tracer
+                .as_ref()
+                .is_some_and(|tracer| tracer.watches(runtime.set(), def.index, slot));
+            let traced = |probability: Option<Probability>, drawn: bool| Draw {
+                evaluation: Evaluation::of(def, &rules, slot, ctx.tick()),
+                probability: probability.map(Probability::value),
+                drawn,
+            };
             if !def.can_fire(&rules, slot) {
+                if let Some(tracer) = tracer.as_ref().filter(|_| watched) {
+                    tracer.weighed(traced(None, false));
+                }
                 continue;
             }
             let probability = def.pulse_probability(&rules, config.pulse_days);
             let mut stream = ctx.rng(u64::from(slot), PURPOSE_PULSE.wrapping_add(def.index));
-            if roll(probability, &mut stream) {
+            let drawn = roll(probability, &mut stream);
+            if let Some(tracer) = tracer.as_ref().filter(|_| watched || drawn) {
+                let draw = traced(Some(probability), drawn);
+                if watched {
+                    tracer.weighed(draw.clone());
+                }
+                if drawn {
+                    tracer.drew(def.index, slot, draw);
+                }
+            }
+            if drawn {
                 out.emit(
                     u64::from(slot),
                     QueuePulse {
@@ -1683,6 +1900,38 @@ fn pulse(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
         }
     }
     Ok(())
+}
+
+/// The watched event and row on the state the pulse of the traced tick sees,
+/// whether or not this pulse weighs that row.
+fn trace_standing(
+    tracer: &EventTracer,
+    runtime: &EventRuntime,
+    source: &dyn DataSource,
+    tick: u64,
+) {
+    let Some(watch) = tracer.watch() else {
+        return;
+    };
+    let Some(def) = runtime
+        .set()
+        .index_of(&watch.event)
+        .and_then(|index| runtime.set().get(index))
+    else {
+        return;
+    };
+    let scopes = def.bind(watch.slot);
+    let rules = Ctx::new(source, &scopes);
+    tracer.stands(Standing {
+        evaluation: Evaluation::of(def, &rules, watch.slot, tick),
+        probability: (!def.triggered_only).then(|| {
+            def.pulse_probability(&rules, runtime.config().pulse_days)
+                .value()
+        }),
+        live: source
+            .rows(def.table, runtime.config().max_scope_rows)
+            .contains(&watch.slot),
+    });
 }
 
 /// Runs a recurring action for one row.
@@ -1697,16 +1946,45 @@ impl Effect for RunRecurring {
         let Some(def) = runtime.set().recurring().get(self.index) else {
             return Ok(());
         };
-        if ctx.row_raw(def.table, self.slot)?.is_none() {
+        // What the decide system saw, not what is there now.
+        let decided = ctx
+            .probe::<EventTracer>()
+            .and_then(|tracer| tracer.take_decided(self.index, self.slot));
+        let Some(raw) = ctx.row_raw(def.table, self.slot)? else {
             return Ok(());
-        }
-        let plan = {
+        };
+        let (plan, trace) = {
             let source = (runtime.binding().apply_source)(ctx);
             let scopes = def.bind(self.slot);
-            def.effects.plan_full(&Ctx::new(&*source, &scopes))
+            let rules = Ctx::new(&*source, &scopes);
+            let mut trace = ListTrace::of(
+                ctx,
+                &def.effects,
+                &rules,
+                recurring_starter(def),
+                (def.table, raw),
+                None,
+            );
+            // The action's own trigger is the first condition on every way. The
+            // `if`s of the list are read on the state it is applied to.
+            if let Some((trace, trigger)) = trace.as_mut().zip(decided) {
+                for path in &mut trace.paths {
+                    path.conditions.insert(
+                        0,
+                        Condition {
+                            expected: true,
+                            tree: trigger.clone(),
+                        },
+                    );
+                }
+            }
+            (def.effects.plan_full(&rules), trace)
         };
         (runtime.binding().apply_writes)(ctx, &plan.writes)?;
-        start_chains(ctx, &runtime, &plan.events)
+        if let Some(trace) = &trace {
+            trace.watch(true);
+        }
+        start_chains(ctx, &runtime, &plan.events, trace.as_ref())
     }
 }
 
@@ -1715,18 +1993,67 @@ impl Effect for RunRecurring {
 fn recurring(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     let runtime = ctx.resource::<EventRuntime>()?;
     let source = (runtime.binding().decide_source)(ctx);
+    let tracer = ctx.probe::<EventTracer>();
     for (index, def) in runtime.set().recurring().iter().enumerate() {
         if !def.due(ctx.tick()) {
             continue;
         }
         for slot in source.rows(def.table, runtime.config().max_scope_rows) {
             let scopes = def.bind(slot);
-            if def.trigger_holds(&Ctx::new(&*source, &scopes)) {
+            let rules = Ctx::new(&*source, &scopes);
+            if def.trigger_holds(&rules) {
+                if let Some(tracer) = &tracer
+                    && !def.effects.triggered_events().is_empty()
+                    && let Some(trigger) = def.explain_trigger(&rules)
+                {
+                    tracer.decided(index, slot, trigger);
+                }
                 out.emit(u64::from(slot), RunRecurring { index, slot });
+            } else if let Some(tracer) = &tracer
+                && let Some(raw) = ctx.row_raw(def.table, slot)?
+            {
+                trace_held_back(tracer, def, &rules, raw, ctx.tick());
             }
         }
     }
     Ok(())
+}
+
+fn recurring_starter(def: &RecurringDef) -> Starter {
+    Starter {
+        kind: StarterKind::Recurring,
+        id: def.id.clone(),
+        option: None,
+    }
+}
+
+/// An action whose trigger did not hold for `slot`, told to the tracer when it
+/// could have started the watched event.
+fn trace_held_back(tracer: &EventTracer, def: &RecurringDef, rules: &Ctx<'_>, row: u64, tick: u64) {
+    let Some(watch) = tracer.watch() else {
+        return;
+    };
+    let path = def
+        .effects
+        .event_paths(rules)
+        .into_iter()
+        .find(|path| path.id == watch.event && path.row == Some(watch.slot));
+    let (Some(path), Some(tree)) = (path, def.explain_trigger(rules)) else {
+        return;
+    };
+    let mut conditions = vec![Condition {
+        expected: true,
+        tree,
+    }];
+    conditions.extend(path.conditions);
+    tracer.starter_ran(StarterRun {
+        starter: recurring_starter(def),
+        tick,
+        row: (def.table, row),
+        chosen: None,
+        conditions,
+        started: false,
+    });
 }
 
 /// Answers the pending choices of AI owners, as a command each.

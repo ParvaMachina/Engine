@@ -74,11 +74,22 @@ pub struct ScheduledEvent<'a> {
     pub payload: &'a [u8],
 }
 
+/// Sequence numbers set aside for the effects of one entity while entities are
+/// applied out of their order (see [`shuffle`](crate::shuffle)).
+#[derive(Clone, Copy, Debug)]
+struct Reserved {
+    next: u64,
+    end: u64,
+}
+
 /// Time-ordered queue of future events. See the [module docs](self).
 #[derive(Clone, Debug, Default)]
 pub struct EventQueue {
     entries: BTreeMap<EventHandle, EventBody>,
     next_seq: u64,
+    /// The block of set-aside numbers [`EventQueue::schedule`] takes from first.
+    /// Lives only inside the effects stage of a shuffled tick: not state.
+    reserved: Option<Reserved>,
     hash_cache: OnceLock<u64>,
 }
 
@@ -116,6 +127,7 @@ impl EventQueue {
         Ok(EventQueue {
             entries,
             next_seq,
+            reserved: None,
             hash_cache: OnceLock::new(),
         })
     }
@@ -167,15 +179,60 @@ impl EventQueue {
         kind: EventKind,
         payload: Vec<u8>,
     ) -> EventHandle {
+        let seq = self.take_seq();
         let handle = EventHandle {
             tick,
             order_key,
-            seq: self.next_seq,
+            seq,
         };
-        self.next_seq = self.next_seq.wrapping_add(1);
         self.entries.insert(handle, EventBody { kind, payload });
         self.hash_cache = OnceLock::new();
         handle
+    }
+
+    fn take_seq(&mut self) -> u64 {
+        match self.reserved.as_mut() {
+            Some(block) if block.next < block.end => {
+                let seq = block.next;
+                block.next += 1;
+                seq
+            }
+            _ => {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                seq
+            }
+        }
+    }
+
+    /// The number the next event scheduled outside a reservation gets.
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Sets `count` sequence numbers aside and returns the first of them: the
+    /// counter moves past all of them at once, and [`EventQueue::use_reserved`]
+    /// says which part the next events take.
+    pub(crate) fn reserve(&mut self, count: u64) -> u64 {
+        let start = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(count);
+        self.hash_cache = OnceLock::new();
+        start
+    }
+
+    /// Makes the events scheduled from now on take the `count` set-aside numbers
+    /// from `start`, and fresh ones when more are scheduled than that: a number
+    /// is never handed out twice.
+    pub(crate) fn use_reserved(&mut self, start: u64, count: u64) {
+        self.reserved = Some(Reserved {
+            next: start,
+            end: start.wrapping_add(count),
+        });
+    }
+
+    /// Goes back to handing out fresh numbers.
+    pub(crate) fn end_reservation(&mut self) {
+        self.reserved = None;
     }
 
     /// Removes a queued event; `false` when it already fired or was cancelled.

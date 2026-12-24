@@ -36,6 +36,7 @@ use crate::ir::{self, Program};
 use crate::limits::{MAX_EFFECT_NESTING, MAX_EFFECTS, MAX_STRING_LEN};
 use crate::parser;
 use crate::schema::{ColumnRef, Schema, Ty};
+use crate::trace::Condition;
 use crate::typeck::{self, TKind};
 use crate::{Error, ErrorKind, Span, compile, compile_as, compile_condition};
 
@@ -175,6 +176,19 @@ pub struct PlannedEvent {
     pub row: u32,
 }
 
+/// A `trigger_event` effect of a list, with the way there: what a
+/// [tracer](crate::trace) reads.
+pub(crate) struct EventPath {
+    /// Id of the event it starts.
+    pub(crate) id: String,
+    /// The row it would start it for; `None` when the scope reads as "no row".
+    pub(crate) row: Option<u32>,
+    /// The conditions of the `if`s around it, outermost first.
+    pub(crate) conditions: Vec<Condition>,
+    /// Whether the list asks for it: every condition holds and there is a row.
+    pub(crate) taken: bool,
+}
+
 /// What an effect list asks for: the writes and the events, each in source order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffectPlan {
@@ -260,6 +274,15 @@ impl EffectProgram {
             Value::Fx(parva_det::Fx::from_int(planned)),
             explain_list(&self.effects, ctx),
         )
+    }
+
+    /// Every `trigger_event` effect of the list, both branches of every `if`
+    /// included, in source order. The taken ones are the events of
+    /// [`plan_full`](EffectProgram::plan_full), in its order.
+    pub(crate) fn event_paths(&self, ctx: &Ctx<'_>) -> Vec<EventPath> {
+        let mut out = Vec::new();
+        paths_list(&self.effects, ctx, &mut Vec::new(), &mut out);
+        out
     }
 
     /// Evaluates the effects against `ctx` and returns the writes they ask for,
@@ -356,6 +379,44 @@ fn explain_list(effects: &[Effect], ctx: &Ctx<'_>) -> Vec<ExplainNode> {
         }
     }
     nodes
+}
+
+fn paths_list(
+    effects: &[Effect],
+    ctx: &Ctx<'_>,
+    way: &mut Vec<Condition>,
+    out: &mut Vec<EventPath>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::Write(_) => {}
+            Effect::TriggerEvent(event) => {
+                let row = event.scope.eval_row(ctx);
+                out.push(EventPath {
+                    id: event.id.clone(),
+                    row,
+                    conditions: way.clone(),
+                    taken: row.is_some() && way.iter().all(Condition::met),
+                });
+            }
+            Effect::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let mut tree = condition.explain(ctx);
+                tree.kind = ExplainKind::Condition;
+                for (expected, branch) in [(true, then), (false, otherwise)] {
+                    way.push(Condition {
+                        expected,
+                        tree: tree.clone(),
+                    });
+                    paths_list(branch, ctx, way, out);
+                    way.pop();
+                }
+            }
+        }
+    }
 }
 
 fn plan_list(effects: &[Effect], ctx: &Ctx<'_>, out: &mut EffectPlan) {

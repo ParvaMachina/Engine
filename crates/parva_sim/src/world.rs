@@ -191,6 +191,21 @@ impl World {
         Arc::make_mut(&mut self.events).schedule(tick, order_key, kind, payload)
     }
 
+    /// See [`EventQueue::reserve`].
+    pub(crate) fn reserve_event_seqs(&mut self, count: u64) -> u64 {
+        Arc::make_mut(&mut self.events).reserve(count)
+    }
+
+    /// See [`EventQueue::use_reserved`].
+    pub(crate) fn use_reserved_event_seqs(&mut self, start: u64, count: u64) {
+        Arc::make_mut(&mut self.events).use_reserved(start, count);
+    }
+
+    /// See [`EventQueue::end_reservation`].
+    pub(crate) fn end_event_reservation(&mut self) {
+        Arc::make_mut(&mut self.events).end_reservation();
+    }
+
     /// Cancels a queued event; `false` when it already fired or was cancelled.
     pub fn cancel_event(&mut self, handle: EventHandle) -> bool {
         if !self.events.contains(handle) {

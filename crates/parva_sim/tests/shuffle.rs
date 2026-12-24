@@ -698,6 +698,275 @@ fn entities_are_permuted_only_when_asked() {
     assert_eq!(collected(&again), finals[4]);
 }
 
+// --- what the engine hands out in order ---------------------------------------------
+
+/// Takes an entity's place among the agents: founds one, after retiring the one
+/// with the entity's number, and schedules two events. Nothing here depends on
+/// another entity; only the allocators are shared.
+struct Replace {
+    entity: u32,
+}
+
+impl Effect for Replace {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let due = ctx.tick() + 3;
+        for value in [self.entity, self.entity + 100] {
+            ctx.schedule_event(due, 0, PINGED, value.to_le_bytes().to_vec())?;
+        }
+        let agents = ctx.table_mut::<AgentTable>()?;
+        let old = agents.ids().find(|id| id.index() == self.entity);
+        if let Some(old) = old {
+            agents.remove(old);
+        }
+        agents
+            .insert(Agent {
+                home: RegionId::new(self.entity % REGIONS, 0),
+                gold: Fx::from_int(i64::from(self.entity)),
+                age: 0,
+            })
+            .ok_or_else(|| SystemError::Failed("the table is full".to_owned()))?;
+        Ok(())
+    }
+}
+
+fn replace_by_entity(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    for entity in 0..8u32 {
+        out.emit(u64::from(entity), Replace { entity });
+    }
+    Ok(())
+}
+
+/// Schedules one event for every entity.
+fn ping_by_entity(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    for entity in 1..=8u32 {
+        out.emit(u64::from(entity), Ping(entity));
+    }
+    Ok(())
+}
+
+fn assert_no_hash_moves(specs: impl Fn() -> Vec<SystemSpec>) {
+    let mut plain = sim_of(specs());
+    plain.run(10).unwrap();
+    for seed in 0..24 {
+        let mut sim = sim_of(specs());
+        sim.set_shuffle(Some(Shuffle::with_entities(seed)));
+        sim.run(10).unwrap();
+        assert_eq!(
+            sim.hash_log().entries(),
+            plain.hash_log().entries(),
+            "seed {seed}"
+        );
+        assert_eq!(
+            sim.world().canonical_bytes(),
+            plain.world().canonical_bytes(),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn entities_that_schedule_events_are_no_false_alarm() {
+    assert_no_hash_moves(|| {
+        vec![decide(
+            "ping_by_entity",
+            Access::new().schedules(&[PINGED]),
+            ping_by_entity,
+        )]
+    });
+}
+
+#[test]
+fn entities_that_take_and_free_rows_are_no_false_alarm() {
+    assert_no_hash_moves(|| {
+        vec![decide(
+            "replace_by_entity",
+            agents().schedules(&[PINGED]),
+            replace_by_entity,
+        )]
+    });
+}
+
+/// Founds an agent carrying its entity's number. Which slot it gets is state,
+/// so the entities that only take rows must keep their order.
+struct Found {
+    entity: u32,
+}
+
+impl Effect for Found {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        ctx.table_mut::<AgentTable>()?
+            .insert(Agent {
+                home: RegionId::new(self.entity % REGIONS, 0),
+                gold: Fx::from_int(i64::from(self.entity)),
+                age: self.entity,
+            })
+            .ok_or_else(|| SystemError::Failed("the table is full".to_owned()))?;
+        Ok(())
+    }
+}
+
+/// Retires the agent with its entity's number. The order the slots are freed in
+/// is state (the free list), so the entities that only free rows must keep it.
+struct Retire {
+    entity: u32,
+}
+
+impl Effect for Retire {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let agents = ctx.table_mut::<AgentTable>()?;
+        let id = agents.ids().find(|id| id.index() == self.entity);
+        if let Some(id) = id {
+            agents.remove(id);
+        }
+        Ok(())
+    }
+}
+
+fn found_by_entity(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    for entity in 0..8u32 {
+        out.emit(u64::from(entity), Found { entity });
+    }
+    Ok(())
+}
+
+fn retire_by_entity(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() == 0 {
+        for entity in 0..8u32 {
+            out.emit(u64::from(entity), Retire { entity });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn entities_that_only_take_rows_are_no_false_alarm() {
+    assert_no_hash_moves(|| vec![decide("found_by_entity", agents(), found_by_entity)]);
+}
+
+#[test]
+fn entities_that_only_free_rows_are_no_false_alarm() {
+    assert_no_hash_moves(|| vec![decide("retire_by_entity", agents(), retire_by_entity)]);
+}
+
+/// Records the order it is applied in, and schedules an event carrying how many
+/// were applied before it: a dependence between entities the probe must show,
+/// although each of them takes a sequence number.
+struct PingInTurn;
+
+impl Effect for PingInTurn {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let ledgers = ctx.table_mut::<LedgerTable>()?;
+        let before = ledgers.get_deaths(ledger_id()).unwrap_or(0);
+        ledgers.set_deaths(ledger_id(), before + 1);
+        let due = ctx.tick() + 30;
+        ctx.schedule_event(due, 0, PINGED, before.to_le_bytes().to_vec())?;
+        Ok(())
+    }
+}
+
+fn ping_in_turn(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    for entity in 1..=8u32 {
+        out.emit(u64::from(entity), PingInTurn);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dependence_between_entities_that_schedule_still_shows() {
+    let specs = || {
+        vec![decide(
+            "ping_in_turn",
+            ledger().schedules(&[PINGED]),
+            ping_in_turn,
+        )]
+    };
+    let order_of = |sim: &Sim| -> Vec<Vec<u8>> {
+        sim.world()
+            .events()
+            .iter()
+            .map(|event| event.payload.to_vec())
+            .collect()
+    };
+    let mut plain = sim_of(specs());
+    plain.run(1).unwrap();
+    let moved = (0..10).any(|seed| {
+        let mut sim = sim_of(specs());
+        sim.set_shuffle(Some(Shuffle::with_entities(seed)));
+        sim.run(1).unwrap();
+        // The sequence numbers are still the eight of entity order.
+        let mut seqs: Vec<u64> = sim
+            .world()
+            .events()
+            .iter()
+            .map(|event| event.handle.seq)
+            .collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (0..8).collect::<Vec<u64>>(), "seed {seed}");
+        order_of(&sim) != order_of(&plain)
+    });
+    assert!(moved);
+}
+
+/// Schedules only when nothing was counted before it: how many events a tick's
+/// entities schedule depends on their order.
+struct PingIfFirst(u32);
+
+impl Effect for PingIfFirst {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let ledgers = ctx.table_mut::<LedgerTable>()?;
+        let before = ledgers.get_collected(ledger_id()).unwrap_or(0);
+        ledgers.set_collected(ledger_id(), before.max(self.0));
+        if before < self.0 {
+            let due = ctx.tick() + 30;
+            ctx.schedule_event(due, 0, PINGED, self.0.to_le_bytes().to_vec())?;
+        }
+        Ok(())
+    }
+}
+
+fn ping_if_first(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    for entity in 1..=8u32 {
+        out.emit(u64::from(entity), PingIfFirst(entity));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shuffled_order_that_schedules_more_never_repeats_a_sequence_number() {
+    // In entity order all eight schedule; in most other orders fewer do, and in
+    // none more. Run it the other way round as well: highest first in entity
+    // order, so that shuffled orders schedule more than were set aside.
+    fn ping_if_first_down(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+        for entity in 1..=8u32 {
+            out.emit(u64::from(entity), PingIfFirst(9 - entity));
+        }
+        Ok(())
+    }
+    for run in [ping_if_first as parva_sim::DecideFn, ping_if_first_down] {
+        let specs = || vec![decide("ping_if_first", ledger().schedules(&[PINGED]), run)];
+        let mut plain = sim_of(specs());
+        plain.run(1).unwrap();
+        let mut differs = false;
+        for seed in 0..10 {
+            let mut sim = sim_of(specs());
+            sim.set_shuffle(Some(Shuffle::with_entities(seed)));
+            sim.run(1).unwrap();
+            let mut seqs: Vec<u64> = sim
+                .world()
+                .events()
+                .iter()
+                .map(|event| event.handle.seq)
+                .collect();
+            let scheduled = seqs.len();
+            seqs.sort_unstable();
+            seqs.dedup();
+            assert_eq!(seqs.len(), scheduled, "seed {seed}");
+            differs |= sim.world().hash() != plain.world().hash();
+        }
+        assert!(differs);
+    }
+}
+
 // --- the full game ------------------------------------------------------------------
 
 #[test]

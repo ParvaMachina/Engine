@@ -91,6 +91,9 @@ pub struct ExplainNode {
     pub value: Value,
     /// Operands (or breakdown items), in order.
     pub children: Vec<ExplainNode>,
+    /// Whether the node is an `and` expression: every child has to hold, so
+    /// [`ExplainNode::unmet`] can name the ones that did not.
+    pub conjunction: bool,
 }
 
 impl ExplainNode {
@@ -142,6 +145,7 @@ impl ExplainNode {
             text: text.into(),
             value,
             children,
+            conjunction: false,
         }
     }
 
@@ -150,7 +154,9 @@ impl ExplainNode {
     /// leaves that were false where a false value mattered (every child of an
     /// `any`, the false children of an `all`, the counter-example row of an `all`
     /// scan), a `not` whose child held, a switch to no row, and a scan that found
-    /// no deciding row. Nodes below a `not` are not looked into: they held.
+    /// no deciding row. Nodes below a `not` are not looked into: they held. A
+    /// condition written `a and b` gives the operands that were false, not the
+    /// whole expression; one written `a or b` is given as it is.
     pub fn unmet(&self) -> Vec<&ExplainNode> {
         let mut out = Vec::new();
         self.collect_unmet(&mut out);
@@ -162,7 +168,7 @@ impl ExplainNode {
             return;
         }
         match self.kind {
-            ExplainKind::Condition => out.push(self),
+            ExplainKind::Condition => self.collect_false_operands(out),
             ExplainKind::Block(BlockKind::All | BlockKind::Any) => {
                 for child in &self.children {
                     child.collect_unmet(out);
@@ -196,6 +202,19 @@ impl ExplainNode {
             _ => {}
         }
     }
+
+    /// The false node itself, or for an `and` the false operands of it.
+    fn collect_false_operands<'a>(&'a self, out: &mut Vec<&'a ExplainNode>) {
+        if !self.conjunction {
+            out.push(self);
+            return;
+        }
+        for child in &self.children {
+            if child.value == Value::Bool(false) {
+                child.collect_false_operands(out);
+            }
+        }
+    }
 }
 
 impl Program {
@@ -213,6 +232,7 @@ impl Program {
             .unwrap_or_default()
             .to_string();
         let child = |id: NodeId| self.explain_node(id, ctx);
+        let conjunction = matches!(node, Node::And(..));
         let (value, children) = match node {
             // Leaves: literals, scopes and whole path reads.
             Node::ConstFx(_)
@@ -328,6 +348,7 @@ impl Program {
             text,
             value,
             children,
+            conjunction,
         }
     }
 }

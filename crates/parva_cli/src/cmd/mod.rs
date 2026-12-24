@@ -34,6 +34,7 @@ mod cells;
 mod columns;
 pub mod diff;
 pub mod explain;
+mod explain_events;
 mod hosted;
 pub mod inspect;
 mod outputs;
