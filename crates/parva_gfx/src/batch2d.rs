@@ -10,7 +10,8 @@
 //! [`Batcher2d::reload_shader`]):
 //!
 //! * **Quads** are instanced. Each instance carries its own clip rectangle, so any number of
-//!   clip regions stay in one draw call. Rectangles, glyphs and images are quads.
+//!   clip regions stay in one draw call. Rectangles, glyphs and images are quads. A glyph may be
+//!   turned about its centre ([`DrawList::glyph_turned`], text along a curve).
 //! * **Meshes** are indexed triangles with premultiplied vertex colours, clipped by a hardware
 //!   scissor rectangle. Lines and externally supplied vertex and index data are meshes.
 //!
@@ -50,7 +51,8 @@ pub struct QuadInstance {
     pub clip: [f32; 4],
     /// Straight-alpha border colour.
     pub border_color: [f32; 4],
-    /// `[corner radius, border width, kind, 0]`.
+    /// `[corner radius, border width, kind, angle]`; the angle turns the quad about its centre,
+    /// radians, clockwise on screen.
     pub params: [f32; 4],
 }
 
@@ -197,7 +199,11 @@ impl DrawList {
             instance.size[1],
         );
         let clip = self.clip();
-        if rect.is_empty() || rect.intersect(&clip).is_empty() {
+        if rect.is_empty()
+            || turned_bounds(rect, instance.params[3])
+                .intersect(&clip)
+                .is_empty()
+        {
             return;
         }
         instance.clip = [clip.x, clip.y, clip.right(), clip.bottom()];
@@ -251,6 +257,22 @@ impl DrawList {
             instance(rect, uv, color, (Color::TRANSPARENT, 0.0), 0.0, KIND_GLYPH),
             Some(atlas),
         );
+    }
+
+    /// A glyph turned about the centre of `rect` by `angle` radians, clockwise on screen.
+    /// Otherwise as [`DrawList::glyph`]; an angle that is not finite counts as zero. Turned
+    /// glyphs want a texture sampled with linear filtering.
+    pub fn glyph_turned(
+        &mut self,
+        rect: Rect,
+        uv: [f32; 4],
+        color: Color,
+        atlas: TextureId,
+        angle: f32,
+    ) {
+        let mut glyph = instance(rect, uv, color, (Color::TRANSPARENT, 0.0), 0.0, KIND_GLYPH);
+        glyph.params[3] = if angle.is_finite() { angle } else { 0.0 };
+        self.quad(glyph, Some(atlas));
     }
 
     /// A premultiplied RGBA image rectangle, multiplied by `tint` (white leaves it unchanged).
@@ -378,6 +400,21 @@ fn instance(
         border_color: border.0.0,
         params: [radius, border.1, kind, 0.0],
     }
+}
+
+/// The smallest upright rectangle around `rect` turned about its centre by `angle`.
+fn turned_bounds(rect: Rect, angle: f32) -> Rect {
+    if angle == 0.0 {
+        return rect;
+    }
+    let (sin, cos) = (angle.sin().abs(), angle.cos().abs());
+    let (w, h) = (rect.w * cos + rect.h * sin, rect.w * sin + rect.h * cos);
+    Rect::new(
+        rect.x + (rect.w - w) / 2.0,
+        rect.y + (rect.h - h) / 2.0,
+        w,
+        h,
+    )
 }
 
 /// A scissor rectangle in whole pixels covering `rect`, or `None` when it covers nothing.
@@ -1080,6 +1117,22 @@ mod tests {
         // quads, merged meshes, a mesh with another scissor, quads again.
         assert_eq!(l.command_count(), 4);
         assert_eq!(l.indices(), &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_turned_quad_is_culled_by_the_room_it_takes_turned() {
+        let rect = Rect::new(10.0, 10.0, 20.0, 4.0);
+        assert_eq!(turned_bounds(rect, 0.0), rect);
+        let upright = turned_bounds(rect, std::f32::consts::FRAC_PI_2);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(
+            close(upright.x, 18.0) && close(upright.y, 2.0),
+            "{upright:?}"
+        );
+        assert!(
+            close(upright.w, 4.0) && close(upright.h, 20.0),
+            "{upright:?}"
+        );
     }
 
     #[test]

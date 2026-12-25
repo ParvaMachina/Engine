@@ -1,16 +1,23 @@
-//! Province labels: straight text at the province's label anchor, placed in screen space.
+//! Province labels, and drawing the labels of a view.
 //!
+//! Province labels are straight text at the province's label anchor, placed in screen space.
 //! A label is shown when the province is big enough on screen to hold its text (zoom decides),
 //! larger provinces win overlaps, and each visible wrap copy of the province gets its own label.
-//! Placement is pure ([`LabelLayer::place`] only measures text); drawing queues glyphs into a
-//! [`DrawList`], which the caller renders in a pass after the map pass. Curved labels are M3.
+//! Placement is pure ([`LabelLayer::place`] only measures text); [`LabelLayer::draw`] queues
+//! glyphs into a [`DrawList`], which the caller renders in a pass after the map pass.
+//!
+//! A game that shows country names as well lays its labels out with
+//! [`MapLabels`](crate::MapLabels) into a [`LabelFrame`] and hands that to
+//! [`MapRenderer::set_labels`](crate::MapRenderer::set_labels), which draws it in the map pass.
 
-use parva_gfx::{Color, DrawList, Gpu, Resources};
+use parva_gfx::wgpu;
+use parva_gfx::{Batcher2d, Color, DrawList, Gpu, Resources};
 use parva_map::{BakedMap, ProvinceId, ProvinceKind};
-use parva_text::{GlyphAtlas, TextStyle, TextSystem};
+use parva_text::{DEFAULT_ATLAS_SIZE, GlyphAtlas, GlyphPose, GlyphRun, TextStyle, TextSystem};
 
 use crate::MapRenderError;
 use crate::camera::{Camera, Viewport};
+use crate::country_labels::LabelLevel;
 
 /// How labels look.
 #[derive(Clone, Debug)]
@@ -211,6 +218,219 @@ impl LabelLayer {
             )?;
         }
         Ok(())
+    }
+}
+
+/// A label of a [`LabelFrame`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownLabel {
+    /// The name.
+    pub text: String,
+    /// Whether it names a country or a province.
+    pub level: LabelLevel,
+    /// Whether it follows a curve (never for a province).
+    pub curved: bool,
+    /// Font size in physical pixels.
+    pub size: f32,
+    /// What it covers on the screen: `[left, top, right, bottom]`, physical pixels.
+    pub bounds: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FrameGlyph {
+    face: usize,
+    id: u32,
+    pose: GlyphPose,
+    color: Color,
+}
+
+/// The labels of one view as glyphs on the screen. It is drawn only while the frame's camera
+/// and size are the ones it was laid out for, so another view of the same renderer (a map
+/// export) never shows labels that are out of place.
+#[derive(Clone, Debug)]
+pub struct LabelFrame {
+    camera: Camera,
+    viewport: Viewport,
+    /// Fonts at the sizes used (their glyph lists are empty).
+    faces: Vec<GlyphRun>,
+    /// Outlines, all drawn before any text so that no outline covers a neighbour's letter.
+    halos: Vec<FrameGlyph>,
+    fills: Vec<FrameGlyph>,
+    labels: Vec<ShownLabel>,
+}
+
+impl LabelFrame {
+    pub(crate) fn new(camera: Camera, viewport: Viewport) -> Self {
+        Self {
+            camera,
+            viewport,
+            faces: Vec::new(),
+            halos: Vec::new(),
+            fills: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    /// The camera the labels were laid out for.
+    pub fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    /// The labels, in the order they were placed.
+    pub fn labels(&self) -> &[ShownLabel] {
+        &self.labels
+    }
+
+    /// The index of `run`'s font at `size`.
+    pub(crate) fn face(&mut self, run: &GlyphRun, size: f32) -> usize {
+        let same = |face: &GlyphRun| {
+            face.font.data.id() == run.font.data.id()
+                && face.font.index == run.font.index
+                && face.font_size.to_bits() == size.to_bits()
+                && face.coords == run.coords
+        };
+        if let Some(index) = self.faces.iter().position(same) {
+            return index;
+        }
+        self.faces.push(GlyphRun {
+            font: run.font.clone(),
+            font_size: size,
+            coords: run.coords.clone(),
+            glyphs: Vec::new(),
+            color: None,
+            link: None,
+        });
+        self.faces.len() - 1
+    }
+
+    pub(crate) fn glyph(&mut self, face: usize, id: u32, pose: GlyphPose, color: Color) {
+        self.fills.push(FrameGlyph {
+            face,
+            id,
+            pose,
+            color,
+        });
+    }
+
+    /// The glyph once for every offset of the outline.
+    pub(crate) fn halo(
+        &mut self,
+        face: usize,
+        id: u32,
+        pose: GlyphPose,
+        offsets: &[(f32, f32)],
+        color: Color,
+    ) {
+        for &(dx, dy) in offsets {
+            let origin = [pose.origin[0] + dx, pose.origin[1] + dy];
+            self.halos.push(FrameGlyph {
+                face,
+                id,
+                pose: GlyphPose { origin, ..pose },
+                color,
+            });
+        }
+    }
+
+    pub(crate) fn shown(&mut self, label: ShownLabel) {
+        self.labels.push(label);
+    }
+}
+
+/// The GPU side of the labels: an atlas and a batcher of their own.
+struct LabelGpu {
+    built_for: u64,
+    resources: Resources,
+    atlas: GlyphAtlas,
+    batcher: Batcher2d,
+}
+
+/// The labels a renderer holds and draws.
+#[derive(Default)]
+pub(crate) struct LabelPass {
+    frame: Option<LabelFrame>,
+    /// The frame has not been uploaded yet.
+    dirty: bool,
+    /// The frame fits the view being drawn.
+    visible: bool,
+    gpu: Option<LabelGpu>,
+}
+
+impl LabelPass {
+    pub(crate) fn set(&mut self, frame: Option<LabelFrame>) {
+        self.frame = frame;
+        self.dirty = true;
+        self.visible = false;
+    }
+
+    pub(crate) fn frame(&self) -> Option<&LabelFrame> {
+        self.frame.as_ref()
+    }
+
+    /// Uploads the glyphs when the frame is new (or the device is), for targets of `format`.
+    pub(crate) fn prepare(
+        &mut self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        camera: &Camera,
+        viewport: Viewport,
+    ) -> Result<(), MapRenderError> {
+        self.visible = self.frame.as_ref().is_some_and(|frame| {
+            frame.camera == *camera && frame.viewport == viewport && !frame.fills.is_empty()
+        });
+        let Some(frame) = self.frame.as_ref().filter(|_| self.visible) else {
+            return Ok(());
+        };
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|state| state.built_for != gpu.generation())
+        {
+            let mut resources = Resources::new();
+            let atlas = GlyphAtlas::smooth(gpu, &mut resources, DEFAULT_ATLAS_SIZE)?;
+            self.gpu = Some(LabelGpu {
+                built_for: gpu.generation(),
+                resources,
+                atlas,
+                batcher: Batcher2d::new(gpu, format)?,
+            });
+            self.dirty = true;
+        }
+        let Some(state) = self.gpu.as_mut().filter(|_| self.dirty) else {
+            return Ok(());
+        };
+        state.resources.sync(gpu)?;
+        // An atlas that fills up while the list is built starts over, and the glyphs queued
+        // before that point at the wrong places: build the list once more.
+        for _ in 0..2 {
+            let resets = state.atlas.stats().resets;
+            state
+                .batcher
+                .begin(viewport.width as u32, viewport.height as u32);
+            for glyph in frame.halos.iter().chain(&frame.fills) {
+                state.atlas.draw_glyph(
+                    gpu,
+                    &mut state.resources,
+                    &mut state.batcher,
+                    &frame.faces[glyph.face],
+                    glyph.id,
+                    &glyph.pose,
+                    glyph.color,
+                )?;
+            }
+            if state.atlas.stats().resets == resets {
+                break;
+            }
+        }
+        state.batcher.prepare(gpu, &state.resources)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(state) = self.gpu.as_ref().filter(|_| self.visible) {
+            state.batcher.draw(pass);
+        }
     }
 }
 

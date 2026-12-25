@@ -9,10 +9,10 @@
 //!   read markup; the UI turns tags into spans.
 //! * [`GlyphAtlas`] rasterises glyphs with swash into an R8 texture of a
 //!   [`parva_gfx::Resources`] registry and queues them as glyph quads in a
-//!   [`parva_gfx::DrawList`].
+//!   [`parva_gfx::DrawList`]. A smooth atlas also sets glyphs one by one, scaled and turned
+//!   ([`GlyphPose`]), for the labels of a map (ADR-013: coverage, no distance field).
 //!
-//! Not here yet: MSDF atlas for map labels (M3) and an explicit font-fallback chain (M6);
-//! fallback is fontique's default. [`parley`] is re-exported for features this crate does not
+//! Not here yet: an explicit font-fallback chain (M6); fallback is fontique's default. [`parley`] is re-exported for features this crate does not
 //! wrap (text editing).
 
 mod atlas;
@@ -20,7 +20,9 @@ mod fonts;
 mod layout;
 mod rich;
 
-pub use atlas::{AtlasStats, DEFAULT_ATLAS_SIZE, GlyphAtlas, GlyphBitmap, GlyphRasterizer};
+pub use atlas::{
+    AtlasStats, DEFAULT_ATLAS_SIZE, GlyphAtlas, GlyphBitmap, GlyphPose, GlyphRasterizer,
+};
 pub use fonts::{FamilyChoice, FontSystem};
 pub use layout::{
     CacheStats, GlyphRun, LineInfo, LinkRect, PlacedBox, PositionedGlyph, ShapedText, TextStyle,

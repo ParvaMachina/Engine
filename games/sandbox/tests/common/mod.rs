@@ -3,7 +3,9 @@
 
 #![allow(dead_code, missing_docs)]
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use parva_cli::{Game, Io, SimStart, run_game};
 use parva_content::{ContentDb, DiskSource, Vfs};
@@ -128,11 +130,52 @@ pub fn document(out: &Out) -> Value {
 }
 
 /// A fresh directory for one test's files.
+///
+/// It lies below a directory of this process alone, so that two runs from one target directory
+/// (two containers, two terminals) never remove each other's files.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sandbox-{name}"));
+    static OWN: OnceLock<(PathBuf, File)> = OnceLock::new();
+    let (own, _lock) =
+        OWN.get_or_init(|| claim(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("sandbox-scratch")));
+    let dir = own.join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("the scratch directory is created");
     dir
+}
+
+/// Claims a directory below `root` for this process and removes those of processes that are
+/// over, so that runs do not pile up: a process holds the lock beside its directory for as long
+/// as it lives, however it ends.
+fn claim(root: &Path) -> (PathBuf, File) {
+    std::fs::create_dir_all(root).expect("the scratch root is created");
+    // Nobody sweeps while another process is between creating its lock and taking it.
+    let guard = File::create(root.join("guard")).expect("the guard opens");
+    guard.lock().expect("the guard is taken");
+    for entry in std::fs::read_dir(root).expect("the scratch root is read") {
+        let lock = entry.expect("an entry").path();
+        if lock
+            .extension()
+            .is_some_and(|extension| extension == "lock")
+            && File::open(&lock).is_ok_and(|file| file.try_lock().is_ok())
+        {
+            let _ = std::fs::remove_dir_all(lock.with_extension(""));
+            let _ = std::fs::remove_file(&lock);
+        }
+    }
+    // Process ids repeat from one container to the next: take the first name that is free.
+    for n in 0.. {
+        let dir = root.join(format!("{}-{n}", std::process::id()));
+        let lock = File::options()
+            .write(true)
+            .create_new(true)
+            .open(dir.with_extension("lock"));
+        if let Ok(lock) = lock {
+            lock.lock().expect("the lock of the new directory is taken");
+            return (dir, lock);
+        }
+        assert!(n < 10_000, "no scratch directory below {}", root.display());
+    }
+    unreachable!("the loop returns or fails")
 }
 
 pub fn text(path: &Path) -> &str {

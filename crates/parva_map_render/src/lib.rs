@@ -15,8 +15,10 @@
 //!   only thing an ownership change touches: one `write_buffer` over the span of changed words.
 //! * **Camera and picking** ([`Camera`], [`picking`]): pan, zoom about the cursor, vertical
 //!   bounds, horizontal wrap; screen to province answers from the CPU copy of the raster.
-//! * **Labels** ([`LabelLayer`]) are placed in screen space and drawn as glyphs into a
-//!   [`parva_gfx::DrawList`], after the map pass.
+//! * **Labels** are glyphs placed in screen space. [`MapLabels`] shows country names from
+//!   afar, curved along each territory, and province names up close; the renderer draws the
+//!   [`LabelFrame`] it lays out over the borders ([`MapRenderer::set_labels`]). [`LabelLayer`]
+//!   alone places straight province names for a caller that draws them itself.
 //!
 //! Every pass samples in map space, so a 3D surface (M3) only changes how a fragment finds its
 //! map position.
@@ -39,9 +41,10 @@
 //! independent of any camera, tile by tile when the image is larger than a texture may be, and
 //! [`export::export_png`] writes it as a PNG.
 //!
-//! Not here yet: curved labels, overlays, fog of war and the 3D surface (M3, M6).
+//! Not here yet: overlays, fog of war and the 3D surface (M3, M6).
 
 mod borders;
+mod country_labels;
 mod fill;
 mod labels;
 mod modes;
@@ -67,8 +70,9 @@ pub use borders::{
     STYLE_PROVINCE, SegmentTiles, TILE, choose_level, simplify,
 };
 pub use camera::{Camera, DEFAULT_MAX_SCALE, MIN_SCALE_FLOOR, Viewport};
+pub use country_labels::{CountryLabelStyle, LabelLevel, MapLabelStyle, MapLabels};
 pub use fill::{GLOBALS_SIZE, Globals};
-pub use labels::{LabelLayer, LabelStyle, PlacedLabel};
+pub use labels::{LabelFrame, LabelLayer, LabelStyle, PlacedLabel, ShownLabel};
 pub use modes::{MapMode, ModeColors, ProvinceFacts, debug_color, owner_color, province_color};
 pub use palette::{PALETTE_SIDE, Palette};
 
@@ -224,6 +228,7 @@ pub struct MapRenderer {
     state: Option<GpuState>,
     plan: Vec<CopyDraw>,
     draw_borders: bool,
+    labels: labels::LabelPass,
 }
 
 fn rgba8(color: Color) -> [u8; 4] {
@@ -270,9 +275,21 @@ impl MapRenderer {
             state: None,
             plan: Vec::new(),
             draw_borders: true,
+            labels: labels::LabelPass::default(),
         };
         renderer.repaint_all();
         Ok(renderer)
+    }
+
+    /// The labels to draw from the next [`MapRenderer::prepare`] on, over the borders; `None`
+    /// draws none. See [`LabelFrame`] for when they are shown.
+    pub fn set_labels(&mut self, labels: Option<LabelFrame>) {
+        self.labels.set(labels);
+    }
+
+    /// The labels last given to [`MapRenderer::set_labels`].
+    pub fn labels(&self) -> Option<&LabelFrame> {
+        self.labels.frame()
     }
 
     /// The map being drawn.
@@ -787,10 +804,11 @@ impl MapRenderer {
         }
         gpu.queue()
             .write_buffer(&state.uniform, 0, &bytes[..stride * slots]);
+        self.labels.prepare(gpu, self.format, camera, viewport)?;
         Ok(stats)
     }
 
-    /// Records the fill and border draws into a pass whose target has the renderer's format.
+    /// Records the fill, border and label draws into a pass whose target has the renderer's format.
     /// Does nothing before the first [`MapRenderer::prepare`].
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         let Some(state) = &self.state else {
@@ -799,16 +817,16 @@ impl MapRenderer {
         pass.set_pipeline(&state.fill_pipeline);
         pass.set_bind_group(0, &state.bind_group, &[0]);
         pass.draw(0..3, 0..1);
-        if !self.draw_borders || self.plan.is_empty() {
-            return;
-        }
-        pass.set_pipeline(&state.border_pipeline);
-        for copy in &self.plan {
-            pass.set_bind_group(0, &state.bind_group, &[copy.offset]);
-            for range in &copy.ranges {
-                pass.draw(0..4, range.clone());
+        if self.draw_borders && !self.plan.is_empty() {
+            pass.set_pipeline(&state.border_pipeline);
+            for copy in &self.plan {
+                pass.set_bind_group(0, &state.bind_group, &[copy.offset]);
+                for range in &copy.ranges {
+                    pass.draw(0..4, range.clone());
+                }
             }
         }
+        self.labels.draw(pass);
     }
 
     /// Prepares and draws one frame into `target` in a single pass cleared to the theme's

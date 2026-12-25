@@ -32,6 +32,7 @@ pub mod commands;
 pub mod devtools;
 pub mod event_pause;
 pub mod explain;
+pub mod map_labels;
 pub mod map_modes;
 pub mod notices;
 pub mod numbers;
@@ -69,6 +70,7 @@ use self::commands::{
     Attempt, CommandPort, Status, failure_status, submit_choice, submit_controller, submit_tax,
 };
 use self::event_pause::{AfterAnswer, EventPause};
+use self::map_labels::ClientLabels;
 use self::map_modes::{DEBUG_COLUMNS, FactsCache, IMPASSABLE_COLOR, ModeKind};
 use self::notices::{NoticeKind, NoticeLog, Problem, Tone};
 use self::panels::{
@@ -613,6 +615,10 @@ pub struct SandboxClient {
     save_path: PathBuf,
     panels: Panels,
     facts: Option<FactsCache>,
+    /// The names on the map.
+    labels: Option<ClientLabels>,
+    /// Whether every frame waits for the label axes it asked for.
+    waits_for_labels: bool,
     player: Option<CountryId>,
     selected: Option<ProvinceId>,
     mode: ModeKind,
@@ -660,6 +666,8 @@ impl SandboxClient {
             save_path,
             panels,
             facts: None,
+            labels: None,
+            waits_for_labels: false,
             player: None,
             selected: None,
             mode: ModeKind::Political,
@@ -915,6 +923,31 @@ impl SandboxClient {
         }
         self.mode = mode;
         cx.map.set_mode(mode.map_mode());
+    }
+
+    /// From now on every frame waits until the label axes it asked for are there, so that a
+    /// run without a window draws the same pictures however fast its machine is.
+    pub fn wait_for_labels(&mut self) {
+        self.waits_for_labels = true;
+    }
+
+    /// Brings the names on the map up to date with `published` and the view.
+    fn label_map(&mut self, cx: &mut FrameCx<'_>, published: &Published) {
+        let Some(labels) = &mut self.labels else {
+            return;
+        };
+        labels.refresh(
+            &published.snapshot,
+            cx.map.map(),
+            self.panels.l10n(),
+            &self.db,
+        );
+        if self.waits_for_labels {
+            labels.wait();
+        } else {
+            labels.poll();
+        }
+        labels.show(cx.map, cx.text, *cx.camera, cx.viewport, cx.scale);
     }
 
     /// Shows the panels in the next language.
@@ -1387,6 +1420,9 @@ impl GameModule for SandboxClient {
             Some(facts) => facts.invalidate(),
             None => self.facts = Some(FactsCache::new(cx.map)),
         }
+        if self.labels.is_none() {
+            self.labels = Some(ClientLabels::new(cx.map.map()));
+        }
         self.panels.build(cx.ui).map_err(AppError::Module)?;
         if self.stops_for_choices && !self.condition_given {
             cx.host
@@ -1410,7 +1446,7 @@ impl GameModule for SandboxClient {
         }
         let published = cx.host.latest();
         self.follow(cx, &published);
-        self.show(cx, published);
+        self.show(cx, Arc::clone(&published));
         self.frames += 1;
         if self.frames % 30 == 1
             && let Some(strings) = &self.strings
@@ -1422,6 +1458,8 @@ impl GameModule for SandboxClient {
             script.step(self, cx);
             self.script = Some(script);
         }
+        // Last, when the camera and the language of this frame are settled.
+        self.label_map(cx, &published);
     }
 
     fn ui_event(&mut self, cx: &mut FrameCx<'_>, event: UiEvent) {
