@@ -1,5 +1,5 @@
-//! Baked map reader, province graph, pathfinding, map analysis, wrap-aware coordinates and the CPU
-//! picking raster (layer 1).
+//! Baked map reader, province graph, pathfinding, map analysis, label axes, wrap-aware coordinates
+//! and the CPU picking raster (layer 1).
 //!
 //! The crate reads the artifact produced by `parva_mapbake` (ADR-020) and never sees a float: distances
 //! are [`parva_det::Fx`] and every route is decided with integer arithmetic. The crate root enforces the
@@ -14,6 +14,8 @@
 //! - [`path_cache`]: the deterministic [`PathCache`] of shortest-path trees, bounded in bytes.
 //! - [`analysis`]: questions about many provinces at once: [`distance_field`] from several
 //!   sources, connected [`components`], [`within_hops`] and [`within_box`].
+//! - [`axis`]: the lines labels are written along, one per connected piece of a set of
+//!   provinces ([`region_axes`]).
 //! - [`coord`]: wrap-aware map coordinates ([`MapSize`], [`MapPos`]).
 //! - [`raster`]: the province id raster and CPU picking ([`IdRaster`]).
 //! - [`border`]: baked border polylines for rendering.
@@ -24,6 +26,7 @@
 #![deny(clippy::float_arithmetic)]
 
 pub mod analysis;
+pub mod axis;
 pub mod border;
 pub mod coord;
 pub mod feature;
@@ -42,6 +45,7 @@ pub use analysis::{
     AnalysisError, Components, DistanceField, PixelBox, components, distance_field, within_box,
     within_hops,
 };
+pub use axis::{AxisPoint, RegionAxis, region_axes};
 pub use border::{BorderError, BorderPolyline, Borders};
 pub use coord::{MAX_PIXELS, MapPos, MapSize};
 pub use feature::{
