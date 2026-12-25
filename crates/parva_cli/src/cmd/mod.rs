@@ -38,6 +38,7 @@ mod explain_events;
 pub mod gen_map;
 mod hosted;
 pub mod inspect;
+pub mod memory;
 mod outputs;
 mod playback;
 pub mod query;

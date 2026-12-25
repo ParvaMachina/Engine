@@ -73,7 +73,7 @@ use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 use crate::notify::{Notes, NotificationBatch};
-use crate::observe::{Boundary, Observers, Stage, TickObserver};
+use crate::observe::{Boundary, LogMemory, Observers, SimMemory, Stage, TickObserver, TickPhase};
 use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, SwapError};
 use crate::schedule::Slice;
 use crate::shuffle::{Shuffle, entity_order, row_allocators, shuffle_effects, shuffle_exclusive};
@@ -117,6 +117,13 @@ pub struct SimConfig {
     pub max_notifications: u32,
     /// Most rows the `event_history` table keeps; the oldest are dropped past it.
     pub event_history_capacity: u32,
+    /// Most records the command log keeps, the newest ones; `None` (the
+    /// default) keeps every record. For long batch runs that must not grow.
+    /// The state and its hashes do not depend on it. A run whose log dropped
+    /// records ([`CommandLog::dropped`] above zero) must not be recorded as a
+    /// replay: the replay would miss commands, and nothing refuses it yet. A
+    /// consumer that follows the log by index (a timeline) needs it unbounded.
+    pub command_log_limit: Option<u32>,
 }
 
 impl Default for SimConfig {
@@ -131,6 +138,7 @@ impl Default for SimConfig {
             record_hashes: true,
             max_notifications: 1024,
             event_history_capacity: 4096,
+            command_log_limit: None,
         }
     }
 }
@@ -451,7 +459,11 @@ impl SimBuilder {
         let clock = Clock::new(self.calendar, self.config.start_day);
         clock.info_at(world.tick())?;
         world.bind_resources(self.resources);
+        // The simulation's history starts here, whatever the world was copied from.
+        world.set_logged_commands(0);
         let notes = Notes::new(self.config.max_notifications);
+        let mut command_log = CommandLog::new();
+        command_log.set_limit(self.config.command_log_limit);
         Ok(Sim {
             world,
             notes,
@@ -462,7 +474,7 @@ impl SimBuilder {
             commands: self.commands,
             invariants: self.invariants,
             queue: CommandQueue::default(),
-            command_log: CommandLog::new(),
+            command_log,
             hash_log: TickHashLog::new(),
             observers: Observers::default(),
             halted: false,
@@ -695,7 +707,9 @@ impl Sim {
     /// `commands` and `hashes` are the command log and the tick hash log as they
     /// stood at that state (the entries of the ticks before it, as the caller kept
     /// them: the state may be ahead of the simulation as well as behind it); the
-    /// simulation takes them as its logs.
+    /// simulation takes them as its logs. The state knows how many records its
+    /// history has: what `commands` and the limit leave out of them is counted
+    /// in [`CommandLog::dropped`].
     ///
     /// Everything that belongs to the ticks after it is dropped: the commands
     /// still waiting for a boundary, the notifications waiting for a drain, the
@@ -743,6 +757,10 @@ impl Sim {
                 .cloned()
                 .collect(),
         );
+        self.command_log.set_limit(self.config.command_log_limit);
+        // The records given may be what a bounded log still showed.
+        self.command_log.raise_total(self.world.logged_commands());
+        self.world.set_logged_commands(self.command_log.total());
         let mut log = TickHashLog::new();
         for entry in hashes.iter().filter(|entry| entry.tick < tick) {
             log.push(*entry);
@@ -791,12 +809,8 @@ impl Sim {
     pub fn apply_content_swap(&mut self, swap: ContentSwap) -> Result<(), SwapError> {
         self.check_content_swap(&swap)?;
         self.world.swap_resources(&swap);
-        let seq = self
-            .command_log
-            .sourced()
-            .filter(|(_, source)| *source == CommandSource::Engine)
-            .count() as u64;
-        self.command_log.push(
+        let seq = self.command_log.engine_total();
+        self.log_command(
             CommandRecord {
                 tick: self.world.tick(),
                 issuer: ENGINE_ISSUER,
@@ -810,14 +824,43 @@ impl Sim {
         Ok(())
     }
 
+    /// Logs a command, and notes in the world how long its history now is.
+    fn log_command(&mut self, record: CommandRecord, source: CommandSource) {
+        self.command_log.push(record, source);
+        self.world.set_logged_commands(self.command_log.total());
+    }
+
     /// Whether an error stopped the simulation.
     pub fn is_halted(&self) -> bool {
         self.halted
     }
 
-    /// Every command that reached a tick boundary.
+    /// Every command that reached a tick boundary (the newest ones, under
+    /// [`SimConfig::command_log_limit`]).
     pub fn command_log(&self) -> &CommandLog {
         &self.command_log
+    }
+
+    /// Changes [`SimConfig::command_log_limit`] of this simulation. Records past
+    /// a new limit are dropped at once.
+    pub fn set_command_log_limit(&mut self, limit: Option<u32>) {
+        self.config.command_log_limit = limit;
+        self.command_log.set_limit(limit);
+    }
+
+    /// The bytes the state and the logs hold (see [`SimMemory`]). Reads the
+    /// relation columns: a report to ask for now and then, not every tick.
+    pub fn memory(&self) -> SimMemory {
+        SimMemory {
+            world: self.world.memory(),
+            logs: LogMemory {
+                command_records: self.command_log.len() as u64,
+                command_records_dropped: self.command_log.dropped(),
+                command_bytes: self.command_log.memory_bytes(),
+                tick_hashes: self.hash_log.len() as u64,
+                tick_hash_bytes: self.hash_log.memory_bytes(),
+            },
+        }
     }
 
     /// The world hash after every completed tick.
@@ -1016,10 +1059,15 @@ impl Sim {
 
         self.observers.tick(tick, Boundary::Begin);
         self.attribution.mark(&self.world, tick, Writer::Engine);
+        self.observers.phase(TickPhase::Commands, Boundary::Begin);
         self.run_commands(&info, &mut report)?;
+        self.observers.phase(TickPhase::Commands, Boundary::End);
+        self.observers.phase(TickPhase::Events, Boundary::Begin);
         self.run_events(&info, &mut report)?;
+        self.observers.phase(TickPhase::Events, Boundary::End);
         self.run_systems(&info, &mut report)?;
 
+        self.observers.phase(TickPhase::Invariants, Boundary::Begin);
         self.world.advance_tick();
         let interval = self.config.invariant_interval;
         if interval != 0 && self.world.tick().is_multiple_of(interval) {
@@ -1027,7 +1075,10 @@ impl Sim {
                 .check(&self.world)
                 .map_err(|violation| TickError::Invariant { tick, violation })?;
         }
+        self.observers.phase(TickPhase::Invariants, Boundary::End);
+        self.observers.phase(TickPhase::Hash, Boundary::Begin);
         report.hash = self.world.hash();
+        self.observers.phase(TickPhase::Hash, Boundary::End);
         if self.verification.due(self.world.tick()) {
             self.verification
                 .check(&self.world)
@@ -1108,7 +1159,7 @@ impl Sim {
                             }),
                         );
                     }
-                    self.command_log.push(
+                    self.log_command(
                         CommandRecord {
                             tick: key.tick,
                             issuer: key.issuer,
@@ -1233,7 +1284,7 @@ impl Sim {
                 }),
             );
         }
-        self.command_log.push(
+        self.log_command(
             CommandRecord {
                 tick: key.tick,
                 issuer: key.issuer,
@@ -1335,6 +1386,7 @@ impl Sim {
             .collect();
 
         // Observe + Decide.
+        self.observers.phase(TickPhase::Decide, Boundary::Begin);
         let mut pending: Vec<PendingEffect> = Vec::new();
         let mut asked: Vec<PendingCommand> = Vec::new();
         if due
@@ -1372,6 +1424,8 @@ impl Sim {
             }
             // Dropped here: applying effects must not copy chunks the snapshot shares.
         }
+        self.observers.phase(TickPhase::Decide, Boundary::End);
+        self.observers.phase(TickPhase::Apply, Boundary::Begin);
 
         // Apply: effects in a total order, then the exclusive systems.
         pending.sort_by_key(|effect| (effect.system, effect.entity, effect.seq));
@@ -1418,6 +1472,8 @@ impl Sim {
                 .mark(&self.world, info.tick, Writer::Effects { system: id });
             check_event_access(&mut queue_mark, &self.world, &self.systems, id, info.tick)?;
         }
+        self.observers.phase(TickPhase::Apply, Boundary::End);
+        self.observers.phase(TickPhase::Exclusive, Boundary::Begin);
         // Registration order, unless shuffling reorders it (the only case that
         // builds a list).
         let shuffled: Option<Vec<&RegisteredSystem>> = self.shuffle.map(|shuffle| {
@@ -1479,7 +1535,11 @@ impl Sim {
             )?;
             report.exclusive_systems_run += 1;
         }
-        self.queue_internal_commands(info, asked)
+        self.observers.phase(TickPhase::Exclusive, Boundary::End);
+        self.observers.phase(TickPhase::Queue, Boundary::Begin);
+        self.queue_internal_commands(info, asked)?;
+        self.observers.phase(TickPhase::Queue, Boundary::End);
+        Ok(())
     }
 
     /// Queues the commands decide systems asked for at the next tick boundary,

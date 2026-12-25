@@ -142,6 +142,16 @@ impl EventQueue {
         self.entries.is_empty()
     }
 
+    /// Bytes the queued events hold: every handle and body, and their
+    /// payloads. The tree nodes around them are not counted.
+    pub fn memory_bytes(&self) -> u64 {
+        let entry = std::mem::size_of::<EventHandle>() + std::mem::size_of::<EventBody>();
+        self.entries
+            .values()
+            .map(|body| (entry + body.payload.capacity()) as u64)
+            .sum()
+    }
+
     /// Whether `handle` is still queued.
     pub fn contains(&self, handle: EventHandle) -> bool {
         self.entries.contains_key(&handle)

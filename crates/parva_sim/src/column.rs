@@ -47,6 +47,10 @@ pub trait Cell: Clone + Default + PartialEq + std::fmt::Debug + Send + Sync + 's
     /// Type name reported by reflection.
     const TYPE_NAME: &'static str;
 
+    /// Bytes one cell holds on the heap, beside its own size: what memory
+    /// accounting adds to `size_of`. Zero for every plain value.
+    const HEAP_BYTES: usize = 0;
+
     /// Writes the cell in its canonical byte form.
     fn write_canon<S: ByteSink>(&self, writer: &mut CanonWriter<S>);
 
@@ -124,7 +128,8 @@ pub trait AnyColumn {
     /// for two chunks exactly when they are the same allocation, that is, when
     /// no write has separated them. Same contract as [`AnyColumn::storage_addr`].
     fn chunk_addr(&self, chunk: usize) -> usize;
-    /// Bytes chunk `chunk` holds (`0` past the last chunk).
+    /// Bytes chunk `chunk` holds (`0` past the last chunk): the room its
+    /// cells are allocated in, and what the cells keep on the heap.
     fn chunk_bytes(&self, chunk: usize) -> usize;
 }
 
@@ -537,10 +542,9 @@ impl<T: Cell> AnyColumn for Column<T> {
     }
 
     fn chunk_bytes(&self, chunk: usize) -> usize {
-        self.inner
-            .chunks
-            .get(chunk)
-            .map_or(0, |chunk| chunk.cells.capacity() * std::mem::size_of::<T>())
+        self.inner.chunks.get(chunk).map_or(0, |chunk| {
+            chunk.cells.capacity() * std::mem::size_of::<T>() + chunk.cells.len() * T::HEAP_BYTES
+        })
     }
 }
 

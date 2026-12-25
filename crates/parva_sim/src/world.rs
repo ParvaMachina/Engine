@@ -24,7 +24,9 @@ use std::sync::Arc;
 use parva_det::{CanonWriter, StableHasher};
 
 use crate::events::{EventHandle, EventKind, EventQueue};
-use crate::observe::{ChunkHashes, DirtyChunk, DirtyCollector};
+use crate::observe::{
+    ChunkHashes, DirtyChunk, DirtyCollector, QueueMemory, WorldMemory, table_memory,
+};
 use crate::resource::{Resource, ResourceSet};
 use crate::table::{AnyTable, Table};
 use crate::tag::TableTag;
@@ -55,6 +57,10 @@ pub struct World {
     tick: u64,
     events: Arc<EventQueue>,
     resources: Arc<ResourceSet>,
+    /// Records the command log had when the world was at this point, so that a
+    /// rewind to a copy can tell how many a bounded log misses. Bookkeeping of
+    /// the simulation, not state: neither hashed nor saved.
+    logged_commands: u64,
 }
 
 impl std::fmt::Debug for World {
@@ -138,6 +144,14 @@ impl World {
 
     pub(crate) fn advance_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+    }
+
+    pub(crate) fn logged_commands(&self) -> u64 {
+        self.logged_commands
+    }
+
+    pub(crate) fn set_logged_commands(&mut self, count: u64) {
+        self.logged_commands = count;
     }
 
     /// The resource of type `R`, if the world carries one.
@@ -265,6 +279,23 @@ impl World {
             .iter()
             .map(|(name, table)| (*name, table.state_hash(false)))
             .collect()
+    }
+
+    /// The bytes every table, index and the event queue of this world hold (see
+    /// [`WorldMemory`]). Reads the relation columns: a report to ask for now
+    /// and then, not every tick.
+    pub fn memory(&self) -> WorldMemory {
+        WorldMemory {
+            tables: self
+                .tables
+                .iter()
+                .map(|(name, table)| table_memory(name, &**table))
+                .collect(),
+            queue: QueueMemory {
+                events: self.events.len() as u64,
+                bytes: self.events.memory_bytes(),
+            },
+        }
     }
 
     /// The hash of every chunk of every canonical column, for counting what

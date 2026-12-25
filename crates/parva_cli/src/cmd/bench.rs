@@ -3,15 +3,25 @@
 //! Runs the simulation headlessly, times every tick, and reports the median,
 //! the 99th percentile, the longest tick and the throughput. With
 //! `--budget-p99-ns` it fails (exit 8) when the 99th percentile is above the
-//! budget: the regression gate for CI. Every system stage is timed too (the
-//! per-tick numbers include the cost of that timing, which is two clock reads
-//! per stage), and the chunks each tick changes are counted.
+//! budget: the regression gate for CI. Every phase of the tick and every system
+//! stage is timed too (the per-tick numbers include the cost of that timing,
+//! which is two clock reads per phase and stage), the effects each tick applies
+//! and the chunks it changes are counted, and the memory the state and the logs
+//! hold at the end is reported.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use clap::Args;
-use parva_host::{HeadlessOptions, Stopwatch, Until, run_headless};
+use parva_host::metrics::{
+    DurationStats, Metrics, MetricsSnapshot, RUN_SAMPLE_WINDOW, SystemTimer, SystemTimings, nanos,
+};
+use parva_host::{HeadlessOptions, Stopwatch, Until, run_headless, run_headless_with};
+use parva_sim::{Boundary, Sim, Stage, TickObserver, TickPhase};
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::memory::MemoryOut;
 use super::run::{
     ChunksOut, MAX_TICKS, MAX_YEARS, SystemTimeOut, TickTimeOut, chunks_out, length, sim_error,
     systems_out,
@@ -73,14 +83,54 @@ pub struct BenchResult {
     pub ticks_per_second: u64,
     /// Tick time statistics.
     pub tick_time: TickTimeOut,
+    /// Time per phase of the tick, in the order a tick runs them.
+    pub phases: Vec<PhaseTimeOut>,
     /// Time per system stage, by system id then stage.
     pub systems: Vec<SystemTimeOut>,
+    /// Effects applied per tick.
+    pub effects: EffectsOut,
     /// How many chunks of simulation state each tick changed.
     pub chunks: ChunksOut,
+    /// Memory at the end of the run (warm-up included).
+    pub memory: MemoryOut,
     /// World hash at the end (warm-up included).
     pub final_hash: String,
     /// The budget and whether it held; absent without `--budget-p99-ns`.
     pub budget: Option<BudgetOut>,
+}
+
+/// Time statistics of one phase of the tick.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PhaseTimeOut {
+    /// `commands`, `events`, `decide` (the snapshot and every decide system),
+    /// `apply` (their effects), `exclusive`, `queue` (their commands queued),
+    /// `invariants` or `hash`.
+    pub phase: String,
+    /// Ticks it ran in.
+    pub runs: u64,
+    /// Median, nanoseconds.
+    pub p50_ns: u64,
+    /// 99th percentile, nanoseconds.
+    pub p99_ns: u64,
+    /// Longest, nanoseconds.
+    pub max_ns: u64,
+    /// Mean, nanoseconds.
+    pub mean_ns: u64,
+}
+
+/// Effects applied per tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct EffectsOut {
+    /// Effects applied over the whole run.
+    pub total: u64,
+    /// Median per tick.
+    pub p50: u64,
+    /// 99th percentile per tick.
+    pub p99: u64,
+    /// Most in one tick.
+    pub max: u64,
+    /// Mean per tick.
+    pub mean: u64,
 }
 
 /// A performance budget.
@@ -105,6 +155,12 @@ impl Render for BenchResult {
             self.tick_time.mean_ns,
             self.final_hash,
         );
+        for phase in &self.phases {
+            text.push_str(&format!(
+                "\n  phase {}: p50 {} ns, p99 {} ns, max {} ns",
+                phase.phase, phase.p50_ns, phase.p99_ns, phase.max_ns
+            ));
+        }
         for system in &self.systems {
             text.push_str(&format!(
                 "\n  {} {}: p50 {} ns, p99 {} ns, max {} ns ({} runs)",
@@ -115,6 +171,11 @@ impl Render for BenchResult {
             "\nchunks changed per tick: p50 {}, p99 {}, max {} of {}",
             self.chunks.p50, self.chunks.p99, self.chunks.max, self.chunks.total
         ));
+        text.push_str(&format!(
+            "\neffects per tick: p50 {}, p99 {}, max {} ({} in all)",
+            self.effects.p50, self.effects.p99, self.effects.max, self.effects.total
+        ));
+        text.push_str(&self.memory.text());
         if let Some(budget) = &self.budget {
             text.push_str(&format!(
                 "\nbudget p99 <= {} ns: {}",
@@ -124,6 +185,143 @@ impl Render for BenchResult {
         }
         text
     }
+}
+
+/// What the observer hands back to the run.
+#[derive(Debug)]
+struct Phases {
+    /// One collector per [`TickPhase::ALL`] entry.
+    stats: Vec<DurationStats>,
+    /// Wall time of the latest tick that completed, nanoseconds.
+    last_tick_ns: u64,
+}
+
+/// Times the ticks and their phases, and passes the system boundaries on to the
+/// host's timer. The simulation takes one observer, so this one does both.
+struct BenchTimer {
+    systems: SystemTimer,
+    phases: Arc<Mutex<Phases>>,
+    tick: Option<Stopwatch>,
+    phase: Option<Stopwatch>,
+    /// The phases of the running tick, taken into `phases` when it completes.
+    pending: Vec<(TickPhase, u64)>,
+}
+
+impl TickObserver for BenchTimer {
+    fn tick(&mut self, tick: u64, boundary: Boundary) {
+        match boundary {
+            Boundary::Begin => {
+                self.pending.clear();
+                self.systems.tick(tick, boundary);
+                self.tick = Some(Stopwatch::start());
+            }
+            Boundary::End => {
+                let took = self.tick.take().map(|watch| nanos(watch.elapsed()));
+                self.systems.tick(tick, boundary);
+                let mut phases = self.phases.lock().unwrap_or_else(PoisonError::into_inner);
+                phases.last_tick_ns = took.unwrap_or(0);
+                for (phase, took) in self.pending.drain(..) {
+                    // `ALL` lists the phases in the order of the enum.
+                    if let Some(stats) = phases.stats.get_mut(phase as usize) {
+                        stats.record(took);
+                    }
+                }
+            }
+        }
+    }
+
+    fn phase(&mut self, phase: TickPhase, boundary: Boundary) {
+        match boundary {
+            Boundary::Begin => self.phase = Some(Stopwatch::start()),
+            Boundary::End => {
+                if let Some(watch) = self.phase.take() {
+                    self.pending.push((phase, nanos(watch.elapsed())));
+                }
+            }
+        }
+    }
+
+    fn system(&mut self, system: u32, name: &'static str, stage: Stage, boundary: Boundary) {
+        self.systems.system(system, name, stage, boundary);
+    }
+}
+
+/// What the timed part of a run measured.
+struct Measured {
+    ticks_run: u64,
+    final_hash: u64,
+    total_ns: u64,
+    metrics: MetricsSnapshot,
+    phases: Vec<PhaseTimeOut>,
+    effects: EffectsOut,
+}
+
+/// Runs `ticks` timed ticks.
+fn measure(sim: &mut Sim, ticks: u64) -> Result<Measured, CliError> {
+    let timings = SystemTimings::new(RUN_SAMPLE_WINDOW);
+    let phases = Arc::new(Mutex::new(Phases {
+        stats: vec![DurationStats::with_window(RUN_SAMPLE_WINDOW); TickPhase::ALL.len()],
+        last_tick_ns: 0,
+    }));
+    let mut metrics = Metrics::for_run().with_systems(timings.clone());
+    metrics.prime_chunks(sim.world().chunk_hashes());
+    sim.set_observer(Box::new(BenchTimer {
+        systems: timings.observer(),
+        phases: Arc::clone(&phases),
+        tick: None,
+        phase: None,
+        pending: Vec::new(),
+    }));
+    let mut effects = DurationStats::with_window(RUN_SAMPLE_WINDOW);
+    let mut effects_total = 0u64;
+    let watch = Stopwatch::start();
+    let report = run_headless_with(
+        sim,
+        &HeadlessOptions::new(Until::Ticks(ticks)),
+        |sim, report| {
+            let took = phases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_tick_ns;
+            metrics.record_tick(report, Duration::from_nanos(took));
+            metrics.record_chunks(sim.world().chunk_hashes());
+            effects.record(u64::from(report.effects_applied));
+            effects_total += u64::from(report.effects_applied);
+        },
+    );
+    let total_ns = nanos(watch.elapsed());
+    sim.take_observer();
+    let report = report.map_err(|error| sim_error(&error))?;
+    let phases = phases.lock().unwrap_or_else(PoisonError::into_inner);
+    let effects = effects.count_summary();
+    Ok(Measured {
+        ticks_run: report.ticks_run,
+        final_hash: report.final_hash,
+        total_ns,
+        metrics: metrics.snapshot(),
+        phases: TickPhase::ALL
+            .iter()
+            .zip(&phases.stats)
+            .map(|(phase, stats)| {
+                let time = stats.summary();
+                PhaseTimeOut {
+                    phase: phase.name().to_owned(),
+                    runs: time.count,
+                    p50_ns: time.p50_ns,
+                    p99_ns: time.p99_ns,
+                    max_ns: time.max_ns,
+                    mean_ns: time.mean_ns,
+                }
+            })
+            .collect(),
+        effects: EffectsOut {
+            total: effects_total,
+            p50: effects.p50,
+            p99: effects.p99,
+            max: effects.max,
+            mean: effects.mean,
+        },
+    })
 }
 
 /// Runs `bench`.
@@ -157,18 +355,13 @@ fn execute(game: &dyn Game, args: &BenchArgs) -> Result<(BenchResult, Option<Cli
         )
         .map_err(|error| sim_error(&error))?;
     }
-    let watch = Stopwatch::start();
-    let report = run_headless(
-        &mut sim,
-        &HeadlessOptions::new(Until::Ticks(ticks)).measured(true),
-    )
-    .map_err(|error| sim_error(&error))?;
-    let total_ns = parva_host::metrics::nanos(watch.elapsed());
-    let time = report.metrics.tick_time;
+    let measured = measure(&mut sim, ticks)?;
+    let total_ns = measured.total_ns;
+    let time = measured.metrics.tick_time;
     let ticks_per_second = if total_ns == 0 {
         0
     } else {
-        u64::try_from(u128::from(report.ticks_run) * 1_000_000_000 / u128::from(total_ns))
+        u64::try_from(u128::from(measured.ticks_run) * 1_000_000_000 / u128::from(total_ns))
             .unwrap_or(u64::MAX)
     };
     let budget = args.budget_p99_ns.map(|limit| BudgetOut {
@@ -191,7 +384,7 @@ fn execute(game: &dyn Game, args: &BenchArgs) -> Result<(BenchResult, Option<Cli
             seed: args.seed,
             scenario: scenario.to_owned(),
             warmup_ticks: args.warmup_ticks,
-            ticks: report.ticks_run,
+            ticks: measured.ticks_run,
             total_ns,
             ticks_per_second,
             tick_time: TickTimeOut {
@@ -200,9 +393,12 @@ fn execute(game: &dyn Game, args: &BenchArgs) -> Result<(BenchResult, Option<Cli
                 max_ns: time.max_ns,
                 mean_ns: time.mean_ns,
             },
-            systems: systems_out(&report.metrics),
-            chunks: chunks_out(&report.metrics),
-            final_hash: hash(report.final_hash),
+            phases: measured.phases,
+            systems: systems_out(&measured.metrics),
+            effects: measured.effects,
+            chunks: chunks_out(&measured.metrics),
+            memory: MemoryOut::of_sim(&sim.memory()),
+            final_hash: hash(measured.final_hash),
             budget,
         },
         error,

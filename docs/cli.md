@@ -180,13 +180,13 @@ A typical hunt for a nondeterminism bug: on the reference build run `run --repla
 
 ### `sandbox inspect <FILE>`
 
-Describes what a world is made of: its tables with their columns (type, relation, history ring, rows per chunk), live rows and hash; the resources it carries; the events waiting; and, for a replay, the systems that run.
+Describes what a world is made of: its tables with their columns (type, relation, history ring, rows per chunk), live rows and hash; the resources it carries; the events waiting; the [memory](#the-memory-section) it takes; and, for a replay, the systems that run.
 
 | Option | Meaning |
 |---|---|
 | `<FILE>` | A save or a replay (told apart by their magic bytes). |
 | `--tick <TICK>` | For a replay: play it to this tick first (from its start tick to its end tick; default its end). A save is at the one tick it was written at; another tick is `state.tick_out_of_range`. |
-| `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. |
+| `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. `memory` still covers the whole world. |
 | `--content <DIR>`, `--ignore-identity` | As for `replay`: a replay is built from content; a save needs none. |
 
 A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
@@ -310,7 +310,11 @@ Times the simulation tick by tick.
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
 | `--budget-p99-ns <NS>` | Fail when the 99th percentile tick time is above this many nanoseconds. |
 
-The report has the tick time (p50, p99, max, mean), the same per system and stage (`decide` and `effects`), and how many chunks of state changed per tick. When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
+The report has the tick time (p50, p99, max, mean); the same per phase of the tick (`phases`: `commands`, `events`, `decide` with the snapshot, `apply`, `exclusive`, `queue`, `invariants`, `hash`) and per system and stage (`systems`: `decide`, `effects` and `exclusive`); the effects applied per tick (`effects`); how many chunks of state changed per tick (`chunks`); and the [memory](#the-memory-section) held at the end of the run (`memory`). When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
+
+#### The `memory` section
+
+`bench` and `inspect` report the bytes the data takes: `total_bytes`; `tables`, each with `rows`, `column_bytes` (every column, history rings and the slot allocator included) and `indexes` (one per relation column, `$pair` for a pair table, with `entries` and `bytes`); `queue` (the scheduled events and their payloads); and `logs` (`command_records`, `command_records_dropped`, `command_bytes`, `tick_hashes`, `tick_hash_bytes`), which is `null` for a save. They count cells, keys, records and payloads, not the allocator's overhead or the slack of the trees, so they are below the memory use of the process.
 
 ## parva
 

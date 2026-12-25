@@ -8,6 +8,28 @@ expression: value
   "ok": true,
   "result": {
     "events_queued": 0,
+    "memory": {
+      "logs": null,
+      "queue": {
+        "bytes": 0,
+        "events": 0
+      },
+      "tables": [
+        {
+          "column_bytes": 12288,
+          "indexes": [],
+          "name": "ledger",
+          "rows": 1
+        },
+        {
+          "column_bytes": 25600,
+          "indexes": [],
+          "name": "region",
+          "rows": 3
+        }
+      ],
+      "total_bytes": 37888
+    },
     "resources": [],
     "state": {
       "date": null,

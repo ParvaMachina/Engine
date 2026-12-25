@@ -2,8 +2,9 @@
 //!
 //! Prints the tables of a save, or of a replay played to a tick, with their
 //! columns (type, relation, history), their rows and their hashes; the
-//! resources the world carries; the events waiting in the queue; and, for a
-//! replay, the systems that run. It reads through reflection, so it describes
+//! resources the world carries; the events waiting in the queue; the memory the
+//! tables, indexes, queue and logs take; and, for a replay, the systems that
+//! run. It reads through reflection, so it describes
 //! any game without knowing it.
 
 use clap::Args;
@@ -11,6 +12,7 @@ use parva_sim::{AnyTable, HistoryMeta, TableKind, World};
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::memory::MemoryOut;
 use super::state::{Observers, State, StateArgs, StateInfo};
 use super::{hash, hex32};
 use crate::codes;
@@ -127,6 +129,9 @@ pub struct InspectResult {
     pub events_queued: u64,
     /// The systems, in registration order; absent for a save (it holds no simulation).
     pub systems: Option<Vec<SystemInfo>>,
+    /// The memory of the whole world (`--table` does not narrow it) and, for a
+    /// replay, of the logs of the ticks played.
+    pub memory: MemoryOut,
 }
 
 impl Render for InspectResult {
@@ -174,6 +179,7 @@ impl Render for InspectResult {
             ));
         }
         text.push_str(&format!("\n{} event(s) queued", self.events_queued));
+        text.push_str(&self.memory.text());
         for system in self.systems.iter().flatten() {
             text.push_str(&format!(
                 "\nsystem {} {} ({}): reads [{}], writes [{}]",
@@ -311,5 +317,9 @@ fn execute(game: &dyn Game, args: &InspectArgs) -> Result<InspectResult, CliErro
                 })
                 .collect()
         }),
+        memory: match state.sim() {
+            Some(sim) => MemoryOut::of_sim(&sim.memory()),
+            None => MemoryOut::of_world(&world.memory()),
+        },
     })
 }

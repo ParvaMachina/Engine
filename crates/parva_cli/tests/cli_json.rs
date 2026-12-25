@@ -1362,6 +1362,12 @@ fn bench_reports_tick_time_and_checks_a_budget() {
     let value = envelope(&out, OutputCommand::Bench);
     assert_eq!(value["result"]["ticks"], 200);
     assert!(value["result"]["budget"].is_null());
+    let phases = value["result"]["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), parva_sim::TickPhase::ALL.len());
+    assert!(phases.iter().all(|phase| phase["runs"] == 200));
+    let memory = &value["result"]["memory"];
+    assert!(memory["total_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(memory["logs"]["tick_hashes"], 220, "warm-up included");
     snapshot("bench_json", value, None);
 
     let roomy = game(
@@ -1744,6 +1750,9 @@ fn inspect_describes_the_tables_of_a_save_and_the_systems_of_a_replay() {
     assert_eq!(region["columns"][0]["name"], "income");
     assert_eq!(region["columns"][0]["ty"], "Fx");
     assert!(region["columns"][0]["chunk_rows"].as_u64().unwrap() > 0);
+    assert!(result["memory"]["logs"].is_null(), "a save holds no log");
+    assert_eq!(result["memory"]["tables"][1]["name"], "region");
+    assert_eq!(result["memory"]["tables"][1]["rows"], 3);
     snapshot("inspect_save_json", value, Some(&dir));
 
     let out = game(
@@ -1759,6 +1768,7 @@ fn inspect_describes_the_tables_of_a_save_and_the_systems_of_a_replay() {
     assert_eq!(result["systems"][0]["name"], "earn");
     assert_eq!(result["systems"][0]["phase"], "decide");
     assert_eq!(result["resources"][0]["name"], "test.tuning");
+    assert_eq!(result["memory"]["logs"]["tick_hashes"], 40);
     snapshot("inspect_replay_json", value, Some(&dir));
 }
 

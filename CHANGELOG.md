@@ -40,10 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo xtask package` and `package-smoke` (and the `packaged` feature of `sandbox`): a release folder of the reference game that runs from its own files. It is not ready to be distributed: the licences of third party crates are not in it.
 - Scenario tests (one JSON file per scenario in `games/sandbox/tests/scenarios`) and a visual regression test against reference pictures.
 - Fuzz targets for the save container, replays, baked maps, content and rule expressions, with a corpus replayed by `cargo test` and a CI workflow.
+- Memory accounting (`World::memory`, `Sim::memory`): bytes per table, index, event queue and log, in a `memory` section of the `bench` and `inspect` output.
+- `bench` times every phase of the tick (`phases`) and counts the effects applied per tick (`effects`); `TickObserver::phase` reports the phases to a host.
+- `SimConfig::command_log_limit` and `Sim::set_command_log_limit`: a retention limit on the command log for long runs that must not grow. The default keeps every record. A run that dropped records (`CommandLog::dropped`) must not be recorded as a replay; nothing refuses it yet.
 - `parva gen-map` and `parva_mapbake::synth_source`: synthetic maps of 1 to 65535 provinces from a seed, with water, impassable provinces, terrain and regions, baked by the ordinary baker and bit-equal on every platform.
 
 ### Changed
 
+- A column chunk's byte count includes the heap of its history rings, so a timeline counts them against its `budget_mib`: a game with `#[history]` columns thins its keyframes earlier under the same budget, and a seek back may play more ticks.
 - `validate` now also asks the game whether the content can start a game (`Game::check_setup`): a capital that is not a land province of the map, a capital that another country owns, a bad country tag, or an event that writes a column content may not write is a `setup.invalid` error with the position of the definition, and exits `4`. The same capital checks stop `run` as well.
 - `validate` warns (`layer.empty`) about a content layer that holds no `.json` or `.jsonc` file.
 - `run --ticks` is bounded at `4000000` and `run --years` at `10000`; a larger value is a usage error (exit `2`).

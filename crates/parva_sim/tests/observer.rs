@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use parva_sim::{Boundary, Stage, TickObserver};
+use parva_sim::{Boundary, Stage, TickObserver, TickPhase};
 
 use common::*;
 
@@ -164,4 +164,29 @@ fn chunk_hashes_count_what_changed_between_two_moments() {
     // Holding a ChunkHashes does not hold the world: the same state hashes the same.
     let again = sim.world().chunk_hashes();
     assert_eq!(again, after);
+}
+
+/// Records the phases alone.
+struct Phases(Arc<Mutex<Vec<(TickPhase, Boundary)>>>);
+
+impl TickObserver for Phases {
+    fn phase(&mut self, phase: TickPhase, boundary: Boundary) {
+        self.0.lock().unwrap().push((phase, boundary));
+    }
+}
+
+#[test]
+fn a_tick_runs_every_phase_once_and_in_order() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut sim = full_sim(9);
+    sim.set_observer(Box::new(Phases(Arc::clone(&seen))));
+    sim.run(40).unwrap();
+
+    let tick: Vec<(TickPhase, Boundary)> = TickPhase::ALL
+        .iter()
+        .flat_map(|phase| [(*phase, Boundary::Begin), (*phase, Boundary::End)])
+        .collect();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 40 * tick.len());
+    assert!(seen.chunks(tick.len()).all(|phases| phases == tick));
 }

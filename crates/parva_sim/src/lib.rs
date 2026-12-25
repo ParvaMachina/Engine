@@ -42,8 +42,10 @@
 //!   systems declare and read, carried by the world and its snapshots but not
 //!   part of the state;
 //! - [`Calendar`], [`DayCalendar`], [`Clock`]: the game-provided time mapping;
-//! - [`TickObserver`], [`ChunkHashes`]: read-only observation of the tick (system
-//!   boundaries for a host's timings, chunk changes between two moments).
+//! - [`TickObserver`], [`ChunkHashes`]: read-only observation of the tick (phase
+//!   and system boundaries for a host's timings, chunk changes between two
+//!   moments);
+//! - [`Sim::memory`], [`World::memory`]: bytes per table, index, queue and log.
 //!
 //! A framework of engine tables that games share, none of it present until a game
 //! adds it ([`add_framework_tables`], [`register_processes`]):
@@ -162,7 +164,10 @@ pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 pub use notify::{AnyRowId, Notification, NotificationBatch};
-pub use observe::{Boundary, ChunkHashes, ChunkIdentities, DirtyChunk, Stage, TickObserver};
+pub use observe::{
+    Boundary, ChunkHashes, ChunkIdentities, DirtyChunk, IndexMemory, LogMemory, QueueMemory,
+    SimMemory, Stage, TableMemory, TickObserver, TickPhase, WorldMemory,
+};
 pub use pair::{PairError, PairIndex};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
