@@ -12,8 +12,8 @@ use parva_host::{
     run_headless, write_headless_bundle,
 };
 use parva_save::{
-    Expect, Limits, Replay, ReplayError, ReplayStart, load_save_file, read_replay_file,
-    verify_replay,
+    Expect, Limits, Replay, ReplayError, ReplayStart, SaveError, SaveOptions, encode_replay,
+    load_save_file, read_replay_file, verify_replay,
 };
 use parva_sim::{
     Access, DecideCtx, EffectSink, Issuer, Schedule, Sim, SimBuilder, SystemError, SystemSpec,
@@ -590,4 +590,71 @@ fn writers_sharing_a_directory_all_get_a_whole_bundle_of_their_own() {
         assert!(dir.path().join(&name).join("manifest.json").is_file());
         assert!(dir.path().join(&name).join("replay.prvr").is_file());
     }
+}
+
+/// A host whose command log keeps one record, after two commands: one dropped.
+fn bounded_host(fault: Fault, directory: &TestDir) -> Host {
+    let mut sim = sim_with(SEED, fault);
+    sim.set_command_log_limit(Some(1));
+    let mut host = Host::new(sim, HostConfig::default()).unwrap();
+    host.set_save_context(save_context());
+    host.enable_recovery(RecoveryConfig::new(directory.path(), "test-build-1"))
+        .unwrap();
+    let view = host.view();
+    for (seq, amount) in [(1, 7), (2, 9)] {
+        view.submit(Issuer(1), seq, grant(amount)).unwrap();
+        host.frame(Duration::ZERO);
+        run_frames(&mut host, 1);
+    }
+    assert_eq!(host.sim().command_log().dropped(), 1);
+    host
+}
+
+#[test]
+fn a_replay_recorded_from_a_bounded_log_is_refused_when_written() {
+    let dir = TestDir::new("bounded-record");
+    let host = bounded_host(Fault::None, &dir);
+    let replay = host.record_replay(
+        save_context().identity.clone(),
+        ReplayStart::Scenario { id: "s".into() },
+        0,
+        1,
+    );
+    assert_eq!(replay.dropped_records(), 1);
+    assert!(matches!(
+        encode_replay(&replay, &SaveOptions::default()),
+        Err(SaveError::IncompleteCommandLog { dropped: 1 })
+    ));
+}
+
+#[test]
+fn a_crash_bundle_of_a_bounded_log_has_no_replay_and_says_why() {
+    let dir = TestDir::new("bounded-bundle");
+    let mut host = bounded_host(Fault::Panic, &dir);
+    run_frames(&mut host, 100);
+    let bundle = host
+        .view()
+        .take_crash_report()
+        .expect("a report")
+        .expect("a bundle all the same");
+
+    assert!(!bundle.replay_path().exists());
+    let mut files = TestDir::names_of(&bundle.directory);
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "log-tail.json",
+            "manifest.json",
+            "metrics.json",
+            "recovery.prvs"
+        ]
+    );
+    let manifest = std::fs::read_to_string(bundle.manifest_path()).unwrap();
+    assert!(manifest.contains("\"refused\""), "{manifest}");
+    assert!(manifest.contains("command_log_limit"), "{manifest}");
+    assert!(!manifest.contains("replay.prvr"), "{manifest}");
+    // What the bundle does carry is good.
+    let sim = recovered_sim(&bundle, Fault::Panic);
+    assert_eq!(sim.world().hash(), bundle.recovery_hash);
 }

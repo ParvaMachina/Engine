@@ -288,7 +288,7 @@ EventHandler::new(
 ```
 
 - `builder.add_event_handler` registers the only handler of a kind; `builder.subscribe` adds one of several. Subscribers run in registration order and may filter (`with_filter`).
-- A tick runs the events due at it in `(order_key, insertion)` order. `ctx.schedule_event(tick, order_key, kind, payload)` queues one; `ctx.publish(kind, order_key, payload)` queues it for the current tick. A system that schedules or cancels events declares the kinds (`Access::schedules`, `Access::events`).
+- A tick runs the events due at it in `(order_key, insertion)` order. `ctx.schedule_event(tick, order_key, kind, payload)` queues one; `ctx.publish(kind, order_key, payload)` queues it for the current tick. A save holds at most `1048576` queued events (`Limits::max_events`): a world that queues more cannot be saved. A system that schedules or cancels events declares the kinds (`Access::schedules`, `Access::events`).
 - The queue is part of the world, so saves carry it. Declare the payload layout (`with_payload`) so that a load into changed content or moved rows can rewrite the references inside it:
 
 ```rust

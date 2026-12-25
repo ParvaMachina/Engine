@@ -18,13 +18,20 @@
 //! in `derived` with the system that asked, and checks that the simulation derives
 //! exactly those again. A replay without internal commands has no `derived`
 //! section and is byte for byte what it was before the lane existed.
+//!
+//! In memory both lanes and the hashes are held **encoded**, one buffer each,
+//! and read front to back ([`CommandLane`], [`DerivedLane`], [`TickHashes`]).
+//!
+//! A replay needs the whole history. One recorded from a bounded command log
+//! that dropped records ([`CommandLog::dropped`](parva_sim::CommandLog::dropped))
+//! says so ([`Replay::dropped_records`]) and can be neither written nor verified.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use parva_sim::{
-    CONTENT_SWAP_KIND, CommandOutcome, CommandRecord, CommandSource, ContentSwap, Issuer, Sim,
-    SubmitError, SwapError, TickError, parse_content_swap_payload,
+    CONTENT_SWAP_KIND, CommandSource, ContentSwap, Sim, SubmitError, SwapError, TickError,
+    parse_content_swap_payload,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +42,9 @@ use crate::container::{
 };
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
+use crate::lanes::{
+    CommandLane, DerivedCommandRef, DerivedLane, LaneCursor, ReplayCommandRef, TickHashes,
+};
 use crate::limits::Limits;
 use crate::section::{Section, names};
 use crate::state::{SaveIdentity, SaveOptions, check_payload_len, encode_payload};
@@ -75,36 +85,6 @@ pub struct ReplayCommand {
     pub payload: Vec<u8>,
     /// Applied or refused.
     pub outcome: ReplayOutcome,
-}
-
-impl ReplayCommand {
-    fn from_record(record: &CommandRecord) -> ReplayCommand {
-        ReplayCommand {
-            tick: record.tick,
-            issuer: record.issuer.0,
-            seq: record.seq,
-            kind: record.kind.clone(),
-            payload: record.payload.clone(),
-            outcome: match &record.outcome {
-                CommandOutcome::Applied => ReplayOutcome::Applied,
-                CommandOutcome::Rejected { key } => ReplayOutcome::Rejected(key.clone()),
-            },
-        }
-    }
-
-    fn to_record(&self) -> CommandRecord {
-        CommandRecord {
-            tick: self.tick,
-            issuer: Issuer(self.issuer),
-            seq: self.seq,
-            kind: self.kind.clone(),
-            payload: self.payload.clone(),
-            outcome: match &self.outcome {
-                ReplayOutcome::Applied => CommandOutcome::Applied,
-                ReplayOutcome::Rejected(key) => CommandOutcome::Rejected { key: key.clone() },
-            },
-        }
-    }
 }
 
 /// An internal-lane command of the log: what the simulation derived, and the
@@ -173,10 +153,10 @@ pub struct Replay {
     pub end_tick: u64,
     /// Every external command that reached a tick boundary, in execution order:
     /// the ones a replay feeds.
-    pub commands: Vec<ReplayCommand>,
+    pub commands: CommandLane,
     /// Every internal command that reached a tick boundary, in execution order:
     /// the ones the simulation derives and a replay only checks.
-    pub derived: Vec<DerivedCommand>,
+    pub derived: DerivedLane,
     /// Every content swap of the run, in order. Re-applied, not fed.
     pub swaps: Vec<ReplaySwap>,
     /// The content the swaps switched to, one bundle per fingerprint. A swap
@@ -187,7 +167,9 @@ pub struct Replay {
     /// was before the section existed.
     pub origin: Option<ReplayOrigin>,
     /// `(tick, world hash after the tick)`, in tick order.
-    pub tick_hashes: Vec<(u64, u64)>,
+    pub tick_hashes: TickHashes,
+    /// Records the command log this was recorded from had dropped.
+    dropped: u64,
 }
 
 impl Replay {
@@ -195,6 +177,11 @@ impl Replay {
     ///
     /// Keeps the hash of every `hash_interval`-th tick, and always the last one
     /// (`hash_interval` of `0` or `1` keeps them all).
+    ///
+    /// A command log that dropped records
+    /// ([`SimConfig::command_log_limit`](parva_sim::SimConfig::command_log_limit))
+    /// does not make a replay of the run: what is recorded from it says so
+    /// ([`Replay::dropped_records`]) and is refused when written or verified.
     pub fn record(
         sim: &Sim,
         identity: SaveIdentity,
@@ -205,14 +192,14 @@ impl Replay {
         let interval = hash_interval.max(1);
         let entries = sim.hash_log().entries();
         let last = entries.last().map(|entry| entry.tick);
-        let mut commands = Vec::new();
-        let mut derived = Vec::new();
+        let mut commands = CommandLane::new();
+        let mut derived = DerivedLane::new();
         let mut swaps = Vec::new();
         for (record, source) in sim.command_log().sourced() {
-            let command = ReplayCommand::from_record(record);
+            let command = ReplayCommandRef::of_record(record);
             match source {
                 CommandSource::Internal { system } => {
-                    derived.push(DerivedCommand { system, command })
+                    derived.push(DerivedCommandRef { system, command })
                 }
                 CommandSource::Engine => {
                     if record.kind == CONTENT_SWAP_KIND
@@ -244,7 +231,15 @@ impl Replay {
                 .filter(|entry| entry.tick % interval == 0 || Some(entry.tick) == last)
                 .map(|entry| (entry.tick, entry.hash))
                 .collect(),
+            dropped: sim.command_log().dropped(),
         }
+    }
+
+    /// Records the command log had dropped when the replay was recorded from
+    /// it. Not zero means this is not the whole run: it cannot be written or
+    /// verified. A replay read from a file always says zero.
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped
     }
 
     /// Notes what recorded the replay.
@@ -308,13 +303,13 @@ pub fn encode_replay(replay: &Replay, options: &SaveOptions) -> Result<Vec<u8>, 
     sections.push(Section::new(
         names::REPLAY_COMMANDS,
         options.codec,
-        encode_payload(names::REPLAY_COMMANDS, &replay.commands)?,
+        replay.commands.to_section(),
     ));
     if !replay.derived.is_empty() {
         sections.push(Section::new(
             REPLAY_DERIVED,
             options.codec,
-            encode_payload(REPLAY_DERIVED, &replay.derived)?,
+            replay.derived.to_section(),
         ));
     }
     if let Some(origin) = &replay.origin {
@@ -336,13 +331,11 @@ pub fn encode_replay(replay: &Replay, options: &SaveOptions) -> Result<Vec<u8>, 
             encode_payload(REPLAY_CONTENT, &replay.contents)?,
         ));
     }
-    let mut hashes = Vec::with_capacity(8 + replay.tick_hashes.len() * 16);
-    hashes.extend_from_slice(&(replay.tick_hashes.len() as u64).to_le_bytes());
-    for (tick, hash) in &replay.tick_hashes {
-        hashes.extend_from_slice(&tick.to_le_bytes());
-        hashes.extend_from_slice(&hash.to_le_bytes());
-    }
-    sections.push(Section::new(names::REPLAY_HASHES, options.codec, hashes));
+    sections.push(Section::new(
+        names::REPLAY_HASHES,
+        options.codec,
+        replay.tick_hashes.to_section(),
+    ));
 
     let mut header = Header::new(
         ContainerKind::Replay,
@@ -353,7 +346,7 @@ pub fn encode_replay(replay: &Replay, options: &SaveOptions) -> Result<Vec<u8>, 
     header.map_fingerprint = replay.identity.map_fingerprint;
     header.tick = replay.start_tick;
     header.seed = replay.seed;
-    header.world_hash = replay.tick_hashes.last().map_or(0, |(_, hash)| *hash);
+    header.world_hash = replay.tick_hashes.last().map_or(0, |(_, hash)| hash);
     encode_container(header, sections, limits)
 }
 
@@ -408,26 +401,22 @@ pub(crate) fn decode_replay_with(
             ));
         }
     };
-    let commands: Vec<ReplayCommand> = reader.postcard(
+    let commands = CommandLane::from_section(
+        reader,
         names::REPLAY_COMMANDS,
         limits.max_section_len,
-        Some(Count {
-            max: limits.max_records,
-            dump_values_each: VALUES_PER_COMMAND,
-        }),
+        limits.max_records,
     )?;
-    let derived: Vec<DerivedCommand> = if reader.has(REPLAY_DERIVED) {
-        reader.postcard(
+    let derived = if reader.has(REPLAY_DERIVED) {
+        DerivedLane::from_section(
+            reader,
             REPLAY_DERIVED,
             limits.max_section_len,
             // Both lanes share the record ceiling.
-            Some(Count {
-                max: limits.max_records.saturating_sub(commands.len() as u64),
-                dump_values_each: VALUES_PER_COMMAND,
-            }),
+            limits.max_records.saturating_sub(commands.len() as u64),
         )?
     } else {
-        Vec::new()
+        DerivedLane::new()
     };
     let origin: Option<ReplayOrigin> = if reader.has(REPLAY_ORIGIN) {
         Some(reader.postcard(REPLAY_ORIGIN, limits.max_meta_len, None)?)
@@ -435,11 +424,17 @@ pub(crate) fn decode_replay_with(
         None
     };
     let swaps: Vec<ReplaySwap> = if reader.has(REPLAY_SWAPS) {
+        // The declared length is held to what `max_swaps` records can take, so
+        // that a longer list is refused before it is inflated.
+        let max_len = limits
+            .max_swaps
+            .saturating_mul(MAX_SWAP_LEN)
+            .saturating_add(MAX_VARINT_LEN);
         reader.postcard(
             REPLAY_SWAPS,
-            limits.max_section_len,
+            max_len,
             Some(Count {
-                max: limits.max_records,
+                max: limits.max_swaps,
                 dump_values_each: VALUES_PER_COMMAND,
             }),
         )?
@@ -447,11 +442,13 @@ pub(crate) fn decode_replay_with(
         Vec::new()
     };
     let contents: Vec<ReplayContent> = if reader.has(REPLAY_CONTENT) {
+        // Every content belongs to a swap and is embedded once, so there are
+        // never more of them than swaps.
         reader.postcard(
             REPLAY_CONTENT,
             limits.max_section_len,
             Some(Count {
-                max: limits.max_records,
+                max: limits.max_swaps,
                 dump_values_each: VALUES_PER_COMMAND,
             }),
         )?
@@ -463,7 +460,7 @@ pub(crate) fn decode_replay_with(
         limits.max_records.saturating_mul(16).saturating_add(8),
     )?;
     reader.charge(hash_count(&hash_bytes).saturating_mul(VALUES_PER_HASH))?;
-    let tick_hashes = decode_hashes(&hash_bytes, limits)?;
+    let tick_hashes = decode_hashes(hash_bytes, limits)?;
     let replay = Replay {
         identity: SaveIdentity {
             game_id: header.game_id.clone(),
@@ -481,6 +478,7 @@ pub(crate) fn decode_replay_with(
         contents,
         origin,
         tick_hashes,
+        dropped: 0,
     };
     if header.tick != replay.start_tick {
         return Err(SaveError::Replay(
@@ -513,7 +511,12 @@ fn hash_count(bytes: &[u8]) -> u64 {
         .map_or(0, |count| u64::from_le_bytes(*count))
 }
 
-fn decode_hashes(bytes: &[u8], limits: &Limits) -> Result<Vec<(u64, u64)>, SaveError> {
+/// The longest encoding of a `u64` count.
+const MAX_VARINT_LEN: u64 = 10;
+/// The longest encoding of a [`ReplaySwap`]: a tick and a fingerprint.
+const MAX_SWAP_LEN: u64 = MAX_VARINT_LEN + 32;
+
+fn decode_hashes(bytes: Vec<u8>, limits: &Limits) -> Result<TickHashes, SaveError> {
     let bad = |reason: &str| SaveError::malformed(names::REPLAY_HASHES, reason);
     let Some((count, rest)) = bytes.split_first_chunk::<8>() else {
         return Err(bad("the section ends before its count"));
@@ -525,18 +528,7 @@ fn decode_hashes(bytes: &[u8], limits: &Limits) -> Result<Vec<(u64, u64)>, SaveE
     if count.checked_mul(16) != Some(rest.len() as u64) {
         return Err(bad("the length does not match the count"));
     }
-    Ok(rest
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|pair| {
-            let (tick, hash) = pair.split_at(8);
-            (
-                u64::from_le_bytes(tick.try_into().unwrap_or_default()),
-                u64::from_le_bytes(hash.try_into().unwrap_or_default()),
-            )
-        })
-        .collect())
+    Ok(TickHashes::from_section(bytes))
 }
 
 /// Checks one lane of the command log: each record fits the limits, and the
@@ -545,7 +537,7 @@ fn check_lane<'a>(
     replay: &Replay,
     limits: &Limits,
     what: &str,
-    commands: impl Iterator<Item = &'a ReplayCommand>,
+    commands: impl Iterator<Item = ReplayCommandRef<'a>>,
 ) -> Result<(), SaveError> {
     let bad = |reason: String| SaveError::Replay(reason);
     let mut previous_tick = replay.start_tick;
@@ -580,10 +572,10 @@ fn check_lane<'a>(
 /// bundle within the ceiling, one per fingerprint, and each for a swap that is there.
 fn check_swaps(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
     let bad = |reason: String| SaveError::Replay(reason);
-    if replay.swaps.len() as u64 > limits.max_records {
+    if replay.swaps.len() as u64 > limits.max_swaps {
         return Err(SaveError::limit(
             "content swaps",
-            limits.max_records,
+            limits.max_swaps,
             replay.swaps.len() as u64,
         ));
     }
@@ -597,7 +589,7 @@ fn check_swaps(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
         }
         previous = swap.tick;
     }
-    // Sets, not scans: both lists come from the file and may hold `max_records`
+    // Sets, not scans: both lists come from the file and may hold `max_swaps`
     // entries each.
     let wanted: BTreeSet<[u8; 32]> = replay.swaps.iter().map(|swap| swap.fingerprint).collect();
     let mut seen = BTreeSet::new();
@@ -631,6 +623,11 @@ fn check_swaps(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
 /// Structural checks shared by writing and reading.
 fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
     let bad = |reason: String| SaveError::Replay(reason);
+    if replay.dropped > 0 {
+        return Err(SaveError::IncompleteCommandLog {
+            dropped: replay.dropped,
+        });
+    }
     if replay.end_tick < replay.start_tick {
         return Err(bad("the replay ends before it starts".into()));
     }
@@ -654,7 +651,7 @@ fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
         replay,
         limits,
         "derived command",
-        replay.derived.iter().map(|derived| &derived.command),
+        replay.derived.iter().map(|derived| derived.command),
     )?;
     check_swaps(replay, limits)?;
     if let Some(origin) = &replay.origin
@@ -667,16 +664,16 @@ fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
         return Err(bad("the origin text is too long".into()));
     }
     let mut previous_hash_tick: Option<u64> = None;
-    for (tick, _) in &replay.tick_hashes {
-        if *tick < replay.start_tick
-            || *tick >= replay.end_tick
-            || previous_hash_tick.is_some_and(|previous| previous >= *tick)
+    for (tick, _) in replay.tick_hashes.iter() {
+        if tick < replay.start_tick
+            || tick >= replay.end_tick
+            || previous_hash_tick.is_some_and(|previous| previous >= tick)
         {
             return Err(bad(format!(
                 "tick hash for tick {tick} is out of order or range"
             )));
         }
-        previous_hash_tick = Some(*tick);
+        previous_hash_tick = Some(tick);
     }
     if let ReplayStart::Save(bytes) = &replay.start {
         let (header, _) = Header::read(&mut bytes.as_slice(), ContainerKind::Save, limits)?;
@@ -693,6 +690,15 @@ fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
 /// Why a replay did not reproduce.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
+    /// The replay was recorded from a command log that had dropped records
+    /// ([`Replay::dropped_records`]): it is not the whole run.
+    #[error(
+        "the replay was recorded from a command log that had dropped {dropped} record(s); it is not the whole run"
+    )]
+    Incomplete {
+        /// Records the log had dropped.
+        dropped: u64,
+    },
     /// The simulation is not at the replay's start tick.
     #[error("the simulation is at tick {found}, the replay starts at {expected}")]
     StartMismatch {
@@ -803,11 +809,21 @@ impl SwapSource for NoSwaps {
 /// world hash is compared with the recorded one, and the first difference is
 /// reported as [`ReplayError::Diverged`]. At the end the commands the run
 /// actually executed must equal the recorded log, outcomes included, in each lane.
+/// For that the command log of `sim` is not bounded while the replay runs; its
+/// limit is put back afterwards.
+///
+/// A replay recorded from a log that had dropped records is refused
+/// ([`ReplayError::Incomplete`]).
 ///
 /// A replay with content swaps needs a [`SwapSource`]: see [`verify_replay_with`].
 /// Here it is refused as a command of kind `engine.content_swap` that cannot be
 /// queued ([`ReplayError::Submit`], at the index of the swap).
 pub fn verify_replay(sim: &mut Sim, replay: &Replay) -> Result<ReplayReport, ReplayError> {
+    if replay.dropped > 0 {
+        return Err(ReplayError::Incomplete {
+            dropped: replay.dropped,
+        });
+    }
     if !replay.swaps.is_empty() {
         return Err(ReplayError::Submit {
             index: 0,
@@ -836,6 +852,12 @@ pub fn verify_replay_with(
     replay: &Replay,
     source: &mut dyn SwapSource,
 ) -> Result<ReplayReport, SwapReplayError> {
+    if replay.dropped > 0 {
+        return Err(ReplayError::Incomplete {
+            dropped: replay.dropped,
+        }
+        .into());
+    }
     if sim.tick() != replay.start_tick {
         return Err(ReplayError::StartMismatch {
             expected: replay.start_tick,
@@ -850,6 +872,21 @@ pub fn verify_replay_with(
         }
         .into());
     }
+    // What the run executes is compared at the end: a bounded log would have
+    // dropped part of it by then.
+    let limit = sim.config().command_log_limit;
+    sim.set_command_log_limit(None);
+    let verified = run_and_compare(sim, replay, source);
+    sim.set_command_log_limit(limit);
+    verified
+}
+
+/// Plays `replay` on `sim`, which is at its start, and compares the two.
+fn run_and_compare(
+    sim: &mut Sim,
+    replay: &Replay,
+    source: &mut dyn SwapSource,
+) -> Result<ReplayReport, SwapReplayError> {
     let mut next_swap = 0usize;
     let mut apply_swaps = |sim: &mut Sim, tick: u64| -> Result<(), SwapReplayError> {
         while let Some(recorded) = replay.swaps.get(next_swap) {
@@ -878,32 +915,32 @@ pub fn verify_replay_with(
         }
         Ok(())
     };
-    let mut next_command = 0usize;
+    let mut next_command = LaneCursor::default();
     let mut next_hash = 0usize;
     let mut hashes_checked = 0u64;
     for tick in replay.start_tick..replay.end_tick {
         apply_swaps(sim, tick)?;
-        while let Some(command) = replay.commands.get(next_command) {
+        while let Some((command, after)) = replay.commands.read(next_command) {
             if command.tick != tick {
                 break;
             }
             sim.submit_record(&command.to_record())
                 .map_err(|source| ReplayError::Submit {
-                    index: next_command,
+                    index: next_command.index(),
                     source,
                 })?;
-            next_command += 1;
+            next_command = after;
         }
         let report = sim.step().map_err(ReplayError::from)?;
         if let Some((hash_tick, expected)) = replay.tick_hashes.get(next_hash)
-            && *hash_tick == tick
+            && hash_tick == tick
         {
             next_hash += 1;
             hashes_checked += 1;
-            if *expected != report.hash {
+            if expected != report.hash {
                 return Err(ReplayError::Diverged {
                     tick,
-                    expected: *expected,
+                    expected,
                     actual: report.hash,
                 }
                 .into());
@@ -915,36 +952,49 @@ pub fn verify_replay_with(
     // What the run executed, by lane, must equal what was recorded, outcomes
     // included. A mismatch among the derived commands is reported after the
     // external ones, at `commands.len() + position`.
-    let mut external = Vec::new();
-    let mut internal = Vec::new();
-    let mut engine = Vec::new();
-    for (record, source) in sim.command_log().sourced() {
-        match source {
-            CommandSource::Internal { system } => internal.push((system, record)),
-            CommandSource::Engine => engine.push(record),
-            _ => external.push(record),
-        }
-    }
-    if external.len() != replay.commands.len() {
+    let log = sim.command_log();
+    let external = || {
+        log.sourced().filter_map(|(record, source)| {
+            (!matches!(
+                source,
+                CommandSource::Internal { .. } | CommandSource::Engine
+            ))
+            .then_some(record)
+        })
+    };
+    let internal = || {
+        log.sourced().filter_map(|(record, source)| match source {
+            CommandSource::Internal { system } => Some((system, record)),
+            _ => None,
+        })
+    };
+    let engine: Vec<_> = log
+        .sourced()
+        .filter(|(_, source)| *source == CommandSource::Engine)
+        .map(|(record, _)| record)
+        .collect();
+    let ran = external().count();
+    if ran != replay.commands.len() {
         return Err(ReplayError::CommandMismatch {
-            index: external.len().min(replay.commands.len()),
+            index: ran.min(replay.commands.len()),
         }
         .into());
     }
-    for (index, (ran, recorded)) in external.iter().zip(&replay.commands).enumerate() {
-        if **ran != recorded.to_record() {
+    for (index, (ran, recorded)) in external().zip(&replay.commands).enumerate() {
+        if !recorded.matches(ran) {
             return Err(ReplayError::CommandMismatch { index }.into());
         }
     }
     let offset = replay.commands.len();
-    if internal.len() != replay.derived.len() {
+    let ran = internal().count();
+    if ran != replay.derived.len() {
         return Err(ReplayError::CommandMismatch {
-            index: offset + internal.len().min(replay.derived.len()),
+            index: offset + ran.min(replay.derived.len()),
         }
         .into());
     }
-    for (index, ((system, ran), recorded)) in internal.iter().zip(&replay.derived).enumerate() {
-        if *system != recorded.system || **ran != recorded.command.to_record() {
+    for (index, ((system, ran), recorded)) in internal().zip(&replay.derived).enumerate() {
+        if system != recorded.system || !recorded.command.matches(ran) {
             return Err(ReplayError::CommandMismatch {
                 index: offset + index,
             }

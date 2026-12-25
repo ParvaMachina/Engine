@@ -135,6 +135,12 @@ pub const REPLAY_COMMANDS: ErrorCode = entry(
     exit::DIVERGED,
     "the commands that ran differ from the recorded log",
 );
+/// A replay cannot be written: the command log it would be made from is not whole.
+pub const REPLAY_INCOMPLETE_LOG: ErrorCode = entry(
+    "replay.log_incomplete",
+    exit::FAILURE,
+    "the command log is bounded and had dropped records, so no replay of the run can be written",
+);
 /// The map source is invalid.
 pub const BAKE_REJECTED: ErrorCode = entry(
     "bake.rejected",
@@ -295,6 +301,7 @@ pub const CATALOGUE: &[ErrorCode] = &[
     QUERY_REJECTED,
     REPLAY_COMMANDS,
     REPLAY_DIVERGED,
+    REPLAY_INCOMPLETE_LOG,
     REPLAY_START,
     REPLAY_SWAP,
     RULES_TEST_FAILED,

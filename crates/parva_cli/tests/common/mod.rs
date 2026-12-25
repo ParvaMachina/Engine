@@ -127,6 +127,8 @@ pub struct TestGame {
     pub broken_cache: bool,
     /// The saves declare the content kind `region`, so they carry its ids.
     pub tracked: bool,
+    /// A system asks for a gift every day, and the command log keeps one record.
+    pub bounded_log: bool,
 }
 
 pub struct Gift {
@@ -224,6 +226,17 @@ fn glitch(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
 
 fn explode(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
     assert!(ctx.tick() != PANIC_TICK, "the test game blew up");
+    Ok(())
+}
+
+fn ask(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    out.command(
+        Issuer(3),
+        Gift {
+            region: 0,
+            amount: 1,
+        },
+    );
     Ok(())
 }
 
@@ -399,6 +412,18 @@ impl Game for TestGame {
             builder.add_verifiable(Verifiable::new("test.broken", goes_wrong))?;
         }
         builder.register_command::<Gift>()?;
-        Ok(builder.build(world)?)
+        if self.bounded_log {
+            builder.add_system(SystemSpec::decide(
+                "ask",
+                Schedule::daily(),
+                Access::new(),
+                ask,
+            ))?;
+        }
+        let mut sim = builder.build(world)?;
+        if self.bounded_log {
+            sim.set_command_log_limit(Some(1));
+        }
+        Ok(sim)
     }
 }

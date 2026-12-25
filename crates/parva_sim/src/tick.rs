@@ -120,9 +120,9 @@ pub struct SimConfig {
     /// Most records the command log keeps, the newest ones; `None` (the
     /// default) keeps every record. For long batch runs that must not grow.
     /// The state and its hashes do not depend on it. A run whose log dropped
-    /// records ([`CommandLog::dropped`] above zero) must not be recorded as a
-    /// replay: the replay would miss commands, and nothing refuses it yet. A
-    /// consumer that follows the log by index (a timeline) needs it unbounded.
+    /// records ([`CommandLog::dropped`] above zero) has no replay: writing one
+    /// is refused (`parva_save`), and so is a seek of a timeline that was
+    /// recording when records dropped (`parva_host`).
     pub command_log_limit: Option<u32>,
 }
 

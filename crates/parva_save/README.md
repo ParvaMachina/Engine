@@ -8,7 +8,7 @@ Save container, replay and command-log formats, and the JSON dump.
 ## What is in it
 
 - `encode_snapshot` and `encode_sim` write a save; `write_save_file` puts it on disk atomically (temporary file, flush, rename).
-- `load_save` and `load_save_file` read one back, verifying every length, checksum, id range and allocator invariant, and refusing the whole file on any failure (`Limits` holds the ceilings; the writer applies them too). The lists of names a save carries have low ones, since a name costs far more memory than file: `max_list_names` ids in one content kind, and multiples of it for the names counted together.
+- `load_save` and `load_save_file` read one back, verifying every length, checksum, id range and allocator invariant, and refusing the whole file on any failure (`Limits` holds the ceilings; the writer applies them too). A save holds at most 1 048 576 queued events (`max_events`), and a file that declares more is refused before its event section is inflated. The lists of names a save carries have low ones, since a name costs far more memory than file: `max_list_names` ids in one content kind, and multiples of it for the names counted together.
 - `read_save_header` reads the header alone.
 - `Replay` and `verify_replay` record and re-run a command log against the recorded tick hashes.
 - `dump_json` renders a save or replay as JSON (the engine behind `parva save-dump`): header (with `format_version` and `save_schema`), tables (a ring is `{ "slots": [..], "head": n }`), queue, issuer marks, content id tables.

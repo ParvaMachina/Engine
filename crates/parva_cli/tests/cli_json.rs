@@ -847,6 +847,49 @@ fn replay_reproduces_a_recorded_run() {
     snapshot("replay_ok_json", value, Some(&dir));
 }
 
+/// A log that dropped records is not the whole run: no replay is written from
+/// it. The run itself is fine.
+#[test]
+fn run_writes_no_replay_of_a_log_that_dropped_records() {
+    let dir = scratch("run_bounded_log");
+    let replay = dir.join("run.prvr");
+    let bounded = TestGame {
+        bounded_log: true,
+        ..TestGame::default()
+    };
+    let run = ["run", "--ticks", "10", "--seed", SEED, "--format", "json"];
+    let out = game(&bounded, &run);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    // The other files the run was asked for are written all the same.
+    let (save, trace) = (dir.join("run.prvs"), dir.join("run.json"));
+    let mut args = run.to_vec();
+    args.extend_from_slice(&[
+        "--replay-out",
+        p(&replay),
+        "--save-out",
+        p(&save),
+        "--trace-out",
+        p(&trace),
+    ]);
+    let out = game(&bounded, &args);
+    assert_eq!(out.code, exit::FAILURE, "{}", out.stdout);
+    let error = envelope(&out, OutputCommand::Run)["error"].clone();
+    assert_eq!(error["code"], "replay.log_incomplete");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("command_log_limit"),
+        "{error}"
+    );
+    assert!(!replay.exists(), "no replay was written");
+    assert!(save.is_file(), "the state of the run is kept");
+    assert!(trace.is_file());
+    let out = game(&bounded, &["inspect", p(&save), "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+}
+
 /// A replay with commands in its log, written the way a game would.
 fn replay_with_commands(dir: &Path) -> PathBuf {
     let game = TestGame::default();
@@ -2337,12 +2380,9 @@ fn the_new_commands_print_for_people() {
 /// recording this build does not reproduce from there on.
 fn damaged_replay(replay: &Path, tick: u64, to: PathBuf) -> PathBuf {
     let mut recorded = read_replay_file(replay, &Limits::default()).unwrap();
-    let entry = recorded
-        .tick_hashes
-        .iter_mut()
-        .find(|(at, _)| *at == tick)
-        .unwrap();
-    entry.1 ^= 1;
+    let mut hashes = recorded.tick_hashes.to_vec();
+    hashes.iter_mut().find(|(at, _)| *at == tick).unwrap().1 ^= 1;
+    recorded.tick_hashes = hashes.into();
     write_replay_file(&to, &recorded, &SaveOptions::default()).unwrap();
     to
 }

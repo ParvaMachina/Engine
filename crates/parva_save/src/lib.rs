@@ -14,7 +14,8 @@
 //!   any failure ([`Limits`] holds the ceilings);
 //! - [`read_save_header`] reads the header alone;
 //! - [`Replay`] / [`verify_replay`] record and re-run a command log against the
-//!   recorded tick hashes;
+//!   recorded tick hashes; a replay in memory holds its command lanes and hashes
+//!   encoded, one buffer each ([`CommandLane`], [`DerivedLane`], [`TickHashes`]);
 //! - [`dump_json`] renders a save or replay as JSON;
 //! - an older save is migrated on load: the game gives its save schema and
 //!   [`MigrationStep`]s to the [`TableRegistry`], steps reshape the raw
@@ -40,6 +41,7 @@ pub mod doc;
 pub mod dump;
 pub mod error;
 pub mod header;
+pub mod lanes;
 pub mod limits;
 pub mod migrate;
 pub mod registry;
@@ -57,6 +59,10 @@ pub use doc::{DocColumn, DocTable, SaveDoc, read_doc};
 pub use dump::dump_json;
 pub use error::SaveError;
 pub use header::{ContainerKind, DEFAULT_SAVE_SCHEMA, FORMAT_VERSION, Header};
+pub use lanes::{
+    CommandLane, DerivedCommandRef, DerivedLane, LaneCursor, ReplayCommandRef, ReplayOutcomeRef,
+    TickHashes,
+};
 pub use limits::Limits;
 pub use migrate::{
     EventMapContext, EventMapFn, ManifestEntry, MigrationOp, MigrationReport, MigrationStep,
@@ -68,6 +74,7 @@ pub use replay::{
 };
 pub use section::{Section, SectionEntry, names};
 pub use state::{
-    Expect, LoadedSave, SaveIdentity, SaveOptions, SavedEvent, SavedEvents, SimResume, encode_sim,
-    encode_snapshot, load_container, load_save, load_save_file, read_save_header, write_save_file,
+    Expect, LoadedSave, SaveIdentity, SaveOptions, SavedEvent, SavedEventRef, SavedEvents,
+    SimResume, encode_sim, encode_snapshot, load_container, load_save, load_save_file,
+    read_save_header, write_save_file,
 };

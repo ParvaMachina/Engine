@@ -87,7 +87,7 @@ Development flags work in `dev` mode only; in `release` mode they exit `2` with 
 | `--replay-content <embed\|fingerprint>` | With `--watch-content`: whether the replay carries the swapped content (default `embed`) or only its fingerprint. |
 | `--inject-fault <panic@TICK\|error@TICK>` | Make tick `TICK` fail on purpose, to test what follows a halt: the run exits `1` with `sim.failed` and writes its replay and crash bundle. The tick must be one the run computes. |
 
-A run that fails writes a crash bundle into the data directory (`details.crash_bundle`), unless `--set recovery.enabled=false`. Its `replay.prvr` reproduces a failure of the simulation; for a fault made by `--inject-fault`, which is no failure of the simulation, it ends before that tick and replays cleanly. With `log.file` (on by default) the run's log is also written below `logs/` in the data directory.
+A run that fails writes a crash bundle into the data directory (`details.crash_bundle`), unless `--set recovery.enabled=false`. Its `replay.prvr` reproduces a failure of the simulation; for a fault made by `--inject-fault`, which is no failure of the simulation, it ends before that tick and replays cleanly. A game that bounds its command log and had records drop out of it gets a bundle without `replay.prvr`; `replay.refused` in the bundle's `manifest.json` says why. With `log.file` (on by default) the run's log is also written below `logs/` in the data directory.
 
 ```console
 $ sandbox run --headless --years 1
@@ -138,6 +138,8 @@ Re-runs a replay and verifies every recorded hash.
 $ sandbox replay run.replay
 run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db458b1a2fdc
 ```
+
+A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents), and a save at most `1048576` queued events; more exits `5` with `save.invalid`, whether it is being written or read.
 
 A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
 

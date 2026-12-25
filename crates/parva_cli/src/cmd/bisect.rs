@@ -472,7 +472,6 @@ fn against_hashes(
     if let Some(trace) = &trace {
         check_trace(game, args, trace, &prepared)?;
     }
-    let recorded: BTreeMap<u64, u64> = prepared.replay.tick_hashes.iter().copied().collect();
     let by_tick: Option<BTreeMap<u64, &TraceTick>> = trace.as_ref().map(|trace| {
         trace
             .ticks
@@ -499,8 +498,17 @@ fn against_hashes(
     let mut player = Player::new(game, prepared);
     let mut checked = 0u64;
     let mut last_match: Option<u64> = None;
+    // The recorded hashes are in tick order: the next one to meet.
+    let mut next_recorded = 0usize;
     for tick in start_tick..end_tick {
         let report = player.step()?;
+        let recorded = player
+            .replay
+            .tick_hashes
+            .get(next_recorded)
+            .filter(|&(recorded_tick, _)| recorded_tick == tick)
+            .map(|(_, recorded)| recorded);
+        next_recorded += usize::from(recorded.is_some());
         let sim = &player.sim;
 
         let (expected, tables) = match &by_tick {
@@ -517,7 +525,7 @@ fn against_hashes(
                 }
                 None => (None, None),
             },
-            None => (recorded.get(&tick).map(|value| hash(*value)), None),
+            None => (recorded.map(hash), None),
         };
         let Some(expected) = expected else {
             continue;
@@ -591,7 +599,7 @@ impl<'a> Checked<'a> {
         let report = self.player.step()?;
         let replay = &self.player.replay;
         if self.mismatch.is_none()
-            && let Some(&(recorded_tick, recorded)) = replay.tick_hashes.get(self.next_hash)
+            && let Some((recorded_tick, recorded)) = replay.tick_hashes.get(self.next_hash)
             && recorded_tick == tick
         {
             self.next_hash += 1;
@@ -630,7 +638,7 @@ impl<'a> Checked<'a> {
         let end = replay
             .tick_hashes
             .last()
-            .map_or(replay.start_tick, |&(tick, _)| tick.saturating_add(1))
+            .map_or(replay.start_tick, |(tick, _)| tick.saturating_add(1))
             .min(replay.start_tick.saturating_add(MAX_TICKS));
         while self.mismatch.is_none() && self.player.sim.tick() < end {
             let tick = self.player.sim.tick();

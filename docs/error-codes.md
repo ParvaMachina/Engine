@@ -45,6 +45,7 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `query.rejected` | `2` (usage) | the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range |
 | `replay.commands_differ` | `6` (diverged) | the commands that ran differ from the recorded log |
 | `replay.diverged` | `6` (diverged) | a tick hash differs from the recording |
+| `replay.log_incomplete` | `1` (failure) | the command log is bounded and had dropped records, so no replay of the run can be written |
 | `replay.start_failed` | `5` (container) | the replay could not be started from its recorded start state |
 | `replay.swap_failed` | `5` (container) | a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it |
 | `rules.test_failed` | `1` (failure) | one or more rule tests did not hold; the result says which and why |
@@ -75,6 +76,7 @@ Notes:
 - `replay.diverged` and `replay.commands_differ` mean the replay did not reproduce. `sandbox bisect` is the tool that finds out where; bisect itself exits `0` when it finds a divergence, because that is its result.
 - `query.invalid_expression` carries `details.rule_code` (a `rules.*` code), `message`, `line` and `column` of the offending part of the expression; `query.rejected` and `state.tick_out_of_range` name what was refused.
 - `state.needs_replay` and `state.tick_out_of_range` come from the commands that read a state (`inspect`, `query`, `diff`, `explain`): a save is one state at one tick, a replay is played to the tick asked for, and never more than `4000000` ticks (the most `run --ticks` accepts; `bisect` holds the same ceiling).
+- `replay.log_incomplete` comes from `run --replay-out` of a game that bounds its command log (`SimConfig::command_log_limit`) once records have dropped out: no replay file is written, and a failed run reports it in `details.replay_error`.
 - `replay.swap_failed` is a replay of a run that swapped content (a development run) whose swap cannot be redone here: the replay was recorded without the content bundle, the bundle does not build, or the game does not bind content (`Game::bind_content`). A panic inside `bind_content` is the game's bug and is `game.panicked`, not this.
 - `config.*` and `mode.dev_only` are the errors of the engine configuration (the `config.jsonc` file, `--set`, `--data-dir`) and of the development tools: `run` refuses `--shuffle-order`, `--verify-caches`, `--watch-content`, `--replay-content`, `--inject-fault` and a `dev.*` setting in release mode.
 - `io.would_overwrite` comes from `run` (`--replay-out`, `--save-out`, `--trace-out`), `bake-map` and `gen-map` (`--out`) when the file exists and `--force` is absent; `details` names the `path` and its `kind`. Nothing was run.

@@ -43,6 +43,15 @@
 //!
 //! A seek drops what was waiting for a boundary: commands queued but not yet run
 //! never reach the log, so a rewound timeline does not know them.
+//!
+//! # The whole history
+//!
+//! The timeline reads the commands out of the simulation's command log, so that
+//! log must not be bounded
+//! ([`SimConfig::command_log_limit`](parva_sim::SimConfig::command_log_limit)).
+//! Once records drop out of it while a timeline records, the timeline cannot
+//! tell what it missed: every later [`Timeline::seek`] is refused
+//! ([`SeekError::LogDropped`]) rather than replaying to another world.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -115,6 +124,16 @@ pub enum SeekError {
         /// The newest tick the timeline knows.
         head: u64,
     },
+    /// The simulation's command log dropped records since the timeline started
+    /// (`SimConfig::command_log_limit`): commands may be missing from the
+    /// timeline, so a replay would reach another world.
+    #[error(
+        "the command log dropped {dropped} record(s) since the timeline started; a timeline needs a simulation without `command_log_limit`"
+    )]
+    LogDropped {
+        /// Records dropped since the timeline started.
+        dropped: u64,
+    },
     /// The keyframe was taken with other resources (another content).
     #[error("the keyframe was taken with other resources than the simulation runs with")]
     ContentMismatch,
@@ -141,6 +160,7 @@ impl SeekError {
             SeekError::NoTimeline
                 | SeekError::NoKeyframe { .. }
                 | SeekError::AheadOfTimeline { .. }
+                | SeekError::LogDropped { .. }
                 | SeekError::ContentMismatch
                 | SeekError::TableMismatch
         )
@@ -237,6 +257,10 @@ pub struct Timeline {
     seen: usize,
     /// How many entries of the simulation's hash log were looked at.
     seen_hashes: usize,
+    /// What the command log had dropped when the timeline started.
+    dropped_at_start: u64,
+    /// Records dropped since then, as soon as any were seen; it never goes back.
+    lost: u64,
     thinned: u64,
     over_budget: bool,
 }
@@ -267,6 +291,8 @@ impl Timeline {
             head: sim.tick(),
             seen: sim.command_log().len(),
             seen_hashes: sim.hash_log().len(),
+            dropped_at_start: sim.command_log().dropped(),
+            lost: 0,
             thinned: 0,
             over_budget: false,
         };
@@ -320,6 +346,8 @@ impl Timeline {
     /// late). While the simulation re-lives recorded history it records nothing
     /// new.
     pub fn observe(&mut self, sim: &Sim) {
+        // Noted when it happens: a later rewind may hide it from the log.
+        self.note_dropped(sim);
         let tick = sim.tick();
         let log = sim.command_log();
         if log.len() < self.seen {
@@ -409,6 +437,11 @@ impl Timeline {
     pub fn seek(&mut self, sim: &mut Sim, tick: u64) -> Result<SeekReport, SeekError> {
         let timer = Stopwatch::start();
         let from = sim.tick();
+        // Before anything is rewound: the log still says what it dropped.
+        self.note_dropped(sim);
+        if self.lost > 0 {
+            return Err(SeekError::LogDropped { dropped: self.lost });
+        }
         if tick > self.head {
             return Err(SeekError::AheadOfTimeline {
                 requested: tick,
@@ -471,6 +504,12 @@ impl Timeline {
         self.seen_hashes = sim.hash_log().len();
         report.elapsed = timer.elapsed();
         Ok(report)
+    }
+
+    /// Remembers that the simulation's command log dropped records.
+    fn note_dropped(&mut self, sim: &Sim) {
+        let dropped = sim.command_log().dropped();
+        self.lost = self.lost.max(dropped.saturating_sub(self.dropped_at_start));
     }
 
     /// The end of the log up to the boundary of `tick`: every record before it,

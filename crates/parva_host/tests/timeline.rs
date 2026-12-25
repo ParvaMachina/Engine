@@ -726,3 +726,87 @@ fn seeking_twice_over_the_same_commands_gives_the_same_state() {
     timeline.seek(&mut sim, 60).unwrap();
     assert_same_state(&sim, &reference(&plan, 60), "twice over the same commands");
 }
+
+// --- a bounded command log --------------------------------------------------------
+
+/// The plan on a simulation whose command log keeps one record: three of the
+/// four commands drop out of it, so a timeline cannot have seen them all.
+fn bounded(plan: &[Planned]) -> Sim {
+    let mut sim = fed(sim(SEED), plan);
+    sim.set_command_log_limit(Some(1));
+    sim
+}
+
+#[test]
+fn a_seek_is_refused_once_the_command_log_dropped_records() {
+    let plan = plan();
+    let mut sim = bounded(&plan);
+    let mut timeline = Timeline::new(&sim, config(30)).unwrap();
+    drive(&mut sim, &mut timeline, 200);
+    let hash = sim.world().hash();
+
+    // Without the refusal this seek "succeeds" into another world.
+    for tick in [10, 200] {
+        let error = timeline.seek(&mut sim, tick).unwrap_err();
+        assert!(
+            matches!(error, SeekError::LogDropped { dropped } if dropped > 0),
+            "{error}"
+        );
+        assert!(error.leaves_state_intact());
+        assert!(error.to_string().contains("command_log_limit"), "{error}");
+    }
+    assert_eq!((sim.tick(), sim.world().hash()), (200, hash));
+
+    // Lifting the limit brings no record back.
+    sim.set_command_log_limit(None);
+    drive(&mut sim, &mut timeline, 1);
+    assert!(matches!(
+        timeline.seek(&mut sim, 10),
+        Err(SeekError::LogDropped { .. })
+    ));
+}
+
+#[test]
+fn a_seek_sees_records_that_dropped_before_the_timeline_looked() {
+    let plan = plan();
+    let mut sim = bounded(&plan);
+    let mut timeline = Timeline::new(&sim, config(30)).unwrap();
+    // Nothing observes: the drop is noticed by the seek itself.
+    sim.run(200).unwrap();
+    assert!(matches!(
+        timeline.seek(&mut sim, 0),
+        Err(SeekError::LogDropped { .. })
+    ));
+}
+
+#[test]
+fn records_dropped_before_a_timeline_started_do_not_stop_it() {
+    let plan = plan();
+    let mut sim = bounded(&plan);
+    sim.run(100).unwrap();
+    assert!(sim.command_log().dropped() > 0);
+    sim.set_command_log_limit(None);
+
+    // What it needs to replay starts here.
+    let mut timeline = Timeline::new(&sim, config(30)).unwrap();
+    drive(&mut sim, &mut timeline, 100);
+    timeline.seek(&mut sim, 140).unwrap();
+    assert_eq!(
+        sim.world().hash(),
+        reference(&plan, 140).world().hash(),
+        "the right world"
+    );
+}
+
+#[test]
+fn a_host_with_a_bounded_log_refuses_to_seek() {
+    let mut host = Host::new(bounded(&plan()), HostConfig::default()).unwrap();
+    host.enable_timeline(config(30)).unwrap();
+    host.step(200);
+    while host.has_work() {
+        host.frame(Duration::ZERO);
+    }
+    assert!(matches!(host.seek(10), Err(SeekError::LogDropped { .. })));
+    assert_eq!(host.sim().tick(), 200);
+    assert!(!matches!(host.status(), Status::Halted(_)));
+}

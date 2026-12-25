@@ -283,6 +283,11 @@ expression: value
           "summary": "a tick hash differs from the recording"
         },
         {
+          "code": "replay.log_incomplete",
+          "exit_code": 1,
+          "summary": "the command log is bounded and had dropped records, so no replay of the run can be written"
+        },
+        {
           "code": "replay.start_failed",
           "exit_code": 5,
           "summary": "the replay could not be started from its recorded start state"

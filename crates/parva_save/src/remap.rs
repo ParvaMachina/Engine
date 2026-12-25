@@ -456,7 +456,7 @@ pub(crate) fn check_event_references(
     if registry.is_for_inspection() {
         return Ok(());
     }
-    for (position, event) in events.events.iter().enumerate() {
+    for (position, event) in events.iter().enumerate() {
         let Some(layout) = registry.typed_event(event.kind) else {
             continue;
         };
@@ -466,7 +466,7 @@ pub(crate) fn check_event_references(
             position,
             refused: None,
         };
-        let read = layout.remap(event.order_key, &event.payload, &mut check);
+        let read = layout.remap(event.order_key, event.payload, &mut check);
         if let (Err(_), Some(refused)) = (read, check.refused) {
             return Err(refused);
         }

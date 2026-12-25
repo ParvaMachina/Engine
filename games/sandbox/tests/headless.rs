@@ -565,7 +565,7 @@ fn the_m1_replay_archive_is_still_read_but_belongs_to_other_content() {
     assert!(replay.commands.is_empty());
     assert!(replay.derived.is_empty(), "M1 had no internal lane");
     assert_eq!(
-        replay.tick_hashes.last().map(|(_, hash)| *hash),
+        replay.tick_hashes.last().map(|(_, hash)| hash),
         Some(0x81b1_d755_8a76_294d)
     );
 

@@ -581,7 +581,7 @@ fn the_raw_document_hashes_exactly_like_the_world() {
     }
     // The document keeps the queue (the aged world has the next plague in it).
     let doc = read_doc(aged_save(), &Limits::default()).unwrap();
-    assert!(!doc.events.events.is_empty());
+    assert!(!doc.events.is_empty());
 }
 
 #[test]
@@ -610,4 +610,54 @@ fn autosaves_use_lz4_and_load_like_any_other_save() {
     assert_eq!(fast.world.hash(), slow.world.hash());
     assert_eq!(fast.world.canonical_bytes(), sim.world().canonical_bytes());
     assert_eq!(fast.resume, slow.resume);
+}
+
+/// A world with `count` queued events.
+fn world_with_queue(count: u64) -> World {
+    let mut world = test_world();
+    for at in 0..count {
+        world.schedule_event(PLAGUE_PERIOD + at % 7, at % 3, PLAGUE, Vec::new());
+    }
+    world
+}
+
+#[test]
+fn the_event_queue_has_the_same_ceiling_written_and_read() {
+    let ceiling = Limits::default().max_events;
+    assert_eq!(ceiling, 1_048_576);
+    let refused = |error: SaveError| {
+        assert!(
+            matches!(
+                error,
+                SaveError::LimitExceeded { limit, actual, .. }
+                    if limit == ceiling && actual == ceiling + 1
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("queued events"), "{error}");
+    };
+
+    let most = sim_around(world_with_queue(ceiling), 1);
+    let bytes = encode_sim(&most, &identity(), &registry(), &options()).unwrap();
+    assert_eq!(load(bytes).world.hash(), most.world().hash());
+
+    let over = sim_around(world_with_queue(ceiling + 1), 1);
+    refused(encode_sim(&over, &identity(), &registry(), &options()).unwrap_err());
+
+    // A file written under a higher ceiling, in each codec, is refused by every
+    // reader of the default one.
+    for codec in [Codec::Raw, Codec::Zstd, Codec::Lz4] {
+        let higher = SaveOptions {
+            codec,
+            limits: Limits {
+                max_events: ceiling + 1,
+                ..Limits::default()
+            },
+        };
+        let bytes = encode_sim(&over, &identity(), &registry(), &higher).unwrap();
+        let limits = Limits::default();
+        refused(load_save(bytes.clone(), &registry(), &Expect::default(), &limits).unwrap_err());
+        refused(read_doc(bytes.clone(), &limits).unwrap_err());
+        refused(dump_json(bytes, &limits).unwrap_err());
+    }
 }

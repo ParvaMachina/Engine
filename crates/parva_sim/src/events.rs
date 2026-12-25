@@ -100,29 +100,31 @@ impl EventQueue {
     }
 
     /// Rebuilds a queue from saved state: the sequence counter and the queued
-    /// events as `(handle, kind, payload)`.
+    /// events as `(handle, kind, payload)`, taken one at a time.
     ///
     /// The parts are untrusted: a handle whose sequence number is not below
     /// `next_seq`, or that appears twice (as a handle or as a sequence
     /// number), is an error, never a panic.
     pub fn from_parts(
         next_seq: u64,
-        events: Vec<(EventHandle, EventKind, Vec<u8>)>,
+        events: impl IntoIterator<Item = (EventHandle, EventKind, Vec<u8>)>,
     ) -> Result<EventQueue, EventError> {
         let mut entries = BTreeMap::new();
-        let mut seqs = std::collections::BTreeSet::new();
+        let mut seqs = Vec::new();
         for (handle, kind, payload) in events {
             if handle.seq >= next_seq {
                 return Err(EventError::InvalidQueue(
                     "an event's sequence number is not below the counter",
                 ));
             }
-            if !seqs.insert(handle.seq) {
-                return Err(EventError::InvalidQueue(
-                    "two events share a sequence number",
-                ));
-            }
+            seqs.push(handle.seq);
             entries.insert(handle, EventBody { kind, payload });
+        }
+        seqs.sort_unstable();
+        if seqs.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(EventError::InvalidQueue(
+                "two events share a sequence number",
+            ));
         }
         Ok(EventQueue {
             entries,

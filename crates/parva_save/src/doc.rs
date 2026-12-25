@@ -30,7 +30,7 @@ use crate::remap::option_kind_of;
 use crate::section::{Section, names};
 use crate::state::{
     ColumnMetaPayload, SavedEvents, SimStatePayload, TableMetaPayload, check_payload_len,
-    check_shape, check_sim_state, decode_events, encode_events, encode_payload, read_sim_state,
+    check_shape, check_sim_state, decode_events, encode_payload, read_events, read_sim_state,
 };
 
 /// The link value of an occupied slot in the allocator's `$links` column
@@ -561,10 +561,7 @@ impl SaveDoc {
         {
             return Err(SaveError::UnknownSection(unknown.name.clone()));
         }
-        let events = decode_events(
-            &reader.bytes(names::EVENTS, limits.max_section_len)?,
-            limits,
-        )?;
+        let events = read_events(&reader, limits)?;
         let applied_seqs = read_sim_state(&reader, limits)?;
         Ok(SaveDoc {
             tick: header.tick,
@@ -586,7 +583,7 @@ impl SaveDoc {
             writer.write_str(name).write_u64(table.hash()?);
         }
         let mut events = StableHasher::new();
-        events.write(&encode_events(&self.events));
+        events.write(self.events.as_bytes());
         writer.write_u64(self.tick).write_u64(events.finish());
         Ok(writer.into_inner().finish())
     }
@@ -612,9 +609,8 @@ impl SaveDoc {
         for table in self.tables.values() {
             sections.extend(table.sections(codec, limits)?);
         }
-        let events = encode_events(&self.events);
-        decode_events(&events, limits)?;
-        sections.push(Section::new(names::EVENTS, codec, events));
+        let events = decode_events(self.events.as_bytes().to_vec(), limits)?;
+        sections.push(Section::new(names::EVENTS, codec, events.into_bytes()));
         let sim_state = SimStatePayload {
             applied_seqs: self
                 .applied_seqs

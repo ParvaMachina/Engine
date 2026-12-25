@@ -6,10 +6,11 @@ mod common;
 use parva_save::replay::{
     ReplayContent, ReplaySwap, SwapReplayError, SwapSource, verify_replay_with,
 };
+use parva_save::{CommandLane, DerivedLane};
 use parva_save::{
-    ContainerKind, Expect, Header, Limits, Replay, ReplayError, ReplayOutcome, ReplayStart,
-    SaveError, SaveOptions, decode_replay, encode_replay, encode_sim, load_save, read_replay_file,
-    verify_replay, write_replay_file,
+    ContainerKind, Expect, Header, Limits, Replay, ReplayError, ReplayOutcome, ReplayOutcomeRef,
+    ReplayStart, SaveError, SaveOptions, decode_replay, encode_replay, encode_sim, load_save,
+    read_replay_file, verify_replay, write_replay_file,
 };
 use parva_sim::{
     Access, CommandOutcome, CommandSource, ContentSwap, DecideCtx, EffectSink, Fx, Issuer,
@@ -70,14 +71,14 @@ fn replaying_the_log_reproduces_every_tick_hash() {
         replay
             .commands
             .iter()
-            .any(|command| matches!(command.outcome, ReplayOutcome::Rejected(_))),
+            .any(|command| matches!(command.outcome, ReplayOutcomeRef::Rejected(_))),
         "the plague must have made some recorded commands impossible"
     );
     assert!(
         replay
             .commands
             .iter()
-            .any(|c| c.outcome == ReplayOutcome::Applied)
+            .any(|c| c.outcome == ReplayOutcomeRef::Applied)
     );
     assert_eq!(replay.tick_hashes.len(), 900);
 
@@ -156,7 +157,9 @@ fn a_replay_can_start_from_a_save() {
 #[test]
 fn a_tampered_hash_is_reported_at_its_tick() {
     let mut replay = recorded_from_scenario(1);
-    replay.tick_hashes[321].1 ^= 1;
+    let mut hashes = replay.tick_hashes.to_vec();
+    hashes[321].1 ^= 1;
+    replay.tick_hashes = hashes.into();
     let error = verify_replay(&mut full_sim(SEED), &replay).unwrap_err();
     assert!(
         matches!(error, ReplayError::Diverged { tick: 321, .. }),
@@ -171,13 +174,15 @@ fn a_tampered_command_diverges_at_the_tick_it_runs() {
         .commands
         .iter()
         .position(|command| {
-            command.kind == "test.gift" && command.outcome == ReplayOutcome::Applied
+            command.kind == "test.gift" && command.outcome == ReplayOutcomeRef::Applied
         })
         .unwrap();
-    let tick = replay.commands[index].tick;
+    let mut commands = replay.commands.to_vec();
+    let tick = commands[index].tick;
     // A bigger gift: the same command, a different amount in its payload.
-    let last = replay.commands[index].payload.len() - 8;
-    replay.commands[index].payload[last] ^= 0x04;
+    let last = commands[index].payload.len() - 8;
+    commands[index].payload[last] ^= 0x04;
+    replay.commands = commands.into();
     let error = verify_replay(&mut full_sim(SEED), &replay).unwrap_err();
     assert!(
         matches!(error, ReplayError::Diverged { tick: found, .. } if found == tick),
@@ -191,9 +196,11 @@ fn a_changed_outcome_is_reported_even_when_the_hashes_agree() {
     let index = replay
         .commands
         .iter()
-        .position(|command| matches!(command.outcome, ReplayOutcome::Rejected(_)))
+        .position(|command| matches!(command.outcome, ReplayOutcomeRef::Rejected(_)))
         .unwrap();
-    replay.commands[index].outcome = ReplayOutcome::Rejected("some.other.key".into());
+    let mut commands = replay.commands.to_vec();
+    commands[index].outcome = ReplayOutcome::Rejected("some.other.key".into());
+    replay.commands = commands.into();
     let error = verify_replay(&mut full_sim(SEED), &replay).unwrap_err();
     assert!(
         matches!(error, ReplayError::CommandMismatch { index: found } if found == index),
@@ -273,15 +280,19 @@ fn inconsistent_replays_are_refused_when_written() {
     ));
 
     let mut unordered = good.clone();
-    unordered.commands.swap(0, 1);
-    unordered.commands[0].tick = unordered.commands[1].tick + 1;
+    let mut commands = unordered.commands.to_vec();
+    commands.swap(0, 1);
+    commands[0].tick = commands[1].tick + 1;
+    unordered.commands = commands.into();
     assert!(matches!(
         encode_replay(&unordered, &options),
         Err(SaveError::Replay(_))
     ));
 
     let mut outside = good.clone();
-    outside.commands[0].tick = outside.end_tick + 10;
+    let mut commands = outside.commands.to_vec();
+    commands[0].tick = outside.end_tick + 10;
+    outside.commands = commands.into();
     assert!(matches!(
         encode_replay(&outside, &options),
         Err(SaveError::Replay(_))
@@ -512,7 +523,7 @@ fn a_replay_keeps_internal_commands_apart_and_derives_them_again() {
         replay
             .derived
             .iter()
-            .any(|derived| matches!(derived.command.outcome, ReplayOutcome::Rejected(_))),
+            .any(|derived| matches!(derived.command.outcome, ReplayOutcomeRef::Rejected(_))),
         "a refused internal command is recorded with its reason"
     );
     assert!(
@@ -552,23 +563,29 @@ fn a_derived_command_that_ran_differently_is_a_mismatch() {
     let position = other_outcome
         .derived
         .iter()
-        .position(|derived| derived.command.outcome == ReplayOutcome::Applied)
+        .position(|derived| derived.command.outcome == ReplayOutcomeRef::Applied)
         .expect("an applied internal command");
-    other_outcome.derived[position].command.outcome = ReplayOutcome::Rejected("x.y".into());
+    let mut derived = other_outcome.derived.to_vec();
+    derived[position].command.outcome = ReplayOutcome::Rejected("x.y".into());
+    other_outcome.derived = derived.into();
     assert!(matches!(
         verify_replay(&mut asking_sim(), &other_outcome).unwrap_err(),
         ReplayError::CommandMismatch { index } if index == external + position
     ));
 
     let mut missing = replay.clone();
-    missing.derived.pop();
+    let mut derived = missing.derived.to_vec();
+    derived.pop();
+    missing.derived = derived.into();
     assert!(matches!(
         verify_replay(&mut asking_sim(), &missing).unwrap_err(),
         ReplayError::CommandMismatch { .. }
     ));
 
     let mut other_system = replay.clone();
-    other_system.derived[0].system += 1;
+    let mut derived = other_system.derived.to_vec();
+    derived[0].system += 1;
+    other_system.derived = derived.into();
     assert!(matches!(
         verify_replay(&mut asking_sim(), &other_system).unwrap_err(),
         ReplayError::CommandMismatch { index } if index == external
@@ -598,7 +615,9 @@ fn a_run_without_internal_commands_writes_no_derived_section() {
 fn derived_commands_are_held_to_the_same_checks_as_fed_ones() {
     let options = SaveOptions::default();
     let mut outside = recorded_with_internal_commands();
-    outside.derived[0].command.tick = outside.end_tick + 10;
+    let mut derived = outside.derived.to_vec();
+    derived[0].command.tick = outside.end_tick + 10;
+    outside.derived = derived.into();
     assert!(matches!(
         encode_replay(&outside, &options),
         Err(SaveError::Replay(_))
@@ -1041,9 +1060,17 @@ fn many_content_swaps_are_checked_in_reasonable_time() {
 
     let (done, deadline) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let options = SaveOptions::default();
+        // Far past the default ceiling on swaps, which would hide the cost.
+        let limits = Limits {
+            max_swaps: COUNT + 1,
+            ..Limits::default()
+        };
+        let options = SaveOptions {
+            limits: limits.clone(),
+            ..SaveOptions::default()
+        };
         let bytes = encode_replay(&replay, &options).unwrap();
-        let read = decode_replay(bytes, &Limits::default()).unwrap();
+        let read = decode_replay(bytes, &limits).unwrap();
         assert!(read == replay);
         // A repeat at the very end is still found.
         replay.contents.push(replay.contents[0].clone());
@@ -1106,4 +1133,94 @@ fn the_origin_is_written_only_when_there_is_one_and_takes_no_part_in_verifying()
         encode_replay(&too_long, &SaveOptions::default()).unwrap_err(),
         SaveError::Replay(_)
     ));
+}
+
+/// A run of the script on a simulation whose command log keeps five records.
+fn bounded_run() -> Sim {
+    let mut sim = full_sim(SEED);
+    sim.set_command_log_limit(Some(5));
+    run_with_doomed_commands(&mut sim, 0, 900);
+    assert!(sim.command_log().dropped() > 0);
+    sim
+}
+
+#[test]
+fn a_replay_of_a_log_that_dropped_records_is_neither_written_nor_verified() {
+    let sim = bounded_run();
+    let dropped = sim.command_log().dropped();
+    let replay = Replay::record(
+        &sim,
+        identity(),
+        ReplayStart::Scenario {
+            id: "test-world".into(),
+        },
+        0,
+        1,
+    );
+    assert_eq!(replay.dropped_records(), dropped);
+    let error = encode_replay(&replay, &SaveOptions::default()).unwrap_err();
+    assert!(
+        matches!(error, SaveError::IncompleteCommandLog { dropped: found } if found == dropped),
+        "{error}"
+    );
+    assert!(error.to_string().contains("command_log_limit"), "{error}");
+    assert!(matches!(
+        verify_replay(&mut full_sim(SEED), &replay),
+        Err(ReplayError::Incomplete { dropped: found }) if found == dropped
+    ));
+}
+
+#[test]
+fn a_bounded_log_that_dropped_nothing_records_a_whole_replay() {
+    let mut sim = full_sim(SEED);
+    sim.set_command_log_limit(Some(10_000));
+    run_with_doomed_commands(&mut sim, 0, 900);
+    let replay = Replay::record(
+        &sim,
+        identity(),
+        ReplayStart::Scenario {
+            id: "test-world".into(),
+        },
+        0,
+        1,
+    );
+    assert_eq!(replay.dropped_records(), 0);
+    assert_eq!(replay, recorded_from_scenario(1));
+    encode_replay(&replay, &SaveOptions::default()).unwrap();
+}
+
+#[test]
+fn a_bounded_simulation_verifies_a_whole_replay_and_keeps_its_limit() {
+    let replay = recorded_from_scenario(1);
+    assert!(replay.commands.len() > 5);
+    let mut sim = full_sim(SEED);
+    sim.set_command_log_limit(Some(5));
+    let report = verify_replay(&mut sim, &replay).expect("no false mismatch");
+    assert_eq!(report.commands_replayed, replay.commands.len() as u64);
+    assert_eq!(sim.config().command_log_limit, Some(5));
+    assert_eq!(sim.command_log().len(), 5);
+}
+
+#[test]
+fn the_lanes_of_a_replay_read_as_the_records_they_were_made_of() {
+    let replay = recorded_with_internal_commands();
+    let commands = replay.commands.to_vec();
+    let derived = replay.derived.to_vec();
+    assert_eq!(replay.commands.iter().len(), commands.len());
+    assert_eq!(CommandLane::from(commands.clone()), replay.commands);
+    assert_eq!(DerivedLane::from(derived.clone()), replay.derived);
+
+    let mut kept = replay.clone();
+    let from = commands[commands.len() / 2].tick;
+    kept.commands.retain(|command| command.tick >= from);
+    kept.derived.retain(|derived| derived.command.tick >= from);
+    kept.tick_hashes.retain(|(tick, _)| tick >= from);
+    let mut expected = commands;
+    expected.retain(|command| command.tick >= from);
+    assert_eq!(kept.commands.to_vec(), expected);
+    let mut expected = derived;
+    expected.retain(|derived| derived.command.tick >= from);
+    assert_eq!(kept.derived.to_vec(), expected);
+    assert_eq!(kept.tick_hashes.get(0).unwrap().0, from);
+    assert_eq!(kept.tick_hashes.last(), replay.tick_hashes.last());
 }

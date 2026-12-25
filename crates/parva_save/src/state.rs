@@ -266,8 +266,9 @@ pub fn encode_snapshot(
     // Reading what was just written back through the loader's own decoder
     // enforces its ceilings (event count, sequence counter, payload length);
     // the references of the queued events are held to the loader's rule.
-    check_event_references(&decode_events(&events, &options.limits)?, registry)?;
-    sections.push(Section::new(names::EVENTS, codec, events));
+    let events = decode_events(events, &options.limits)?;
+    check_event_references(&events, registry)?;
+    sections.push(Section::new(names::EVENTS, codec, events.into_bytes()));
     let sim_state = SimStatePayload {
         applied_seqs: resume
             .applied_seqs
@@ -516,10 +517,7 @@ fn restore_container(
         check_option_cells(name, registry, |column| state_cells(state, column))?;
     }
 
-    let events = decode_events(
-        &reader.bytes(names::EVENTS, limits.max_section_len)?,
-        limits,
-    )?;
+    let events = read_events(&reader, limits)?;
     check_event_references(&events, registry)?;
     let applied_seqs = read_sim_state(&reader, limits)?;
 
@@ -531,7 +529,7 @@ fn restore_container(
         (entry.restore)(state, &mut world)?;
     }
     world.set_tick(header.tick);
-    restore_events(&mut world, &events)?;
+    restore_events(&mut world, events)?;
     let actual = world.hash();
     if actual != header.world_hash {
         return Err(SaveError::WorldHashMismatch {
@@ -936,27 +934,205 @@ pub struct SavedEvent {
     pub payload: Vec<u8>,
 }
 
-/// The saved event queue.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The saved event queue, held as its section: one buffer, read in firing
+/// order ([`SavedEvents::iter`]).
+#[derive(Clone, PartialEq, Eq)]
 pub struct SavedEvents {
-    /// The queue's next sequence number.
-    pub next_seq: u64,
-    /// Queued events in firing order.
-    pub events: Vec<SavedEvent>,
+    /// The section's canonical bytes: the sequence counter, the event count
+    /// (both `u64`), then the events back to back.
+    bytes: Vec<u8>,
 }
+
+/// One queued event, borrowed from [`SavedEvents`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedEventRef<'a> {
+    /// Tick the event is due at.
+    pub tick: u64,
+    /// Tie-break key among events due the same tick.
+    pub order_key: u64,
+    /// Insertion counter.
+    pub seq: u64,
+    /// Event kind number.
+    pub kind: u32,
+    /// Event payload.
+    pub payload: &'a [u8],
+}
+
+impl SavedEventRef<'_> {
+    /// The event on its own.
+    pub fn to_event(self) -> SavedEvent {
+        SavedEvent {
+            tick: self.tick,
+            order_key: self.order_key,
+            seq: self.seq,
+            kind: self.kind,
+            payload: self.payload.to_vec(),
+        }
+    }
+
+    fn order(&self) -> (u64, u64, u64) {
+        (self.tick, self.order_key, self.seq)
+    }
+}
+
+impl SavedEvent {
+    fn borrowed(&self) -> SavedEventRef<'_> {
+        SavedEventRef {
+            tick: self.tick,
+            order_key: self.order_key,
+            seq: self.seq,
+            kind: self.kind,
+            payload: &self.payload,
+        }
+    }
+}
+
+/// Bytes before the first event: the sequence counter and the count.
+const EVENTS_PREFIX_LEN: usize = 8 + 8;
 
 /// Smallest encoded event: three `u64`, a `u32` and an empty payload's length.
 const MIN_EVENT_LEN: usize = 8 * 3 + 4 + 8;
 
-pub(crate) fn decode_events(bytes: &[u8], limits: &Limits) -> Result<SavedEvents, SaveError> {
-    let bad = |reason: &str| SaveError::malformed(names::EVENTS, reason);
-    let wrong = |_| SaveError::malformed(names::EVENTS, "the section ends before the queue does");
-    let mut reader = ByteReader::new(bytes);
-    let next_seq = reader.read_u64().map_err(wrong)?;
-    let count = reader.read_u64().map_err(wrong)?;
+/// Appends the canonical form of `event`.
+fn push_event(bytes: &mut Vec<u8>, event: SavedEventRef<'_>) {
+    bytes.extend_from_slice(&event.tick.to_le_bytes());
+    bytes.extend_from_slice(&event.order_key.to_le_bytes());
+    bytes.extend_from_slice(&event.seq.to_le_bytes());
+    bytes.extend_from_slice(&event.kind.to_le_bytes());
+    bytes.extend_from_slice(&(event.payload.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(event.payload);
+}
+
+/// Reads one event from the front of `reader`.
+fn read_event<'a>(reader: &mut ByteReader<'a>) -> Option<SavedEventRef<'a>> {
+    Some(SavedEventRef {
+        tick: reader.read_u64().ok()?,
+        order_key: reader.read_u64().ok()?,
+        seq: reader.read_u64().ok()?,
+        kind: reader.read_u32().ok()?,
+        payload: reader.read_bytes_prefixed().ok()?,
+    })
+}
+
+impl SavedEvents {
+    /// The queue's next sequence number.
+    pub fn next_seq(&self) -> u64 {
+        self.word(0)
+    }
+
+    /// Number of queued events.
+    pub fn len(&self) -> usize {
+        usize::try_from(self.word(8)).unwrap_or(usize::MAX)
+    }
+
+    /// Whether nothing is queued.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The queued events in firing order.
+    pub fn iter(&self) -> impl Iterator<Item = SavedEventRef<'_>> + '_ {
+        let mut reader = ByteReader::new(self.bytes.get(EVENTS_PREFIX_LEN..).unwrap_or_default());
+        (0..self.len()).map_while(move |_| read_event(&mut reader))
+    }
+
+    /// The canonical bytes of the queue: what `EventQueue::write_canon` writes
+    /// for the queue it was read from.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Gives every event to `change`, which returns what replaces it (`None`:
+    /// it stays as it is). The events keep their places:
+    /// [`SavedEvents::sort`] puts them back in firing order.
+    pub(crate) fn rewrite<E>(
+        &mut self,
+        mut change: impl FnMut(SavedEventRef<'_>) -> Result<Option<SavedEvent>, E>,
+    ) -> Result<(), E> {
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        bytes.extend_from_slice(&self.bytes[..EVENTS_PREFIX_LEN]);
+        for event in self.iter() {
+            match change(event)? {
+                Some(changed) => push_event(&mut bytes, changed.borrowed()),
+                None => push_event(&mut bytes, event),
+            }
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Puts the events in firing order (events of equal order keep theirs).
+    pub(crate) fn sort(&mut self) {
+        if self.iter().map(|event| event.order()).is_sorted() {
+            return;
+        }
+        let mut events: Vec<SavedEventRef<'_>> = self.iter().collect();
+        events.sort_by_key(SavedEventRef::order);
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        bytes.extend_from_slice(&self.bytes[..EVENTS_PREFIX_LEN]);
+        for event in events {
+            push_event(&mut bytes, event);
+        }
+        self.bytes = bytes;
+    }
+
+    fn word(&self, at: usize) -> u64 {
+        self.bytes
+            .get(at..at + 8)
+            .and_then(|word| word.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    }
+}
+
+impl std::fmt::Debug for SavedEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct List<'a>(&'a SavedEvents);
+        impl std::fmt::Debug for List<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_list().entries(self.0.iter()).finish()
+            }
+        }
+        f.debug_struct("SavedEvents")
+            .field("next_seq", &self.next_seq())
+            .field("events", &List(self))
+            .finish()
+    }
+}
+
+/// The event section of an opened save, checked. A queue above the ceiling is
+/// refused on the count it declares, before the section is inflated.
+pub(crate) fn read_events(
+    reader: &SectionReader<'_>,
+    limits: &Limits,
+) -> Result<SavedEvents, SaveError> {
+    // The count is the second word of the section.
+    if let Some(prefix) = reader.prefix(names::EVENTS)
+        && let Some(word) = prefix.last_chunk()
+    {
+        check_event_count(u64::from_le_bytes(*word), limits)?;
+    }
+    decode_events(reader.bytes(names::EVENTS, limits.max_section_len)?, limits)
+}
+
+fn check_event_count(count: u64, limits: &Limits) -> Result<(), SaveError> {
     if count > limits.max_events {
         return Err(SaveError::limit("queued events", limits.max_events, count));
     }
+    Ok(())
+}
+
+/// Checks the bytes of an event section and keeps them as the queue.
+pub(crate) fn decode_events(bytes: Vec<u8>, limits: &Limits) -> Result<SavedEvents, SaveError> {
+    let bad = |reason: &str| SaveError::malformed(names::EVENTS, reason);
+    let ends = || SaveError::malformed(names::EVENTS, "the section ends before the queue does");
+    let mut reader = ByteReader::new(&bytes);
+    let next_seq = reader.read_u64().map_err(|_| ends())?;
+    let count = reader.read_u64().map_err(|_| ends())?;
+    check_event_count(count, limits)?;
     if next_seq > limits.max_event_seq {
         return Err(SaveError::limit(
             "event sequence counter",
@@ -971,63 +1147,39 @@ pub(crate) fn decode_events(bytes: &[u8], limits: &Limits) -> Result<SavedEvents
     {
         return Err(bad("the event count does not fit the section"));
     }
-    let mut events = Vec::with_capacity(count as usize);
-    let mut seqs = BTreeSet::new();
     let mut previous: Option<(u64, u64, u64)> = None;
+    // Sequence numbers that rise in firing order are unique as they stand.
+    let mut rising = true;
     for _ in 0..count {
-        let tick = reader.read_u64().map_err(wrong)?;
-        let order_key = reader.read_u64().map_err(wrong)?;
-        let seq = reader.read_u64().map_err(wrong)?;
-        let kind = reader.read_u32().map_err(wrong)?;
-        let payload = reader.read_bytes_prefixed().map_err(wrong)?;
-        if payload.len() as u64 > limits.max_payload_len {
+        let event = read_event(&mut reader).ok_or_else(ends)?;
+        if event.payload.len() as u64 > limits.max_payload_len {
             return Err(SaveError::limit(
                 "event payload length",
                 limits.max_payload_len,
-                payload.len() as u64,
+                event.payload.len() as u64,
             ));
         }
-        if seq >= next_seq {
+        if event.seq >= next_seq {
             return Err(bad("an event's sequence number is not below the counter"));
         }
-        if !seqs.insert(seq) {
-            return Err(bad("two events share a sequence number"));
-        }
-        let key = (tick, order_key, seq);
-        if previous.is_some_and(|previous| previous >= key) {
+        if previous.is_some_and(|previous| previous >= event.order()) {
             return Err(bad("events are not in firing order"));
         }
-        previous = Some(key);
-        events.push(SavedEvent {
-            tick,
-            order_key,
-            seq,
-            kind,
-            payload: payload.to_vec(),
-        });
+        rising &= previous.is_none_or(|(_, _, seq)| seq < event.seq);
+        previous = Some(event.order());
     }
     if !reader.is_empty() {
         return Err(bad("bytes remain after the queue"));
     }
-    Ok(SavedEvents { next_seq, events })
-}
-
-/// The canonical bytes of a saved event queue: what `EventQueue::write_canon`
-/// writes for the queue it was read from.
-pub(crate) fn encode_events(events: &SavedEvents) -> Vec<u8> {
-    let mut writer = CanonWriter::new_vec();
-    writer
-        .write_u64(events.next_seq)
-        .write_len(events.events.len());
-    for event in &events.events {
-        writer
-            .write_u64(event.tick)
-            .write_u64(event.order_key)
-            .write_u64(event.seq)
-            .write_u32(event.kind)
-            .write_bytes_prefixed(&event.payload);
+    let events = SavedEvents { bytes };
+    if !rising {
+        let mut seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
+        seqs.sort_unstable();
+        if seqs.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(bad("two events share a sequence number"));
+        }
     }
-    writer.into_inner()
+    Ok(events)
 }
 
 /// The issuer marks of a save, read through the bounded reader.
@@ -1079,24 +1231,20 @@ pub(crate) fn check_sim_state(
 
 /// Rebuilds the event queue so that its canonical form (counter and sequence
 /// numbers included) equals the saved one.
-fn restore_events(world: &mut World, saved: &SavedEvents) -> Result<(), SaveError> {
-    let parts = saved
-        .events
-        .iter()
-        .map(|event| {
-            (
-                EventHandle {
-                    tick: event.tick,
-                    order_key: event.order_key,
-                    seq: event.seq,
-                },
-                EventKind(event.kind),
-                event.payload.clone(),
-            )
-        })
-        .collect();
+fn restore_events(world: &mut World, saved: SavedEvents) -> Result<(), SaveError> {
+    let parts = saved.iter().map(|event| {
+        (
+            EventHandle {
+                tick: event.tick,
+                order_key: event.order_key,
+                seq: event.seq,
+            },
+            EventKind(event.kind),
+            event.payload.to_vec(),
+        )
+    });
     let queue =
-        EventQueue::from_parts(saved.next_seq, parts).map_err(|error| SaveError::Restore {
+        EventQueue::from_parts(saved.next_seq(), parts).map_err(|error| SaveError::Restore {
             table: names::EVENTS.to_owned(),
             reason: error.to_string(),
         })?;

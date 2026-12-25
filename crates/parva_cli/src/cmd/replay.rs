@@ -253,6 +253,7 @@ pub(crate) fn replay_error(file: &Path, error: &ReplayError) -> CliError {
         ReplayError::Diverged { .. } => codes::REPLAY_DIVERGED,
         ReplayError::CommandMismatch { .. } => codes::REPLAY_COMMANDS,
         ReplayError::Tick(_) => codes::SIM_FAILED,
+        ReplayError::Incomplete { .. } => codes::REPLAY_INCOMPLETE_LOG,
         ReplayError::StartMismatch { .. }
         | ReplayError::SeedMismatch { .. }
         | ReplayError::Submit { .. } => codes::REPLAY_START,

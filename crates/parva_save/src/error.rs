@@ -262,6 +262,16 @@ pub enum SaveError {
     /// A replay is inconsistent or cannot be replayed.
     #[error("replay: {0}")]
     Replay(String),
+    /// A replay was recorded from a command log that had dropped records
+    /// (`SimConfig::command_log_limit`): it is not the whole run, so it is not
+    /// written.
+    #[error(
+        "replay: the command log had dropped {dropped} record(s), so it is not the whole run; record from a simulation without `command_log_limit`"
+    )]
+    IncompleteCommandLog {
+        /// Records the log had dropped.
+        dropped: u64,
+    },
 }
 
 impl SaveError {
