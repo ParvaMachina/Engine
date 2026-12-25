@@ -303,6 +303,12 @@ pub const LAB_SEED_FAILED: ErrorCode = entry(
     exit::FAILURE,
     "one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it",
 );
+/// `mcp` cannot serve the directories it was given.
+pub const MCP_DIRECTORY: ErrorCode = entry(
+    "mcp.directory_invalid",
+    exit::INPUT,
+    "a read root or the work directory of `mcp` cannot be used: it is not a directory, or the work directory is or holds a read root",
+);
 /// A bug in the tool.
 pub const INTERNAL: ErrorCode = entry(
     "internal.error",
@@ -331,6 +337,7 @@ pub const CATALOGUE: &[ErrorCode] = &[
     LAB_MEMORY_GATE_FAILED,
     LAB_OUTPUT_MISMATCH,
     LAB_SEED_FAILED,
+    MCP_DIRECTORY,
     MODE_DEV_ONLY,
     QUERY_EXPRESSION,
     QUERY_REJECTED,

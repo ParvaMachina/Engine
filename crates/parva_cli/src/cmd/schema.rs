@@ -26,6 +26,7 @@ use super::explain::ExplainResult;
 use super::gen_map::GenMapResult;
 use super::inspect::InspectResult;
 use super::lab::{LabCompareResult, LabReportResult, LabRunResult};
+use super::mcp::McpResult;
 use super::query::QueryOut;
 use super::replay::ReplayResult;
 use super::run::RunResult;
@@ -104,11 +105,13 @@ pub enum OutputCommand {
     LabReport,
     /// `lab compare`.
     LabCompare,
+    /// `mcp`, when it cannot start.
+    Mcp,
 }
 
 impl OutputCommand {
     /// Every command with a schema.
-    pub const ALL: [OutputCommand; 18] = [
+    pub const ALL: [OutputCommand; 19] = [
         OutputCommand::Run,
         OutputCommand::Validate,
         OutputCommand::Replay,
@@ -127,6 +130,7 @@ impl OutputCommand {
         OutputCommand::LabRun,
         OutputCommand::LabReport,
         OutputCommand::LabCompare,
+        OutputCommand::Mcp,
     ];
 
     /// The command's name, as its documents carry it: a subcommand is joined to
@@ -151,6 +155,7 @@ impl OutputCommand {
             OutputCommand::LabRun => "lab-run",
             OutputCommand::LabReport => "lab-report",
             OutputCommand::LabCompare => "lab-compare",
+            OutputCommand::Mcp => "mcp",
         }
     }
 }
@@ -176,6 +181,7 @@ pub fn output_schema(command: OutputCommand) -> Value {
         OutputCommand::LabRun => schemars::schema_for!(Envelope<LabRunResult>),
         OutputCommand::LabReport => schemars::schema_for!(Envelope<LabReportResult>),
         OutputCommand::LabCompare => schemars::schema_for!(Envelope<LabCompareResult>),
+        OutputCommand::Mcp => schemars::schema_for!(Envelope<McpResult>),
     };
     serde_json::to_value(&schema).unwrap_or(Value::Null)
 }

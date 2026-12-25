@@ -4,7 +4,7 @@
 //!
 //! - a game's binary calls [`run_game`]: `run`, `validate`, `replay`, `bisect`,
 //!   `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`,
-//!   `schema`, `bench`, `lab`, all of which need the game;
+//!   `schema`, `bench`, `lab`, `mcp`, all of which need the game;
 //! - the `parva` binary calls [`run_tools`]: `bake-map`, `gen-map`, `save-dump`
 //!   and the game-independent parts of `schema`.
 //!
@@ -39,6 +39,9 @@ pub mod gen_map;
 mod hosted;
 pub mod inspect;
 pub mod lab;
+pub mod mcp;
+mod mcp_child;
+mod mcp_paths;
 pub mod memory;
 mod outputs;
 mod playback;
@@ -110,6 +113,10 @@ pub struct ContentArgs {
 struct GameCli {
     #[command(flatten)]
     global: Global,
+    /// Ends the command when its stdin ends. `mcp` gives it to the commands it
+    /// starts, so that none outlives the server.
+    #[arg(long, global = true, hide = true)]
+    exit_on_stdin_eof: bool,
     #[command(subcommand)]
     command: GameCommand,
 }
@@ -142,6 +149,8 @@ enum GameCommand {
     Bench(bench::BenchArgs),
     /// Measure many seeds of the game: the balance laboratory.
     Lab(lab::LabArgs),
+    /// Serve the game to an agent over stdio (Model Context Protocol).
+    Mcp(mcp::McpArgs),
 }
 
 /// The commands of the `parva` binary.
@@ -177,6 +186,9 @@ where
         Ok(cli) => cli,
         Err(code) => return code,
     };
+    if cli.exit_on_stdin_eof {
+        mcp_child::exit_with_stdin();
+    }
     let log_level = cli.global.log_level;
     init_logging(log_level);
     let format = cli.global.format;
@@ -198,6 +210,7 @@ where
             lab::LabCommand::Report(_) => "lab-report",
             lab::LabCommand::Compare(_) => "lab-compare",
         },
+        GameCommand::Mcp(_) => "mcp",
     };
     contain(name, format, io, |io| {
         let game = &Guarded(game);
@@ -227,12 +240,15 @@ where
                     emit(name, format, lab::run_compare(game, &args), io)
                 }
             },
+            // Its commands are processes of their own; the server itself needs
+            // nothing of the game.
+            GameCommand::Mcp(args) => mcp::run(&args, format, io),
         }
     })
 }
 
 /// The commands of a game's binary, for naming the command of a usage error.
-const GAME_COMMANDS: [&str; 13] = [
+const GAME_COMMANDS: [&str; 14] = [
     "run",
     "validate",
     "replay",
@@ -246,6 +262,7 @@ const GAME_COMMANDS: [&str; 13] = [
     "schema",
     "bench",
     "lab",
+    "mcp",
 ];
 
 /// The commands of the `parva` binary.

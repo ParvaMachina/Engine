@@ -4,7 +4,7 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 
 | Binary | Commands | Built with |
 |---|---|---|
-| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab` | `cargo run -p sandbox [--no-default-features] -- <command>` |
+| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab`, `mcp` | `cargo run -p sandbox [--no-default-features] -- <command>` |
 | `parva` (no game) | `bake-map`, `gen-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
 `sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
@@ -15,7 +15,7 @@ In the examples below, `sandbox ...` stands for `cargo run -q -p sandbox --no-de
 
 - Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts: a command that would replace a file exits `2` with `io.would_overwrite` unless `--force` is given, and `--dry-run` (on `run`, `bake-map` and `gen-map`) checks everything without writing anything.
 - `capabilities` lists the commands, their flags, the schemas and the codes of a binary as data.
-- With `--format json`, **exactly one JSON document goes to stdout and nothing to stderr**, on success and on failure. With `--format text`, results go to stdout and errors to stderr as `error[<code>]: <message>`.
+- With `--format json`, **exactly one JSON document goes to stdout and nothing to stderr**, on success and on failure. With `--format text`, results go to stdout and errors to stderr as `error[<code>]: <message>`. [`mcp`](#sandbox-mcp) is the exception: its stdout carries its protocol, and it prints a document only when it cannot start.
 - **Exit code `0` always and only means success.** Any other exit code comes with an error code from the [catalogue](error-codes.md).
 - Nothing in the output depends on the clock except the timing fields, which are fields of their own. `run` with the same game, content, scenario and seed prints the same final hash on every platform.
 - The shape of every JSON output is published: `schema output <command>` prints its JSON Schema.
@@ -292,7 +292,7 @@ Prints a published schema. Subcommands:
 | Subcommand | Prints |
 |---|---|
 | `schema content` | The JSON Schema of the content files (generated from the game's Rust types). |
-| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`, `gen-map`. |
+| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`, `gen-map`, `lab-run`, `lab-report`, `lab-compare`, `mcp`. |
 | `schema errors` | The error code catalogue and the exit codes (see [error-codes.md](error-codes.md)). |
 | `schema docs` | The documentation of the content kinds (every field) and of the commands. |
 | `schema rules` | The rule dictionary of the game: scopes, tables, columns, modifier keys, functions, operators and ceilings. |
@@ -435,6 +435,76 @@ $ sandbox lab compare /tmp/before /tmp/after
 The same seed in both directories is one pair. A metric is compared when both define it alike (`table`, `where`, `value`, `fold`), over the pairs that ran to the end in both and have a value there: the distribution of each side, the `difference` of every statistic (`b` minus `a`) and how many seeds `increased`, `decreased` or stayed `unchanged`. `saturated_pairs` counts the pairs in which a `sum` did not fit on either side at some sample year of the run, so the values compared may be the limit instead of the sum. No significance is claimed. When the two run for the same number of years, `counters` compares the totals of the runs the same way (`events_run`, `commands.<kind>.applied` and `commands.<kind>.rejected`) and `same_final_hash` counts the pairs that end in the same world.
 
 The JSON `result` (`schema output lab-compare`; `command` is `lab-compare`) carries `a` and `b` (the directory, experiment, game version, build, fingerprints, `years`, `total`, `done`, `failed`, `complete`), `year`, `paired`, `only_in_a`, `only_in_b`, `failed_pairs`, `standard_error_points`, `same_final_hash` (`null` when the years differ), `metrics`, `counters`, `metrics_only_in_a`, `metrics_only_in_b` and `redefined_metrics`. A difference does not change the exit code. Two directories without a seed that ran to the end in both are `lab.output_mismatch`, and a `--at` that is not a sample year of both is `usage.invalid_arguments`.
+
+### `sandbox mcp`
+
+Serves the game to an agent as a [Model Context Protocol](https://modelcontextprotocol.io/) server over stdio (revisions `2026-07-28` and `2025-11-25`, tools only). Every tool call runs one command of the same binary as a process of its own with `--format json`, so a tool answers what the command line answers.
+
+| Option | Meaning |
+|---|---|
+| `--root <DIR>` | A directory the tools may read; repeat for more. Required. |
+| `--work-dir <DIR>` | The only directory the tools may write to ([Paths](#paths) says what another process can do about that). Required. It must exist. It may lie in a root, but it may not be one or hold one (`mcp.directory_invalid`, exit `3`). |
+| `--max-seconds <SECONDS>` | The longest a tool call may take, `1` to `86400` (default `600`). A command that takes longer is killed. |
+| `--max-years <YEARS>` | The most years a `run_simulation` (`ticks`: 366 a year) or a `lab_run` experiment may simulate (default `1000`, at most `10000`). |
+| `--max-seeds <SEEDS>` | The most seeds of a `lab_run` experiment (default `1000`). |
+
+A client is configured with the command, for example:
+
+```json
+{
+  "mcpServers": {
+    "sandbox": {
+      "command": "/path/to/sandbox",
+      "args": ["mcp", "--root", "/path/to/project", "--work-dir", "/path/to/project/target/mcp"]
+    }
+  }
+}
+```
+
+The server ends when its stdin does. A client therefore keeps stdin open until it has its answers.
+
+#### Tools
+
+| Tool | Command | Writes |
+|---|---|---|
+| `describe` | `capabilities`; `schema <...>` with `schema` (and `command` for `output`) | nothing |
+| `validate_content` | `validate` | nothing |
+| `test_rules` | `test-rules` | nothing |
+| `run_simulation` | `run`, with `--save-out` (`save_out`, `.prvs`) and `--replay-out` (`replay_out`, `.prvr`) | new files of the work directory |
+| `inspect_state`, `query_state`, `explain_state` | `inspect`, `query`, `explain` | nothing |
+| `diff_states`, `verify_replay`, `bisect_replay` | `diff`, `replay`, `bisect` | nothing |
+| `lab_run`, `lab_report` | `lab run`, `lab report` | a directory of the work directory |
+| `lab_compare` | `lab compare` | nothing |
+
+"Nothing" leaves one thing out: a long result of any tool is kept in `work:.mcp-results/` (see [Results and limits](#results-and-limits)).
+
+The arguments of a tool are the flags of its command with `_` for `-` (`where`, `order_by`, `ignore_identity`); `tools/list` gives the JSON Schema of each. No tool writes content or replaces a save or a replay, and `--force`, `--inject-fault`, `--watch-content`, the other development flags and `bench` are not offered. `run_simulation` reads no `config.jsonc` of the user and keeps the crash bundle of a failed run below `.mcp-data` in the work directory.
+
+#### Paths
+
+Every path a tool takes is relative, with `/` separators:
+
+| Written | Names |
+|---|---|
+| `content/base` | that path of the first read root that has it |
+| `root2:content/base` | that path of the second `--root` |
+| `work:runs/a.prvs` | that path of the work directory |
+
+Files to write (`save_out`, `replay_out`, `out` of `lab_run`, `dir` of `lab_report`) are always in the work directory, with or without `work:`; names starting with `.mcp-` are the server's own. Absolute paths, `..`, `.`, backslashes, colons, control characters, names ending in a dot or a space and Windows device names are refused, and so is every symbolic link (or other reparse point) below a root or the work directory: links are not followed. The paths in a result are written the same way, so they can be passed to the next call.
+
+The checks happen before the command opens the files, and are repeated when it ends: a result is withheld when a link was put in the way meanwhile. **This does not close the race.** A second local process that can write to a read root or to the work directory can swap a directory for a link at the right moment and make a command write a file outside these directories (through the work directory or a directory above it) or read one from outside them. A file written that way is not taken back, also when the result is withheld, and a link that is swapped back before the command ends is not seen at all: the call answers as usual. In the same way an experiment file of `lab_run` that changes after the server has read it is not held to `--max-years` and `--max-seeds`, only to the limits of `lab run` itself and to `--max-seconds`. Hard links and mounts are not seen either.
+
+**The server is not a sandbox**: it bounds what its client can name, not what other programs of the user can do. Open the roots, the work directory and the directories above them for writing only to processes you trust as much as the server. A process that is confined more tightly than the server, such as the shell of a sandboxed agent, could otherwise use it to write where it may not.
+
+#### Results and limits
+
+The result of a call that ran a command is its envelope as `structuredContent` (and as text), with `isError` set when `ok` is `false`. A call the server refuses or has to stop is a text result with `isError`. A result longer than 48000 bytes is written to `work:.mcp-results/` and returned summed up: the envelope with the short fields of `result`, its error message cut to 2000 bytes, and `truncated: { bytes, file, omitted }`. `omitted` names what is left out: fields of `result`, `result` when all of it is, and `error.details`. When the file cannot be written, `file` is `null` and `file_error` says why.
+
+A server leaves at most 64 MiB of these files: when a new one does not fit, it removes the oldest of the files it wrote (never the new one). The summary of that call says so in `truncated.removed: { count, files }`, which names the first 20; a tool that is later given the path of a result that is not there says that it was probably removed. A client that reads the files with its own tools only finds them gone, so it should read a result before it makes many more long calls. Files of earlier or other servers on the same work directory stay, and so do the last 64 MiB after the server has ended; removing them is up to you.
+
+Calls run one at a time, in the order they arrive; `ping`, `tools/list` and `server/discover` are answered while one runs. `notifications/cancelled` kills the command of a call, and so does the end of stdin; a command also ends by itself when the server is killed. A client that sends a `progressToken` gets the seconds a call has taken, once a second.
+
+`lab_run` starts no further seed after half of `--max-seconds` (or after its `max_seconds`, if that is less); when `complete` is `false`, the same call again continues. A call that is cancelled or killed keeps the seeds that ended. The text of content, saves and error messages reaches the client as data of a result: treat it as untrusted.
 
 ## parva
 

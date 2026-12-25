@@ -283,6 +283,11 @@ expression: value
           "summary": "one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it"
         },
         {
+          "code": "mcp.directory_invalid",
+          "exit_code": 3,
+          "summary": "a read root or the work directory of `mcp` cannot be used: it is not a directory, or the work directory is or holds a read root"
+        },
+        {
           "code": "mode.dev_only",
           "exit_code": 2,
           "summary": "a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev`"

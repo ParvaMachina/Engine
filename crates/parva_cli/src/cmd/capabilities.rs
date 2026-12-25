@@ -149,7 +149,7 @@ fn argument(arg: &Arg) -> ArgumentDoc {
 fn arguments(command: &Command) -> Vec<ArgumentDoc> {
     command
         .get_arguments()
-        .filter(|arg| !matches!(arg.get_id().as_str(), "help" | "version"))
+        .filter(|arg| !matches!(arg.get_id().as_str(), "help" | "version") && !arg.is_hide_set())
         .map(argument)
         .collect()
 }

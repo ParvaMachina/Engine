@@ -45,6 +45,7 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `lab.memory_gate_failed` | `8` (budget) | the memory gate of the experiment does not hold: the resident set grows faster than allowed, or the runs have no samples to judge; `result.memory` says which |
 | `lab.output_mismatch` | `3` (input) | a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only |
 | `lab.seed_failed` | `1` (failure) | one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it |
+| `mcp.directory_invalid` | `3` (input) | a read root or the work directory of `mcp` cannot be used: it is not a directory, or the work directory is or holds a read root |
 | `mode.dev_only` | `2` (usage) | a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev` |
 | `query.invalid_expression` | `2` (usage) | a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where |
 | `query.rejected` | `2` (usage) | the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range |
@@ -89,6 +90,7 @@ Notes:
 - `swap.*` are the reasons a changed content file is not swapped into a `run --watch-content`. They are reported in `result.watch.errors` and do not fail the run, which goes on with the content it had.
 - `rules.test_failed` comes with a `result` listing every test; `rules.test_invalid` names the file, line and column.
 - `lab.invalid_experiment` names `file:line:column` in its message and carries `details.file`, `line`, `column`, `message` and, for an expression, `rule_code` (a `rules.*` code); nothing was run or written. `lab.seed_failed` comes with the `result` of the call, and so does `lab.expectation_failed`, whose `details.broken` lists the expectations of `lab report` that do not hold. `lab.memory_gate_failed` comes with the `result` of `lab report` too, and `details.memory` is its `result.memory`; a report with a broken expectation and a failed gate answers `lab.expectation_failed`.
+- `mcp.directory_invalid` is the only failure `mcp` reports in an envelope besides a bad command line: it serves its client only once its directories are usable. What a tool call runs into afterwards is either the envelope of the command it ran, with its own code, or a plain text result of the server (a refused path or ceiling, a command it had to kill).
 - `game.panicked` is a bug in the game's own code (its simulation builder, content compiler, save registry or `bind_content`); `internal.error` is a bug in the tool.
 
 ## Validate diagnostics
