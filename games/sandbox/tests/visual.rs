@@ -60,12 +60,13 @@ const FRAMES: u64 = 90;
 const SETTLE: u32 = 3;
 const SIZE: (u32, u32) = (1280, 720);
 /// Twice what CI measured against references rendered elsewhere (ubuntu x86_64 with Mesa 26.2.4,
-/// references from aarch64 with Mesa 22.3.6): at most 1 pixel differing by more than the noise,
-/// its channels by at most 51, none of them hard. Measure again when a runner fails on it
+/// references from aarch64 with Mesa 22.3.6): at most 4 pixels differing by more than the
+/// noise (scattered along the borders of `countries-en`), their channels by at most 51, none of
+/// them hard. Measure again when a runner fails on it
 /// without a change of the interface.
 const TOLERANCE: Tolerance = Tolerance {
     noise: 8,
-    max_pixels: 2,
+    max_pixels: 8,
     hard: 102,
     max_hard: 0,
 };
