@@ -78,6 +78,9 @@
 // The derive expands to `::parva_sim::...` paths; this makes them resolve inside the crate too.
 extern crate self as parva_sim;
 
+// Keeps the unused dependency lint quiet until the parallel executor uses it.
+use rayon as _;
+
 pub mod arena;
 pub mod attribution;
 pub mod bus;

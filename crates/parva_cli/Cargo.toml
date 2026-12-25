@@ -21,6 +21,7 @@ parva_content.workspace = true
 parva_save.workspace = true
 parva_host.workspace = true
 parva_mapbake.workspace = true
+parva_mcp.workspace = true
 parva_l10n.workspace = true
 parva_watch.workspace = true
 clap.workspace = true

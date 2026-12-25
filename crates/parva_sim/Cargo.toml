@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 parva_det.workspace = true
 parva_table_derive.workspace = true
+rayon.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

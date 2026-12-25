@@ -36,6 +36,9 @@
 
 #![deny(clippy::float_arithmetic)]
 
+// Keeps the unused dependency lint quiet until the command line offers the MCP server.
+use parva_mcp as _;
+
 pub mod cmd;
 pub mod codes;
 pub mod exit;

@@ -31,7 +31,7 @@ Crates sit in layers. A crate may depend only on crates of its own or a lower la
 | 2, data | `parva_content`, `parva_save` | layer 0 to 2 |
 | 3, host | `parva_host` | layer 0 to 2 |
 | presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | each other, `parva_map`, `parva_det` and `parva_l10n`; none of them depends on `parva_sim` or above |
-| 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli` | everything below |
+| 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli`, `parva_mcp` | everything below (`parva_mcp`: nothing in the workspace) |
 | tool | `parva_mapbake` | `parva_map`, `parva_det` |
 | shared, outside the layers | `parva_l10n` (localisation), `parva_watch` (file watcher) | `parva_l10n`: `parva_det`; `parva_watch`: nothing. Layers 0 to 3 must not depend on either |
 
