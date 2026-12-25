@@ -25,7 +25,7 @@ use super::diff::DiffResult;
 use super::explain::ExplainResult;
 use super::gen_map::GenMapResult;
 use super::inspect::InspectResult;
-use super::lab::LabRunResult;
+use super::lab::{LabCompareResult, LabReportResult, LabRunResult};
 use super::query::QueryOut;
 use super::replay::ReplayResult;
 use super::run::RunResult;
@@ -100,11 +100,15 @@ pub enum OutputCommand {
     GenMap,
     /// `lab run`.
     LabRun,
+    /// `lab report`.
+    LabReport,
+    /// `lab compare`.
+    LabCompare,
 }
 
 impl OutputCommand {
     /// Every command with a schema.
-    pub const ALL: [OutputCommand; 16] = [
+    pub const ALL: [OutputCommand; 18] = [
         OutputCommand::Run,
         OutputCommand::Validate,
         OutputCommand::Replay,
@@ -121,6 +125,8 @@ impl OutputCommand {
         OutputCommand::SaveDump,
         OutputCommand::GenMap,
         OutputCommand::LabRun,
+        OutputCommand::LabReport,
+        OutputCommand::LabCompare,
     ];
 
     /// The command's name, as its documents carry it: a subcommand is joined to
@@ -143,6 +149,8 @@ impl OutputCommand {
             OutputCommand::SaveDump => "save-dump",
             OutputCommand::GenMap => "gen-map",
             OutputCommand::LabRun => "lab-run",
+            OutputCommand::LabReport => "lab-report",
+            OutputCommand::LabCompare => "lab-compare",
         }
     }
 }
@@ -166,6 +174,8 @@ pub fn output_schema(command: OutputCommand) -> Value {
         OutputCommand::SaveDump => schemars::schema_for!(Envelope<SaveDumpResult>),
         OutputCommand::GenMap => schemars::schema_for!(Envelope<GenMapResult>),
         OutputCommand::LabRun => schemars::schema_for!(Envelope<LabRunResult>),
+        OutputCommand::LabReport => schemars::schema_for!(Envelope<LabReportResult>),
+        OutputCommand::LabCompare => schemars::schema_for!(Envelope<LabCompareResult>),
     };
     serde_json::to_value(&schema).unwrap_or(Value::Null)
 }

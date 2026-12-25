@@ -160,13 +160,14 @@ fn assert_failure(out: &Out, value: &Value, code: &str) {
 /// crate directory, path separators, timings and the size of a replay (it names
 /// the build that recorded it).
 fn normalise(value: &mut Value, scratch: Option<&Path>) {
-    const TIMINGS: [&str; 6] = [
+    const TIMINGS: [&str; 7] = [
         "total_ns",
         "ticks_per_second",
         "p50_ns",
         "p99_ns",
         "max_ns",
         "wall_ms",
+        "run_ms",
     ];
     match value {
         Value::String(text) => {
@@ -3296,6 +3297,63 @@ fn lab_run_reports_the_seeds_it_played() {
     failure(&clean(), &args, "lab.invalid_experiment");
 }
 
+#[test]
+fn lab_report_and_compare_judge_the_runs() {
+    let dir = scratch("lab-report");
+    let experiment = dir.join("experiment.jsonc");
+    let write = |most: u32| {
+        std::fs::write(
+            &experiment,
+            format!(
+                r#"{{ "name": "open", "years": 1, "seeds": {{ "count": 2 }},
+  "metrics": [ {{ "id": "open", "table": "region", "where": "region.open", "fold": "count" }} ],
+  "expect": [ {{ "metric": "open", "at": "end", "stat": "min", "min": {most} }} ] }}"#
+            ),
+        )
+        .unwrap();
+    };
+    write(2);
+    let out = dir.join("runs");
+    let lab = ["lab", "run", p(&experiment), "--out", p(&out)];
+    assert_eq!(json_of(&clean(), OutputCommand::LabRun, &lab).0, 0);
+
+    let report = ["lab", "report", p(&out), "--csv"];
+    let (code, value) = json_of(&clean(), OutputCommand::LabReport, &report);
+    assert_eq!(code, 0, "{value}");
+    snapshot("lab_report_json", value, Some(&dir));
+    let compare = ["lab", "compare", p(&out), p(&out)];
+    let (code, mut value) = json_of(&clean(), OutputCommand::LabCompare, &compare);
+    assert_eq!(code, 0, "{value}");
+    // The hash of the test executable differs from build to build.
+    for side in ["a", "b"] {
+        value["result"][side]["build"] = Value::from("<build>");
+    }
+    snapshot("lab_compare_json", value, Some(&dir));
+
+    // Every failure of the commands keeps to the published schemas.
+    let failure = |command: OutputCommand, args: &[&str], code: &str| {
+        let mut argv = args.to_vec();
+        argv.extend(["--format", "json"]);
+        let out = game(&clean(), &argv);
+        let value = envelope(&out, command);
+        assert_failure(&out, &value, code);
+    };
+    write(3);
+    assert_eq!(json_of(&clean(), OutputCommand::LabRun, &lab).0, 0);
+    failure(OutputCommand::LabReport, &report, "lab.expectation_failed");
+    let missing = dir.join("missing");
+    failure(
+        OutputCommand::LabReport,
+        &["lab", "report", p(&missing)],
+        "io.read_failed",
+    );
+    failure(
+        OutputCommand::LabCompare,
+        &["lab", "compare", p(&out), p(&dir)],
+        "lab.output_mismatch",
+    );
+}
+
 // --- capabilities and schema docs ----------------------------------------------------
 
 fn scoped() -> TestGame {
@@ -3341,6 +3399,8 @@ fn capabilities_lists_every_command_and_schema() {
                 | OutputCommand::GenMap
                 | OutputCommand::SaveDump
                 | OutputCommand::LabRun
+                | OutputCommand::LabReport
+                | OutputCommand::LabCompare
         ) {
             assert!(
                 commands.contains(&name),
@@ -3350,12 +3410,18 @@ fn capabilities_lists_every_command_and_schema() {
         assert!(strings(&result["output_schemas"]).contains(&name), "{name}");
         assert_eq!(output_schema(command)["type"], "object", "{name}");
     }
-    assert_eq!(commands.len(), OutputCommand::ALL.len() - 3);
+    assert_eq!(commands.len(), OutputCommand::ALL.len() - 5);
     for command in result["commands"].as_array().unwrap() {
         // `lab` has no output of its own; its subcommands do.
         if command["name"] == "lab" {
             assert_eq!(command["output_schema"], Value::Null, "{command}");
-            assert_eq!(command["subcommands"][0]["output_schema"], "lab-run");
+            let schemas: Vec<&Value> = command["subcommands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|subcommand| &subcommand["output_schema"])
+                .collect();
+            assert_eq!(schemas, ["lab-run", "lab-report", "lab-compare"]);
         } else {
             assert_eq!(command["output_schema"], command["name"], "{command}");
         }

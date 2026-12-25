@@ -347,7 +347,7 @@ A JSONC file of at most 1 MiB. An unknown key is an error, and every problem of 
 | `seeds` | `{ "from": 1, "count": 200 }`: the seeds `from`, `from + 1`, ... `from` defaults to `1`, `count` is at most `100000`. Required. |
 | `sample_every_years` | Years between two samples (default: `years`). A series is sampled at the start (year `0`), every so many years and at the end; at most 1001 samples. |
 | `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game; `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
-| `expect` | At most 256 of `{ "metric", "at", "stat", "min", "max" }`: bounds on the distribution over the seeds. `at` is `"end"` or a sample year; `stat` is `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max` or `mean`; `min` and `max` (at least one) are whole numbers or decimals in a string (`"2.5"`). `lab run` checks that they are well formed and records them; it does not evaluate them. |
+| `expect` | At most 256 of `{ "metric", "at", "stat", "min", "max" }`: bounds on the distribution over the seeds. `at` is `"end"` or a sample year; `stat` is `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max` or `mean`; `min` and `max` (at least one) are whole numbers or decimals in a string (`"2.5"`). `lab run` checks that they are well formed and records them; [`lab report`](#sandbox-lab-report-dir) judges them. |
 
 Seeds times samples times metrics is at most 20000000.
 
@@ -358,16 +358,63 @@ Seeds times samples times metrics is at most 20000000.
 | `manifest.json` | What the runs are of: `format` (`parva-lab-1`), `game`, `game_version`, `build` (a hash of the executable), `content_fingerprint`, `map_fingerprint`, `sample_years` and the `experiment`. |
 | `runs.jsonl` | One line per seed, in seed order: `seed`, `ticks`, `final_hash` (what `run --seed <seed> --years <years>` prints), `events_run` (scheduled events), `commands` (`applied` and `rejected` per command kind), `series` (per metric its values at `sample_years`, as decimal text, `null` where `mean`, `min` or `max` had no row), `saturated` (metrics of which a sum did not fit) and `error` (`null`, or `tick`, `code` and `message` of a seed that failed). |
 | `timing.json` | `wall_ms` of all calls and `ms` per seed. |
+| `report.json`, `series.csv` | Written by [`lab report`](#sandbox-lab-report-dir). |
 
 `manifest.json` and `runs.jsonl` hold no time: they are the same bytes whatever `--jobs` was and however often the work was resumed. While seeds run, their lines are appended as they end; at the end of a call the file is rewritten in seed order.
 
-**Resuming:** the same command plays only the seeds that have no line. A last line without a newline, left by a killed process, is dropped and its seed runs again. If a line cannot be written (a full disk), no further line is appended, the file is cut back to its last whole line and the command exits with `io.write_failed`; the same command then continues. A line that is no run of the experiment is refused with `lab.output_mismatch`, which names it; deleting that line keeps the others. Do not run two calls on one directory at the same time.
+**Resuming:** the same command plays only the seeds that have no line. A call that plays a seed first removes `report.json` and `series.csv`, which were made from fewer runs; `lab report` makes them again. A last line without a newline, left by a killed process, is dropped and its seed runs again. If a line cannot be written (a full disk), no further line is appended, the file is cut back to its last whole line and the command exits with `io.write_failed`; the same command then continues. A line that is no run of the experiment is refused with `lab.output_mismatch`, which names it; deleting that line keeps the others. Do not run two calls on one directory at the same time.
 
 A directory is resumed when its `manifest.json` matches in everything but `experiment.expect`. A change of the expectations alone keeps the runs: the manifest is replaced and `report.json` and `series.csv`, which were judged by the old ones, are removed. Anything else that differs (experiment, build, content or map) is `lab.output_mismatch`, and `--force` starts over. It removes `runs.jsonl`, `timing.json`, `report.json` and `series.csv` only where `manifest.json` has a `format` that starts with `parva-lab-`. A directory that has one of these files without such a manifest (none, another tool's, or one that cannot be read), or that has a link or a directory under one of the names, is refused with and without `--force` and left as it is: choose another directory.
 
 **Failed seeds:** a seed whose tick fails or panics gets a line with its `error` and the other seeds go on. The command then exits `1` with `lab.seed_failed`; `result.failures` lists the first twenty with a command that reproduces each. A failure is a result: it is not played again.
 
 The JSON `result` (`schema output lab-run`; the `command` of the document is `lab-run`, also for a usage error; a command line that names no subcommand of `lab` is `parse`) carries the game, the content summary, the experiment's name, `out`, the paths `manifest`, `runs` and `timing`, `jobs`, `total`, `done`, `ran`, `complete`, `failed`, `failures` and `wall_ms`.
+
+### `sandbox lab report <DIR>`
+
+Makes a report from the directory of a `lab run`: how every metric is distributed over the seeds, and whether the expectations of the experiment hold.
+
+| Option | Meaning |
+|---|---|
+| `<DIR>` | The directory of a `lab run` of this game. |
+| `--csv` | Also write `series.csv`. |
+
+```console
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/balance
+$ sandbox lab report /tmp/balance
+```
+
+The report is made again from `manifest.json` and `runs.jsonl` on every call and holds no time, so the same runs give the same bytes. It writes `report.json` and, with `--csv`, `series.csv`; without `--csv` a `series.csv` of an earlier call is removed. Nothing else in the directory changes. A directory without a manifest of the laboratory, one of another game, or one with a link under one of the laboratory's names is refused with `lab.output_mismatch`.
+
+**Statistics.** A distribution is over the seeds that ran to the end; failed seeds are listed and left out. It has the number of `seeds` with a value, `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max`, the `mean` (truncated toward zero) and a `histogram` of ten equally wide bins from `min` to `max` (a value is in bin `10 * (value - min) / (max - min + 0.0001)`, rounded down). Percentiles are nearest ranks: the least value that the given share of the seeds does not exceed. Numbers are decimal text, `null` when no seed has a value. `standard_error_points` is the most the standard error of a share of the seeds can be, in percentage points (`50 / sqrt(seeds)`, about `3.5` for 200 seeds): a smaller difference between two such shares says little about the balance.
+
+**Expectations.** Each expectation of the experiment is judged by its `stat` at its sample year and `holds` when the value is within `min` and `max`; one that has no value does not hold. When one does not hold the command exits `1` with `lab.expectation_failed`: `error.details.broken` and `result.expectations` name the metric, the statistic, the value and the bounds. Otherwise, when a seed failed, it exits `1` with `lab.seed_failed`. The report is written in both cases.
+
+A directory that is not complete is reported on as it is, expectations included, with `complete: false`; the exit code does not say so. The next `lab run` that plays a seed removes the report.
+
+`report.json` (`format` `parva-lab-report-1`) has the `experiment`, `game`, `game_version`, `build`, the two fingerprints, `years`, `seeds`, `total`, `done`, `complete`, `failed` (`seed`, `tick`, `code`, `message`), `standard_error_points`, `sample_years`, `metrics` (`id`, `saturated_seeds` and a `distribution` per sample `year` in `samples`), `events_run` and `commands` (distributions of the totals of a run, `applied` and `rejected` per command kind) and `expectations`. `series.csv` has the columns `seed`, `year` and one per metric, one line per seed and sample year reached, empty where there is no value.
+
+The JSON `result` (`schema output lab-report`; `command` is `lab-report`) carries `experiment`, `dir`, the two fingerprints, the paths `report` and `series`, `total`, `done`, `complete`, `failed`, `failures` (the first twenty, each with a command that reproduces it; the directory does not record content layers, so add the `--content` layers the run was given), `standard_error_points`, `run_ms` (the time all `lab run` calls took), `metrics` (per metric the distribution after the last sample year), `expectations` and `broken`.
+
+### `sandbox lab compare <DIR_A> <DIR_B>`
+
+Sets the runs of two directories side by side, seed by seed: before and after a change of the content or the engine, or a game with and without a mod. Nothing is written.
+
+| Option | Meaning |
+|---|---|
+| `<DIR_A>`, `<DIR_B>` | Directories of `lab run`s of this game. |
+| `--at <YEAR>` | Compare the metrics after this many years, a sample year of both (default: the last one they share). |
+
+```console
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/before
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/after \
+    --content games/sandbox/content/base --content games/sandbox/content/mods/test_mod
+$ sandbox lab compare /tmp/before /tmp/after
+```
+
+The same seed in both directories is one pair. A metric is compared when both define it alike (`table`, `where`, `value`, `fold`), over the pairs that ran to the end in both and have a value there: the distribution of each side, the `difference` of every statistic (`b` minus `a`) and how many seeds `increased`, `decreased` or stayed `unchanged`. `saturated_pairs` counts the pairs in which a `sum` did not fit on either side at some sample year of the run, so the values compared may be the limit instead of the sum. No significance is claimed. When the two run for the same number of years, `counters` compares the totals of the runs the same way (`events_run`, `commands.<kind>.applied` and `commands.<kind>.rejected`) and `same_final_hash` counts the pairs that end in the same world.
+
+The JSON `result` (`schema output lab-compare`; `command` is `lab-compare`) carries `a` and `b` (the directory, experiment, game version, build, fingerprints, `years`, `total`, `done`, `failed`, `complete`), `year`, `paired`, `only_in_a`, `only_in_b`, `failed_pairs`, `standard_error_points`, `same_final_hash` (`null` when the years differ), `metrics`, `counters`, `metrics_only_in_a`, `metrics_only_in_b` and `redefined_metrics`. A difference does not change the exit code. Two directories without a seed that ran to the end in both are `lab.output_mismatch`, and a `--at` that is not a sample year of both is `usage.invalid_arguments`.
 
 ## parva
 

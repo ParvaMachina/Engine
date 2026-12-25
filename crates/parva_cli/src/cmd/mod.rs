@@ -195,6 +195,8 @@ where
         GameCommand::Bench(_) => "bench",
         GameCommand::Lab(args) => match args.command {
             lab::LabCommand::Run(_) => "lab-run",
+            lab::LabCommand::Report(_) => "lab-report",
+            lab::LabCommand::Compare(_) => "lab-compare",
         },
     };
     contain(name, format, io, |io| {
@@ -218,6 +220,12 @@ where
             GameCommand::Bench(args) => emit("bench", format, bench::run(game, &args), io),
             GameCommand::Lab(args) => match args.command {
                 lab::LabCommand::Run(args) => emit(name, format, lab::run(game, &args), io),
+                lab::LabCommand::Report(args) => {
+                    emit(name, format, lab::run_report(game, &args), io)
+                }
+                lab::LabCommand::Compare(args) => {
+                    emit(name, format, lab::run_compare(game, &args), io)
+                }
             },
         }
     })
@@ -308,8 +316,15 @@ fn command_from<'a>(args: &[OsString], known: &[&'a str]) -> &'a str {
         .find_map(|arg| known.iter().find(|name| arg.to_string_lossy() == **name))
         .copied();
     match name {
-        Some("lab") if rest.any(|arg| arg == "run") => "lab-run",
-        Some("lab") | None => "parse",
+        Some("lab") => rest
+            .find_map(|arg| match arg.to_str() {
+                Some("run") => Some("lab-run"),
+                Some("report") => Some("lab-report"),
+                Some("compare") => Some("lab-compare"),
+                _ => None,
+            })
+            .unwrap_or("parse"),
+        None => "parse",
         Some(name) => name,
     }
 }

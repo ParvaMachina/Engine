@@ -1,6 +1,8 @@
-//! `lab run`: the bytes it leaves do not depend on the number of threads or on
-//! how often the work was interrupted, a bad experiment file is refused where
-//! it is wrong, and a seed that fails does not stop the others.
+//! The laboratory. `lab run`: the bytes it leaves do not depend on the number
+//! of threads or on how often the work was interrupted, a bad experiment file is
+//! refused where it is wrong, and a seed that fails does not stop the others.
+//! `lab report` and `lab compare`: the numbers are those of the rows, a broken
+//! expectation fails, and only a laboratory's directory is read or written.
 
 mod common;
 
@@ -76,6 +78,27 @@ fn run(game: &TestGame, args: &[&str]) -> Out {
         code,
         value: serde_json::from_slice(&stdout).expect("one JSON document"),
     }
+}
+
+/// The exit code, stdout and stderr of a command in text form.
+fn text_of(game: &TestGame, args: &[&str]) -> (u8, String, String) {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut argv = vec!["test-game"];
+    argv.extend_from_slice(args);
+    let code = run_game(
+        game,
+        argv,
+        &mut Io {
+            out: &mut stdout,
+            err: &mut stderr,
+        },
+    );
+    (
+        code,
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    )
 }
 
 fn lab(game: &TestGame, experiment: &Path, out: &Path, extra: &[&str]) -> Out {
@@ -262,6 +285,7 @@ fn a_directory_of_other_runs_is_not_overwritten() {
     let message = refused(&out, &other, &[]);
     assert!(message.contains("line 8"), "{message}");
     assert!(message.contains("delete that line"), "{message}");
+    assert!(message.contains("`lab run --force`"), "{message}");
 
     // Deleting the line the message names keeps the others.
     let runs = std::fs::read_to_string(out.join("runs.jsonl")).unwrap();
@@ -499,6 +523,8 @@ fn a_usage_error_names_the_command_it_was_aimed_at() {
     for (args, command) in [
         (&["lab", "run", "--bogus"][..], "lab-run"),
         (&["lab", "run"][..], "lab-run"),
+        (&["lab", "report"][..], "lab-report"),
+        (&["lab", "compare", "one"][..], "lab-compare"),
         (&["lab", "bogus"][..], "parse"),
         (&["run", "--bogus"][..], "run"),
     ] {
@@ -657,4 +683,704 @@ fn commands_and_events_are_counted() {
     ok(&lab(&planning, &file, &dir.join("events"), &[]));
     let row = &rows(&dir.join("events"))[0];
     assert_eq!(row["events_run"], 363);
+}
+
+fn report(game: &TestGame, dir: &Path, extra: &[&str]) -> Out {
+    let mut args = vec!["lab", "report", p(dir)];
+    args.extend_from_slice(extra);
+    run(game, &args)
+}
+
+fn compare(game: &TestGame, a: &Path, b: &Path, extra: &[&str]) -> Out {
+    let mut args = vec!["lab", "compare", p(a), p(b)];
+    args.extend_from_slice(extra);
+    run(game, &args)
+}
+
+fn failed_with<'a>(out: &'a Out, exit: u8, code: &str) -> &'a str {
+    assert_eq!(out.code, exit, "{}", out.value);
+    assert_eq!(out.value["error"]["code"], code, "{}", out.value);
+    out.value["error"]["message"].as_str().unwrap()
+}
+
+/// The values of metric `id` at sample `sample`, one per row.
+fn column(rows: &[Value], id: &str, sample: usize) -> Vec<i64> {
+    rows.iter()
+        .map(|row| number(&row["series"][id][sample]))
+        .collect()
+}
+
+/// An entry of a list, found by one of its fields.
+fn entry<'a>(list: &'a Value, key: &str, wanted: &str) -> &'a Value {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item[key] == wanted)
+        .unwrap_or_else(|| panic!("no {key} {wanted} in {list}"))
+}
+
+#[test]
+fn a_report_is_the_distribution_of_the_runs_and_the_same_bytes_every_time() {
+    let dir = scratch("report");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let (one, four) = (dir.join("one"), dir.join("four"));
+    ok(&lab(&game, &file, &one, &["--jobs", "1"]));
+    ok(&lab(&game, &file, &four, &["--jobs", "4"]));
+
+    let call = report(&game, &one, &["--csv"]);
+    let result = ok(&call);
+    assert_eq!(call.value["command"], "lab-report");
+    assert_eq!(result["total"], 7);
+    assert_eq!(result["done"], 7);
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["failed"], 0);
+    assert_eq!(result["broken"], 0);
+    assert_eq!(result["standard_error_points"], "18.8982");
+    assert!(result["run_ms"].is_u64(), "{result}");
+
+    // Against the rows: seven seeds, so the nearest ranks are whole rows.
+    let rows = rows(&one);
+    let mut wealth = column(&rows, "wealth-sum", 2);
+    wealth.sort_unstable();
+    let end = &entry(&result["metrics"], "id", "wealth-sum")["end"];
+    assert_eq!(end["year"], 2);
+    let distribution = &end["distribution"];
+    assert_eq!(distribution["seeds"], 7);
+    for (stat, rank) in [
+        ("min", 0),
+        ("p5", 0),
+        ("p25", 1),
+        ("p50", 3),
+        ("p75", 5),
+        ("p95", 6),
+        ("max", 6),
+    ] {
+        assert_eq!(number(&distribution[stat]), wealth[rank], "{stat}");
+    }
+    assert_eq!(
+        number(&distribution["mean"]),
+        wealth.iter().sum::<i64>() / 7
+    );
+    let histogram: u64 = distribution["histogram"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bin| bin.as_u64().unwrap())
+        .sum();
+    assert_eq!(histogram, 7);
+    let nobody = &entry(&result["metrics"], "id", "nobody")["end"]["distribution"];
+    assert_eq!(nobody["seeds"], 0);
+    assert_eq!(nobody["p50"], Value::Null);
+    assert_eq!(nobody["histogram"], json!([]));
+    let expected = &result["expectations"];
+    assert_eq!(expected[0]["metric"], "open");
+    assert_eq!(expected[0]["year"], 2, "`end` is the last year");
+    assert_eq!(expected[0]["value"], "2");
+    assert_eq!(expected[0]["holds"], true);
+    assert_eq!(expected[1]["year"], 1);
+
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(one.join("report.json")).unwrap()).unwrap();
+    assert_eq!(written["format"], "parva-lab-report-1");
+    assert_eq!(written["expectations"], result["expectations"]);
+    let samples = &entry(&written["metrics"], "id", "wealth-sum")["samples"];
+    assert_eq!(samples.as_array().unwrap().len(), 3);
+    assert_eq!(samples[2]["distribution"], *distribution);
+    assert_eq!(samples[0]["distribution"]["max"], "0");
+
+    let csv = std::fs::read_to_string(one.join("series.csv")).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "seed,year,wealth-sum,wealth-min,wealth-max,wealth-mean,open,nobody"
+    );
+    let first: Vec<&str> = lines.next().unwrap().split(',').collect();
+    assert_eq!(first, ["5", "0", "0", "0", "0", "1", "2", ""]);
+    assert_eq!(csv.lines().count(), 1 + 7 * 3);
+
+    // The bytes depend on the runs only.
+    let bytes = |dir: &Path| {
+        (
+            std::fs::read(dir.join("report.json")).unwrap(),
+            std::fs::read(dir.join("series.csv")).unwrap(),
+        )
+    };
+    let before = bytes(&one);
+    ok(&report(&game, &four, &["--csv"]));
+    assert_eq!(bytes(&four), before);
+    ok(&report(&game, &one, &["--csv"]));
+    assert_eq!(bytes(&one), before);
+
+    // A `series.csv` that is not written again would be of other runs.
+    let call = report(&game, &one, &[]);
+    assert_eq!(ok(&call)["series"], Value::Null);
+    assert!(!one.join("series.csv").exists());
+}
+
+#[test]
+fn a_broken_expectation_fails_the_report_and_names_the_metric() {
+    let dir = scratch("broken");
+    let text = EXPERIMENT.replace("\"max\": 2 }", "\"max\": 1 }").replace(
+        "\"expect\": [",
+        r#""expect": [ { "metric": "nobody", "at": "end", "stat": "max", "max": 5 },"#,
+    );
+    let file = experiment(&dir, &text);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &[]));
+
+    let call = report(&game, &out, &[]);
+    let message = failed_with(&call, 1, "lab.expectation_failed");
+    assert!(
+        message.contains("2 of 3") && message.contains("nobody max after year 2 is -"),
+        "{message}"
+    );
+    let broken = &call.value["error"]["details"]["broken"];
+    assert_eq!(broken.as_array().unwrap().len(), 2);
+    assert_eq!(broken[0]["metric"], "nobody");
+    assert_eq!(broken[0]["value"], Value::Null, "no value holds nothing");
+    assert_eq!(broken[1]["metric"], "open");
+    assert_eq!(broken[1]["value"], "2");
+    assert_eq!(broken[1]["max"], "1");
+    assert_eq!(call.value["result"]["broken"], 2);
+    assert!(out.join("report.json").is_file(), "the report is written");
+
+    // Other expectations need no other runs.
+    experiment(&dir, EXPERIMENT);
+    assert_eq!(ok(&lab(&game, &file, &out, &[]))["ran"], 0);
+    assert!(!out.join("report.json").exists());
+    assert_eq!(ok(&report(&game, &out, &[]))["broken"], 0);
+}
+
+#[test]
+fn a_report_of_failed_and_missing_seeds_says_so() {
+    let dir = scratch("report-failed");
+    let file = experiment(
+        &dir,
+        r#"{ "name": "open", "years": 2, "sample_every_years": 1, "seeds": { "count": 3 },
+  "metrics": [ { "id": "open", "table": "region", "where": "region.open", "fold": "count" } ] }"#,
+    );
+    let panicky = TestGame {
+        panic: true,
+        ..TestGame::default()
+    };
+    let failed = dir.join("failed");
+    assert_eq!(lab(&panicky, &file, &failed, &[]).code, 1);
+    let call = report(&panicky, &failed, &["--csv"]);
+    let message = failed_with(&call, 1, "lab.seed_failed");
+    assert!(message.contains("3 of 3"), "{message}");
+    let result = &call.value["result"];
+    assert_eq!(result["failed"], 3);
+    assert_eq!(result["failures"][0]["seed"], 1);
+    assert_eq!(result["failures"][0]["tick"], PANIC_TICK);
+    assert_eq!(
+        result["failures"][0]["reproduce"],
+        format!("test-game run --seed 1 --ticks {}", PANIC_TICK + 1)
+    );
+    // Failed seeds are not part of a distribution; their series are.
+    assert_eq!(result["metrics"][0]["end"]["distribution"]["seeds"], 0);
+    assert_eq!(result["standard_error_points"], Value::Null);
+    let csv = std::fs::read_to_string(failed.join("series.csv")).unwrap();
+    assert_eq!(csv, "seed,year,open\n1,0,2\n2,0,2\n3,0,2\n");
+
+    let game = TestGame::default();
+    let partial = dir.join("partial");
+    ok(&lab(&game, &file, &partial, &["--max-seconds", "0"]));
+    let call = report(&game, &partial, &[]);
+    let result = ok(&call);
+    assert_eq!(result["done"], 1);
+    assert_eq!(result["total"], 3);
+    assert_eq!(result["complete"], false);
+}
+
+/// The names of the manifest's experiment a hostile edit changes, one at a time.
+fn edited(manifest: &Value, pointer: &str, value: Value) -> String {
+    let mut manifest = manifest.clone();
+    *manifest.pointer_mut(pointer).unwrap() = value;
+    manifest.to_string()
+}
+
+#[test]
+fn only_a_laboratorys_directory_is_reported_on() {
+    let dir = scratch("report-refused");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &[]));
+    let good = dir.join("good");
+    ok(&lab(&game, &file, &good, &[]));
+
+    let refused = |directory: &Path, part: &str| {
+        let before = directory.is_dir().then(|| contents(directory));
+        for call in [
+            report(&game, directory, &["--csv"]),
+            compare(&game, directory, &good, &[]),
+            compare(&game, &good, directory, &[]),
+        ] {
+            let message = failed_with(&call, 3, "lab.output_mismatch");
+            assert!(message.contains(part), "{message}, not {part}");
+            assert!(!message.contains("--force"), "{message}");
+        }
+        assert_eq!(directory.is_dir().then(|| contents(directory)), before);
+    };
+
+    let missing = report(&game, &dir.join("missing"), &[]);
+    failed_with(&missing, 3, "io.read_failed");
+    failed_with(&report(&game, &file, &[]), 3, "io.read_failed");
+    assert!(!dir.join("missing").exists());
+
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    refused(&empty, "no `manifest.json`");
+
+    let manifest_path = out.join("manifest.json");
+    let original = std::fs::read(&manifest_path).unwrap();
+    let manifest: Value = serde_json::from_slice(&original).unwrap();
+    let of_the_lab = "is not one this build reads";
+    for (text, part) in [
+        (r#"{"mine":1}"#.to_owned(), "is not one of the laboratory"),
+        (
+            edited(&manifest, "/format", json!("parva-lab-9")),
+            of_the_lab,
+        ),
+        // What would make the report of a few rows arbitrarily large.
+        (
+            edited(&manifest, "/experiment/years", json!(4_000_000_000u32)),
+            of_the_lab,
+        ),
+        (
+            edited(&manifest, "/experiment/seeds/count", json!(u64::MAX)),
+            of_the_lab,
+        ),
+        (
+            edited(&manifest, "/sample_years", json!([0, 0, 0])),
+            of_the_lab,
+        ),
+        // What would become a column of `series.csv`.
+        (
+            edited(&manifest, "/experiment/metrics/0/id", json!("a,b\nc")),
+            of_the_lab,
+        ),
+        (
+            edited(&manifest, "/experiment/expect/0/metric", json!("gone")),
+            of_the_lab,
+        ),
+        (
+            edited(&manifest, "/experiment/expect/0/max", json!("many")),
+            of_the_lab,
+        ),
+        (
+            edited(&manifest, "/game", json!("other")),
+            "the game `other`",
+        ),
+    ] {
+        std::fs::write(&manifest_path, text).unwrap();
+        refused(&out, part);
+    }
+    std::fs::write(&manifest_path, &original).unwrap();
+
+    let runs_path = out.join("runs.jsonl");
+    let runs = std::fs::read_to_string(&runs_path).unwrap();
+    std::fs::write(&runs_path, runs.replacen("\"2\"", "\"two\"", 1)).unwrap();
+    let call = report(&game, &out, &[]);
+    let message = failed_with(&call, 3, "lab.output_mismatch");
+    assert!(message.contains("not a number"), "{message}");
+    std::fs::write(&runs_path, &runs).unwrap();
+    ok(&report(&game, &out, &[]));
+
+    #[cfg(unix)]
+    for name in ["report.json", "series.csv", "runs.jsonl"] {
+        let path = out.join(name);
+        let held = std::fs::read(&path).ok();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, held.as_deref().unwrap_or(b"mine")).unwrap();
+        let before = std::fs::read(&victim).unwrap();
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        for extra in [&[][..], &["--csv"]] {
+            let call = report(&game, &out, extra);
+            let message = failed_with(&call, 3, "lab.output_mismatch");
+            assert!(message.contains("no plain file"), "{name}: {message}");
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), before, "{name}");
+        assert!(path.symlink_metadata().unwrap().is_symlink(), "{name}");
+        std::fs::remove_file(&path).unwrap();
+        if let Some(bytes) = held {
+            std::fs::write(&path, bytes).unwrap();
+        }
+    }
+}
+
+#[test]
+fn two_directories_are_compared_seed_by_seed() {
+    let dir = scratch("compare");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let (a, same) = (dir.join("a"), dir.join("same"));
+    ok(&lab(&game, &file, &a, &[]));
+    ok(&lab(&game, &file, &same, &["--jobs", "1"]));
+
+    let call = compare(&game, &a, &same, &[]);
+    let result = ok(&call);
+    assert_eq!(call.value["command"], "lab-compare");
+    assert_eq!(result["year"], 2);
+    assert_eq!(result["paired"], 7);
+    assert_eq!(result["only_in_a"], 0);
+    assert_eq!(result["only_in_b"], 0);
+    assert_eq!(result["failed_pairs"], 0);
+    assert_eq!(result["same_final_hash"], 7);
+    for compared in result["metrics"].as_array().unwrap() {
+        assert_eq!(compared["increased"], 0, "{compared}");
+        assert_eq!(compared["decreased"], 0, "{compared}");
+        assert_eq!(compared["unchanged"], compared["pairs"]);
+    }
+    assert_eq!(entry(&result["metrics"], "id", "nobody")["pairs"], 0);
+    assert_eq!(entry(&result["counters"], "id", "events_run")["pairs"], 7);
+
+    // Seeds 8 to 14 against 5 to 11, one metric redefined, one new.
+    let other = dir.join("other.jsonc");
+    let text = EXPERIMENT
+        .replace("\"from\": 5", "\"from\": 8")
+        .replace("region.wealth + 1", "region.wealth + 2")
+        .replace("\"nobody\"", "\"someone\"");
+    std::fs::write(&other, text).unwrap();
+    let b = dir.join("b");
+    ok(&lab(&game, &other, &b, &[]));
+    let call = compare(&game, &a, &b, &[]);
+    let result = ok(&call);
+    assert_eq!(result["paired"], 4);
+    assert_eq!(result["only_in_a"], 3);
+    assert_eq!(result["only_in_b"], 3);
+    assert_eq!(result["same_final_hash"], 4, "the same seed ends the same");
+    assert_eq!(result["redefined_metrics"], json!(["wealth-mean"]));
+    assert_eq!(result["metrics_only_in_a"], json!(["nobody"]));
+    assert_eq!(result["metrics_only_in_b"], json!(["someone"]));
+    let wealth = entry(&result["metrics"], "id", "wealth-sum");
+    assert_eq!(wealth["pairs"], 4);
+    assert_eq!(wealth["unchanged"], 4);
+    assert_eq!(wealth["difference"]["mean"], "0");
+
+    // Other content: the differences are those of the same seeds' rows.
+    let alt = fixtures().join("content_alt");
+    let changed = dir.join("changed");
+    ok(&lab(&game, &file, &changed, &["--content", p(&alt)]));
+    let call = compare(&game, &a, &changed, &["--at", "1"]);
+    let result = ok(&call);
+    assert_eq!(result["year"], 1);
+    assert_ne!(
+        result["a"]["content_fingerprint"],
+        result["b"]["content_fingerprint"]
+    );
+    let (first, second) = (rows(&a), rows(&changed));
+    let (first, second) = (
+        column(&first, "wealth-sum", 1),
+        column(&second, "wealth-sum", 1),
+    );
+    let up = first.iter().zip(&second).filter(|(a, b)| b > a).count();
+    let down = first.iter().zip(&second).filter(|(a, b)| b < a).count();
+    let wealth = entry(&result["metrics"], "id", "wealth-sum");
+    assert_eq!(wealth["increased"], up);
+    assert_eq!(wealth["decreased"], down);
+    assert_eq!(wealth["unchanged"], 7 - up - down);
+    assert_eq!(
+        number(&wealth["difference"]["max"]),
+        second.iter().max().unwrap() - first.iter().max().unwrap()
+    );
+
+    // Runs of another length have no comparable totals.
+    let short = dir.join("short.jsonc");
+    std::fs::write(&short, EXPERIMENT.replace("\"years\": 2", "\"years\": 1")).unwrap();
+    let shorter = dir.join("shorter");
+    ok(&lab(&game, &short, &shorter, &[]));
+    let call = compare(&game, &a, &shorter, &[]);
+    let result = ok(&call);
+    assert_eq!(result["year"], 1, "the last year both have");
+    assert_eq!(result["same_final_hash"], Value::Null);
+    assert_eq!(result["counters"], json!([]));
+    let call = compare(&game, &a, &shorter, &["--at", "2"]);
+    failed_with(&call, 2, "usage.invalid_arguments");
+
+    // No seed in common: nothing to compare.
+    let apart = dir.join("apart.jsonc");
+    std::fs::write(&apart, EXPERIMENT.replace("\"from\": 5", "\"from\": 100")).unwrap();
+    let far = dir.join("far");
+    ok(&lab(&game, &apart, &far, &[]));
+    let call = compare(&game, &a, &far, &[]);
+    let message = failed_with(&call, 3, "lab.output_mismatch");
+    assert!(message.contains("nothing to compare"), "{message}");
+}
+
+#[test]
+fn a_report_of_fewer_runs_does_not_outlive_them() {
+    let dir = scratch("stale");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    let derived = ["report.json", "series.csv"];
+    ok(&lab(&game, &file, &out, &["--max-seconds", "0"]));
+    let call = report(&game, &out, &["--csv"]);
+    assert_eq!(ok(&call)["done"], 1);
+    for name in derived {
+        assert!(out.join(name).is_file(), "{name}");
+    }
+
+    // A call that adds rows, even without completing them, removes both.
+    assert_eq!(
+        ok(&lab(&game, &file, &out, &["--max-seconds", "0"]))["ran"],
+        1
+    );
+    for name in derived {
+        assert!(!out.join(name).exists(), "{name} is of one run");
+    }
+
+    ok(&report(&game, &out, &["--csv"]));
+    assert_eq!(ok(&lab(&game, &file, &out, &[]))["ran"], 5);
+    for name in derived {
+        assert!(!out.join(name).exists(), "{name} is of two runs");
+    }
+
+    // A call that plays nothing leaves them.
+    ok(&report(&game, &out, &["--csv"]));
+    assert_eq!(ok(&lab(&game, &file, &out, &[]))["ran"], 0);
+    for name in derived {
+        assert!(out.join(name).is_file(), "{name}");
+    }
+}
+
+/// Changes the row of line `line` of `runs.jsonl`.
+fn edit_row(dir: &Path, line: usize, change: impl FnOnce(&mut Value)) {
+    let mut rows = rows(dir);
+    change(&mut rows[line]);
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(dir.join("runs.jsonl"), text).unwrap();
+}
+
+/// Makes a row that of a seed that failed, its series kept: what leaves it out
+/// is the error.
+fn fail(row: &mut Value, message: &str) {
+    row["final_hash"] = Value::Null;
+    row["error"] = json!({ "tick": 3, "code": "sim.failed", "message": message });
+}
+
+#[test]
+fn a_seed_that_failed_on_one_side_is_no_pair() {
+    let dir = scratch("failed-pair");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let (clean, broken) = (dir.join("clean"), dir.join("broken"));
+    ok(&lab(&game, &file, &clean, &[]));
+    ok(&lab(&game, &file, &broken, &[]));
+    edit_row(&broken, 1, |row| fail(row, "broke"));
+
+    for (a, b) in [(&clean, &broken), (&broken, &clean)] {
+        let call = compare(&game, a, b, &[]);
+        let result = ok(&call);
+        assert_eq!(result["paired"], 6);
+        assert_eq!(result["failed_pairs"], 1);
+        assert_eq!(result["only_in_a"], 0);
+        assert_eq!(result["only_in_b"], 0);
+        assert_eq!(result["same_final_hash"], 6);
+        for id in ["wealth-sum", "open"] {
+            assert_eq!(entry(&result["metrics"], "id", id)["pairs"], 6, "{id}");
+        }
+        assert_eq!(entry(&result["counters"], "id", "events_run")["pairs"], 6);
+    }
+    let call = compare(&game, &clean, &broken, &[]);
+    assert_eq!(ok(&call)["b"]["failed"], 1);
+}
+
+#[test]
+fn a_row_ends_in_a_hash_or_in_an_error() {
+    let dir = scratch("row-end");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &[]));
+    let runs = std::fs::read(out.join("runs.jsonl")).unwrap();
+    type Change = fn(&mut Value);
+    let neither: Change = |row| row["final_hash"] = Value::Null;
+    let both: Change = |row| {
+        row["error"] = json!({ "tick": 3, "code": "sim.failed", "message": "broke" });
+    };
+    for change in [neither, both] {
+        edit_row(&out, 2, change);
+        for call in [
+            report(&game, &out, &[]),
+            compare(&game, &out, &out, &[]),
+            lab(&game, &file, &out, &[]),
+        ] {
+            let message = failed_with(&call, 3, "lab.output_mismatch");
+            assert!(message.contains("line 3"), "{message}");
+            assert!(message.contains("`lab run --force`"), "{message}");
+        }
+        std::fs::write(out.join("runs.jsonl"), &runs).unwrap();
+    }
+}
+
+#[test]
+fn saturated_sums_are_marked() {
+    let dir = scratch("saturated");
+    // Each row fits; the sum of two does not.
+    let file = experiment(
+        &dir,
+        r#"{ "name": "huge", "years": 1, "seeds": { "count": 2 },
+  "metrics": [
+    { "id": "huge", "table": "region", "value": "900000000000000", "fold": "sum" },
+    { "id": "open", "table": "region", "where": "region.open", "fold": "count" }
+  ] }"#,
+    );
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &[]));
+
+    let call = report(&game, &out, &[]);
+    let metrics = &ok(&call)["metrics"];
+    assert_eq!(entry(metrics, "id", "huge")["saturated_seeds"], 2);
+    assert_eq!(entry(metrics, "id", "open")["saturated_seeds"], 0);
+
+    let call = compare(&game, &out, &out, &[]);
+    let result = ok(&call);
+    assert_eq!(
+        entry(&result["metrics"], "id", "huge")["saturated_pairs"],
+        2
+    );
+    assert_eq!(
+        entry(&result["metrics"], "id", "open")["saturated_pairs"],
+        0
+    );
+    for counter in result["counters"].as_array().unwrap() {
+        assert_eq!(counter["saturated_pairs"], 0, "{counter}");
+    }
+
+    // One side saturating is enough.
+    edit_row(&out, 0, |row| row["saturated"] = json!([]));
+    let other = dir.join("other");
+    ok(&lab(&game, &file, &other, &[]));
+    let call = compare(&game, &out, &other, &[]);
+    assert_eq!(
+        entry(&ok(&call)["metrics"], "id", "huge")["saturated_pairs"],
+        2
+    );
+
+    let (_, stdout, _) = text_of(&game, &["lab", "report", p(&out)]);
+    assert!(stdout.contains("(1 seed(s) saturated)"), "{stdout}");
+    let (_, stdout, _) = text_of(&game, &["lab", "compare", p(&out), p(&out)]);
+    assert!(stdout.contains("(1 pair(s) saturated)"), "{stdout}");
+}
+
+#[test]
+fn the_text_of_a_report_says_what_it_was_judged_by() {
+    let dir = scratch("report-text");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &["--max-seconds", "0"]));
+
+    let (code, stdout, stderr) = text_of(&game, &["lab", "report", p(&out)]);
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    for line in [
+        "regions: 1 of 7 seed(s) done, 0 failed; the standard error",
+        "\nnot complete: judged by 1 of 7 seed(s)\n",
+        "\nopen after year 2: p5 2, p50 2, p95 2, mean 2\n",
+        "\n2 expectation(s), 0 broken\n",
+        "\nreport in ",
+    ] {
+        assert!(stdout.contains(line), "{line:?} not in {stdout}");
+    }
+
+    ok(&lab(&game, &file, &out, &[]));
+    experiment(&dir, &EXPERIMENT.replace("\"max\": 2 }", "\"max\": 1 }"));
+    ok(&lab(&game, &file, &out, &[]));
+    let (code, stdout, stderr) = text_of(&game, &["lab", "report", p(&out)]);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(!stdout.contains("not complete"), "{stdout}");
+    assert!(
+        stdout.contains("\n  broken: open p95 after year 2 is 2, expected max 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.starts_with("error[lab.expectation_failed]: 1 of 2"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_text_of_a_comparison_names_what_was_left_out() {
+    let dir = scratch("compare-text");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let whole = dir.join("whole");
+    ok(&lab(&game, &file, &whole, &[]));
+    let (code, stdout, stderr) = text_of(&game, &["lab", "compare", p(&whole), p(&whole)]);
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    assert!(
+        stdout.contains("7 seed(s) compared after year 2, 7 end in the same world\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\nopen: mean 2 -> 2 (0); 0 up, 0 down, 7 unchanged\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("not "), "{stdout}");
+
+    // Two of the seeds, one of them failed, and a metric of its own.
+    let part = dir.join("part");
+    let fewer = dir.join("fewer.jsonc");
+    std::fs::write(&fewer, EXPERIMENT.replace("\"nobody\"", "\"someone\"")).unwrap();
+    ok(&lab(&game, &fewer, &part, &["--max-seconds", "0"]));
+    ok(&lab(&game, &fewer, &part, &["--max-seconds", "0"]));
+    edit_row(&part, 1, |row| fail(row, "broke"));
+    let (code, stdout, _) = text_of(&game, &["lab", "compare", p(&whole), p(&part)]);
+    assert_eq!(code, 0, "{stdout}");
+    for line in [
+        "1 seed(s) compared",
+        "\nnot compared: 5 seed(s) only in the first, 0 only in the second, 1 with a failed run\n",
+        "\nthe second is not complete: 2 of 7 seed(s)\n",
+        "\nnot compared, only in the first: nobody\n",
+        "\nnot compared, only in the second: someone",
+    ] {
+        assert!(stdout.contains(line), "{line:?} not in {stdout}");
+    }
+    assert!(!stdout.contains("the first is not complete"), "{stdout}");
+}
+
+#[test]
+fn text_of_a_directory_cannot_drive_the_terminal() {
+    let dir = scratch("escapes");
+    let file = experiment(&dir, EXPERIMENT);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &[]));
+    // An escape sequence and a line break in every text a directory carries.
+    const HOSTILE: &str = "\u{1b}[2J\nforged";
+    let manifest_path = out.join("manifest.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["experiment"]["name"] = json!(HOSTILE);
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    edit_row(&out, 0, |row| {
+        row["commands"][HOSTILE] = json!({ "applied": 1, "rejected": 0 });
+    });
+    edit_row(&out, 1, |row| fail(row, HOSTILE));
+
+    let harmless = |(code, stdout, stderr): (u8, String, String), expected: u8| {
+        assert_eq!(code, expected, "{stdout}{stderr}");
+        let text = stdout + &stderr;
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains("\nforged"), "{text:?}");
+        assert!(text.contains("\\u{1b}[2J\\nforged"), "{text:?}");
+    };
+    harmless(text_of(&game, &["lab", "report", p(&out)]), 1);
+    harmless(text_of(&game, &["lab", "compare", p(&out), p(&out)]), 0);
+
+    // JSON holds the text as it is.
+    let call = report(&game, &out, &[]);
+    assert_eq!(call.value["result"]["experiment"], HOSTILE);
+    assert_eq!(call.value["result"]["failures"][0]["message"], HOSTILE);
+
+    // The game's name is in the message that refuses it.
+    manifest["game"] = json!(HOSTILE);
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    harmless(text_of(&game, &["lab", "report", p(&out)]), 3);
 }

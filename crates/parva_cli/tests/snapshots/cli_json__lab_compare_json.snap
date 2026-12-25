@@ -1,0 +1,180 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "lab-compare",
+  "error": null,
+  "ok": true,
+  "result": {
+    "a": {
+      "build": "<build>",
+      "complete": true,
+      "content_fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "dir": "<tmp>/runs",
+      "done": 2,
+      "experiment": "open",
+      "failed": 0,
+      "game_version": "0.1.0",
+      "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909",
+      "total": 2,
+      "years": 1
+    },
+    "b": {
+      "build": "<build>",
+      "complete": true,
+      "content_fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "dir": "<tmp>/runs",
+      "done": 2,
+      "experiment": "open",
+      "failed": 0,
+      "game_version": "0.1.0",
+      "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909",
+      "total": 2,
+      "years": 1
+    },
+    "counters": [
+      {
+        "a": {
+          "histogram": [
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "max": "0",
+          "mean": "0",
+          "min": "0",
+          "p25": "0",
+          "p5": "0",
+          "p50": "0",
+          "p75": "0",
+          "p95": "0",
+          "seeds": 2
+        },
+        "b": {
+          "histogram": [
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "max": "0",
+          "mean": "0",
+          "min": "0",
+          "p25": "0",
+          "p5": "0",
+          "p50": "0",
+          "p75": "0",
+          "p95": "0",
+          "seeds": 2
+        },
+        "decreased": 0,
+        "difference": {
+          "max": "0",
+          "mean": "0",
+          "min": "0",
+          "p25": "0",
+          "p5": "0",
+          "p50": "0",
+          "p75": "0",
+          "p95": "0"
+        },
+        "id": "events_run",
+        "increased": 0,
+        "pairs": 2,
+        "saturated_pairs": 0,
+        "unchanged": 2
+      }
+    ],
+    "failed_pairs": 0,
+    "metrics": [
+      {
+        "a": {
+          "histogram": [
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "max": "2",
+          "mean": "2",
+          "min": "2",
+          "p25": "2",
+          "p5": "2",
+          "p50": "2",
+          "p75": "2",
+          "p95": "2",
+          "seeds": 2
+        },
+        "b": {
+          "histogram": [
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "max": "2",
+          "mean": "2",
+          "min": "2",
+          "p25": "2",
+          "p5": "2",
+          "p50": "2",
+          "p75": "2",
+          "p95": "2",
+          "seeds": 2
+        },
+        "decreased": 0,
+        "difference": {
+          "max": "0",
+          "mean": "0",
+          "min": "0",
+          "p25": "0",
+          "p5": "0",
+          "p50": "0",
+          "p75": "0",
+          "p95": "0"
+        },
+        "id": "open",
+        "increased": 0,
+        "pairs": 2,
+        "saturated_pairs": 0,
+        "unchanged": 2
+      }
+    ],
+    "metrics_only_in_a": [],
+    "metrics_only_in_b": [],
+    "only_in_a": 0,
+    "only_in_b": 0,
+    "paired": 2,
+    "redefined_metrics": [],
+    "same_final_hash": 2,
+    "standard_error_points": "35.3553",
+    "year": 1
+  },
+  "schema_version": 1
+}

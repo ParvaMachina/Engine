@@ -1,6 +1,7 @@
 // The balance of the default game: 200 seeds of 150 years, sampled every ten.
 //
 //   sandbox lab run games/sandbox/lab/default-balance.jsonc --out <DIR>
+//   sandbox lab report <DIR>
 {
   "name": "default-balance",
   "years": 150,

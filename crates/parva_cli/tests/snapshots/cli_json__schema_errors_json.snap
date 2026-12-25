@@ -258,6 +258,11 @@ expression: value
           "summary": "a file could not be written"
         },
         {
+          "code": "lab.expectation_failed",
+          "exit_code": 1,
+          "summary": "one or more expectations of the experiment do not hold; the result and the details say which"
+        },
+        {
           "code": "lab.invalid_experiment",
           "exit_code": 3,
           "summary": "an experiment file is not valid; the message and the details say where"
@@ -265,7 +270,7 @@ expression: value
         {
           "code": "lab.output_mismatch",
           "exit_code": 3,
-          "summary": "the output directory holds runs of another experiment, build or content, or files that are no runs; `--force` starts over in a laboratory's own directory only"
+          "summary": "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only"
         },
         {
           "code": "lab.seed_failed",
@@ -421,7 +426,7 @@ expression: value
         },
         {
           "exit_code": 1,
-          "meaning": "the game could not set up, a tick failed, or an internal error occurred",
+          "meaning": "the game could not set up, a tick failed, a rule test or a lab expectation does not hold, or an internal error occurred",
           "name": "failure"
         },
         {

@@ -8,8 +8,9 @@
 
 /// Success.
 pub const OK: u8 = 0;
-/// A failure that is neither the caller's input nor a finding: the game could
-/// not set up, a tick failed, an internal error.
+/// A failure that no other code names: the game could not set up, a tick or a
+/// seed failed, an internal error, or a finding that has no code of its own (a
+/// rule test or an expectation of the laboratory that does not hold).
 pub const FAILURE: u8 = 1;
 /// The command line is wrong.
 pub const USAGE: u8 = 2;
@@ -35,7 +36,7 @@ pub const DOCUMENTED: &[ExitInfo] = &[
     (
         FAILURE,
         "failure",
-        "the game could not set up, a tick failed, or an internal error occurred",
+        "the game could not set up, a tick failed, a rule test or a lab expectation does not hold, or an internal error occurred",
     ),
     (USAGE, "usage", "the command line is wrong"),
     (

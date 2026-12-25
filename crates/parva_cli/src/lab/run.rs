@@ -24,8 +24,9 @@ use serde_json::Value;
 use super::experiment::{Document, Seeds};
 use super::sample::Sampler;
 use super::{
-    DERIVED_FILES, FORMAT, FORMAT_FAMILY, MANIFEST_FILE, Manifest, RUNS_FILE, Row, RowError,
-    TIMING_FILE, Tally, mismatch, read_rows, refused,
+    DERIVED_FILES, FORMAT, MANIFEST_FILE, Manifest, RUNS_FILE, Row, RowError, TIMING_FILE, Tally,
+    held_manifest, lab_files, mismatch, printable, read_rows, read_small, refused, remove,
+    write_failed,
 };
 use crate::cmd::run::{tick_code, ticks_for_years};
 use crate::cmd::{ContentArgs, ContentInfo, hash, hex32, load_content, write_file};
@@ -40,8 +41,6 @@ const COMMAND_LOG_LIMIT: u32 = 1 << 16;
 /// The stack of a worker: what a main thread usually has, so that a game that
 /// runs under `run` runs here.
 const WORKER_STACK: usize = 8 << 20;
-/// The largest `manifest.json` or `timing.json` that is read.
-const MAX_JSON_BYTES: u64 = 16 << 20;
 
 /// What `lab run` is asked for.
 pub(crate) struct Options<'a> {
@@ -92,10 +91,6 @@ struct SeedTime {
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-fn write_failed(path: &Path, error: &std::io::Error) -> CliError {
-    CliError::new(codes::IO_WRITE, format!("{}: {error}", path.display()))
 }
 
 /// The hash of the running executable.
@@ -255,92 +250,6 @@ impl Plan<'_> {
     }
 }
 
-/// The bytes of `path`, at most [`MAX_JSON_BYTES`] and one; `None` when there is no file.
-fn read_small(path: &Path) -> Result<Option<Vec<u8>>, CliError> {
-    let failed = |error: std::io::Error| {
-        CliError::new(codes::IO_READ, format!("{}: {error}", path.display()))
-    };
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(failed(error)),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_JSON_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(failed)?;
-    Ok(Some(bytes))
-}
-
-fn remove(path: &Path) -> Result<(), CliError> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(write_failed(path, &error))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// The names of the laboratory's files that `directory` has. Anything but a
-/// plain file under one of them is refused: reading or writing through a link
-/// would reach a file of someone else.
-fn lab_files(directory: &Path) -> Result<Vec<&'static str>, CliError> {
-    let names = [MANIFEST_FILE, TIMING_FILE, RUNS_FILE]
-        .into_iter()
-        .chain(DERIVED_FILES);
-    let mut present = Vec::new();
-    for name in names {
-        let path = directory.join(name);
-        match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_file() => present.push(name),
-            Ok(_) => {
-                return Err(refused(
-                    directory,
-                    &format!("its `{name}` is no plain file"),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(CliError::new(
-                    codes::IO_READ,
-                    format!("{}: {error}", path.display()),
-                ));
-            }
-        }
-    }
-    Ok(present)
-}
-
-/// The manifest `directory` holds, `None` when there is none. One that is not
-/// the laboratory's is an error: the directory then belongs to something else,
-/// and nothing in it may be touched.
-fn held_manifest(directory: &Path) -> Result<Option<Value>, CliError> {
-    let bytes = match read_small(&directory.join(MANIFEST_FILE)) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            return Err(refused(
-                directory,
-                &format!("its `{MANIFEST_FILE}` cannot be read ({})", error.message),
-            ));
-        }
-    };
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .filter(|held| {
-            held["format"]
-                .as_str()
-                .is_some_and(|format| format.starts_with(FORMAT_FAMILY))
-        })
-        .map(Some)
-        .ok_or_else(|| {
-            refused(
-                directory,
-                &format!("its `{MANIFEST_FILE}` is not one of the laboratory"),
-            )
-        })
-}
-
 /// The names of the manifest's entries that decide what the rows are and that
 /// differ. The expectations decide nothing: `lab run` records them and does not
 /// evaluate them.
@@ -409,7 +318,7 @@ fn open_output(
             directory,
             &format!(
                 "it holds the runs of something else (different: {})",
-                different.join(", ")
+                printable(&different.join(", "))
             ),
         ));
     }
@@ -593,6 +502,14 @@ fn play_all(
     }
 }
 
+/// The time all calls on `directory` took; `None` when it is not recorded.
+pub(crate) fn recorded_wall_ms(directory: &Path) -> Option<u64> {
+    let bytes = read_small(&directory.join(TIMING_FILE)).ok()??;
+    serde_json::from_slice::<Timing>(&bytes)
+        .ok()
+        .map(|timing| timing.wall_ms)
+}
+
 /// Adds what this invocation measured to `timing.json`.
 fn record_timing(directory: &Path, wall_ms: u64, took: &[(u64, u64)]) -> Result<(), CliError> {
     let path = directory.join(TIMING_FILE);
@@ -690,6 +607,10 @@ pub(crate) fn execute(game: &dyn Game, options: &Options<'_>) -> Result<Outcome,
     let finished = if pending.is_empty() {
         Vec::new()
     } else {
+        // What was made from the rows is not of the rows there are about to be;
+        // it goes before the first is added, so a call that is killed leaves no
+        // report of fewer runs behind.
+        discard(options.out, &DERIVED_FILES)?;
         play_all(&plan, &pending, &runs, options, clock)?
     };
 

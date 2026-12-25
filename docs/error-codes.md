@@ -11,7 +11,7 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | Exit code | Name | Meaning |
 |---|---|---|
 | `0` | `ok` | the command did what it was asked to |
-| `1` | `failure` | the game could not set up, a tick failed, or an internal error occurred |
+| `1` | `failure` | the game could not set up, a tick failed, a rule test or a lab expectation does not hold, or an internal error occurred |
 | `2` | `usage` | the command line is wrong |
 | `3` | `input` | a file or directory could not be read or written |
 | `4` | `content` | the content has errors |
@@ -40,8 +40,9 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `io.read_failed` | `3` (input) | a file could not be read |
 | `io.would_overwrite` | `2` (usage) | an output file exists already; pass `--force` to replace it |
 | `io.write_failed` | `3` (input) | a file could not be written |
+| `lab.expectation_failed` | `1` (failure) | one or more expectations of the experiment do not hold; the result and the details say which |
 | `lab.invalid_experiment` | `3` (input) | an experiment file is not valid; the message and the details say where |
-| `lab.output_mismatch` | `3` (input) | the output directory holds runs of another experiment, build or content, or files that are no runs; `--force` starts over in a laboratory's own directory only |
+| `lab.output_mismatch` | `3` (input) | a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only |
 | `lab.seed_failed` | `1` (failure) | one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it |
 | `mode.dev_only` | `2` (usage) | a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev` |
 | `query.invalid_expression` | `2` (usage) | a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where |
@@ -86,7 +87,7 @@ Notes:
 - A failed `run` writes a crash bundle into the data directory (unless `recovery.enabled` is `false`): `details.crash_bundle` names its `directory`, `failed_tick` and `recovery_tick`, or `details.crash_bundle_error` says why there is none. A fault injected with `--inject-fault` is marked `details.injected`; it is not part of the simulation, so the replay in its bundle ends before that tick and replaying it exits `0`. The bundle of a real failure replays the failing tick and reproduces it.
 - `swap.*` are the reasons a changed content file is not swapped into a `run --watch-content`. They are reported in `result.watch.errors` and do not fail the run, which goes on with the content it had.
 - `rules.test_failed` comes with a `result` listing every test; `rules.test_invalid` names the file, line and column.
-- `lab.invalid_experiment` names `file:line:column` in its message and carries `details.file`, `line`, `column`, `message` and, for an expression, `rule_code` (a `rules.*` code); nothing was run or written. `lab.seed_failed` comes with the `result` of the call.
+- `lab.invalid_experiment` names `file:line:column` in its message and carries `details.file`, `line`, `column`, `message` and, for an expression, `rule_code` (a `rules.*` code); nothing was run or written. `lab.seed_failed` comes with the `result` of the call, and so does `lab.expectation_failed`, whose `details.broken` lists the expectations of `lab report` that do not hold.
 - `game.panicked` is a bug in the game's own code (its simulation builder, content compiler, save registry or `bind_content`); `internal.error` is a bug in the tool.
 
 ## Validate diagnostics

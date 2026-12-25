@@ -191,6 +191,61 @@ impl Experiment {
     }
 }
 
+/// Whether `id` can name a metric: also a column name of `series.csv`.
+fn is_metric_id(id: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    !id.is_empty() && id.len() <= MAX_NAME && id.chars().all(plain)
+}
+
+impl Experiment {
+    /// Whether an experiment that was not read from its file, as the one of a
+    /// `manifest.json`, keeps to what [`Document::read`] allows. What is made
+    /// of its runs is bounded by this.
+    pub(crate) fn is_within_limits(&self) -> bool {
+        let seeds = self.seeds;
+        if self.name.is_empty()
+            || self.name.chars().count() > MAX_NAME
+            || !(1..=MAX_YEARS).contains(&self.years)
+            || !(1..=self.years).contains(&self.sample_every_years)
+            || !(1..=MAX_SEEDS).contains(&seeds.count)
+            || seeds.from.checked_add(seeds.count - 1).is_none()
+            || self.metrics.len() > MAX_METRICS
+            || self.expect.len() > MAX_EXPECTATIONS
+        {
+            return false;
+        }
+        // The years and the step are bounded now, so the samples can be listed.
+        let years = self.sample_years();
+        let samples = years.len() as u64;
+        let mut ids = BTreeSet::new();
+        let metrics = self
+            .metrics
+            .iter()
+            .all(|metric| is_metric_id(&metric.id) && ids.insert(metric.id.as_str()));
+        samples <= MAX_SAMPLES
+            && seeds
+                .count
+                .saturating_mul(samples)
+                .saturating_mul(self.metrics.len() as u64)
+                <= MAX_VALUES
+            && metrics
+            && self.expect.iter().all(|expectation| {
+                let bound = |text: &Option<String>| {
+                    text.as_deref()
+                        .is_none_or(|text| parse_decimal(text).is_some())
+                };
+                ids.contains(expectation.metric.as_str())
+                    && match expectation.at {
+                        At::Year(year) => years.contains(&year),
+                        At::End(_) => true,
+                    }
+                    && (expectation.min.is_some() || expectation.max.is_some())
+                    && bound(&expectation.min)
+                    && bound(&expectation.max)
+            })
+    }
+}
+
 /// Where the strings of a metric are in the file, as byte offsets.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MetricPlace {
@@ -525,8 +580,7 @@ impl Reader<'_> {
         self.object(node, WHAT, &["id", "table", "where", "value", "fold"])?;
         let id_node = self.get(node, WHAT, "id")?;
         let id = self.text(id_node, "`id`")?;
-        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-        if id.is_empty() || id.len() > MAX_NAME || !id.chars().all(plain) {
+        if !is_metric_id(id) {
             return Err(self.error(
                 id_node,
                 format!("`id` must be 1 to {MAX_NAME} of `A-Z a-z 0-9 _ - .`"),
