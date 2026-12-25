@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use parva_content::{ContentDb, Diagnostic, Diagnostics, DiskSource, Vfs};
 use parva_save::{SaveError, SaveIdentity};
+use parva_sim::{MAX_THREADS, Sim};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -105,6 +106,28 @@ pub struct ContentArgs {
     /// game's default layers are used.
     #[arg(long = "content", value_name = "DIR")]
     pub content: Vec<PathBuf>,
+}
+
+/// The thread count of the commands that run a simulation.
+#[derive(Args, Clone, Copy, Debug)]
+pub struct ThreadsArgs {
+    /// Threads the decide systems run on (1 to 256); the hashes do not depend on
+    /// it.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_THREADS))
+    )]
+    pub threads: u32,
+}
+
+impl ThreadsArgs {
+    /// Gives `sim` its worker threads.
+    pub(crate) fn apply_to(self, sim: &mut Sim) -> Result<(), CliError> {
+        sim.set_threads(self.threads)
+            .map_err(|error| CliError::new(codes::INTERNAL, error.to_string()))
+    }
 }
 
 /// The commands of a game's binary.

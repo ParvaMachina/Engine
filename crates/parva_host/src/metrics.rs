@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use parva_sim::{Boundary, ChunkHashes, Snapshot, Stage, TickObserver, TickReport};
+use parva_sim::{Boundary, ChunkHashes, Snapshot, Stage, SystemSpan, TickObserver, TickReport};
 
 /// Tick-time samples a live host keeps for percentiles; older ones are overwritten.
 pub const SAMPLE_WINDOW: usize = 1 << 12;
@@ -298,6 +298,33 @@ impl TickObserver for SystemTimer {
                 }
             }
         }
+    }
+
+    fn decide_span(&mut self, system: u32, name: &'static str) -> Option<Box<dyn SystemSpan>> {
+        Some(Box::new(DecideSpan {
+            timer: self.timings.observer(),
+            system,
+            name,
+        }))
+    }
+}
+
+/// The time of one decide system on its worker thread: a timer of its own, whose
+/// one measurement joins the shared statistics in system order.
+struct DecideSpan {
+    timer: SystemTimer,
+    system: u32,
+    name: &'static str,
+}
+
+impl SystemSpan for DecideSpan {
+    fn boundary(&mut self, boundary: Boundary) {
+        self.timer
+            .system(self.system, self.name, Stage::Decide, boundary);
+    }
+
+    fn join(mut self: Box<Self>) {
+        self.timer.timings.merge(&mut self.timer.pending);
     }
 }
 

@@ -19,7 +19,10 @@ use serde::Serialize;
 
 use super::playback::{ReplaySwaps, swap_error};
 use super::state::check_playable;
-use super::{ContentArgs, ContentInfo, GameInfo, hash, hex32, load_content, path_text, save_error};
+use super::{
+    ContentArgs, ContentInfo, GameInfo, ThreadsArgs, hash, hex32, load_content, path_text,
+    save_error,
+};
 use crate::codes;
 use crate::game::{Game, SimStart};
 use crate::guard::catch_sim;
@@ -34,6 +37,9 @@ pub struct ReplayArgs {
     /// Content layers.
     #[command(flatten)]
     pub content: ContentArgs,
+    /// The threads of the decide systems.
+    #[command(flatten)]
+    pub threads: ThreadsArgs,
     /// Run even when the replay was recorded with other content or another map.
     #[arg(long)]
     pub ignore_identity: bool,
@@ -273,6 +279,9 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
         prepared.replay.end_tick,
         "there is no way to verify a replay that long",
     ) {
+        return Done::failed(error);
+    }
+    if let Err(error) = args.threads.apply_to(&mut prepared.sim) {
         return Done::failed(error);
     }
     let base = ReplayResult {

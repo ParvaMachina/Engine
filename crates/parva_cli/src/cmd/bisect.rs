@@ -66,7 +66,13 @@ pub struct BisectArgs {
     #[arg(long, value_name = "FILE")]
     pub against: Option<PathBuf>,
     /// Content layers of the second replay (default: the same as the first).
-    #[arg(long = "against-content", value_name = "DIR", requires = "against")]
+    #[arg(
+        long = "against-content",
+        value_name = "DIR",
+        requires = "against",
+        // `requires` alone is waived beside `--trace`, which excludes `--against`.
+        conflicts_with = "trace"
+    )]
     pub against_content: Vec<PathBuf>,
     /// Content layers.
     #[command(flatten)]

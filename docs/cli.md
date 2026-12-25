@@ -64,6 +64,7 @@ Runs the simulation without a window.
 | `--scenario <SCENARIO>` | Scenario to start from (default: the game's ordinary new game). Not with `--from-save`. |
 | `--from-save <FILE>` | Resume the world of a save (written by `--save-out`) instead of starting a new game. The save must come from this game and map, or the command exits `5` with `save.identity_mismatch`; a file that is not a save exits `5` with `save.invalid`. Its content may differ, see below. `--replay-out` then embeds the save, so the replay reproduces from it. |
 | `--content <DIR>` | A content layer directory; repeat for more layers, base first. Without any, the game's default layers are used. The `ui/` directory of a layer is its interface, not content, and is skipped. |
+| `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`). Only the decide systems run side by side, each of them as one task; commands, events, effects and exclusive systems stay on one thread. Hashes, saves, replays and traces are the same with any number. A tick uses the threads only when the tables its due decide systems declare hold at least `16384` rows beside those of the system with the most, so a small game stays on one thread whatever the number, and so do systems that compute long over few rows. A large tick gains only when more than one system has much to do, and can be a little slower than on one thread: compare with `bench`. |
 | `--replay-out <FILE>` | Write the run as a replay file. |
 | `--hash-interval <N>` | Keep every N-th tick hash in the replay (default `1`; the last is always kept). |
 | `--save-out <FILE>` | Write the final state as a save file. |
@@ -133,6 +134,7 @@ Re-runs a replay and verifies every recorded hash.
 | `<FILE>` | The replay file (written by `run --replay-out`). |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
 | `--ignore-identity` | Run even when the replay was recorded with other content or another map. |
+| `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`), as for `run`. The recording may have run on any number. |
 
 ```console
 $ sandbox replay run.replay
@@ -154,7 +156,7 @@ Finds where a replay diverges from the current build, as narrowly as what it can
 | `<FILE>` | The replay file. |
 | `--trace <FILE>` | A trace from the reference build (`run --trace-out`, format `parva-trace-2`); adds the table, column and chunk levels. |
 | `--against <FILE>` | A second replay, played next to the first from the same start tick; adds the cell level. Excludes `--trace`. |
-| `--against-content <DIR>` | Content layers of the second replay (repeat for more; default: the same as the first's). Needs `--against`. |
+| `--against-content <DIR>` | Content layers of the second replay (repeat for more; default: the same as the first's). Needs `--against`; without it, `--trace` included, it is a usage error. |
 | `--limit <N>` | With `--against`: most cell differences to list (default `16`, at most `1000`). |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
 | `--ignore-identity` | Run even when a replay was recorded with other content or another map. |
@@ -324,6 +326,7 @@ Times the simulation tick by tick.
 | `--scenario <SCENARIO>` | Scenario to start from. |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
 | `--budget-p99-ns <NS>` | Fail when the 99th percentile tick time is above this many nanoseconds. |
+| `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`), as for `run`. With more than one, the time of a decide system is what it took on its thread, beside the others, so their sum can exceed the time of the `decide` phase. |
 
 The report has the tick time (p50, p99, max, mean); the same per phase of the tick (`phases`: `commands`, `events`, `decide` with the snapshot, `apply`, `exclusive`, `queue`, `invariants`, `hash`) and per system and stage (`systems`: `decide`, `effects` and `exclusive`); the effects applied per tick (`effects`); how many chunks of state changed per tick (`chunks`); and the [memory](#the-memory-section) held at the end of the run (`memory`). When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
 

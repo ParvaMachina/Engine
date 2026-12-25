@@ -3,8 +3,8 @@
 //! A tick runs two kinds of system (ADR-009):
 //!
 //! - a decide system ([`SystemSpec::decide`], a [`DecideFn`]) reads only the tick's snapshot and emits
-//!   [effects](crate::effect); it cannot mutate the world, which is what makes
-//!   it safe to parallelise later;
+//!   [effects](crate::effect); it cannot mutate the world, which is what lets
+//!   decide systems run side by side ([`Sim::set_threads`](crate::Sim::set_threads));
 //! - an exclusive system ([`SystemSpec::exclusive`], an [`ExclusiveFn`]) runs after the effects were applied and mutates the
 //!   world through an [`ApplyCtx`].
 //!
@@ -376,6 +376,18 @@ impl DecideCtx<'_> {
 }
 
 /// Function of a decide system.
+///
+/// What it emits and returns is a function of its context alone. With
+/// [`Sim::set_threads`](crate::Sim::set_threads) above `1` it may run on a
+/// worker thread beside other decide systems, and in a tick in which one of them
+/// fails it runs a second time. A system that fails on a worker only is named to
+/// [`TickObserver::decide_repeated`](crate::TickObserver::decide_repeated). A
+/// memo it shares with others (a resource) may change how long an answer takes,
+/// never the answer, and must stay usable after a panic while it was held.
+///
+/// A worker belongs to the simulation's own `rayon` pool: a system that uses
+/// `rayon` while it holds a lock can deadlock, because a thread that waits for
+/// its tasks may take up another decide system that wants the same lock.
 pub type DecideFn = fn(&DecideCtx<'_>, &mut EffectSink) -> Result<(), SystemError>;
 
 /// Function of an exclusive system.

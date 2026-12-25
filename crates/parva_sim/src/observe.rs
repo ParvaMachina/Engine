@@ -10,6 +10,13 @@
 //! No observer is installed by default and the check for one is a single
 //! `Option` test per boundary, so an unobserved simulation pays nothing else.
 //!
+//! With the decide phase on several threads ([`Sim::set_threads`](crate::Sim::set_threads))
+//! an observer is told of the same stages in the same order as on one thread.
+//! The difference is when: in a tick that goes to the workers, the calls for the
+//! decide systems come on the simulation's thread after all of them have run. An
+//! observer that times them hands out a [`SystemSpan`]
+//! ([`TickObserver::decide_span`]).
+//!
 //! The other half of the module is [`ChunkHashes`]: the hash of every chunk of
 //! every canonical column at one moment. Comparing two of them says how many
 //! chunks changed between two points in time, which is what a host reports as
@@ -105,6 +112,21 @@ impl TickPhase {
     }
 }
 
+/// Watches one decide system on the worker thread that runs it
+/// ([`TickObserver::decide_span`]).
+pub trait SystemSpan: Send {
+    /// The system is about to run (`Begin`) or has just returned (`End`). Called
+    /// on the worker.
+    fn boundary(&mut self, boundary: Boundary);
+
+    /// Hands over what was seen. Called on the simulation's thread once every
+    /// decide system of the tick has run, system by system in registration
+    /// order. A span is dropped without this call when a system of the tick
+    /// failed: the phase then runs again on the simulation's thread and is told
+    /// to [`TickObserver::system`] as usual.
+    fn join(self: Box<Self>);
+}
+
 /// Told where each system's work begins and ends. See the [module docs](self).
 ///
 /// Every method has an empty default; implement what you need. Callbacks run on
@@ -124,6 +146,26 @@ pub trait TickObserver: Send {
     /// One stage of the system `system` (its registration id) named `name`.
     fn system(&mut self, system: u32, name: &'static str, stage: Stage, boundary: Boundary) {
         let _ = (system, name, stage, boundary);
+    }
+
+    /// Asked, only when decide systems are about to run on worker threads, for
+    /// something that watches the [`Stage::Decide`] of `system` from its worker.
+    /// The stage is then the span's to report, and [`system`](Self::system) is
+    /// not called for it. With `None` (the default) `system` is told of both
+    /// boundaries after the systems have run, with no time between them.
+    fn decide_span(&mut self, system: u32, name: &'static str) -> Option<Box<dyn SystemSpan>> {
+        let _ = (system, name);
+        None
+    }
+
+    /// A decide system failed or panicked on a worker thread and then did not on
+    /// the simulation's thread, where the phase ran again: it breaks the
+    /// contract of [`DecideFn`](crate::DecideFn), for one by depending on the
+    /// thread it runs on. The tick is right, but its decide phase was computed
+    /// twice. Told after the phase, once for each such system; never on one
+    /// thread. It is no part of the state.
+    fn decide_repeated(&mut self, system: u32, name: &'static str) {
+        let _ = (system, name);
     }
 }
 
@@ -169,6 +211,20 @@ impl Observers {
     ) {
         if let Some(observer) = self.observer.as_mut() {
             observer.system(system, name, stage, boundary);
+        }
+    }
+
+    pub(crate) fn decide_span(
+        &mut self,
+        system: u32,
+        name: &'static str,
+    ) -> Option<Box<dyn SystemSpan>> {
+        self.observer.as_mut()?.decide_span(system, name)
+    }
+
+    pub(crate) fn decide_repeated(&mut self, system: u32, name: &'static str) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer.decide_repeated(system, name);
         }
     }
 }

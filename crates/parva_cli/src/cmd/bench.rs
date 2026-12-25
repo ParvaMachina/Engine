@@ -17,7 +17,7 @@ use parva_host::metrics::{
     DurationStats, Metrics, MetricsSnapshot, RUN_SAMPLE_WINDOW, SystemTimer, SystemTimings, nanos,
 };
 use parva_host::{HeadlessOptions, Stopwatch, Until, run_headless, run_headless_with};
-use parva_sim::{Boundary, Sim, Stage, TickObserver, TickPhase};
+use parva_sim::{Boundary, Sim, Stage, SystemSpan, TickObserver, TickPhase};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -26,7 +26,7 @@ use super::run::{
     ChunksOut, MAX_TICKS, MAX_YEARS, SystemTimeOut, TickTimeOut, chunks_out, length, sim_error,
     systems_out,
 };
-use super::{ContentArgs, ContentInfo, GameInfo, hash, load_content};
+use super::{ContentArgs, ContentInfo, GameInfo, ThreadsArgs, hash, load_content};
 use crate::codes;
 use crate::game::{DEFAULT_SCENARIO, Game, SimStart};
 use crate::output::{CliError, Done, Render};
@@ -57,6 +57,9 @@ pub struct BenchArgs {
     /// Content layers.
     #[command(flatten)]
     pub content: ContentArgs,
+    /// The threads of the decide systems.
+    #[command(flatten)]
+    pub threads: ThreadsArgs,
     /// Fail when the 99th percentile tick time is above this many nanoseconds.
     #[arg(long, value_name = "NS")]
     pub budget_p99_ns: Option<u64>,
@@ -244,6 +247,10 @@ impl TickObserver for BenchTimer {
     fn system(&mut self, system: u32, name: &'static str, stage: Stage, boundary: Boundary) {
         self.systems.system(system, name, stage, boundary);
     }
+
+    fn decide_span(&mut self, system: u32, name: &'static str) -> Option<Box<dyn SystemSpan>> {
+        self.systems.decide_span(system, name)
+    }
 }
 
 /// What the timed part of a run measured.
@@ -347,6 +354,7 @@ fn execute(game: &dyn Game, args: &BenchArgs) -> Result<(BenchResult, Option<Cli
             )
         })?;
     let ticks = length(&sim, args.years, args.ticks)?;
+    args.threads.apply_to(&mut sim)?;
 
     if args.warmup_ticks > 0 {
         run_headless(

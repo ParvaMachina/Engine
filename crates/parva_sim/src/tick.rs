@@ -26,8 +26,15 @@
 //! What the tick tells the presentation (a notification) is raised through the
 //! contexts and kept outside the state; see [`Sim::drain_notifications`].
 //!
-//! The executor is sequential (ADR-009); the phase split and the declared
-//! accesses are what a parallel executor will later rely on.
+//! The tick runs on the caller's thread. [`Sim::set_threads`] puts the decide
+//! systems, and nothing else, on worker threads (ADR-009): they read the same
+//! snapshot, and their effects and commands are collected in registration order
+//! and sorted as on one thread. Commands, events, effects and exclusive systems
+//! are sequential. The number of threads is not state: hashes, saves, replays
+//! and what the development tools record are the same with any number. A tick
+//! too small for the workers to pay off stays on the caller's thread. A tick
+//! with a failing system runs its decide phase a second time, on the caller's
+//! thread, so that it fails as it would have on one.
 //!
 //! # Development tools
 //!
@@ -68,18 +75,23 @@ use crate::command::{
     CommandTicket, Denial, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer, SubmitError,
     content_swap_payload,
 };
-use crate::effect::{ApplyCtx, EffectSink, Origin, Outputs, PendingCommand, PendingEffect, Probe};
+use crate::effect::{
+    ApplyCtx, EffectSink, Emitted, Origin, Outputs, PendingCommand, PendingEffect, Probe,
+};
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 use crate::notify::{Notes, NotificationBatch};
-use crate::observe::{Boundary, LogMemory, Observers, SimMemory, Stage, TickObserver, TickPhase};
+use crate::observe::{
+    Boundary, LogMemory, Observers, SimMemory, Stage, SystemSpan, TickObserver, TickPhase,
+};
+use crate::parallel::{MAX_THREADS, MIN_SIDE_ROWS, ThreadsError, Workers, worth_dispatching};
 use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, SwapError};
 use crate::schedule::Slice;
 use crate::shuffle::{Shuffle, entity_order, row_allocators, shuffle_effects, shuffle_exclusive};
 use crate::system::{
-    DecideCtx, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn, SystemRegistry,
-    SystemSpec,
+    DecideCtx, DecideFn, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn,
+    SystemRegistry, SystemSpec,
 };
 use crate::verify::{CacheMismatch, Verifiable, Verification};
 use crate::world::{Snapshot, World};
@@ -483,6 +495,8 @@ impl SimBuilder {
             shuffle: None,
             probe: None,
             verification: self.verification,
+            workers: None,
+            dispatch_threshold: MIN_SIDE_ROWS,
         })
     }
 }
@@ -507,6 +521,10 @@ pub struct Sim {
     shuffle: Option<Shuffle>,
     probe: Option<Probe>,
     verification: Verification,
+    /// The worker threads of the decide phase; `None` on one thread.
+    workers: Option<Workers>,
+    /// See [`Sim::set_dispatch_threshold`]. Not state.
+    dispatch_threshold: u64,
 }
 
 impl std::fmt::Debug for Sim {
@@ -681,6 +699,61 @@ impl Sim {
     /// The order shuffling in force.
     pub fn shuffle(&self) -> Option<Shuffle> {
         self.shuffle
+    }
+
+    /// Runs the decide systems of the next ticks on `threads` threads (see the
+    /// [module docs](self)); `1`, the default, runs them on the caller's thread
+    /// and keeps none. Above `1` the simulation owns that many worker threads.
+    /// Each due system is one task, so a tick is no faster than its longest
+    /// system.
+    ///
+    /// Handing work to the threads costs tens to hundreds of microseconds a
+    /// tick, so they are used only in a tick whose due decide systems declare
+    /// tables with at least 16384 rows beside those of the system with the most
+    /// (a staggered system counts its share of them). A smaller tick stays on
+    /// the caller's thread. Only rows count: systems that compute long over few
+    /// rows run one after the other. A tick on the threads can still be slower
+    /// than on one. Every tick stays on the caller's thread while a [`Probe`] is
+    /// installed ([`Sim::set_probe`]): what it is told depends on the order.
+    ///
+    /// A decide system on a worker finds nothing the caller's thread keeps for
+    /// itself: its thread locals, a log subscriber set for that thread only. Do
+    /// not hold the lock of a standard stream across a step: a system that
+    /// writes to it would wait for the caller, which waits for the system.
+    ///
+    /// # Errors
+    ///
+    /// [`ThreadsError`] for a number outside `1..=`[`MAX_THREADS`], or when the
+    /// threads cannot be started. The simulation keeps what it had.
+    pub fn set_threads(&mut self, threads: u32) -> Result<(), ThreadsError> {
+        if !(1..=MAX_THREADS).contains(&threads) {
+            return Err(ThreadsError::OutOfRange(threads));
+        }
+        if threads != self.threads() {
+            self.workers = match threads {
+                1 => None,
+                _ => Some(Workers::new(threads)?),
+            };
+        }
+        Ok(())
+    }
+
+    /// The threads the decide systems run on.
+    pub fn threads(&self) -> u32 {
+        self.workers.as_ref().map_or(1, Workers::threads)
+    }
+
+    /// **For tests.** Replaces the rows a tick needs beside its largest system
+    /// to go to the worker threads (16384, see [`Sim::set_threads`]); with `0`
+    /// every tick with two or more due decide systems goes there. A test of a
+    /// small game uses it to run its systems side by side at all. It chooses
+    /// only where the systems run: it is not state, and no result, hash, save
+    /// or replay depends on it. It does nothing on one thread. Not a setting
+    /// for players: nothing in the engine's command line or configuration
+    /// reaches it.
+    #[doc(hidden)]
+    pub fn set_dispatch_threshold(&mut self, rows: u64) {
+        self.dispatch_threshold = rows;
     }
 
     /// Verifies the caches (see [`crate::verify`]) after every `every`-th tick;
@@ -1394,33 +1467,67 @@ impl Sim {
             .any(|(system, _)| system.phase() == Phase::Decide)
         {
             let snapshot = self.world.snapshot();
-            for (system, slice) in &due {
-                let SystemFn::Decide(run) = system.run else {
-                    continue;
-                };
-                let ctx = DecideCtx {
-                    snapshot: &snapshot,
-                    access: system.access(),
+            // Set when a system failed or panicked on a worker.
+            let mut failed_on_workers = Vec::new();
+            // With a probe the systems report as they run: one after the other.
+            let tried = match &self.workers {
+                Some(workers) if self.probe.is_none() => decide_on_workers(
+                    workers,
+                    &mut self.observers,
+                    &snapshot,
                     info,
-                    slice: *slice,
-                    system: system.id(),
-                    seed: self.config.seed,
-                    probe: self.probe.as_ref(),
-                };
-                let mut sink = EffectSink::new(system.id());
-                self.observers
-                    .system(system.id(), system.name(), Stage::Decide, Boundary::Begin);
-                let ran = run(&ctx, &mut sink);
-                self.observers
-                    .system(system.id(), system.name(), Stage::Decide, Boundary::End);
-                ran.map_err(|source| TickError::System {
-                    name: system.name(),
-                    source,
-                })?;
-                let emitted = sink.into_emitted();
-                pending.extend(emitted.effects);
-                asked.extend(emitted.commands);
-                report.decide_systems_run += 1;
+                    self.config.seed,
+                    &due,
+                    self.dispatch_threshold,
+                )
+                .map_err(|failed| failed_on_workers = failed)
+                .ok(),
+                _ => None,
+            };
+            if let Some(tried) = tried {
+                for emitted in tried {
+                    pending.extend(emitted.effects);
+                    asked.extend(emitted.commands);
+                    report.decide_systems_run += 1;
+                }
+            } else {
+                for (system, slice) in &due {
+                    let SystemFn::Decide(run) = system.run else {
+                        continue;
+                    };
+                    let ctx = DecideCtx {
+                        snapshot: &snapshot,
+                        access: system.access(),
+                        info,
+                        slice: *slice,
+                        system: system.id(),
+                        seed: self.config.seed,
+                        probe: self.probe.as_ref(),
+                    };
+                    let mut sink = EffectSink::new(system.id());
+                    self.observers.system(
+                        system.id(),
+                        system.name(),
+                        Stage::Decide,
+                        Boundary::Begin,
+                    );
+                    let ran = run(&ctx, &mut sink);
+                    self.observers
+                        .system(system.id(), system.name(), Stage::Decide, Boundary::End);
+                    ran.map_err(|source| TickError::System {
+                        name: system.name(),
+                        source,
+                    })?;
+                    let emitted = sink.into_emitted();
+                    pending.extend(emitted.effects);
+                    asked.extend(emitted.commands);
+                    report.decide_systems_run += 1;
+                }
+                // Every system ran here, so what failed on a worker did so only
+                // there.
+                for system in failed_on_workers {
+                    self.observers.decide_repeated(system.id(), system.name());
+                }
             }
             // Dropped here: applying effects must not copy chunks the snapshot shares.
         }
@@ -1594,6 +1701,103 @@ impl Sim {
         }
         Ok(())
     }
+}
+
+/// One due decide system, to be run on a worker.
+struct DecideJob<'a> {
+    system: &'a RegisteredSystem,
+    run: DecideFn,
+    slice: Slice,
+    span: Option<Box<dyn SystemSpan>>,
+}
+
+/// The rows of the tables `system` declares, its share of them when staggered.
+fn declared_rows(snapshot: &Snapshot, system: &RegisteredSystem, slice: Slice) -> u64 {
+    let rows: u64 = system
+        .access()
+        .tables()
+        .map(|table| snapshot.as_world().live_rows(table))
+        .sum();
+    rows / slice.count().max(1)
+}
+
+/// Runs the due decide systems on the workers and returns what each emitted, in
+/// registration order, after telling the observer of them in that order.
+///
+/// An error, with the observer told of no stage, when the caller has to run them
+/// one by one: empty when the tick is not worth the workers, otherwise the
+/// systems that failed or panicked on one.
+fn decide_on_workers<'a>(
+    workers: &Workers,
+    observers: &mut Observers,
+    snapshot: &Snapshot,
+    info: &TickInfo,
+    seed: u64,
+    due: &[(&'a RegisteredSystem, Slice)],
+    threshold: u64,
+) -> Result<Vec<Emitted>, Vec<&'a RegisteredSystem>> {
+    let rows = due
+        .iter()
+        .filter(|(system, _)| system.phase() == Phase::Decide)
+        .map(|&(system, slice)| declared_rows(snapshot, system, slice));
+    if !worth_dispatching(rows, threshold) {
+        return Err(Vec::new());
+    }
+    let mut jobs: Vec<DecideJob<'a>> = due
+        .iter()
+        .filter_map(|&(system, slice)| match system.run {
+            SystemFn::Decide(run) => Some(DecideJob {
+                system,
+                run,
+                slice,
+                span: None,
+            }),
+            SystemFn::Exclusive(_) => None,
+        })
+        .collect();
+    for job in &mut jobs {
+        job.span = observers.decide_span(job.system.id(), job.system.name());
+    }
+    let tried = workers.try_all(&mut jobs, |job| {
+        let ctx = DecideCtx {
+            snapshot,
+            access: job.system.access(),
+            info,
+            slice: job.slice,
+            system: job.system.id(),
+            seed,
+            probe: None,
+        };
+        let mut sink = EffectSink::new(job.system.id());
+        if let Some(span) = job.span.as_mut() {
+            span.boundary(Boundary::Begin);
+        }
+        let ran = (job.run)(&ctx, &mut sink);
+        if let Some(span) = job.span.as_mut() {
+            span.boundary(Boundary::End);
+        }
+        ran.ok()?;
+        Some(sink.into_emitted())
+    });
+    if tried.iter().any(Option::is_none) {
+        return Err(jobs
+            .iter()
+            .zip(&tried)
+            .filter(|(_, emitted)| emitted.is_none())
+            .map(|(job, _)| job.system)
+            .collect());
+    }
+    for job in jobs {
+        match job.span {
+            Some(span) => span.join(),
+            None => {
+                let (id, name) = (job.system.id(), job.system.name());
+                observers.system(id, name, Stage::Decide, Boundary::Begin);
+                observers.system(id, name, Stage::Decide, Boundary::End);
+            }
+        }
+    }
+    Ok(tried.into_iter().flatten().collect())
 }
 
 /// What the effects of one entity take from the allocators the engine hands out

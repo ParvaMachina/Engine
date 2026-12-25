@@ -36,8 +36,8 @@ use super::hosted::{self, Hosted, Watch};
 use super::outputs::{self, PlannedFile};
 use super::settings::{self, RunSettingsArgs, Settings};
 use super::{
-    ContentArgs, ContentInfo, DiagnosticOut, GameInfo, LogLevel, hash, identity, load_content,
-    path_text, read_file, save_error, write_file,
+    ContentArgs, ContentInfo, DiagnosticOut, GameInfo, LogLevel, ThreadsArgs, hash, identity,
+    load_content, path_text, read_file, save_error, write_file,
 };
 use crate::codes::{self, ErrorCode};
 use crate::game::{DEFAULT_SCENARIO, Game, SimStart};
@@ -86,6 +86,9 @@ pub struct RunArgs {
     /// Content layers.
     #[command(flatten)]
     pub content: ContentArgs,
+    /// The threads of the decide systems.
+    #[command(flatten)]
+    pub threads: ThreadsArgs,
     /// Write the run as a replay file.
     #[arg(long, value_name = "FILE")]
     pub replay_out: Option<PathBuf>,
@@ -915,6 +918,7 @@ fn execute(
         ));
     }
     settings.apply_to(&mut sim);
+    args.threads.apply_to(&mut sim)?;
     let identity = identity(game, &loaded.db);
     let content = ContentInfo::of(&loaded.db);
 

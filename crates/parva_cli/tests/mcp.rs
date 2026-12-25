@@ -710,6 +710,7 @@ fn every_flag_a_tool_passes_is_a_flag_of_its_command() {
             json!({
                 "years": 1, "seed": 2, "scenario": "s", "content": content,
                 "save_out": "new.prvs", "replay_out": "new.prvr", "hash_interval": 3,
+                "threads": 2,
             }),
         ),
         (
@@ -749,7 +750,7 @@ fn every_flag_a_tool_passes_is_a_flag_of_its_command() {
         (
             "verify_replay",
             "replay",
-            json!({ "file": file, "content": content, "ignore_identity": true }),
+            json!({ "file": file, "content": content, "ignore_identity": true, "threads": 2 }),
         ),
         (
             "bisect_replay",

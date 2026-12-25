@@ -29,7 +29,7 @@ use crate::codes;
 use crate::exit;
 use crate::game::Game;
 use crate::output::{CliError, Done, Render, SCHEMA_VERSION};
-use parva_sim::MAX_QUERY_LIMIT;
+use parva_sim::{MAX_QUERY_LIMIT, MAX_THREADS};
 
 /// The targets of `schema`, as written on the command line.
 const SCHEMA_TARGETS: [&str; 5] = ["content", "docs", "errors", "output <command>", "rules"];
@@ -41,9 +41,12 @@ const RANGES: &[(&str, &str, u64, u64)] = &[
     ("run", "years", 0, MAX_YEARS as u64),
     ("run", "ticks", 0, MAX_TICKS),
     ("run", "ticks_per_second", 1, MAX_PACE),
+    ("run", "threads", 1, MAX_THREADS as u64),
     ("bench", "years", 0, MAX_YEARS as u64),
     ("bench", "ticks", 0, MAX_TICKS),
     ("bench", "warmup_ticks", 0, MAX_TICKS),
+    ("bench", "threads", 1, MAX_THREADS as u64),
+    ("replay", "threads", 1, MAX_THREADS as u64),
     ("bisect", "limit", 1, MAX_BISECT_LIMIT as u64),
     ("query", "limit", 1, MAX_QUERY_LIMIT as u64),
     ("diff", "limit", 1, MAX_DIFF_LIMIT as u64),

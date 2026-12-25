@@ -685,6 +685,9 @@ struct RunArguments {
     replay_out: Option<String>,
     /// Keep every N-th tick hash in the replay.
     hash_interval: Option<u64>,
+    /// Threads the decide systems run on (default 1); the hashes do not depend
+    /// on it.
+    threads: Option<u32>,
 }
 
 /// The state a tool reads: a save, or a replay played to a tick.
@@ -775,6 +778,9 @@ struct VerifyArguments {
     content: Option<Vec<String>>,
     /// Play a replay recorded with other content or another map.
     ignore_identity: Option<bool>,
+    /// Threads the decide systems run on (default 1); the hashes do not depend
+    /// on it.
+    threads: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -928,6 +934,7 @@ fn run_simulation(
         }
     }
     call.number("--hash-interval", arguments.hash_interval);
+    call.number("--threads", arguments.threads);
     // The command keeps its crash bundle in the work directory and reads no
     // configuration of the user.
     let data = shared.data_dir()?;
@@ -1009,6 +1016,7 @@ fn verify(shared: &Shared, arguments: VerifyArguments, call: &mut Invocation) ->
     call.positional(file);
     call.layers(&shared.area, "--content", arguments.content)?;
     call.switch("--ignore-identity", arguments.ignore_identity);
+    call.number("--threads", arguments.threads);
     Ok(())
 }
 

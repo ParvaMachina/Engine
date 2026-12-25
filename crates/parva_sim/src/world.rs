@@ -95,6 +95,13 @@ impl World {
         Ok(())
     }
 
+    /// The live rows of the table called `name`; `0` without one.
+    pub(crate) fn live_rows(&self, name: &str) -> u64 {
+        self.tables
+            .get(name)
+            .map_or(0, |table| table.live_rows() as u64)
+    }
+
     /// The name of the table tagged `tag`, if the world has one.
     pub fn table_by_tag(&self, tag: TableTag) -> Option<&'static str> {
         self.tags.get(&tag).copied()

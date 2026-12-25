@@ -69,6 +69,8 @@
 //! - [`shuffle`]: effects and exclusive systems in a random order that keeps the
 //!   declared conflicts ([`Shuffle`]), to find a dependence the declarations miss;
 //! - [`verify`]: every cache recomputed from scratch and compared ([`Verifiable`]);
+//! - [`Sim::set_threads`]: the decide systems on several threads, with the same
+//!   results and hashes as on one;
 //! - [`Sim::rewind_to`]: back to an earlier state, which a host's timeline seeks with.
 //!
 //! The crate root enforces the determinism rules of ADR-010: no floating-point
@@ -79,9 +81,6 @@
 
 // The derive expands to `::parva_sim::...` paths; this makes them resolve inside the crate too.
 extern crate self as parva_sim;
-
-// Keeps the unused dependency lint quiet until the parallel executor uses it.
-use rayon as _;
 
 pub mod arena;
 pub mod attribution;
@@ -103,6 +102,7 @@ pub mod log;
 pub mod notify;
 pub mod observe;
 pub mod pair;
+mod parallel;
 pub mod payload;
 pub mod preview;
 pub mod process;
@@ -166,9 +166,10 @@ pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash
 pub use notify::{AnyRowId, Notification, NotificationBatch};
 pub use observe::{
     Boundary, ChunkHashes, ChunkIdentities, DirtyChunk, IndexMemory, LogMemory, QueueMemory,
-    SimMemory, Stage, TableMemory, TickObserver, TickPhase, WorldMemory,
+    SimMemory, Stage, SystemSpan, TableMemory, TickObserver, TickPhase, WorldMemory,
 };
 pub use pair::{PairError, PairIndex};
+pub use parallel::{MAX_THREADS, ThreadsError};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
 pub use payload::{

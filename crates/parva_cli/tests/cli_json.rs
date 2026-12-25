@@ -1191,6 +1191,33 @@ fn bisect_rejects_a_trace_that_is_not_one() {
     assert_failure(&out, &value, "trace.invalid");
 }
 
+/// `--against-content` belongs to `--against`; beside `--trace` it would be read
+/// by nothing.
+#[test]
+fn bisect_rejects_against_content_beside_a_trace() {
+    let dir = scratch("bisect_trace_content");
+    let (replay, trace) = recorded_run(&dir, &[]);
+    let alt = fixtures().join("content_alt");
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&trace),
+            "--against-content",
+            p(&alt),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+    assert_eq!(out.code, exit::USAGE);
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--against-content"), "{message}");
+}
+
 // --- a game that panics ---------------------------------------------------------------
 
 /// A panic in a tick is a failure like any other: one JSON document, the

@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use parva_cli::Io;
 
 fn main() -> ExitCode {
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let (mut out, mut err) = (stdout.lock(), stderr.lock());
+    // Not locked for the run, as in `parva_cli::game_main`: a worker thread that
+    // writes to a stream the caller holds would wait for it, and the caller waits
+    // for the worker.
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     ExitCode::from(stress::run(
         std::env::args_os(),
         &mut Io {
