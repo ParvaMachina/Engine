@@ -1,4 +1,4 @@
-//! A bounded cache of shortest-path trees.
+//! A cache of shortest-path trees with a budget in bytes.
 //!
 //! The cache keeps one [`PathTree`] per `(map, mover class, restriction, overrides, origin)`.
 //! A tree answers every destination from its origin, so the AI evaluating many candidate
@@ -13,9 +13,14 @@
 //! A search is a pure function of its key, so what the cache returns is exactly what a
 //! fresh search returns, whether an entry was just built, found, or evicted and rebuilt.
 //! Eviction is least-recently-used on a logical counter owned by the cache (no clock), so
-//! the set of cached trees depends only on the sequence of calls. The number of trees is
-//! bounded; each tree takes about 22 bytes per province.
+//! the set of cached trees depends only on the sequence of calls.
+//!
+//! The bound is a budget in bytes, so one number holds for maps of any size. A tree is
+//! charged its [`PathTree::memory_bytes`] (about 22 bytes per province) plus the fixed size
+//! of its entry; the bookkeeping of the ordered map and of the allocator is not counted. A
+//! tree larger than the whole budget is handed to the caller and not kept.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use parva_det::Fx;
@@ -23,8 +28,9 @@ use parva_det::Fx;
 use crate::graph::ProvinceId;
 use crate::path::{NavQuery, PathTree, WeightedPath, shortest_path_tree};
 
-/// Capacity of [`PathCache::default`].
-pub const DEFAULT_CAPACITY: usize = 64;
+/// Budget of [`PathCache::default`], in bytes: 64 MiB, about a hundred trees on a map of
+/// 30,000 provinces.
+pub const DEFAULT_BUDGET: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CacheKey {
@@ -52,10 +58,17 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
+/// What an entry holding `tree` is charged against the budget.
+fn charge(tree: &PathTree) -> usize {
+    size_of::<CacheKey>() + size_of::<Entry>() + tree.memory_bytes()
+}
+
 /// A bounded, deterministic cache of [`PathTree`]s. See the [module docs](self).
 #[derive(Clone, Debug)]
 pub struct PathCache {
-    capacity: usize,
+    budget: usize,
+    /// The charges of the entries, never more than `budget`.
+    used: usize,
     entries: BTreeMap<CacheKey, Entry>,
     clock: u64,
     stats: CacheStats,
@@ -63,24 +76,31 @@ pub struct PathCache {
 
 impl Default for PathCache {
     fn default() -> Self {
-        PathCache::new(DEFAULT_CAPACITY)
+        PathCache::with_budget(DEFAULT_BUDGET)
     }
 }
 
 impl PathCache {
-    /// A cache holding at most `capacity` trees (at least one).
-    pub fn new(capacity: usize) -> PathCache {
+    /// A cache holding at most `budget` bytes of trees. With a budget too small for one
+    /// tree it keeps none and every query searches.
+    pub fn with_budget(budget: usize) -> PathCache {
         PathCache {
-            capacity: capacity.max(1),
+            budget,
+            used: 0,
             entries: BTreeMap::new(),
             clock: 0,
             stats: CacheStats::default(),
         }
     }
 
-    /// The most trees held at once.
-    pub fn capacity(&self) -> usize {
-        self.capacity
+    /// The most bytes held at once.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// The bytes charged for the trees held now; never more than [`budget`](Self::budget).
+    pub fn used_bytes(&self) -> usize {
+        self.used
     }
 
     /// The trees held now.
@@ -101,11 +121,13 @@ impl PathCache {
     /// Drops every tree; the statistics are kept.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.used = 0;
     }
 
     /// The tree of cheapest routes from `from`, built on first use; `None` when `from` is not
-    /// a province of the map.
-    pub fn tree(&mut self, query: &NavQuery<'_>, from: ProvinceId) -> Option<&PathTree> {
+    /// a province of the map. The tree is borrowed from the cache, or owned by the caller
+    /// when it does not fit in the budget.
+    pub fn tree(&mut self, query: &NavQuery<'_>, from: ProvinceId) -> Option<Cow<'_, PathTree>> {
         let key = CacheKey {
             map: query.map().fingerprint(),
             profile: query.profile().fingerprint(),
@@ -120,9 +142,14 @@ impl PathCache {
         } else {
             let tree = shortest_path_tree(query, from)?;
             self.stats.misses += 1;
-            if self.entries.len() >= self.capacity {
+            let size = charge(&tree);
+            if size > self.budget {
+                return Some(Cow::Owned(tree));
+            }
+            while size > self.budget - self.used {
                 self.evict_least_recently_used();
             }
+            self.used += size;
             self.entries.insert(
                 key,
                 Entry {
@@ -133,7 +160,7 @@ impl PathCache {
         }
         let entry = self.entries.get_mut(&key)?;
         entry.last_used = now;
-        Some(&entry.tree)
+        Some(Cow::Borrowed(&entry.tree))
     }
 
     fn evict_least_recently_used(&mut self) {
@@ -144,8 +171,8 @@ impl PathCache {
             .iter()
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| *key);
-        if let Some(key) = victim {
-            self.entries.remove(&key);
+        if let Some(entry) = victim.and_then(|key| self.entries.remove(&key)) {
+            self.used -= charge(&entry.tree);
             self.stats.evictions += 1;
         }
     }

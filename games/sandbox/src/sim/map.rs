@@ -73,8 +73,9 @@ pub const MARCH_COST_ATTR: &str = "march_permille";
 /// The key of the link kind no army crosses.
 pub const RIDGE_KIND: &str = "ridge";
 
-/// Route trees remembered: more than the map has provinces, so none is evicted.
-const ROUTE_CACHE_CAPACITY: usize = 1024;
+/// Bytes of route trees remembered: room for a tree from every province of this map, so
+/// none is evicted.
+const ROUTE_CACHE_BUDGET: usize = 32 * 1024 * 1024;
 
 /// Everything a route search reads of the map: the costs and the restrictions
 /// that follow from its geography.
@@ -143,7 +144,7 @@ pub struct MapRoutes {
 impl Default for MapRoutes {
     fn default() -> Self {
         MapRoutes {
-            cache: Mutex::new(PathCache::new(ROUTE_CACHE_CAPACITY)),
+            cache: Mutex::new(PathCache::with_budget(ROUTE_CACHE_BUDGET)),
         }
     }
 }
@@ -204,4 +205,22 @@ pub fn center_distance_squared(graph: &MapGraph, a: u32, b: u32) -> Option<i64> 
     let dx = i64::from(a.center[0]) - i64::from(b.center[0]);
     let dy = i64::from(a.center[1]) - i64::from(b.center[1]);
     Some(dx * dx + dy * dy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_route_cache_holds_a_tree_from_every_province() {
+        let navigation = navigation().unwrap();
+        let query = navigation.query();
+        let mut cache = PathCache::with_budget(ROUTE_CACHE_BUDGET);
+        let provinces = navigation.map.graph().provinces();
+        for province in provinces {
+            assert!(cache.tree(&query, province.id).is_some());
+        }
+        assert_eq!(cache.len(), provinces.len());
+        assert_eq!(cache.stats().evictions, 0);
+    }
 }

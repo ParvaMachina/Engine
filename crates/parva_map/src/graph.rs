@@ -32,7 +32,7 @@ pub(crate) mod fx_raw {
 pub struct ProvinceId(pub u16);
 
 /// What a province is made of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProvinceKind {
     /// Land.
     Land,
