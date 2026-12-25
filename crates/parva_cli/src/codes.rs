@@ -273,6 +273,24 @@ pub const STATE_TICK_RANGE: ErrorCode = entry(
     exit::USAGE,
     "the requested tick is outside the range the file spans, or too many ticks away for a command to play",
 );
+/// An experiment file of the laboratory that cannot be used.
+pub const LAB_INVALID_EXPERIMENT: ErrorCode = entry(
+    "lab.invalid_experiment",
+    exit::INPUT,
+    "an experiment file is not valid; the message and the details say where",
+);
+/// A directory that holds other runs than the ones asked for.
+pub const LAB_OUTPUT_MISMATCH: ErrorCode = entry(
+    "lab.output_mismatch",
+    exit::INPUT,
+    "the output directory holds runs of another experiment, build or content, or files that are no runs; `--force` starts over in a laboratory's own directory only",
+);
+/// A seed of a lab run that did not reach the end.
+pub const LAB_SEED_FAILED: ErrorCode = entry(
+    "lab.seed_failed",
+    exit::FAILURE,
+    "one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it",
+);
 /// A bug in the tool.
 pub const INTERNAL: ErrorCode = entry(
     "internal.error",
@@ -296,6 +314,9 @@ pub const CATALOGUE: &[ErrorCode] = &[
     IO_READ,
     IO_OVERWRITE,
     IO_WRITE,
+    LAB_INVALID_EXPERIMENT,
+    LAB_OUTPUT_MISMATCH,
+    LAB_SEED_FAILED,
     MODE_DEV_ONLY,
     QUERY_EXPRESSION,
     QUERY_REJECTED,

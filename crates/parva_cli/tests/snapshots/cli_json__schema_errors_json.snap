@@ -258,6 +258,21 @@ expression: value
           "summary": "a file could not be written"
         },
         {
+          "code": "lab.invalid_experiment",
+          "exit_code": 3,
+          "summary": "an experiment file is not valid; the message and the details say where"
+        },
+        {
+          "code": "lab.output_mismatch",
+          "exit_code": 3,
+          "summary": "the output directory holds runs of another experiment, build or content, or files that are no runs; `--force` starts over in a laboratory's own directory only"
+        },
+        {
+          "code": "lab.seed_failed",
+          "exit_code": 1,
+          "summary": "one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it"
+        },
+        {
           "code": "mode.dev_only",
           "exit_code": 2,
           "summary": "a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev`"

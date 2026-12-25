@@ -160,7 +160,14 @@ fn assert_failure(out: &Out, value: &Value, code: &str) {
 /// crate directory, path separators, timings and the size of a replay (it names
 /// the build that recorded it).
 fn normalise(value: &mut Value, scratch: Option<&Path>) {
-    const TIMINGS: [&str; 5] = ["total_ns", "ticks_per_second", "p50_ns", "p99_ns", "max_ns"];
+    const TIMINGS: [&str; 6] = [
+        "total_ns",
+        "ticks_per_second",
+        "p50_ns",
+        "p99_ns",
+        "max_ns",
+        "wall_ms",
+    ];
     match value {
         Value::String(text) => {
             let mut result = text.replace('\\', "/");
@@ -3242,6 +3249,53 @@ fn the_catalogue_is_consistent() {
     assert_eq!(exits, sorted_exits, "exit codes are ascending and unique");
 }
 
+// --- lab ------------------------------------------------------------------------------
+
+#[test]
+fn lab_run_reports_the_seeds_it_played() {
+    let dir = scratch("lab");
+    let experiment = dir.join("experiment.jsonc");
+    std::fs::write(
+        &experiment,
+        r#"{ "name": "open", "years": 1, "seeds": { "count": 2 },
+  "metrics": [ { "id": "open", "table": "region", "where": "region.open", "fold": "count" } ] }"#,
+    )
+    .unwrap();
+    let out = dir.join("runs");
+    let args = [
+        "lab",
+        "run",
+        p(&experiment),
+        "--out",
+        p(&out),
+        "--jobs",
+        "2",
+    ];
+    let (code, value) = json_of(&clean(), OutputCommand::LabRun, &args);
+    assert_eq!(code, 0, "{value}");
+    snapshot("lab_run_json", value, Some(&dir));
+
+    // Every failure of the command keeps to the published schema.
+    let failure = |subject: &TestGame, args: &[&str], code: &str| {
+        let mut argv = args.to_vec();
+        argv.extend(["--format", "json"]);
+        let out = game(subject, &argv);
+        let value = envelope(&out, OutputCommand::LabRun);
+        assert_failure(&out, &value, code);
+    };
+    std::fs::write(
+        &experiment,
+        r#"{ "name": "other", "years": 1, "seeds": { "count": 2 } }"#,
+    )
+    .unwrap();
+    failure(&clean(), &args, "lab.output_mismatch");
+    let mut forced = args.to_vec();
+    forced.push("--force");
+    failure(&panicky(), &forced, "lab.seed_failed");
+    std::fs::write(&experiment, "{}").unwrap();
+    failure(&clean(), &args, "lab.invalid_experiment");
+}
+
 // --- capabilities and schema docs ----------------------------------------------------
 
 fn scoped() -> TestGame {
@@ -3283,7 +3337,10 @@ fn capabilities_lists_every_command_and_schema() {
         let name = command.name();
         if !matches!(
             command,
-            OutputCommand::BakeMap | OutputCommand::GenMap | OutputCommand::SaveDump
+            OutputCommand::BakeMap
+                | OutputCommand::GenMap
+                | OutputCommand::SaveDump
+                | OutputCommand::LabRun
         ) {
             assert!(
                 commands.contains(&name),
@@ -3295,7 +3352,13 @@ fn capabilities_lists_every_command_and_schema() {
     }
     assert_eq!(commands.len(), OutputCommand::ALL.len() - 3);
     for command in result["commands"].as_array().unwrap() {
-        assert_eq!(command["output_schema"], command["name"], "{command}");
+        // `lab` has no output of its own; its subcommands do.
+        if command["name"] == "lab" {
+            assert_eq!(command["output_schema"], Value::Null, "{command}");
+            assert_eq!(command["subcommands"][0]["output_schema"], "lab-run");
+        } else {
+            assert_eq!(command["output_schema"], command["name"], "{command}");
+        }
     }
     let run = &result["commands"].as_array().unwrap()[0];
     let flags: Vec<&str> = run["arguments"]

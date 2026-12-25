@@ -94,6 +94,31 @@ pub(crate) fn catch_sim<T>(sim: &mut Sim, f: impl FnOnce(&mut Sim) -> T) -> Resu
         .map_err(|payload| sim_panic(sim.tick(), &panic_text(payload.as_ref())))
 }
 
+/// Runs `f` on a worker thread of a command: as in the command itself, a panic
+/// prints nothing and becomes an error.
+pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> Result<T, CliError> {
+    let _quiet = Quiet::new();
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| panic_error(payload.as_ref()))
+}
+
+/// The error for a panic nothing narrower caught.
+fn panic_error(payload: &(dyn std::any::Any + Send)) -> CliError {
+    match payload.downcast_ref::<GamePanic>() {
+        Some(panic) => CliError::new(
+            codes::GAME_PANICKED,
+            format!(
+                "the game panicked in `{}`: {}",
+                panic.callback, panic.message
+            ),
+        )
+        .with_details(serde_json::json!({ "callback": panic.callback })),
+        None => CliError::new(
+            codes::INTERNAL,
+            format!("the command panicked: {}", panic_text(payload)),
+        ),
+    }
+}
+
 /// Runs a whole command and returns its exit code. A panic that nothing
 /// narrower caught is reported as `internal.error` in the command's format.
 pub(crate) fn contain(
@@ -105,23 +130,7 @@ pub(crate) fn contain(
     let _quiet = Quiet::new();
     match catch_unwind(AssertUnwindSafe(|| run(&mut *io))) {
         Ok(code) => code,
-        Err(payload) => {
-            let error = match payload.downcast_ref::<GamePanic>() {
-                Some(panic) => CliError::new(
-                    codes::GAME_PANICKED,
-                    format!(
-                        "the game panicked in `{}`: {}",
-                        panic.callback, panic.message
-                    ),
-                )
-                .with_details(serde_json::json!({ "callback": panic.callback })),
-                None => CliError::new(
-                    codes::INTERNAL,
-                    format!("the command panicked: {}", panic_text(payload.as_ref())),
-                ),
-            };
-            emit_error(command, format, error, io)
-        }
+        Err(payload) => emit_error(command, format, panic_error(payload.as_ref()), io),
     }
 }
 

@@ -4,7 +4,7 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 
 | Binary | Commands | Built with |
 |---|---|---|
-| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
+| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab` | `cargo run -p sandbox [--no-default-features] -- <command>` |
 | `parva` (no game) | `bake-map`, `gen-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
 `sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
@@ -317,6 +317,57 @@ The report has the tick time (p50, p99, max, mean); the same per phase of the ti
 #### The `memory` section
 
 `bench` and `inspect` report the bytes the data takes: `total_bytes`; `tables`, each with `rows`, `column_bytes` (every column, history rings and the slot allocator included) and `indexes` (one per relation column, `$pair` for a pair table, with `entries` and `bytes`); `queue` (the scheduled events and their payloads); and `logs` (`command_records`, `command_records_dropped`, `command_bytes`, `tick_hashes`, `tick_hash_bytes`), which is `null` for a save. They count cells, keys, records and payloads, not the allocator's overhead or the slack of the trees, so they are below the memory use of the process.
+
+### `sandbox lab run <EXPERIMENT>`
+
+The balance laboratory: plays many seeds of the game, measures each the same way and leaves the series in a directory.
+
+| Option | Meaning |
+|---|---|
+| `--out <DIR>` | The directory of the runs; made when it does not exist. Required. |
+| `--content <DIR>` | A content layer directory; repeat for more, base first. |
+| `--jobs <N>` | Worker threads, `1` to `256` (default: the processors of the machine). The runs do not depend on it. |
+| `--max-seconds <SECONDS>` | Start no further seed after this long. The seeds already started run to their end and at least one seed is played, so repeating the call always makes progress; `result.complete` says whether every seed has a run. |
+| `--force` | Discard the runs the directory holds and start over. Only a directory whose `manifest.json` is the laboratory's is cleared; see *Resuming*. |
+
+```console
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/balance
+default-balance: 200 of 200 seed(s) done, 200 played in this call with 12 thread(s), 93202 ms
+runs in /tmp/balance
+```
+
+#### The experiment file
+
+A JSONC file of at most 1 MiB. An unknown key is an error, and every problem of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example.
+
+| Key | Meaning |
+|---|---|
+| `name` | 1 to 64 characters. Required. |
+| `years` | Simulated years of every run, `1` to `10000`. Required. |
+| `seeds` | `{ "from": 1, "count": 200 }`: the seeds `from`, `from + 1`, ... `from` defaults to `1`, `count` is at most `100000`. Required. |
+| `sample_every_years` | Years between two samples (default: `years`). A series is sampled at the start (year `0`), every so many years and at the end; at most 1001 samples. |
+| `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game; `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
+| `expect` | At most 256 of `{ "metric", "at", "stat", "min", "max" }`: bounds on the distribution over the seeds. `at` is `"end"` or a sample year; `stat` is `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max` or `mean`; `min` and `max` (at least one) are whole numbers or decimals in a string (`"2.5"`). `lab run` checks that they are well formed and records them; it does not evaluate them. |
+
+Seeds times samples times metrics is at most 20000000.
+
+#### The output directory
+
+| File | Content |
+|---|---|
+| `manifest.json` | What the runs are of: `format` (`parva-lab-1`), `game`, `game_version`, `build` (a hash of the executable), `content_fingerprint`, `map_fingerprint`, `sample_years` and the `experiment`. |
+| `runs.jsonl` | One line per seed, in seed order: `seed`, `ticks`, `final_hash` (what `run --seed <seed> --years <years>` prints), `events_run` (scheduled events), `commands` (`applied` and `rejected` per command kind), `series` (per metric its values at `sample_years`, as decimal text, `null` where `mean`, `min` or `max` had no row), `saturated` (metrics of which a sum did not fit) and `error` (`null`, or `tick`, `code` and `message` of a seed that failed). |
+| `timing.json` | `wall_ms` of all calls and `ms` per seed. |
+
+`manifest.json` and `runs.jsonl` hold no time: they are the same bytes whatever `--jobs` was and however often the work was resumed. While seeds run, their lines are appended as they end; at the end of a call the file is rewritten in seed order.
+
+**Resuming:** the same command plays only the seeds that have no line. A last line without a newline, left by a killed process, is dropped and its seed runs again. If a line cannot be written (a full disk), no further line is appended, the file is cut back to its last whole line and the command exits with `io.write_failed`; the same command then continues. A line that is no run of the experiment is refused with `lab.output_mismatch`, which names it; deleting that line keeps the others. Do not run two calls on one directory at the same time.
+
+A directory is resumed when its `manifest.json` matches in everything but `experiment.expect`. A change of the expectations alone keeps the runs: the manifest is replaced and `report.json` and `series.csv`, which were judged by the old ones, are removed. Anything else that differs (experiment, build, content or map) is `lab.output_mismatch`, and `--force` starts over. It removes `runs.jsonl`, `timing.json`, `report.json` and `series.csv` only where `manifest.json` has a `format` that starts with `parva-lab-`. A directory that has one of these files without such a manifest (none, another tool's, or one that cannot be read), or that has a link or a directory under one of the names, is refused with and without `--force` and left as it is: choose another directory.
+
+**Failed seeds:** a seed whose tick fails or panics gets a line with its `error` and the other seeds go on. The command then exits `1` with `lab.seed_failed`; `result.failures` lists the first twenty with a command that reproduces each. A failure is a result: it is not played again.
+
+The JSON `result` (`schema output lab-run`; the `command` of the document is `lab-run`, also for a usage error; a command line that names no subcommand of `lab` is `parse`) carries the game, the content summary, the experiment's name, `out`, the paths `manifest`, `runs` and `timing`, `jobs`, `total`, `done`, `ran`, `complete`, `failed`, `failures` and `wall_ms`.
 
 ## parva
 

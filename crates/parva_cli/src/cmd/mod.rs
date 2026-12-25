@@ -4,7 +4,7 @@
 //!
 //! - a game's binary calls [`run_game`]: `run`, `validate`, `replay`, `bisect`,
 //!   `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`,
-//!   `schema`, `bench`, all of which need the game;
+//!   `schema`, `bench`, `lab`, all of which need the game;
 //! - the `parva` binary calls [`run_tools`]: `bake-map`, `gen-map`, `save-dump`
 //!   and the game-independent parts of `schema`.
 //!
@@ -30,7 +30,7 @@ pub mod bake_map;
 pub mod bench;
 pub mod bisect;
 pub mod capabilities;
-mod cells;
+pub(crate) mod cells;
 mod columns;
 pub mod diff;
 pub mod explain;
@@ -38,6 +38,7 @@ mod explain_events;
 pub mod gen_map;
 mod hosted;
 pub mod inspect;
+pub mod lab;
 pub mod memory;
 mod outputs;
 mod playback;
@@ -139,6 +140,8 @@ enum GameCommand {
     Schema(schema::SchemaArgs),
     /// Time the simulation tick by tick.
     Bench(bench::BenchArgs),
+    /// Measure many seeds of the game: the balance laboratory.
+    Lab(lab::LabArgs),
 }
 
 /// The commands of the `parva` binary.
@@ -190,6 +193,9 @@ where
         GameCommand::Capabilities(_) => "capabilities",
         GameCommand::Schema(_) => "schema",
         GameCommand::Bench(_) => "bench",
+        GameCommand::Lab(args) => match args.command {
+            lab::LabCommand::Run(_) => "lab-run",
+        },
     };
     contain(name, format, io, |io| {
         let game = &Guarded(game);
@@ -210,12 +216,15 @@ where
             }
             GameCommand::Schema(args) => emit("schema", format, schema::run(Some(game), &args), io),
             GameCommand::Bench(args) => emit("bench", format, bench::run(game, &args), io),
+            GameCommand::Lab(args) => match args.command {
+                lab::LabCommand::Run(args) => emit(name, format, lab::run(game, &args), io),
+            },
         }
     })
 }
 
 /// The commands of a game's binary, for naming the command of a usage error.
-const GAME_COMMANDS: [&str; 12] = [
+const GAME_COMMANDS: [&str; 13] = [
     "run",
     "validate",
     "replay",
@@ -228,6 +237,7 @@ const GAME_COMMANDS: [&str; 12] = [
     "capabilities",
     "schema",
     "bench",
+    "lab",
 ];
 
 /// The commands of the `parva` binary.
@@ -290,13 +300,18 @@ fn parse<P: Parser>(args: &[OsString], known: &[&str], io: &mut Io<'_>) -> Resul
 }
 
 /// The command a command line that did not parse was aimed at: the first
-/// argument that names one, else `parse`.
+/// argument that names one, else `parse`. `lab` only groups commands, which are
+/// named after both words.
 fn command_from<'a>(args: &[OsString], known: &[&'a str]) -> &'a str {
-    args.iter()
-        .skip(1)
+    let mut rest = args.iter().skip(1);
+    let name = rest
         .find_map(|arg| known.iter().find(|name| arg.to_string_lossy() == **name))
-        .copied()
-        .unwrap_or("parse")
+        .copied();
+    match name {
+        Some("lab") if rest.any(|arg| arg == "run") => "lab-run",
+        Some("lab") | None => "parse",
+        Some(name) => name,
+    }
 }
 
 /// The `--format` asked for on a command line that did not parse.

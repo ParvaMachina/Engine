@@ -1,0 +1,42 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "lab-run",
+  "error": null,
+  "ok": true,
+  "result": {
+    "complete": true,
+    "content": {
+      "conflicts": 0,
+      "fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+      "kinds": [
+        {
+          "definitions": 3,
+          "kind": "region"
+        }
+      ],
+      "layers": [
+        "base"
+      ]
+    },
+    "done": 2,
+    "experiment": "open",
+    "failed": 0,
+    "failures": [],
+    "game": {
+      "id": "test-game",
+      "version": "0.1.0"
+    },
+    "jobs": 2,
+    "manifest": "<tmp>/runs/manifest.json",
+    "out": "<tmp>/runs",
+    "ran": 2,
+    "runs": "<tmp>/runs/runs.jsonl",
+    "timing": "<tmp>/runs/timing.json",
+    "total": 2,
+    "wall_ms": 0
+  },
+  "schema_version": 1
+}

@@ -154,11 +154,15 @@ fn arguments(command: &Command) -> Vec<ArgumentDoc> {
         .collect()
 }
 
-fn command_doc(command: &Command, top: bool) -> CommandDoc {
+fn command_doc(command: &Command, parent: Option<&str>) -> CommandDoc {
     let name = command.get_name().to_owned();
+    // A subcommand's documents carry both names, `lab-run` for `lab run`.
+    let full = parent.map_or_else(|| name.clone(), |parent| format!("{parent}-{name}"));
     CommandDoc {
-        output_schema: (top && OutputCommand::ALL.iter().any(|known| known.name() == name))
-            .then(|| name.clone()),
+        output_schema: OutputCommand::ALL
+            .iter()
+            .any(|known| known.name() == full)
+            .then(|| full.clone()),
         about: command
             .get_about()
             .map(ToString::to_string)
@@ -167,7 +171,7 @@ fn command_doc(command: &Command, top: bool) -> CommandDoc {
         subcommands: command
             .get_subcommands()
             .filter(|sub| sub.get_name() != "help")
-            .map(|sub| command_doc(sub, false))
+            .map(|sub| command_doc(sub, Some(&full)))
             .collect(),
         name,
     }
@@ -178,7 +182,7 @@ pub(crate) fn commands() -> Vec<CommandDoc> {
     GameCli::command()
         .get_subcommands()
         .filter(|sub| sub.get_name() != "help")
-        .map(|sub| command_doc(sub, true))
+        .map(|sub| command_doc(sub, None))
         .collect()
 }
 
