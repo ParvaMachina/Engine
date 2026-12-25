@@ -396,6 +396,7 @@ fn a_link_is_not_read_or_written_through() {
         "timing.json",
         "report.json",
         "series.csv",
+        "memory.json",
     ] {
         let path = out.join(name);
         let held = std::fs::read(&path).ok();
@@ -606,6 +607,38 @@ fn a_bad_experiment_is_refused_where_it_is_wrong_and_writes_nothing() {
         4,
         41,
         "fold",
+    );
+    let memory = |section: &str| {
+        format!(
+            "{{ \"name\": \"x\", \"years\": 10, \"sample_every_years\": 2, \"seeds\": {{ \"count\": 1 }},\n\"memory\": {section} }}"
+        )
+    };
+    check(&memory("[]"), 2, 11, "must be an object");
+    check(&memory(r#"{ "warmup": 1 }"#), 2, 13, "warmup");
+    check(&memory("{}"), 2, 11, "needs the key `warmup_years`");
+    check(
+        &memory(r#"{ "warmup_years": 11, "max_bytes_per_century": 1 }"#),
+        2,
+        29,
+        "from 0 to 10",
+    );
+    check(
+        &memory(r#"{ "warmup_years": 7, "max_bytes_per_century": 1 }"#),
+        2,
+        29,
+        "the series has 2",
+    );
+    check(
+        &memory(r#"{ "warmup_years": 6 }"#),
+        2,
+        11,
+        "needs the key `max_bytes_per_century`",
+    );
+    check(
+        &memory(r#"{ "warmup_years": 6, "max_bytes_per_century": -1 }"#),
+        2,
+        57,
+        "whole number",
     );
     check("{\n  \"name\": \"x\",\n}}", 3, 2, "");
     check(
@@ -1383,4 +1416,229 @@ fn text_of_a_directory_cannot_drive_the_terminal() {
     manifest["game"] = json!(HOSTILE);
     std::fs::write(&manifest_path, manifest.to_string()).unwrap();
     harmless(text_of(&game, &["lab", "report", p(&out)]), 3);
+}
+
+/// An experiment with a memory gate that any growth on this scale passes.
+const SOAK: &str = r#"
+{ "name": "soak", "years": 4, "sample_every_years": 1, "seeds": { "count": 2 },
+  "metrics": [ { "id": "open", "table": "region", "where": "region.open", "fold": "count" } ],
+  "memory": { "warmup_years": 1, "max_bytes_per_century": 1000000000000 } }
+"#;
+
+fn memory_log(dir: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap()
+}
+
+fn sampled_seeds(dir: &Path) -> Vec<u64> {
+    memory_log(dir)["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|seed| seed["seed"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn sampled_memory_has_a_file_of_its_own() {
+    let dir = scratch("memory");
+    let file = experiment(&dir, SOAK);
+    let game = TestGame::default();
+    let (plain, sampled) = (dir.join("plain"), dir.join("sampled"));
+
+    let call = lab(&game, &file, &plain, &[]);
+    assert_eq!(ok(&call)["memory"], Value::Null);
+    let call = lab(&game, &file, &sampled, &["--sample-memory"]);
+    let result = ok(&call);
+    assert_eq!(result["jobs"], 1);
+    assert_eq!(result["memory"], p(&sampled.join("memory.json")));
+    assert_eq!(bytes(&plain), bytes(&sampled), "the runs do not know of it");
+
+    let log = memory_log(&sampled);
+    assert_eq!(log["format"], "parva-lab-memory-1");
+    assert_eq!(log["supported"], cfg!(target_os = "linux"));
+    assert_eq!(sampled_seeds(&sampled), [1, 2]);
+    let samples = log["seeds"][0]["samples"].as_array().unwrap();
+    let years: Vec<u64> = samples
+        .iter()
+        .map(|sample| sample["year"].as_u64().unwrap())
+        .collect();
+    assert_eq!(years, [0, 1, 2, 3, 4]);
+    for sample in samples {
+        assert!(sample["state_bytes"].as_u64().unwrap() > 0, "{sample}");
+        assert_eq!(
+            sample["rss_bytes"].as_u64().is_some(),
+            cfg!(target_os = "linux"),
+            "{sample}"
+        );
+    }
+    assert!(samples[4]["log_bytes"].as_u64() > samples[0]["log_bytes"].as_u64());
+
+    // The report is the same with and without samples, but for the envelope.
+    let held = report(&game, &sampled, &[]);
+    let memory = &ok(&held)["memory"];
+    assert_eq!(memory["warmup_years"], 1);
+    assert_eq!(memory["max_bytes_per_century"], 1_000_000_000_000u64);
+    if cfg!(target_os = "linux") {
+        assert_eq!(memory["holds"], true, "{memory}");
+        assert_eq!(memory["seeds"], 2);
+        assert_eq!(memory["problem"], Value::Null);
+        assert!(memory["log_bytes_per_century"].as_i64().unwrap() > 0);
+        assert!(memory["peak_rss_bytes"].as_u64().unwrap() > 0);
+    } else {
+        assert_eq!(memory["holds"], Value::Null, "{memory}");
+        assert!(memory["problem"].as_str().unwrap().contains("Linux"));
+    }
+    let with_samples = std::fs::read(sampled.join("report.json")).unwrap();
+    std::fs::remove_file(sampled.join("memory.json")).unwrap();
+    let held = report(&game, &sampled, &[]);
+    failed_with(&held, 8, "lab.memory_gate_failed");
+    assert_eq!(
+        std::fs::read(sampled.join("report.json")).unwrap(),
+        with_samples
+    );
+}
+
+#[test]
+fn a_gate_without_samples_does_not_hold() {
+    let dir = scratch("memory-gate");
+    let file = experiment(&dir, SOAK);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &[]));
+    let held = report(&game, &out, &[]);
+    failed_with(&held, 8, "lab.memory_gate_failed");
+    let memory = &held.value["result"]["memory"];
+    assert_eq!(memory["holds"], false);
+    assert_eq!(memory["bytes_per_century"], Value::Null);
+    assert!(
+        memory["problem"]
+            .as_str()
+            .unwrap()
+            .contains("--sample-memory")
+    );
+    assert_eq!(held.value["error"]["details"]["memory"], *memory);
+    let (code, stdout, stderr) = text_of(&game, &["lab", "report", p(&out)]);
+    assert_eq!(code, 8, "{stderr}");
+    assert!(
+        stdout.contains("the gate of 1000000000000 bytes does not hold; no memory was sampled"),
+        "{stdout}"
+    );
+
+    // Nothing is played, so nothing is sampled: `--force` does it.
+    let call = lab(&game, &file, &out, &["--sample-memory"]);
+    assert_eq!(ok(&call)["ran"], 0);
+    assert_eq!(ok(&call)["memory"], Value::Null);
+    ok(&lab(&game, &file, &out, &["--sample-memory", "--force"]));
+    assert_eq!(sampled_seeds(&out), [1, 2]);
+
+    // The gate decides nothing about the rows: changing it plays no seed.
+    let (_, runs) = bytes(&out);
+    experiment(
+        &dir,
+        &SOAK.replace("\"warmup_years\": 1,", "\"warmup_years\": 2,"),
+    );
+    assert_eq!(ok(&lab(&game, &file, &out, &[]))["ran"], 0);
+    assert_eq!(bytes(&out).1, runs);
+    assert!(
+        !out.join("report.json").exists(),
+        "it was judged by the old one"
+    );
+    assert_eq!(sampled_seeds(&out), [1, 2]);
+
+    // Without the section the samples are still reported, and nothing is judged.
+    let without = SOAK.replace(
+        "\"memory\": { \"warmup_years\": 1, \"max_bytes_per_century\": 1000000000000 }",
+        "\"expect\": []",
+    );
+    experiment(&dir, &without);
+    ok(&lab(&game, &file, &out, &[]));
+    let held = report(&game, &out, &[]);
+    let memory = &ok(&held)["memory"];
+    assert_eq!(memory["warmup_years"], 1, "a quarter of the run");
+    assert_eq!(memory["holds"], Value::Null);
+    assert_eq!(memory["max_bytes_per_century"], Value::Null);
+    std::fs::remove_file(out.join("memory.json")).unwrap();
+    assert_eq!(ok(&report(&game, &out, &[]))["memory"], Value::Null);
+}
+
+#[test]
+fn a_seed_played_again_without_sampling_loses_its_samples() {
+    let dir = scratch("memory-resume");
+    let file = experiment(&dir, SOAK);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    ok(&lab(&game, &file, &out, &["--sample-memory"]));
+
+    // The row of the second seed is deleted and played again.
+    let runs = std::fs::read_to_string(out.join("runs.jsonl")).unwrap();
+    let first = runs.lines().next().unwrap();
+    std::fs::write(out.join("runs.jsonl"), format!("{first}\n")).unwrap();
+    assert_eq!(ok(&lab(&game, &file, &out, &[]))["ran"], 1);
+    assert_eq!(sampled_seeds(&out), [1]);
+    if cfg!(target_os = "linux") {
+        let held = report(&game, &out, &[]);
+        failed_with(&held, 8, "lab.memory_gate_failed");
+        let problem = held.value["result"]["memory"]["problem"].as_str().unwrap();
+        assert!(problem.starts_with("1 of 2 seed(s)"), "{problem}");
+    }
+
+    // A file that is not the laboratory's is refused by the report and
+    // replaced by the next run that plays a seed.
+    std::fs::write(out.join("memory.json"), "mine").unwrap();
+    failed_with(&report(&game, &out, &[]), 3, "lab.output_mismatch");
+    std::fs::write(out.join("runs.jsonl"), format!("{first}\n")).unwrap();
+    ok(&lab(&game, &file, &out, &["--sample-memory"]));
+    assert_eq!(sampled_seeds(&out), [2]);
+}
+
+#[test]
+fn a_soak_has_one_thread_and_few_samples() {
+    let dir = scratch("memory-usage");
+    let file = experiment(&dir, SOAK);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    let call = lab(&game, &file, &out, &["--sample-memory", "--jobs", "2"]);
+    failed_with(&call, 2, "usage.invalid_arguments");
+    assert!(!out.exists(), "nothing was written");
+
+    let many = experiment(
+        &dir,
+        r#"{ "name": "x", "years": 1000, "sample_every_years": 1, "seeds": { "count": 100 } }"#,
+    );
+    let call = lab(&game, &many, &out, &["--sample-memory"]);
+    failed_with(&call, 2, "usage.invalid_arguments");
+    assert!(!out.exists(), "nothing was written");
+
+    experiment(&dir, SOAK);
+    ok(&lab(
+        &game,
+        &file,
+        &out,
+        &["--sample-memory", "--jobs", "1"],
+    ));
+}
+
+#[test]
+fn a_call_per_seed_gathers_the_samples_of_all() {
+    let dir = scratch("memory-per-seed");
+    let file = experiment(&dir, SOAK);
+    let game = TestGame::default();
+    let out = dir.join("out");
+    for done in 1..=2 {
+        let call = lab(
+            &game,
+            &file,
+            &out,
+            &["--sample-memory", "--max-seconds", "0"],
+        );
+        let result = ok(&call);
+        assert_eq!(result["ran"], 1);
+        assert_eq!(result["complete"], done == 2);
+    }
+    assert_eq!(sampled_seeds(&out), [1, 2]);
+    let held = report(&game, &out, &[]);
+    if cfg!(target_os = "linux") {
+        assert_eq!(ok(&held)["memory"]["seeds"], 2);
+        assert_eq!(ok(&held)["memory"]["holds"], true);
+    }
 }

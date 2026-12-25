@@ -31,6 +31,7 @@ expression: value
     },
     "jobs": 2,
     "manifest": "<tmp>/runs/manifest.json",
+    "memory": null,
     "out": "<tmp>/runs",
     "ran": 2,
     "runs": "<tmp>/runs/runs.jsonl",

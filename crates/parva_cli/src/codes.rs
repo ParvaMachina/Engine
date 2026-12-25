@@ -285,6 +285,12 @@ pub const LAB_INVALID_EXPERIMENT: ErrorCode = entry(
     exit::INPUT,
     "an experiment file is not valid; the message and the details say where",
 );
+/// A soak whose memory grows faster than the experiment allows.
+pub const LAB_MEMORY_GATE_FAILED: ErrorCode = entry(
+    "lab.memory_gate_failed",
+    exit::BUDGET,
+    "the memory gate of the experiment does not hold: the resident set grows faster than allowed, or the runs have no samples to judge; `result.memory` says which",
+);
 /// A laboratory's directory that cannot be used: other runs, or none.
 pub const LAB_OUTPUT_MISMATCH: ErrorCode = entry(
     "lab.output_mismatch",
@@ -322,6 +328,7 @@ pub const CATALOGUE: &[ErrorCode] = &[
     IO_WRITE,
     LAB_EXPECTATION_FAILED,
     LAB_INVALID_EXPERIMENT,
+    LAB_MEMORY_GATE_FAILED,
     LAB_OUTPUT_MISMATCH,
     LAB_SEED_FAILED,
     MODE_DEV_ONLY,

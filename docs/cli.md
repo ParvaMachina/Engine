@@ -329,6 +329,7 @@ The balance laboratory: plays many seeds of the game, measures each the same way
 | `--jobs <N>` | Worker threads, `1` to `256` (default: the processors of the machine). The runs do not depend on it. |
 | `--max-seconds <SECONDS>` | Start no further seed after this long. The seeds already started run to their end and at least one seed is played, so repeating the call always makes progress; `result.complete` says whether every seed has a run. |
 | `--force` | Discard the runs the directory holds and start over. Only a directory whose `manifest.json` is the laboratory's is cleared; see *Resuming*. |
+| `--sample-memory` | Sample the memory of the seeds this call plays into `memory.json`, for a [soak](#soaks-and-the-memory-gate). One thread plays them, so `--jobs` above `1` is a usage error, and so is a call of more than 100000 samples (seeds times sample years). |
 
 ```console
 $ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/balance
@@ -348,6 +349,7 @@ A JSONC file of at most 1 MiB. An unknown key is an error, and every problem of 
 | `sample_every_years` | Years between two samples (default: `years`). A series is sampled at the start (year `0`), every so many years and at the end; at most 1001 samples. |
 | `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game; `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
 | `expect` | At most 256 of `{ "metric", "at", "stat", "min", "max" }`: bounds on the distribution over the seeds. `at` is `"end"` or a sample year; `stat` is `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max` or `mean`; `min` and `max` (at least one) are whole numbers or decimals in a string (`"2.5"`). `lab run` checks that they are well formed and records them; [`lab report`](#sandbox-lab-report-dir) judges them. |
+| `memory` | `{ "warmup_years": 200, "max_bytes_per_century": 8388608 }`: the gate of a [soak](#soaks-and-the-memory-gate) on the growth of the resident set. Both keys are required; at least 3 sample years are at or after `warmup_years`. [`lab report`](#sandbox-lab-report-dir) judges it. |
 
 Seeds times samples times metrics is at most 20000000.
 
@@ -358,17 +360,18 @@ Seeds times samples times metrics is at most 20000000.
 | `manifest.json` | What the runs are of: `format` (`parva-lab-1`), `game`, `game_version`, `build` (a hash of the executable), `content_fingerprint`, `map_fingerprint`, `sample_years` and the `experiment`. |
 | `runs.jsonl` | One line per seed, in seed order: `seed`, `ticks`, `final_hash` (what `run --seed <seed> --years <years>` prints), `events_run` (scheduled events), `commands` (`applied` and `rejected` per command kind), `series` (per metric its values at `sample_years`, as decimal text, `null` where `mean`, `min` or `max` had no row), `saturated` (metrics of which a sum did not fit) and `error` (`null`, or `tick`, `code` and `message` of a seed that failed). |
 | `timing.json` | `wall_ms` of all calls and `ms` per seed. |
+| `memory.json` | Only with `--sample-memory`: `format` (`parva-lab-memory-1`), `supported` (whether the system says what the resident set is) and per seed its `samples`, one per sample year: `year`, `rss_bytes` (resident set of the process, from `/proc/self/statm`; `null` on a system other than Linux), `log_bytes` (command and tick hash logs) and `state_bytes` (tables, indexes and event queue), the last two as in the [`memory` section](#the-memory-section). A measurement, not a result: it differs from call to call. |
 | `report.json`, `series.csv` | Written by [`lab report`](#sandbox-lab-report-dir). |
 
-`manifest.json` and `runs.jsonl` hold no time: they are the same bytes whatever `--jobs` was and however often the work was resumed. While seeds run, their lines are appended as they end; at the end of a call the file is rewritten in seed order.
+`manifest.json` and `runs.jsonl` hold no time and no measurement: they are the same bytes whatever `--jobs` was and however often the work was resumed. While seeds run, their lines are appended as they end; at the end of a call the file is rewritten in seed order.
 
 **Resuming:** the same command plays only the seeds that have no line. A call that plays a seed first removes `report.json` and `series.csv`, which were made from fewer runs; `lab report` makes them again. A last line without a newline, left by a killed process, is dropped and its seed runs again. If a line cannot be written (a full disk), no further line is appended, the file is cut back to its last whole line and the command exits with `io.write_failed`; the same command then continues. A line that is no run of the experiment is refused with `lab.output_mismatch`, which names it; deleting that line keeps the others. Do not run two calls on one directory at the same time.
 
-A directory is resumed when its `manifest.json` matches in everything but `experiment.expect`. A change of the expectations alone keeps the runs: the manifest is replaced and `report.json` and `series.csv`, which were judged by the old ones, are removed. Anything else that differs (experiment, build, content or map) is `lab.output_mismatch`, and `--force` starts over. It removes `runs.jsonl`, `timing.json`, `report.json` and `series.csv` only where `manifest.json` has a `format` that starts with `parva-lab-`. A directory that has one of these files without such a manifest (none, another tool's, or one that cannot be read), or that has a link or a directory under one of the names, is refused with and without `--force` and left as it is: choose another directory.
+A directory is resumed when its `manifest.json` matches in everything but `experiment.expect` and `experiment.memory`. A change of the expectations or of the memory gate alone keeps the runs: the manifest is replaced and `report.json` and `series.csv`, which were judged by the old ones, are removed. Anything else that differs (experiment, build, content or map) is `lab.output_mismatch`, and `--force` starts over. It removes `runs.jsonl`, `timing.json`, `memory.json`, `report.json` and `series.csv` only where `manifest.json` has a `format` that starts with `parva-lab-`. A directory that has one of these files without such a manifest (none, another tool's, or one that cannot be read), or that has a link or a directory under one of the names, is refused with and without `--force` and left as it is: choose another directory.
 
 **Failed seeds:** a seed whose tick fails or panics gets a line with its `error` and the other seeds go on. The command then exits `1` with `lab.seed_failed`; `result.failures` lists the first twenty with a command that reproduces each. A failure is a result: it is not played again.
 
-The JSON `result` (`schema output lab-run`; the `command` of the document is `lab-run`, also for a usage error; a command line that names no subcommand of `lab` is `parse`) carries the game, the content summary, the experiment's name, `out`, the paths `manifest`, `runs` and `timing`, `jobs`, `total`, `done`, `ran`, `complete`, `failed`, `failures` and `wall_ms`.
+The JSON `result` (`schema output lab-run`; the `command` of the document is `lab-run`, also for a usage error; a command line that names no subcommand of `lab` is `parse`) carries the game, the content summary, the experiment's name, `out`, the paths `manifest`, `runs`, `timing` and `memory` (`null` when the directory has no `memory.json`), `jobs`, `total`, `done`, `ran`, `complete`, `failed`, `failures` and `wall_ms`.
 
 ### `sandbox lab report <DIR>`
 
@@ -388,13 +391,30 @@ The report is made again from `manifest.json` and `runs.jsonl` on every call and
 
 **Statistics.** A distribution is over the seeds that ran to the end; failed seeds are listed and left out. It has the number of `seeds` with a value, `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max`, the `mean` (truncated toward zero) and a `histogram` of ten equally wide bins from `min` to `max` (a value is in bin `10 * (value - min) / (max - min + 0.0001)`, rounded down). Percentiles are nearest ranks: the least value that the given share of the seeds does not exceed. Numbers are decimal text, `null` when no seed has a value. `standard_error_points` is the most the standard error of a share of the seeds can be, in percentage points (`50 / sqrt(seeds)`, about `3.5` for 200 seeds): a smaller difference between two such shares says little about the balance.
 
-**Expectations.** Each expectation of the experiment is judged by its `stat` at its sample year and `holds` when the value is within `min` and `max`; one that has no value does not hold. When one does not hold the command exits `1` with `lab.expectation_failed`: `error.details.broken` and `result.expectations` name the metric, the statistic, the value and the bounds. Otherwise, when a seed failed, it exits `1` with `lab.seed_failed`. The report is written in both cases.
+**Expectations.** Each expectation of the experiment is judged by its `stat` at its sample year and `holds` when the value is within `min` and `max`; one that has no value does not hold. When one does not hold the command exits `1` with `lab.expectation_failed`: `error.details.broken` and `result.expectations` name the metric, the statistic, the value and the bounds. Otherwise, when the [memory gate](#soaks-and-the-memory-gate) does not hold, it exits `8` with `lab.memory_gate_failed`, and otherwise, when a seed failed, `1` with `lab.seed_failed`. The report is written in all cases.
 
 A directory that is not complete is reported on as it is, expectations included, with `complete: false`; the exit code does not say so. The next `lab run` that plays a seed removes the report.
 
 `report.json` (`format` `parva-lab-report-1`) has the `experiment`, `game`, `game_version`, `build`, the two fingerprints, `years`, `seeds`, `total`, `done`, `complete`, `failed` (`seed`, `tick`, `code`, `message`), `standard_error_points`, `sample_years`, `metrics` (`id`, `saturated_seeds` and a `distribution` per sample `year` in `samples`), `events_run` and `commands` (distributions of the totals of a run, `applied` and `rejected` per command kind) and `expectations`. `series.csv` has the columns `seed`, `year` and one per metric, one line per seed and sample year reached, empty where there is no value.
 
-The JSON `result` (`schema output lab-report`; `command` is `lab-report`) carries `experiment`, `dir`, the two fingerprints, the paths `report` and `series`, `total`, `done`, `complete`, `failed`, `failures` (the first twenty, each with a command that reproduces it; the directory does not record content layers, so add the `--content` layers the run was given), `standard_error_points`, `run_ms` (the time all `lab run` calls took), `metrics` (per metric the distribution after the last sample year), `expectations` and `broken`.
+The JSON `result` (`schema output lab-report`; `command` is `lab-report`) carries `experiment`, `dir`, the two fingerprints, the paths `report` and `series`, `total`, `done`, `complete`, `failed`, `failures` (the first twenty, each with a command that reproduces it; the directory does not record content layers, so add the `--content` layers the run was given), `standard_error_points`, `run_ms` (the time all `lab run` calls took), `metrics` (per metric the distribution after the last sample year), `expectations`, `broken` and `memory` (`null` when the directory has no `memory.json` and the experiment no `memory` gate).
+
+#### Soaks and the memory gate
+
+A soak plays few seeds for a long time to find what grows without end. [`games/sandbox/lab/soak.jsonc`](../games/sandbox/lab/soak.jsonc) is an example:
+
+```console
+$ sandbox lab run games/sandbox/lab/soak.jsonc --out /tmp/soak --sample-memory
+$ sandbox lab report /tmp/soak
+```
+
+**One process per seed.** The seeds of one call run one after another in the same process, and the allocator keeps part of the memory of a finished simulation. A later seed starts with a larger resident set and grows into that room first, so its growth is measured too low (by about a quarter for the second seed of the sandbox soak). A leak that every seed has still shows in the first seed; growth that only the world of a later seed has can be missed. To measure every seed from a fresh process, repeat `lab run ... --sample-memory --max-seconds 0`, which plays one seed a call, until `result.complete`; the nightly job does so.
+
+The gate is not on the size of the resident set, which depends on the content, the map and the allocator, but on its growth: for every seed that ran to the end, the slope of the least squares line through the samples from `warmup_years` on, in bytes per 100 years. The steepest seed is judged. The warm-up is for what grows and then stops: allocator pools, caches and logs with a limit (the laboratory keeps the newest 65536 commands).
+
+`result.memory` of `lab report` has `warmup_years` (a quarter of the run without a `memory` section), `max_bytes_per_century`, `seeds` (with a slope), `seed` (the steepest), its `bytes_per_century`, and beside it `log_bytes_per_century` and `state_bytes_per_century` as the engine counts them, `peak_rss_bytes`, `holds` and `problem`. The tick hash log keeps every tick, so logs grow without a leak; that share is what `log_bytes_per_century` says. `report.json` holds none of this.
+
+`holds` is `false`, and the command exits `8` with `lab.memory_gate_failed`, when the growth is above the gate, and also when there is nothing to judge: no `memory.json`, a seed with fewer than 3 samples from the warm-up on (played without `--sample-memory`; `--force` starts over) or no seed that ran to the end. On a system other than Linux the samples have no resident set and `holds` is `null`: the gate is not judged.
 
 ### `sandbox lab compare <DIR_A> <DIR_B>`
 

@@ -12,13 +12,14 @@
 //! - `runs.jsonl`: one [`Row`] per seed. While the runs go on, a row is
 //!   appended as its seed ends; afterwards the file is rewritten in seed order.
 //! - `timing.json`: how long the seeds took.
+//! - `memory.json`, on request: what [`memory`] sampled of the runs.
 //! - `report.json` and, on request, `series.csv`: what [`report`] makes of the
 //!   rows, again on every call. A [`run`] that plays a seed removes them.
 //!
-//! Only `timing.json` depends on the clock, so the other files are the same
-//! bytes whatever the number of threads and however often the work was
-//! interrupted and resumed. [`compare`] sets the runs of two directories side
-//! by side, seed by seed.
+//! Only `timing.json` depends on the clock and `memory.json` on the machine, so
+//! the other files are the same bytes whatever the number of threads and however
+//! often the work was interrupted and resumed. [`compare`] sets the runs of two
+//! directories side by side, seed by seed.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,7 @@ use crate::output::CliError;
 
 pub(crate) mod compare;
 pub(crate) mod experiment;
+pub(crate) mod memory;
 pub(crate) mod report;
 pub(crate) mod run;
 pub(crate) mod sample;
@@ -46,6 +48,8 @@ pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 pub(crate) const RUNS_FILE: &str = "runs.jsonl";
 /// How long the seeds took.
 pub(crate) const TIMING_FILE: &str = "timing.json";
+/// The memory sampled while the runs went on.
+pub(crate) const MEMORY_FILE: &str = "memory.json";
 /// The report on the runs.
 pub(crate) const REPORT_FILE: &str = "report.json";
 /// The series of the runs, one line per seed and sample.
@@ -212,7 +216,7 @@ pub(crate) fn remove(path: &Path) -> Result<(), CliError> {
 /// plain file under one of them is refused: reading or writing through a link
 /// would reach a file of someone else.
 pub(crate) fn lab_files(directory: &Path) -> Result<Vec<&'static str>, CliError> {
-    let names = [MANIFEST_FILE, TIMING_FILE, RUNS_FILE]
+    let names = [MANIFEST_FILE, TIMING_FILE, RUNS_FILE, MEMORY_FILE]
         .into_iter()
         .chain(DERIVED_FILES);
     let mut present = Vec::new();

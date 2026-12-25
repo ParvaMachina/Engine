@@ -3298,6 +3298,37 @@ fn lab_run_reports_the_seeds_it_played() {
 }
 
 #[test]
+fn lab_report_judges_the_memory_gate() {
+    let dir = scratch("lab-memory");
+    let experiment = dir.join("experiment.jsonc");
+    std::fs::write(
+        &experiment,
+        r#"{ "name": "soak", "years": 4, "sample_every_years": 1, "seeds": { "count": 1 },
+  "memory": { "warmup_years": 1, "max_bytes_per_century": 1000000000000 } }"#,
+    )
+    .unwrap();
+    let out = dir.join("runs");
+    let lab = ["lab", "run", p(&experiment), "--out", p(&out)];
+    assert_eq!(json_of(&clean(), OutputCommand::LabRun, &lab).0, 0);
+
+    // Nothing was sampled, so the gate has nothing to judge.
+    let report = ["lab", "report", p(&out), "--format", "json"];
+    let failed = game(&clean(), &report);
+    let value = envelope(&failed, OutputCommand::LabReport);
+    assert_failure(&failed, &value, "lab.memory_gate_failed");
+
+    let mut sampled = lab.to_vec();
+    sampled.extend(["--sample-memory", "--force"]);
+    let (code, value) = json_of(&clean(), OutputCommand::LabRun, &sampled);
+    assert_eq!(code, 0, "{value}");
+    assert!(value["result"]["memory"].is_string(), "{value}");
+    // What is measured differs from call to call: only the schema is checked.
+    let (code, value) = json_of(&clean(), OutputCommand::LabReport, &report[..3]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["memory"]["warmup_years"], 1);
+}
+
+#[test]
 fn lab_report_and_compare_judge_the_runs() {
     let dir = scratch("lab-report");
     let experiment = dir.join("experiment.jsonc");

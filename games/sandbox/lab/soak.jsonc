@@ -1,0 +1,22 @@
+// The soak of the default game: three seeds of a thousand years with their
+// memory sampled, to find what grows without end.
+//
+//   sandbox lab run games/sandbox/lab/soak.jsonc --out <DIR> --sample-memory --max-seconds 0
+//   sandbox lab report <DIR>
+//
+// The first command plays one seed, so that each is measured in a process of
+// its own: repeat it until it says that all are done.
+//
+// The resident set is measured on Linux only; elsewhere the gate is not judged.
+{
+  "name": "soak",
+  "years": 1000,
+  "seeds": { "from": 1, "count": 3 },
+  "sample_every_years": 10,
+  // What the world holds, to tell a world that grows from a leak.
+  "metrics": [
+    { "id": "armies", "table": "army", "fold": "count" },
+    { "id": "population", "table": "province", "value": "province.population", "fold": "sum" },
+  ],
+  "memory": { "warmup_years": 200, "max_bytes_per_century": 8388608 },
+}

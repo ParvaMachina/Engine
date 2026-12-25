@@ -10,7 +10,8 @@
 //!     { "id": "treasury-max", "table": "country", "value": "country.treasury", "fold": "max" },
 //!     { "id": "unstable", "table": "country", "where": "country.stability < 20", "fold": "count" }
 //!   ],
-//!   "expect": [ { "metric": "unstable", "at": "end", "stat": "p95", "max": 10 } ]
+//!   "expect": [ { "metric": "unstable", "at": "end", "stat": "p95", "max": 10 } ],
+//!   "memory": { "warmup_years": 50, "max_bytes_per_century": 8388608 }
 //! }
 //! ```
 //!
@@ -28,6 +29,7 @@ use parva_content::jsonc::{self, Member, Node, NodeValue};
 use parva_det::Fx;
 use serde::{Deserialize, Serialize};
 
+use super::memory::MIN_FIT_SAMPLES;
 use crate::cmd::run::MAX_YEARS;
 use crate::codes;
 use crate::output::CliError;
@@ -160,6 +162,16 @@ pub(crate) struct Expectation {
     pub(crate) max: Option<String>,
 }
 
+/// The gate of a soak on the growth of the resident set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemoryGate {
+    /// The samples before this year are left out of the slope.
+    pub(crate) warmup_years: u32,
+    /// The most the resident set may grow in 100 years.
+    pub(crate) max_bytes_per_century: u64,
+}
+
 /// An experiment, as `manifest.json` keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,6 +188,9 @@ pub(crate) struct Experiment {
     pub(crate) metrics: Vec<Metric>,
     /// What is expected of it.
     pub(crate) expect: Vec<Expectation>,
+    /// What is expected of the memory of a soak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory: Option<MemoryGate>,
 }
 
 impl Experiment {
@@ -222,7 +237,15 @@ impl Experiment {
             .metrics
             .iter()
             .all(|metric| is_metric_id(&metric.id) && ids.insert(metric.id.as_str()));
-        samples <= MAX_SAMPLES
+        let memory = self.memory.is_none_or(|gate| {
+            years
+                .iter()
+                .filter(|&&year| year >= gate.warmup_years)
+                .count()
+                >= MIN_FIT_SAMPLES
+        });
+        memory
+            && samples <= MAX_SAMPLES
             && seeds
                 .count
                 .saturating_mul(samples)
@@ -498,6 +521,7 @@ impl Reader<'_> {
                 "sample_every_years",
                 "metrics",
                 "expect",
+                "memory",
             ],
         )?;
         let name_node = self.get(root, WHAT, "name")?;
@@ -529,6 +553,7 @@ impl Reader<'_> {
             sample_every_years: u32::try_from(every).unwrap_or(MAX_YEARS),
             metrics: Vec::new(),
             expect: Vec::new(),
+            memory: None,
         };
         let mut places = Vec::new();
         if let Some(node) = root.get("metrics") {
@@ -561,7 +586,47 @@ impl Reader<'_> {
                 experiment.expect.push(expectation);
             }
         }
+        if let Some(node) = root.get("memory") {
+            experiment.memory = Some(self.memory_gate(node, &experiment)?);
+        }
         Ok((experiment, places))
+    }
+
+    fn memory_gate(&self, node: &Node, experiment: &Experiment) -> Result<MemoryGate, CliError> {
+        const WHAT: &str = "`memory`";
+        self.object(node, WHAT, &["warmup_years", "max_bytes_per_century"])?;
+        let warmup_node = self.get(node, WHAT, "warmup_years")?;
+        let warmup = self.integer(
+            warmup_node,
+            "`warmup_years`",
+            0,
+            u64::from(experiment.years),
+        )?;
+        let warmup = u32::try_from(warmup).unwrap_or(MAX_YEARS);
+        let fitted = experiment
+            .sample_years()
+            .into_iter()
+            .filter(|&year| year >= warmup)
+            .count();
+        if fitted < MIN_FIT_SAMPLES {
+            return Err(self.error(
+                warmup_node,
+                format!(
+                    "the growth needs {MIN_FIT_SAMPLES} samples from year {warmup} on, the series \
+                     has {fitted}"
+                ),
+            ));
+        }
+        let max_bytes_per_century = self.integer(
+            self.get(node, WHAT, "max_bytes_per_century")?,
+            "`max_bytes_per_century`",
+            0,
+            u64::MAX,
+        )?;
+        Ok(MemoryGate {
+            warmup_years: warmup,
+            max_bytes_per_century,
+        })
     }
 
     fn seeds(&self, node: &Node) -> Result<Seeds, CliError> {

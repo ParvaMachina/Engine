@@ -24,7 +24,8 @@ pub const CONTAINER: u8 = 5;
 pub const DIVERGED: u8 = 6;
 /// The map source was rejected.
 pub const MAP: u8 = 7;
-/// A performance budget was exceeded.
+/// A performance or memory budget was exceeded, or a memory gate had nothing to
+/// judge.
 pub const BUDGET: u8 = 8;
 
 /// One documented exit code: `(code, name, meaning)`.
@@ -56,7 +57,11 @@ pub const DOCUMENTED: &[ExitInfo] = &[
         "a replay did not reproduce: the simulation diverged from the recording",
     ),
     (MAP, "map", "the map source was rejected"),
-    (BUDGET, "budget", "a performance budget was exceeded"),
+    (
+        BUDGET,
+        "budget",
+        "a performance or memory budget was exceeded, or a memory gate had nothing to judge",
+    ),
 ];
 
 /// Whether `code` is one of the [`DOCUMENTED`] exit codes.

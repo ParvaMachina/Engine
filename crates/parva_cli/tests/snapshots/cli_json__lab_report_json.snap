@@ -27,6 +27,7 @@ expression: value
     "failed": 0,
     "failures": [],
     "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909",
+    "memory": null,
     "metrics": [
       {
         "end": {

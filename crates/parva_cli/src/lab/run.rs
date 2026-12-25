@@ -5,6 +5,14 @@
 //! `runs.jsonl` as soon as its seed ends; a run that is stopped, killed or out
 //! of its time budget is continued by the same command, which plays only the
 //! seeds that have no row.
+//!
+//! With `--sample-memory` there is one worker, so that no two simulations share
+//! the resident set. The seeds of one call still share the process: what the
+//! allocator keeps of a finished simulation is there for the next to grow into,
+//! unseen. So only the first seed a call plays is measured from a fresh process,
+//! and `--max-seconds 0`, which plays one seed a call, measures every seed so.
+//! `memory.json` is written before the row of its seed, so a call that is killed
+//! leaves no row without its samples.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -22,11 +30,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::experiment::{Document, Seeds};
+use super::memory::{MAX_MEMORY_SAMPLES, MemoryLog, MemorySample};
 use super::sample::Sampler;
 use super::{
-    DERIVED_FILES, FORMAT, MANIFEST_FILE, Manifest, RUNS_FILE, Row, RowError, TIMING_FILE, Tally,
-    held_manifest, lab_files, mismatch, printable, read_rows, read_small, refused, remove,
-    write_failed,
+    DERIVED_FILES, FORMAT, MANIFEST_FILE, MEMORY_FILE, Manifest, RUNS_FILE, Row, RowError,
+    TIMING_FILE, Tally, held_manifest, lab_files, mismatch, printable, read_rows, read_small,
+    refused, remove, write_failed,
 };
 use crate::cmd::run::{tick_code, ticks_for_years};
 use crate::cmd::{ContentArgs, ContentInfo, hash, hex32, load_content, write_file};
@@ -56,6 +65,8 @@ pub(crate) struct Options<'a> {
     pub(crate) max_seconds: Option<u64>,
     /// Discard what the directory holds.
     pub(crate) force: bool,
+    /// Sample the memory of the seeds that are played; asks for one job.
+    pub(crate) sample_memory: bool,
 }
 
 /// What `lab run` did.
@@ -74,6 +85,8 @@ pub(crate) struct Outcome {
     pub(crate) failures: Vec<(u64, RowError)>,
     /// Time this invocation took.
     pub(crate) wall_ms: u64,
+    /// Whether the directory has a `memory.json`.
+    pub(crate) has_memory: bool,
 }
 
 /// How long the seeds of a directory took, over all invocations.
@@ -126,6 +139,8 @@ struct Plan<'a> {
     sampler: Sampler,
     /// The tick of every sample, in order; the last is the end of a run.
     sample_ticks: Vec<u64>,
+    /// The sample years, when memory is sampled; else empty.
+    memory_years: Vec<u32>,
 }
 
 /// A row in the making.
@@ -133,6 +148,8 @@ struct Recorder {
     row: Row,
     /// Records of the command history that have been counted.
     counted: u64,
+    /// The memory at the sample years reached, when it is asked for.
+    memory: Vec<MemorySample>,
 }
 
 impl Recorder {
@@ -152,6 +169,7 @@ impl Recorder {
                 error: None,
             },
             counted: 0,
+            memory: Vec::new(),
         }
     }
 
@@ -214,7 +232,7 @@ impl Plan<'_> {
     fn play(&self, recorder: &mut Recorder) -> Result<(), CliError> {
         let mut sim = self.build(recorder.row.seed)?;
         sim.set_command_log_limit(Some(COMMAND_LOG_LIMIT));
-        for &target in &self.sample_ticks {
+        for (index, &target) in self.sample_ticks.iter().enumerate() {
             catch_sim(&mut sim, |sim| {
                 while sim.tick() < target {
                     let report = sim.step().map_err(|error| {
@@ -229,13 +247,17 @@ impl Plan<'_> {
                 Ok::<(), CliError>(())
             })??;
             recorder.sample(&self.sampler, &sim);
+            if let Some(&year) = self.memory_years.get(index) {
+                recorder.memory.push(MemorySample::take(year, &sim));
+            }
         }
         recorder.row.final_hash = Some(hash(sim.world().hash()));
         Ok(())
     }
 
-    /// The row of `seed`. A run that fails is a row too: the other seeds go on.
-    fn row(&self, seed: u64) -> Row {
+    /// The row of `seed` and the memory sampled while it was played. A run that
+    /// fails is a row too: the other seeds go on.
+    fn row(&self, seed: u64) -> (Row, Vec<MemorySample>) {
         let mut recorder = Recorder::new(seed, &self.sampler);
         let failure = match quietly(|| self.play(&mut recorder)) {
             Ok(Ok(())) => None,
@@ -246,18 +268,19 @@ impl Plan<'_> {
             code: error.code.code.to_owned(),
             message: error.message,
         });
-        recorder.row
+        (recorder.row, recorder.memory)
     }
 }
 
 /// The names of the manifest's entries that decide what the rows are and that
-/// differ. The expectations decide nothing: `lab run` records them and does not
-/// evaluate them.
+/// differ. The expectations and the memory gate decide nothing: `lab run`
+/// records them and does not evaluate them.
 fn differences(held: &Value, wanted: &Value) -> Vec<String> {
     let of_runs = |manifest: &Value| {
         let mut entries = manifest.as_object().cloned().unwrap_or_default();
         if let Some(experiment) = entries.get_mut("experiment").and_then(Value::as_object_mut) {
             experiment.remove("expect");
+            experiment.remove("memory");
         }
         entries
     };
@@ -307,7 +330,7 @@ fn open_output(
     };
     if force {
         discard(directory, &DERIVED_FILES)?;
-        discard(directory, &[TIMING_FILE, RUNS_FILE])?;
+        discard(directory, &[TIMING_FILE, RUNS_FILE, MEMORY_FILE])?;
         write_file(&manifest_path, &bytes)?;
         return Ok(BTreeMap::new());
     }
@@ -324,7 +347,7 @@ fn open_output(
     }
     let rows = read_rows(directory, manifest)?;
     if held != wanted {
-        // Only the expectations changed. What was made from the rows was
+        // Only what is judged changed. What was made from the rows was
         // judged by the old ones.
         discard(directory, &DERIVED_FILES)?;
         write_file(&manifest_path, &bytes)?;
@@ -410,6 +433,8 @@ impl<F: Cut> Appender<F> {
 /// Where the workers put what they finish.
 struct Sink {
     runs: Appender<File>,
+    /// The samples of the directory, when this call takes them.
+    memory: Option<MemoryLog>,
     finished: Vec<Finished>,
     failure: Option<CliError>,
 }
@@ -420,6 +445,7 @@ fn play_all(
     pending: &[u64],
     runs: &Path,
     options: &Options<'_>,
+    memory: Option<MemoryLog>,
     clock: Stopwatch,
 ) -> Result<Vec<Finished>, CliError> {
     // Not in append mode, which on Windows does not allow cutting the file.
@@ -432,6 +458,7 @@ fn play_all(
         .map_err(|error| write_failed(runs, &error))?;
     let sink = Mutex::new(Sink {
         runs: Appender::new(file, length),
+        memory,
         finished: Vec::new(),
         failure: None,
     });
@@ -450,7 +477,7 @@ fn play_all(
                 break;
             }
             let started = Stopwatch::start();
-            let row = plan.row(seed);
+            let (row, samples) = plan.row(seed);
             let ms = millis(started.elapsed());
             let written = serde_json::to_string(&row)
                 .map_err(|error| CliError::new(codes::INTERNAL, error.to_string()))
@@ -458,6 +485,12 @@ fn play_all(
                     let mut bytes = line.clone().into_bytes();
                     bytes.push(b'\n');
                     let mut sink = lock();
+                    // Before the row: a row is never played again, so its
+                    // samples must not be lost.
+                    if let Some(memory) = &mut sink.memory {
+                        memory.put(seed, samples);
+                        memory.write(options.out)?;
+                    }
                     let appended = sink
                         .runs
                         .append(&bytes)
@@ -533,6 +566,29 @@ fn record_timing(directory: &Path, wall_ms: u64, took: &[(u64, u64)]) -> Result<
     write_file(&path, &bytes)
 }
 
+/// Takes the samples of the seeds in `pending` out of `memory.json`, which are
+/// not of the runs there are about to be, and returns the log to add to when
+/// this call samples.
+fn open_memory(options: &Options<'_>, pending: &[u64]) -> Result<Option<MemoryLog>, CliError> {
+    // A measurement that cannot be read is replaced.
+    let held = match MemoryLog::read(options.out) {
+        Ok(held) => held,
+        Err(error) if error.code == codes::LAB_OUTPUT_MISMATCH => {
+            remove(&options.out.join(MEMORY_FILE))?;
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let present = held.is_some();
+    let mut log = held.unwrap_or_else(MemoryLog::new);
+    let stale: BTreeSet<u64> = pending.iter().copied().collect();
+    log.forget(|seed| stale.contains(&seed));
+    if present {
+        log.write(options.out)?;
+    }
+    Ok(options.sample_memory.then_some(log))
+}
+
 /// The tick after each of the sample years, counted from the start of `sim`.
 fn sample_ticks(sim: &Sim, years: &[u32]) -> Result<Vec<u64>, CliError> {
     years
@@ -569,11 +625,26 @@ pub(crate) fn execute(game: &dyn Game, options: &Options<'_>) -> Result<Outcome,
             )
         })?;
     let sample_years = experiment.sample_years();
+    let samples = seeds.count.saturating_mul(sample_years.len() as u64);
+    if options.sample_memory && samples > MAX_MEMORY_SAMPLES {
+        return Err(CliError::new(
+            codes::USAGE_INVALID,
+            format!(
+                "`--sample-memory` takes {samples} samples (seeds times sample years), more than \
+                 {MAX_MEMORY_SAMPLES}: a soak has few seeds"
+            ),
+        ));
+    }
     let plan = Plan {
         game,
         db: &loaded.db,
         sampler: Sampler::compile(&document, probe.world())?,
         sample_ticks: sample_ticks(&probe, &sample_years)?,
+        memory_years: if options.sample_memory {
+            sample_years.clone()
+        } else {
+            Vec::new()
+        },
     };
     drop(probe);
     let manifest = Manifest {
@@ -611,7 +682,8 @@ pub(crate) fn execute(game: &dyn Game, options: &Options<'_>) -> Result<Outcome,
         // it goes before the first is added, so a call that is killed leaves no
         // report of fewer runs behind.
         discard(options.out, &DERIVED_FILES)?;
-        play_all(&plan, &pending, &runs, options, clock)?
+        let memory = open_memory(options, &pending)?;
+        play_all(&plan, &pending, &runs, options, memory, clock)?
     };
 
     let ran = finished.len() as u64;
@@ -634,6 +706,7 @@ pub(crate) fn execute(game: &dyn Game, options: &Options<'_>) -> Result<Outcome,
         ran,
         failures: failures.into_iter().collect(),
         wall_ms,
+        has_memory: options.out.join(MEMORY_FILE).is_file(),
     })
 }
 

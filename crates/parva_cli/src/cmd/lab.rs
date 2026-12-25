@@ -9,8 +9,9 @@
 //!
 //! `lab report <DIR>` makes `report.json` from the runs: how every metric is
 //! distributed over the seeds, and whether the expectations of the experiment
-//! hold. `lab compare <DIR_A> <DIR_B>` sets the runs of two directories side by
-//! side, seed by seed.
+//! hold. It also judges the memory gate of a soak, from what
+//! `lab run --sample-memory` left in `memory.json`. `lab compare <DIR_A>
+//! <DIR_B>` sets the runs of two directories side by side, seed by seed.
 
 use std::path::PathBuf;
 
@@ -22,12 +23,14 @@ use super::{ContentArgs, ContentInfo, GameInfo, path_text, write_file};
 use crate::codes;
 use crate::game::Game;
 use crate::lab::compare::{common_years, compare};
+use crate::lab::memory::{MemoryLog, judge};
 use crate::lab::report::{Report, report, series_csv};
 use crate::lab::run::{Options, Outcome, execute, output_files, recorded_wall_ms};
-use crate::lab::{REPORT_FILE, Runs, SERIES_FILE, printable, remove};
+use crate::lab::{MEMORY_FILE, REPORT_FILE, Runs, SERIES_FILE, printable, remove};
 use crate::output::{CliError, Done, Render};
 
 pub use crate::lab::compare::{ComparedOut, DifferenceOut, LabCompareResult, SideOut};
+pub use crate::lab::memory::MemoryReportOut;
 pub use crate::lab::report::{Distribution, ExpectationOut, SampleOut};
 
 /// The most worker threads `--jobs` accepts.
@@ -103,6 +106,13 @@ pub struct LabRunArgs {
     /// Discard the runs the directory holds and start over.
     #[arg(long)]
     pub force: bool,
+    /// Sample the resident set and what the engine holds at every sample year
+    /// of the seeds this call plays into `memory.json`, for a soak. One thread
+    /// plays them. The resident set is measured on Linux only, and only the
+    /// first seed of a call starts from a fresh process: add `--max-seconds 0`
+    /// and repeat the call until it is complete to measure every seed so.
+    #[arg(long)]
+    pub sample_memory: bool,
 }
 
 /// A seed that did not reach the end.
@@ -140,6 +150,9 @@ pub struct LabRunResult {
     pub runs: String,
     /// Its `timing.json`: how long the seeds took.
     pub timing: String,
+    /// Its `memory.json`: what `--sample-memory` sampled; `null` when it has
+    /// none.
+    pub memory: Option<String>,
     /// Worker threads of this call.
     pub jobs: u32,
     /// Seeds of the experiment.
@@ -170,6 +183,9 @@ impl Render for LabRunResult {
             self.wall_ms,
             self.out
         );
+        if let Some(memory) = &self.memory {
+            text.push_str(&format!("\nmemory samples in {memory}"));
+        }
         if !self.complete {
             text.push_str("\nnot complete: the same command continues");
         }
@@ -219,6 +235,9 @@ fn result(game: &dyn Game, args: &LabRunArgs, jobs: u32, outcome: Outcome) -> La
         manifest,
         runs,
         timing,
+        memory: outcome
+            .has_memory
+            .then(|| path_text(&args.out.join(MEMORY_FILE))),
         jobs,
         total: outcome.total,
         done: outcome.done,
@@ -243,11 +262,20 @@ fn result(game: &dyn Game, args: &LabRunArgs, jobs: u32, outcome: Outcome) -> La
 
 /// Runs `lab run`.
 pub fn run(game: &dyn Game, args: &LabRunArgs) -> Done<LabRunResult> {
-    let jobs = args.jobs.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map_or(1, |count| u32::try_from(count.get()).unwrap_or(MAX_JOBS))
-            .min(MAX_JOBS)
-    });
+    if args.sample_memory && args.jobs.is_some_and(|jobs| jobs > 1) {
+        return Done::failed(CliError::new(
+            codes::USAGE_INVALID,
+            "`--sample-memory` plays the seeds on one thread; leave `--jobs` out".to_owned(),
+        ));
+    }
+    let jobs = args
+        .jobs
+        .or(args.sample_memory.then_some(1))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, |count| u32::try_from(count.get()).unwrap_or(MAX_JOBS))
+                .min(MAX_JOBS)
+        });
     let options = Options {
         experiment: &args.experiment,
         out: &args.out,
@@ -255,6 +283,7 @@ pub fn run(game: &dyn Game, args: &LabRunArgs) -> Done<LabRunResult> {
         jobs,
         max_seconds: args.max_seconds,
         force: args.force,
+        sample_memory: args.sample_memory,
     };
     let outcome = match execute(game, &options) {
         Ok(outcome) => outcome,
@@ -326,6 +355,9 @@ pub struct LabReportResult {
     pub expectations: Vec<ExpectationOut>,
     /// Expectations that do not hold.
     pub broken: u64,
+    /// How the memory of the runs grows; `null` when none was sampled and the
+    /// experiment has no `memory` gate. `report.json` does not hold it.
+    pub memory: Option<MemoryReportOut>,
 }
 
 fn or_dash(value: &Option<String>) -> &str {
@@ -375,6 +407,10 @@ impl Render for LabReportResult {
         for expectation in self.expectations.iter().filter(|one| !one.holds) {
             text.push_str(&format!("\n  broken: {}", expectation_text(expectation)));
         }
+        if let Some(memory) = &self.memory {
+            text.push('\n');
+            text.push_str(&memory_text(memory));
+        }
         text.push_str(&format!("\nreport in {}", self.report));
         text
     }
@@ -394,6 +430,34 @@ fn expectation_text(expectation: &ExpectationOut) -> String {
     }
     if let Some(max) = &expectation.max {
         text.push_str(&format!(" max {max}"));
+    }
+    text
+}
+
+/// `memory: seed 2 grows 4096 bytes in 100 years after year 100 (logs 0, ...`.
+fn memory_text(memory: &MemoryReportOut) -> String {
+    let number = |value: Option<i64>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let mut text = match memory.seed {
+        Some(seed) => format!(
+            "memory: seed {seed} grows {} bytes in 100 years after year {} (logs {}, tables and \
+             queue {})",
+            number(memory.bytes_per_century),
+            memory.warmup_years,
+            number(memory.log_bytes_per_century),
+            number(memory.state_bytes_per_century),
+        ),
+        None => "memory: no growth measured".to_owned(),
+    };
+    if let Some(most) = memory.max_bytes_per_century {
+        let verdict = match memory.holds {
+            Some(true) => "holds",
+            Some(false) => "does not hold",
+            None => "is not judged",
+        };
+        text.push_str(&format!("; the gate of {most} bytes {verdict}"));
+    }
+    if let Some(problem) = &memory.problem {
+        text.push_str(&format!("; {problem}"));
     }
     text
 }
@@ -459,6 +523,7 @@ fn report_result(
     args: &LabReportArgs,
     report: Report,
     series: Option<String>,
+    memory: Option<MemoryReportOut>,
 ) -> LabReportResult {
     let broken = report
         .expectations
@@ -505,6 +570,7 @@ fn report_result(
             .collect(),
         expectations: report.expectations,
         broken,
+        memory,
     }
 }
 
@@ -513,6 +579,7 @@ fn report_result(
 /// different calls.
 fn write_report(game: &dyn Game, args: &LabReportArgs) -> Result<LabReportResult, CliError> {
     let held = Runs::read(&args.dir, game.id())?;
+    let memory = judge(&held, MemoryLog::read(&args.dir)?.as_ref());
     let report = report(&held);
     let mut bytes = serde_json::to_vec_pretty(&report)
         .map_err(|error| CliError::new(codes::INTERNAL, error.to_string()))?;
@@ -526,11 +593,11 @@ fn write_report(game: &dyn Game, args: &LabReportArgs) -> Result<LabReportResult
         remove(&csv)?;
         None
     };
-    Ok(report_result(game, args, report, series))
+    Ok(report_result(game, args, report, series, memory))
 }
 
 /// Why a report that was written does not pass: a broken expectation first,
-/// then a failed seed, which the distributions leave out.
+/// then the memory gate, then a failed seed, which the distributions leave out.
 fn verdict(result: &LabReportResult) -> Option<CliError> {
     let broken: Vec<&ExpectationOut> = result
         .expectations
@@ -547,6 +614,16 @@ fn verdict(result: &LabReportResult) -> Option<CliError> {
         return Some(
             CliError::new(codes::LAB_EXPECTATION_FAILED, message)
                 .with_details(serde_json::json!({ "broken": broken })),
+        );
+    }
+    if let Some(memory) = result
+        .memory
+        .as_ref()
+        .filter(|memory| memory.holds == Some(false))
+    {
+        return Some(
+            CliError::new(codes::LAB_MEMORY_GATE_FAILED, memory_text(memory))
+                .with_details(serde_json::json!({ "memory": memory })),
         );
     }
     let first = result.failures.first()?;
