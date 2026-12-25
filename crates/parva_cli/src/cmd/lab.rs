@@ -34,7 +34,7 @@ pub use crate::lab::memory::MemoryReportOut;
 pub use crate::lab::report::{Distribution, ExpectationOut, SampleOut};
 
 /// The most worker threads `--jobs` accepts.
-const MAX_JOBS: u32 = 256;
+pub(super) const MAX_JOBS: u32 = 256;
 /// The most failed seeds listed in a result; `runs.jsonl` has them all.
 const MAX_LISTED_FAILURES: usize = 20;
 

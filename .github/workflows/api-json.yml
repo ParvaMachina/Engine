@@ -1,0 +1,57 @@
+# The public Rust API of the engine as data: the rustdoc JSON of the library crates of layers 0 to 4
+# in one archive (`cargo xtask api-json`), uploaded as the `api-json` artefact. The JSON output of
+# rustdoc is unstable, so this job uses a nightly toolchain, pinned to a date; the main gate (ci.yml)
+# stays on the stable one. Raise the date on purpose, never by floating: a new nightly may change the
+# format, and `format_version` in the archive's manifest.json says which one it has.
+name: API JSON
+
+on:
+  push:
+    branches: [main, 'plan/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  API_JSON_TOOLCHAIN: nightly-2026-12-15
+
+jobs:
+  api-json:
+    name: api-json
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The stable toolchain of rust-toolchain.toml. The action's default `-D warnings` would turn a
+      # new nightly lint into a failed run.
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          rustflags: ""
+      # `parley` finds system fonts through fontconfig, whose build script needs pkg-config and the
+      # development files on Linux.
+      - name: Install fontconfig development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config
+      - name: Install the pinned nightly
+        run: |
+          rustup toolchain install "$API_JSON_TOOLCHAIN" --profile minimal
+      - name: Write the API archive
+        run: |
+          cargo "+$API_JSON_TOOLCHAIN" xtask api-json --out "$RUNNER_TEMP/api-json.tar.gz"
+      - name: Upload the API archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-json
+          path: ${{ runner.temp }}/api-json.tar.gz
+          if-no-files-found: error

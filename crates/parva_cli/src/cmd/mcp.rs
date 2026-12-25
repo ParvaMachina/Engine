@@ -54,12 +54,14 @@ use crate::output::{CliError, Format, Io, Nothing, emit_error};
 /// The default of `--max-seconds`.
 const DEFAULT_MAX_SECONDS: u64 = 600;
 /// The longest ceiling `--max-seconds` takes: a day.
-const MAX_SECONDS: u64 = 86_400;
+pub(super) const MAX_SECONDS: u64 = 86_400;
 /// The default of `--max-years`: what the longest soak of the reference game
 /// plays.
 const DEFAULT_MAX_YEARS: u32 = 1_000;
 /// The default of `--max-seeds`.
 const DEFAULT_MAX_SEEDS: u64 = 1_000;
+/// The highest ceiling `--max-seeds` takes.
+pub(super) const MAX_SEEDS: u64 = 100_000;
 /// The most ticks of a year, for the ceiling on `ticks`: a tick is a day.
 const TICKS_PER_YEAR: u64 = 366;
 /// A result longer than this goes to a file.
@@ -117,7 +119,7 @@ pub struct McpArgs {
         long,
         value_name = "SEEDS",
         default_value_t = DEFAULT_MAX_SEEDS,
-        value_parser = clap::value_parser!(u64).range(1..=100_000)
+        value_parser = clap::value_parser!(u64).range(1..=MAX_SEEDS)
     )]
     pub max_seeds: u64,
 }

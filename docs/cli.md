@@ -285,6 +285,19 @@ The names above are examples; `schema rules` lists the tables, columns and scope
 
 Lists what the binary can do, as data: the commands with their flags, the names `schema output` knows, the schema targets, the content kinds, the exit codes and the error codes.
 
+Every argument of a command (and of `global_arguments`) has its `name`, `flag`, `short`, `value` (the name of the value it takes), `positional`, `required`, `repeatable`, `default`, `values` and `help`, and:
+
+| Field | Meaning |
+|---|---|
+| `value_type` | `switch` (takes no value), `integer`, `path`, `choice` (one of `values`) or `string` (`value` and `help` say its shape). |
+| `range` | For an `integer`: `minimum` and `maximum`, both accepted. An argument without a bound of its own has the bounds of its type, up to 18446744073709551615, which a reader of JSON numbers as floating point rounds. A number inside the range can still be refused by what the run reads (a tick past the end of a replay). |
+| `conflicts_with` | The other arguments of the same command that cannot be given with this one, by flag. Absent when there are none. It does not say what another argument requires, nor list what only some values exclude (`lab run --sample-memory` with `--jobs` above 1). |
+| `file_access` | `read`, `write` or `read_write`: what the command does with the files or directories the argument names. Absent when it names none. It does not cover files written without being named, such as the log and the crash bundle of [`run`](#sandbox-run). |
+
+Fields are added without a new `schema_version`; one that is removed or changes its meaning raises it.
+
+The Rust API of the library crates is published the same way, as data: CI uploads an `api-json` artefact with one rustdoc JSON document per crate of layers 0 to 4 and a `manifest.json` that names the format version. To write it yourself, with the nightly that `.github/workflows/api-json.yml` pins: `cargo +nightly-YYYY-MM-DD xtask api-json [--out <FILE>]` (by default `target/api-json.tar.gz`).
+
 ### `sandbox schema`
 
 Prints a published schema. Subcommands:

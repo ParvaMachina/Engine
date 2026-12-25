@@ -26,7 +26,7 @@ use crate::game::Game;
 use crate::output::CliError;
 
 /// The most ticks per second `--ticks-per-second` paces a run to.
-const MAX_PACE: u64 = 10_000;
+pub(super) const MAX_PACE: u64 = 10_000;
 
 /// The run mode, as `--mode` takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

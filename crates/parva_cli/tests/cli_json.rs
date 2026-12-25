@@ -3486,6 +3486,65 @@ fn capabilities_lists_every_command_and_schema() {
     );
     assert!(strings(&result["tool_commands"]).contains(&"bake-map"));
 
+    // What an agent needs to write a command line without parsing help texts.
+    let argument = |command: &str, name: &str| {
+        let commands = result["commands"].as_array().unwrap();
+        let command = commands
+            .iter()
+            .chain(
+                commands
+                    .iter()
+                    .flat_map(|command| command["subcommands"].as_array().unwrap()),
+            )
+            .find(|known| known["name"] == command)
+            .unwrap();
+        command["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|argument| argument["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let years = argument("run", "years");
+    assert_eq!(years["value_type"], "integer");
+    assert_eq!(
+        years["range"],
+        serde_json::json!({ "minimum": 0, "maximum": 10_000 })
+    );
+    assert_eq!(years["conflicts_with"], serde_json::json!(["--ticks"]));
+    assert_eq!(
+        argument("run", "seed")["range"]["maximum"],
+        serde_json::json!(u64::MAX)
+    );
+    assert_eq!(
+        argument("run", "from_save")["conflicts_with"],
+        serde_json::json!(["--seed", "--scenario"])
+    );
+    assert_eq!(argument("run", "from_save")["file_access"], "read");
+    assert_eq!(argument("run", "save_out")["file_access"], "write");
+    assert_eq!(argument("run", "mode")["value_type"], "choice");
+    assert_eq!(argument("run", "force")["value_type"], "switch");
+    assert_eq!(argument("run", "settings")["value_type"], "string");
+    assert_eq!(
+        argument("explain", "cell")["conflicts_with"],
+        serde_json::json!(["--expr", "--scope", "--decisions", "--event"])
+    );
+    let content = argument("run", "content");
+    assert_eq!(content["value_type"], "path");
+    assert_eq!(content["range"], Value::Null);
+    assert_eq!(argument("mcp", "work_dir")["file_access"], "read_write");
+    assert_eq!(argument("report", "dir")["file_access"], "read_write");
+
+    // `mcp` sums up a result of more than 48000 bytes, and `describe` would
+    // then give a client no commands.
+    let document = game(&clean(), &["capabilities", "--format", "json"]);
+    assert!(
+        document.stdout.len() < 48_000,
+        "{} bytes",
+        document.stdout.len()
+    );
+
     let text = game(&clean(), &["capabilities"]);
     assert_eq!(text.code, 0);
     assert!(text.stdout.contains("test-rules"), "{}", text.stdout);
