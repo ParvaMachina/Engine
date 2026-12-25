@@ -1,0 +1,8 @@
+{
+  "seed": 1,
+  "ticks": 36500,
+  "target": "x86_64-linux",
+  "rustc": "1.100.1",
+  "instructions": null,
+  "max_increase_basis_points": null
+}

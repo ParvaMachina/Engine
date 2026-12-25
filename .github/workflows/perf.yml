@@ -1,0 +1,48 @@
+# Instruction count of the headless simulation under Cachegrind (`cargo xtask perf-gate`).
+# Report only: the job is green whatever the number is. Once the same commit has been counted
+# often enough here to know the noise, record the count and the band in xtask/perf-baseline.json
+# and add `--gate`. The baseline belongs to this runner image, so it is pinned.
+name: Perf
+
+on:
+  push:
+    branches: [main, 'plan/**']
+  pull_request:
+  # Extra runs of one commit, to measure the noise.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs started by hand have a group of their own each, so that they do not cancel one another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf:
+    name: perf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+      - name: Count instructions
+        run: |
+          cargo xtask perf-gate --out "${{ runner.temp }}/perf/report.json"
+      # The count, the baseline it was held against and the wall-clock tick times.
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-report
+          path: ${{ runner.temp }}/perf/report.json
+          if-no-files-found: ignore

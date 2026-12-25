@@ -29,6 +29,12 @@ RUN useradd --create-home --uid "${DEV_UID}" --shell /bin/sh dev \
     && mkdir -p /cargo /target /work \
     && chown dev:dev /cargo /target /work
 
+# Instruction counts of `cargo xtask perf-gate` (Cachegrind). A layer of its own,
+# after the slow ones, so that adding it keeps their cache.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends valgrind \
+    && rm -rf /var/lib/apt/lists/*
+
 # RUSTUP_TOOLCHAIN pins the toolchain above any rust-toolchain.toml in the
 # repository: the image ships exactly one toolchain and has no network to
 # download another, and a repository file must not choose which binary runs.

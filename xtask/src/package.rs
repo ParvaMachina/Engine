@@ -77,16 +77,16 @@ fn binary_name() -> String {
     format!("{GAME}{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
     xtask.parent().unwrap_or(xtask).to_path_buf()
 }
 
-fn cargo() -> OsString {
+pub(crate) fn cargo() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
-fn text_error(context: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> String {
+pub(crate) fn text_error(context: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> String {
     move |error| format!("{context}: {error}")
 }
 
@@ -142,7 +142,7 @@ pub fn package(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-fn target_directory() -> Result<PathBuf, String> {
+pub(crate) fn target_directory() -> Result<PathBuf, String> {
     let output = Command::new(cargo())
         .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
         .current_dir(workspace_root())
