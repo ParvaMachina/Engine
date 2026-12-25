@@ -46,7 +46,11 @@ jobs:
       - name: Install the pinned nightly
         run: |
           rustup toolchain install "$API_JSON_TOOLCHAIN" --profile minimal
+      # The Rust setup action exports `CARGO_BUILD_WARNINGS=deny`; here a documentation warning of the
+      # nightly must not stop the job.
       - name: Write the API archive
+        env:
+          CARGO_BUILD_WARNINGS: warn
         run: |
           cargo "+$API_JSON_TOOLCHAIN" xtask api-json --out "$RUNNER_TEMP/api-json.tar.gz"
       - name: Upload the API archive
