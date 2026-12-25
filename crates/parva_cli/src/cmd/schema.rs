@@ -23,6 +23,7 @@ use super::bisect::BisectResult;
 use super::capabilities::{self, CapabilitiesResult, CommandDoc};
 use super::diff::DiffResult;
 use super::explain::ExplainResult;
+use super::gen_map::GenMapResult;
 use super::inspect::InspectResult;
 use super::query::QueryOut;
 use super::replay::ReplayResult;
@@ -94,11 +95,13 @@ pub enum OutputCommand {
     BakeMap,
     /// `save-dump`.
     SaveDump,
+    /// `gen-map`.
+    GenMap,
 }
 
 impl OutputCommand {
     /// Every command with a schema.
-    pub const ALL: [OutputCommand; 14] = [
+    pub const ALL: [OutputCommand; 15] = [
         OutputCommand::Run,
         OutputCommand::Validate,
         OutputCommand::Replay,
@@ -113,6 +116,7 @@ impl OutputCommand {
         OutputCommand::Bench,
         OutputCommand::BakeMap,
         OutputCommand::SaveDump,
+        OutputCommand::GenMap,
     ];
 
     /// The command's name on the command line.
@@ -132,6 +136,7 @@ impl OutputCommand {
             OutputCommand::Bench => "bench",
             OutputCommand::BakeMap => "bake-map",
             OutputCommand::SaveDump => "save-dump",
+            OutputCommand::GenMap => "gen-map",
         }
     }
 }
@@ -153,6 +158,7 @@ pub fn output_schema(command: OutputCommand) -> Value {
         OutputCommand::Bench => schemars::schema_for!(Envelope<BenchResult>),
         OutputCommand::BakeMap => schemars::schema_for!(Envelope<BakeMapResult>),
         OutputCommand::SaveDump => schemars::schema_for!(Envelope<SaveDumpResult>),
+        OutputCommand::GenMap => schemars::schema_for!(Envelope<GenMapResult>),
     };
     serde_json::to_value(&schema).unwrap_or(Value::Null)
 }

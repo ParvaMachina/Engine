@@ -1473,6 +1473,98 @@ fn bake_map_failures_have_catalogue_codes() {
 }
 
 #[test]
+fn gen_map_writes_the_same_artifact_for_the_same_seed() {
+    let dir = scratch("gen_map");
+    let generate = |name: &str, seed: &str| {
+        let path = dir.join(name);
+        let out = tool(&[
+            "gen-map",
+            "--provinces",
+            "200",
+            "--seed",
+            seed,
+            "--out",
+            p(&path),
+            "--format",
+            "json",
+        ]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let value = envelope(&out, OutputCommand::GenMap);
+        (std::fs::read(&path).unwrap(), value)
+    };
+    let (first, value) = generate("first.pmap", SEED);
+    assert_eq!(value["result"]["stats"]["provinces"], 200);
+    assert_eq!(value["result"]["artifact_bytes"], first.len());
+    snapshot("gen_map_json", value, Some(&dir));
+    let (again, _) = generate("again.pmap", SEED);
+    assert_eq!(first, again);
+    let (other, _) = generate("other.pmap", "8");
+    assert_ne!(first, other);
+}
+
+#[test]
+fn gen_map_refuses_bad_counts_and_keeps_existing_files() {
+    let dir = scratch("gen_map_refusals");
+    let map = dir.join("map.pmap");
+    for count in ["0", "65536", "-1", "many"] {
+        let out = tool(&[
+            "gen-map",
+            "--provinces",
+            count,
+            "--out",
+            p(&map),
+            "--format",
+            "json",
+        ]);
+        let value = envelope(&out, OutputCommand::GenMap);
+        assert_failure(&out, &value, "usage.invalid_arguments");
+        assert!(!map.exists());
+    }
+
+    let small = [
+        "gen-map",
+        "--provinces",
+        "4",
+        "-o",
+        p(&map),
+        "--format",
+        "json",
+    ];
+    let mut dry = small.to_vec();
+    dry.push("--dry-run");
+    let out = tool(&dry);
+    let value = envelope(&out, OutputCommand::GenMap);
+    assert_eq!(out.code, 0, "{value}");
+    assert_eq!(value["result"]["would_write"], p(&map));
+    assert!(value["result"]["artifact"].is_null());
+    assert!(!map.exists(), "a dry run writes nothing");
+
+    std::fs::write(&map, b"old").unwrap();
+    let out = tool(&small);
+    let value = envelope(&out, OutputCommand::GenMap);
+    assert_failure(&out, &value, "io.would_overwrite");
+    assert_eq!(std::fs::read(&map).unwrap(), b"old");
+    let mut forced = small.to_vec();
+    forced.push("--force");
+    let out = tool(&forced);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_ne!(std::fs::read(&map).unwrap(), b"old");
+
+    let nowhere = dir.join("missing").join("map.pmap");
+    let out = tool(&[
+        "gen-map",
+        "--provinces",
+        "4",
+        "--out",
+        p(&nowhere),
+        "--format",
+        "json",
+    ]);
+    let value = envelope(&out, OutputCommand::GenMap);
+    assert_failure(&out, &value, "io.write_failed");
+}
+
+#[test]
 fn save_dump_prints_saves_and_replays_and_rejects_the_rest() {
     let dir = scratch("dump");
     let (replay, trace) = recorded_run(&dir, &[]);
@@ -3139,7 +3231,10 @@ fn capabilities_lists_every_command_and_schema() {
     // Every command of the binary that has output is listed, and has a schema.
     for command in OutputCommand::ALL {
         let name = command.name();
-        if !matches!(command, OutputCommand::BakeMap | OutputCommand::SaveDump) {
+        if !matches!(
+            command,
+            OutputCommand::BakeMap | OutputCommand::GenMap | OutputCommand::SaveDump
+        ) {
             assert!(
                 commands.contains(&name),
                 "{name} is not listed: {commands:?}"
@@ -3148,7 +3243,7 @@ fn capabilities_lists_every_command_and_schema() {
         assert!(strings(&result["output_schemas"]).contains(&name), "{name}");
         assert_eq!(output_schema(command)["type"], "object", "{name}");
     }
-    assert_eq!(commands.len(), OutputCommand::ALL.len() - 2);
+    assert_eq!(commands.len(), OutputCommand::ALL.len() - 3);
     for command in result["commands"].as_array().unwrap() {
         assert_eq!(command["output_schema"], command["name"], "{command}");
     }

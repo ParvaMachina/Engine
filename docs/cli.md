@@ -5,7 +5,7 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 | Binary | Commands | Built with |
 |---|---|---|
 | `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
-| `parva` (no game) | `bake-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
+| `parva` (no game) | `bake-map`, `gen-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
 `sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
 
@@ -13,7 +13,7 @@ In the examples below, `sandbox ...` stands for `cargo run -q -p sandbox --no-de
 
 ## Conventions for agents and scripts
 
-- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts: a command that would replace a file exits `2` with `io.would_overwrite` unless `--force` is given, and `--dry-run` (on `run` and `bake-map`) checks everything without writing anything.
+- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts: a command that would replace a file exits `2` with `io.would_overwrite` unless `--force` is given, and `--dry-run` (on `run`, `bake-map` and `gen-map`) checks everything without writing anything.
 - `capabilities` lists the commands, their flags, the schemas and the codes of a binary as data.
 - With `--format json`, **exactly one JSON document goes to stdout and nothing to stderr**, on success and on failure. With `--format text`, results go to stdout and errors to stderr as `error[<code>]: <message>`.
 - **Exit code `0` always and only means success.** Any other exit code comes with an error code from the [catalogue](error-codes.md).
@@ -290,7 +290,7 @@ Prints a published schema. Subcommands:
 | Subcommand | Prints |
 |---|---|
 | `schema content` | The JSON Schema of the content files (generated from the game's Rust types). |
-| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`. |
+| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`, `gen-map`. |
 | `schema errors` | The error code catalogue and the exit codes (see [error-codes.md](error-codes.md)). |
 | `schema docs` | The documentation of the content kinds (every field) and of the commands. |
 | `schema rules` | The rule dictionary of the game: scopes, tables, columns, modifier keys, functions, operators and ceilings. |
@@ -336,6 +336,24 @@ baked 1952x1720 map: 710 provinces (566 land, 143 water, 1 impassable), 2048 lin
 ```
 
 Diagnostics are printed as `error[MAPBAKE_...]` or `warning[MAPBAKE_...]`; see [error-codes.md](error-codes.md#map-baker-diagnostics). A source with errors exits `7` (`bake.rejected`) and produces no artifact; unreadable source files exit `3` (`bake.source_unreadable`). Warnings do not fail the bake.
+
+### `parva gen-map`
+
+Generates a synthetic map and bakes it, for stress and scale tests. The map is a jittered grid that wraps horizontally, about twice as wide as high, with water (30% of the provinces), impassable mountains, terrain and a two level region tree. Everything is integer: equal `--provinces` and `--seed` give a bit-equal artifact on every platform, so keep the two numbers and not the file (30000 provinces are about 8 MB).
+
+| Option | Meaning |
+|---|---|
+| `--provinces <N>` | How many provinces, `1` to `65535`; outside that range is a usage error (exit `2`). |
+| `--seed <SEED>` | Seed of the map (default `1`). |
+| `-o, --out <FILE>` | Where to write the artifact. |
+| `--dry-run` | Generate, bake and report where the artifact would be written (`result.would_write`), without writing it. |
+| `--force` | Replace the artifact file if it exists; without it an existing file exits `2` with `io.would_overwrite`. |
+
+```console
+$ parva gen-map --provinces 1000 --seed 1 --out stress.pmap
+generated 552x264 map from seed 1: 1000 provinces (672 land, 300 water, 28 impassable), 2854 links
+wrote stress.pmap (261812 bytes)
+```
 
 ### `parva save-dump <FILE>`
 

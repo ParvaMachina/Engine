@@ -1,0 +1,33 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "gen-map",
+  "error": null,
+  "ok": true,
+  "result": {
+    "artifact": "<tmp>/first.pmap",
+    "artifact_bytes": 46483,
+    "artifact_fingerprint": "0b3e3bfe2a3f5b77bc144b731795461835e09e5d6b6ae5d72369823784c108b3",
+    "dry_run": false,
+    "provinces": 200,
+    "seed": 7,
+    "source_hash": "0x9b3b988a5a50c105",
+    "stats": {
+      "border_links": 539,
+      "height": 120,
+      "impassable": 5,
+      "land": 135,
+      "links": 539,
+      "override_links": 0,
+      "polyline_points": 5685,
+      "polylines": 539,
+      "provinces": 200,
+      "water": 60,
+      "width": 240
+    },
+    "would_write": null
+  },
+  "schema_version": 1
+}

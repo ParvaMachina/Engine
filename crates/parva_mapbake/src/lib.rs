@@ -10,6 +10,7 @@
 //! - [`borders`]: border polyline extraction.
 //! - [`geography`]: the region tree, terrain, typed edges, features and georeference block.
 //! - [`validate`]: source and topology checks.
+//! - [`synth`]: synthetic sources of any province count, from a seed.
 //! - [`report`]: diagnostics and statistics.
 
 pub mod bake;
@@ -17,8 +18,10 @@ pub mod borders;
 pub mod geography;
 pub mod report;
 pub mod source;
+pub mod synth;
 pub mod validate;
 
 pub use bake::{BakeError, BakeOutput, bake, bake_dir, source_hash};
 pub use report::{BakeReport, BakeStats, DiagCode, Diagnostic, Severity};
 pub use source::{MapSource, SourceError};
+pub use synth::{MAX_PROVINCES, MIN_PROVINCES, SynthError, synth_source};

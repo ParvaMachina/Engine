@@ -1,4 +1,4 @@
-//! Command line library: `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map` and `save-dump` (tool crate, ADR-022).
+//! Command line library: `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `gen-map` and `save-dump` (tool crate, ADR-022).
 //!
 //! A game cannot be driven by a game-independent binary: games are Rust code
 //! linked statically (ADR-030). So this crate is a library. A game's binary
@@ -12,8 +12,8 @@
 //!
 //! giving `<game> run --headless`, `validate`, `replay`, `bisect`, `inspect`,
 //! `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`.
-//! The commands that need no game, `bake-map` and `save-dump`, live in the
-//! `parva` binary of this crate ([`tools_main`]).
+//! The commands that need no game, `bake-map`, `gen-map` and `save-dump`, live
+//! in the `parva` binary of this crate ([`tools_main`]).
 //!
 //! # For agents and scripts
 //!

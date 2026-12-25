@@ -5,8 +5,8 @@
 //! - a game's binary calls [`run_game`]: `run`, `validate`, `replay`, `bisect`,
 //!   `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`,
 //!   `schema`, `bench`, all of which need the game;
-//! - the `parva` binary calls [`run_tools`]: `bake-map`, `save-dump` and the
-//!   game-independent parts of `schema`.
+//! - the `parva` binary calls [`run_tools`]: `bake-map`, `gen-map`, `save-dump`
+//!   and the game-independent parts of `schema`.
 //!
 //! Every command takes `--format text|json` (default `text`), never prompts,
 //! and ends with a documented [exit code](crate::exit).
@@ -35,6 +35,7 @@ mod columns;
 pub mod diff;
 pub mod explain;
 mod explain_events;
+pub mod gen_map;
 mod hosted;
 pub mod inspect;
 mod outputs;
@@ -153,6 +154,8 @@ struct ToolCli {
 enum ToolCommand {
     /// Bake a map source directory into a map artifact.
     BakeMap(bake_map::BakeMapArgs),
+    /// Generate a synthetic map of any province count and bake it.
+    GenMap(gen_map::GenMapArgs),
     /// Print a save or replay file as JSON.
     SaveDump(save_dump::SaveDumpArgs),
     /// Print a published schema: command output and error codes.
@@ -227,7 +230,7 @@ const GAME_COMMANDS: [&str; 12] = [
 ];
 
 /// The commands of the `parva` binary.
-const TOOL_COMMANDS: [&str; 3] = ["bake-map", "save-dump", "schema"];
+const TOOL_COMMANDS: [&str; 4] = ["bake-map", "gen-map", "save-dump", "schema"];
 
 /// Runs the `parva` binary's command line; returns the process exit code.
 pub fn run_tools<I, T>(args: I, io: &mut Io<'_>) -> u8
@@ -244,11 +247,13 @@ where
     let format = cli.global.format;
     let name = match &cli.command {
         ToolCommand::BakeMap(_) => "bake-map",
+        ToolCommand::GenMap(_) => "gen-map",
         ToolCommand::SaveDump(_) => "save-dump",
         ToolCommand::Schema(_) => "schema",
     };
     contain(name, format, io, |io| match cli.command {
         ToolCommand::BakeMap(args) => emit("bake-map", format, bake_map::run(&args), io),
+        ToolCommand::GenMap(args) => emit("gen-map", format, gen_map::run(&args), io),
         ToolCommand::SaveDump(args) => emit("save-dump", format, save_dump::run(&args), io),
         ToolCommand::Schema(args) => emit("schema", format, schema::run(None, &args), io),
     })

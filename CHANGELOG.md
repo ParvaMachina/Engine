@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo xtask package` and `package-smoke` (and the `packaged` feature of `sandbox`): a release folder of the reference game that runs from its own files. It is not ready to be distributed: the licences of third party crates are not in it.
 - Scenario tests (one JSON file per scenario in `games/sandbox/tests/scenarios`) and a visual regression test against reference pictures.
 - Fuzz targets for the save container, replays, baked maps, content and rule expressions, with a corpus replayed by `cargo test` and a CI workflow.
+- `parva gen-map` and `parva_mapbake::synth_source`: synthetic maps of 1 to 65535 provinces from a seed, with water, impassable provinces, terrain and regions, baked by the ordinary baker and bit-equal on every platform.
 
 ### Changed
 
