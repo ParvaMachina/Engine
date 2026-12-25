@@ -2,7 +2,8 @@
 //! one exists to make the engine do one kind of work.
 //!
 //! Writes go through one effect per row, the way the reference game writes, so that the cost
-//! of effects shows in a measurement.
+//! of effects shows in a measurement. The one exception is `monthly`, which writes every cell
+//! of a table on one day: it writes chunk by chunk, as a game must with a load of that size.
 
 use parva_det::Fx;
 use parva_sim::{
@@ -76,32 +77,42 @@ pub fn scatter(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
 /// What a month adds to a column of a cohort: from `0.0001` to `10`, different from row to
 /// row and from column to column, so that the table stays as varied as it started. It costs
 /// no random draw.
-fn monthly_step(cohort: CohortId, column: u64) -> Fx {
-    let mixed = (u64::from(cohort.index()) + 1)
+fn monthly_step(row: usize, column: u64) -> Fx {
+    let mixed = (row as u64 + 1)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(column)
         .wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     Fx::from_raw(1 + i64::try_from((mixed >> 32) % 100_000).unwrap_or(0))
 }
 
+/// The row of a cohort in the columns of its table.
+fn row_of(cohort: CohortId) -> usize {
+    usize::try_from(cohort.index()).unwrap_or(usize::MAX)
+}
+
+/// A month of the cohorts of one chunk of rows, in slot order.
 struct Age {
-    cohort: CohortId,
+    cohorts: Vec<CohortId>,
 }
 
 impl Effect for Age {
     fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
         let cohorts = ctx.table_mut::<CohortTable>()?;
-        if !cohorts.contains(self.cohort) {
-            return Ok(());
-        }
-        let row = usize::try_from(self.cohort.index()).unwrap_or(usize::MAX);
+        // A cohort removed since Decide is not written: its cells must stay at their defaults.
+        let rows: Vec<usize> = self
+            .cohorts
+            .iter()
+            .filter(|cohort| cohorts.contains(**cohort))
+            .map(|cohort| row_of(*cohort))
+            .collect();
         let mut column = 0;
         macro_rules! advance {
             ($($column_mut:ident),*) => {
                 $(
                     column += 1;
-                    let step = monthly_step(self.cohort, column);
-                    cohorts.$column_mut().update(row, |value| *value = advanced(*value, step));
+                    cohorts.$column_mut().update_rows(&rows, |row, value| {
+                        *value = advanced(*value, monthly_step(row, column));
+                    });
                 )*
             };
         }
@@ -134,10 +145,19 @@ impl Effect for Age {
     }
 }
 
-/// Monthly: writes every column of every cohort, all on one day.
+/// Monthly: writes every column of every cohort, all on one day, with one effect for the
+/// cohorts of a chunk. A cohort's month depends on nothing but its own cells.
 pub fn monthly(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
-    for cohort in ctx.table::<CohortTable>()?.ids() {
-        out.emit(cohort.to_raw(), Age { cohort });
+    let table = ctx.table::<CohortTable>()?;
+    let chunk_rows = table.size_column().chunk_rows();
+    let mut ids = table.ids().peekable();
+    while let Some(first) = ids.next() {
+        let chunk = row_of(first) / chunk_rows;
+        let mut cohorts = vec![first];
+        while let Some(next) = ids.next_if(|next| row_of(*next) / chunk_rows == chunk) {
+            cohorts.push(next);
+        }
+        out.emit(row_of(first) as u64, Age { cohorts });
     }
     Ok(())
 }
@@ -161,10 +181,7 @@ impl Effect for Step {
 pub fn march(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     let armies = ctx.table::<ArmyTable>()?;
     let map = ctx.resource::<Atlas>()?.map();
-    for army in armies.ids() {
-        if !ctx.owns(u64::from(army.index())) {
-            continue;
-        }
+    for army in armies.ids_in(ctx.slice()) {
         let Some(location) = armies.get_location(army) else {
             continue;
         };
@@ -215,10 +232,7 @@ pub fn pulse(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> 
 /// Monthly, spread over the month: every actor sends itself a command.
 pub fn orders(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     let land = ctx.resource::<Atlas>()?.map().land();
-    for actor in ctx.table::<ActorTable>()?.ids() {
-        if !ctx.owns(u64::from(actor.index())) {
-            continue;
-        }
+    for actor in ctx.table::<ActorTable>()?.ids_in(ctx.slice()) {
         let mut rng = ctx.rng(actor.to_raw(), PURPOSE_ORDER);
         if let Some(row) = pick(&mut rng, land) {
             let province = ProvinceId::new(row, 0);

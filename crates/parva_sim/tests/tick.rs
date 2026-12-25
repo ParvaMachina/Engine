@@ -1083,3 +1083,144 @@ fn an_event_kind_is_declared_once() {
         Err(AccessError::DuplicateEvent(PING))
     );
 }
+
+// --- chunk-wise writes and slices ----------------------------------------------
+
+/// Three chunks of the default size.
+const WIDE_ROWS: u32 = 2_500;
+
+#[derive(Table)]
+#[table(name = "wide", id = WideId, kind = Dynamic)]
+struct Wide {
+    first: u32,
+    second: u32,
+}
+
+fn wide_world() -> World {
+    let mut wide = WideTable::new();
+    for n in 0..WIDE_ROWS {
+        wide.insert(Wide {
+            first: n,
+            second: n * 2,
+        })
+        .unwrap();
+    }
+    for n in (0..WIDE_ROWS).step_by(13) {
+        wide.remove(WideId::new(n, 0)).unwrap();
+    }
+    let mut world = World::new();
+    world.insert(wide).unwrap();
+    world
+}
+
+struct GrowRow(WideId);
+
+impl Effect for GrowRow {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let wide = ctx.table_mut::<WideTable>()?;
+        let row = self.0.index() as usize;
+        wide.first_column_mut().update(row, |value| *value += 1);
+        // Every third row keeps its value: an unchanged cell is nobody's write.
+        if !row.is_multiple_of(3) {
+            wide.second_column_mut().update(row, |value| *value += 1);
+        }
+        Ok(())
+    }
+}
+
+struct GrowChunk(Vec<usize>);
+
+impl Effect for GrowChunk {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let wide = ctx.table_mut::<WideTable>()?;
+        wide.first_column_mut()
+            .update_rows(&self.0, |_, value| *value += 1);
+        wide.second_column_mut().update_rows(&self.0, |row, value| {
+            if !row.is_multiple_of(3) {
+                *value += 1;
+            }
+        });
+        Ok(())
+    }
+}
+
+fn grow_by_row(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    for id in ctx.table::<WideTable>()?.ids() {
+        out.emit(u64::from(id.index()), GrowRow(id));
+    }
+    Ok(())
+}
+
+fn grow_by_chunk(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    let wide = ctx.table::<WideTable>()?;
+    let chunk_rows = wide.first_column().chunk_rows();
+    let rows: Vec<usize> = wide.ids().map(|id| id.index() as usize).collect();
+    for chunk in rows.chunk_by(|a, b| a / chunk_rows == b / chunk_rows) {
+        out.emit(chunk[0] as u64, GrowChunk(chunk.to_vec()));
+    }
+    Ok(())
+}
+
+#[test]
+fn chunk_wise_effects_leave_the_state_and_the_writers_of_row_effects() {
+    let run = |run: parva_sim::DecideFn| {
+        let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+        builder
+            .add_system(SystemSpec::decide(
+                "grow",
+                Schedule::daily(),
+                Access::new().write::<WideTable>(),
+                run,
+            ))
+            .unwrap();
+        let mut sim = builder.build(wide_world()).unwrap();
+        sim.set_attribution(true);
+        let report = sim.step().unwrap();
+        (sim, report.effects_applied)
+    };
+    let (by_row, row_effects) = run(grow_by_row);
+    let (by_chunk, chunk_effects) = run(grow_by_chunk);
+
+    assert!(chunk_effects < row_effects);
+    assert_eq!(chunk_effects, 3);
+    assert_eq!(by_chunk.world().hash(), by_row.world().hash());
+    assert_eq!(
+        by_chunk.world().hash(),
+        by_chunk.world().hash_from_scratch()
+    );
+    assert_eq!(by_chunk.attributed_cells(), by_row.attributed_cells());
+    for row in 0..WIDE_ROWS {
+        for column in ["first", "second"] {
+            assert_eq!(
+                by_chunk.last_writer("wide", row, column),
+                by_row.last_writer("wide", row, column),
+                "{column} of row {row}"
+            );
+        }
+    }
+    assert!(by_row.last_writer("wide", 1, "second").is_some());
+    assert_eq!(by_row.last_writer("wide", 3, "second"), None);
+}
+
+#[test]
+fn a_table_walks_the_live_rows_of_a_slice() {
+    let world = wide_world();
+    let wide = world.table::<WideTable>().unwrap();
+    for slice in [
+        Slice::ALL,
+        Slice::new(0, 28),
+        Slice::new(13, 28),
+        Slice::new(0, 13),
+        Slice::new(0, 0),
+    ] {
+        let filtered: Vec<WideId> = wide
+            .ids()
+            .filter(|id| slice.contains(u64::from(id.index())))
+            .collect();
+        assert_eq!(
+            wide.ids_in(slice).collect::<Vec<_>>(),
+            filtered,
+            "{slice:?}"
+        );
+    }
+}

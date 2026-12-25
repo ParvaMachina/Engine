@@ -357,6 +357,36 @@ impl<T: Cell> Column<T> {
         }
     }
 
+    /// Applies `change` to the cell of every row of `rows`, in the order
+    /// given: the state [`Column::update`] called for each leaves, and the same
+    /// chunks unshared and dirty, but a chunk is prepared once for each run of
+    /// rows that fall into it instead of once a row. The write path for many
+    /// cells of one column; ascending rows are the cheapest. A row past the
+    /// last one is skipped.
+    pub fn update_rows(&mut self, rows: &[usize], mut change: impl FnMut(usize, &mut T)) {
+        let len = self.inner.len;
+        if !rows.iter().any(|row| *row < len) {
+            return;
+        }
+        let inner = self.writable();
+        let shift = inner.shift;
+        let mask = inner.rows_per_chunk() - 1;
+        for run in rows.chunk_by(|a, b| a >> shift == b >> shift) {
+            if !run.iter().any(|row| *row < len) {
+                continue;
+            }
+            let index = run[0] >> shift;
+            inner.dirty[index] = true;
+            let chunk = Arc::make_mut(&mut inner.chunks[index]);
+            chunk.hash = OnceLock::new();
+            for &row in run {
+                if let Some(cell) = chunk.cells.get_mut(row & mask) {
+                    change(row, cell);
+                }
+            }
+        }
+    }
+
     /// Appends a row.
     pub fn push(&mut self, value: T) {
         let inner = self.writable();
@@ -599,6 +629,11 @@ impl<'a, T: Cell> ColumnWriter<'a, T> {
     /// See [`Column::update`].
     pub fn update(&mut self, row: usize, change: impl FnOnce(&mut T)) -> bool {
         self.column.update(row, change)
+    }
+
+    /// See [`Column::update_rows`].
+    pub fn update_rows(&mut self, rows: &[usize], change: impl FnMut(usize, &mut T)) {
+        self.column.update_rows(rows, change);
     }
 
     /// See [`Column::chunk_mut`].

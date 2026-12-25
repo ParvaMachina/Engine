@@ -9,6 +9,8 @@
 //! [`Slice`] naming the share of entities it owns that day: key `k` belongs to
 //! the slice when `k % count == index`. Over one period each key is therefore
 //! handled exactly once, and the load is flat instead of spiking on day one.
+//! A system whose key is a row index walks only its share with the table's
+//! `ids_in(ctx.slice())` instead of asking `owns` for every row.
 //!
 //! The period a staggered run is spread over is the calendar's *shortest* month
 //! ([`Calendar::shortest_month`](crate::Calendar::shortest_month), 28 days in

@@ -320,6 +320,19 @@ fn expand_table(input: &TableInput) -> TokenStream {
                     .map(|(index, generation)| #id::new(index, generation))
             }
 
+            /// Ids of the live rows whose slot index `slice` owns, in ascending
+            /// slot order: [`ids`](Self::ids) filtered by
+            /// `slice.contains(u64::from(id.index()))`, without visiting the rows
+            /// of other slices. A staggered system walks `ids_in(ctx.slice())`.
+            pub fn ids_in(
+                &self,
+                slice: ::parva_sim::Slice,
+            ) -> impl ::core::iter::Iterator<Item = #id> + '_ {
+                self.__arena
+                    .live_slots_in(slice)
+                    .map(|(index, generation)| #id::new(index, generation))
+            }
+
             #insert_fn
 
             /// A copy of the row, or `None` when `id` is not live.

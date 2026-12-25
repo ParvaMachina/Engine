@@ -559,9 +559,9 @@ def candidate_section(cases):
     items = [
         ("monthly column writes (the whole load)", "monthly decide + effects p50",
          plus(stage("monthly", "decide"), stage("monthly", "effects")), "monthly", monthly, True),
-        ("- apply one effect per row, cell by cell", "monthly effects p50",
+        ("- apply the effects (one per chunk of cohorts)", "monthly effects p50",
          stage("monthly", "effects"), "monthly", monthly, False),
-        ("- build the effects (one box each)", "monthly decide p50",
+        ("- build the effects (the cohort ids of each chunk)", "monthly decide p50",
          stage("monthly", "decide"), "monthly", monthly, False),
         ("- apply phase in all", "apply phase p99", a_phase("apply"), "monthly", monthly, False),
         ("- world hash", "hash phase p99", a_phase("hash"), "monthly", monthly, False),

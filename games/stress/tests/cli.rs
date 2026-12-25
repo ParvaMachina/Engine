@@ -36,7 +36,12 @@ fn run_replay_and_bench_work() {
     assert!(number(&run, "/commands/applied") >= 11 * 50);
     assert_eq!(number(&run, "/commands/rejected"), 0);
     assert!(number(&run, "/metrics/events_run") > 1_000);
-    assert!(number(&run, "/metrics/effects_applied") > 12 * 10_000);
+    // `monthly` writes its 10,000 cohorts with one effect for each chunk of 1,024 rows: 12
+    // months of 10 chunks on top of what the other loads apply.
+    let idle_months = ["run", "--years", "1", "--seed", "3", "--without", "monthly"];
+    let without = result(&[&world[..], &idle_months].concat());
+    let effects = |run| number(run, "/metrics/effects_applied");
+    assert_eq!(effects(&run) - effects(&without), 12 * 10);
 
     let again = result(&[&world[..], &["replay", &replay]].concat());
     assert_eq!(again["verified"], true);
