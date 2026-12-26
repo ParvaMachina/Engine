@@ -16,7 +16,13 @@
 //! output cannot drift apart.
 //!
 //! With `--format text` (the default) the result is printed for people on
-//! stdout and an error on stderr as `error[<code>]: <message>`.
+//! stdout and an error on stderr as `error[<code>]: <message>`, followed by
+//! `; <hint>` when the error has one.
+//!
+//! A hint names what to do about an error on the command line, a flag for
+//! instance. It is no part of the message: the document carries it as
+//! `error.details.hint`, so that a caller which offers no command line (`mcp`)
+//! can put its own there.
 
 use std::io::Write;
 
@@ -87,6 +93,8 @@ pub struct CliError {
     pub message: String,
     /// Structured detail.
     pub details: Option<Value>,
+    /// What to do about it on the command line; see the [module docs](self).
+    pub hint: Option<String>,
 }
 
 impl CliError {
@@ -96,6 +104,7 @@ impl CliError {
             code,
             message: message.into(),
             details: None,
+            hint: None,
         }
     }
 
@@ -106,12 +115,31 @@ impl CliError {
         self
     }
 
+    /// The same error with a hint. Its `details` must be an object or absent.
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> CliError {
+        self.hint = Some(hint.into());
+        self
+    }
+
     fn body(&self) -> ErrorBody {
+        let mut details = self.details.clone();
+        if let Some(hint) = &self.hint {
+            let details = details.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
+            debug_assert!(
+                details.is_object(),
+                "{}: a hint needs `details` to be an object or absent",
+                self.code.code
+            );
+            if let Value::Object(details) = details {
+                details.insert("hint".to_owned(), Value::String(hint.clone()));
+            }
+        }
         ErrorBody {
             code: self.code.code.to_owned(),
             exit_code: self.code.exit,
             message: self.message.clone(),
-            details: self.details.clone(),
+            details,
         }
     }
 }
@@ -218,7 +246,11 @@ where
                 let _ = writeln!(io.out, "{}", result.text());
             }
             if let Some(error) = &done.error {
-                let _ = writeln!(io.err, "error[{}]: {}", error.code.code, error.message);
+                let _ = write!(io.err, "error[{}]: {}", error.code.code, error.message);
+                if let Some(hint) = &error.hint {
+                    let _ = write!(io.err, "; {hint}");
+                }
+                let _ = writeln!(io.err);
             }
             exit_code
         }

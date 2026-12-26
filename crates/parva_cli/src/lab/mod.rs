@@ -143,8 +143,9 @@ pub(crate) struct Row {
 fn output_mismatch(directory: &Path, problem: &str, remedy: &str) -> CliError {
     CliError::new(
         codes::LAB_OUTPUT_MISMATCH,
-        format!("{}: {problem}; {remedy}", directory.display()),
+        format!("{}: {problem}", directory.display()),
     )
+    .with_hint(remedy)
 }
 
 /// The error for a laboratory's directory that holds other runs than the ones

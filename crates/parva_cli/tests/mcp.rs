@@ -832,6 +832,149 @@ fn every_flag_a_tool_passes_is_a_flag_of_its_command() {
     client.close();
 }
 
+// --- hints ----------------------------------------------------------------------------
+
+/// What the command line of the test game prints for `args`, in JSON.
+#[cfg(unix)]
+fn printed(args: &[&str]) -> String {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut argv = vec!["test-game"];
+    argv.extend_from_slice(args);
+    argv.extend(["--format", "json"]);
+    run_game(
+        &TestGame::default(),
+        argv,
+        &mut Io {
+            out: &mut out,
+            err: &mut err,
+        },
+    );
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    String::from_utf8(out).unwrap()
+}
+
+/// Real envelopes of the command line go through the server: whatever they say
+/// about `--force`, no answer of a tool does, not even the file a long one is
+/// kept in.
+#[cfg(unix)]
+#[test]
+fn no_answer_of_a_tool_names_the_flag_that_replaces_files() {
+    let setup = Setup::new("hints");
+    let scratch = setup.dir.join("cli");
+    fs::create_dir_all(&scratch).unwrap();
+    let path = |name: &str| scratch.join(name).display().to_string();
+
+    // An output that exists.
+    fs::write(scratch.join("save"), "precious").unwrap();
+    let overwrite = printed(&[
+        "run",
+        "--ticks",
+        "1",
+        "--data-dir",
+        &path("data"),
+        "--save-out",
+        &path("save"),
+    ]);
+    // A directory of other runs.
+    for (name, years) in [("one.jsonc", 1), ("two.jsonc", 2)] {
+        let text = EXPERIMENT.replace("\"years\": 2", &format!("\"years\": {years}"));
+        fs::write(scratch.join(name), text).unwrap();
+    }
+    printed(&["lab", "run", &path("one.jsonc"), "--out", &path("runs")]);
+    let mismatch = printed(&["lab", "run", &path("two.jsonc"), "--out", &path("runs")]);
+    let capabilities = printed(&["capabilities"]);
+
+    let mut answers = vec![
+        (overwrite, Some("no tool replaces a file")),
+        (mismatch, Some("no tool starts a directory over")),
+        (capabilities, None),
+    ];
+    for (printed_by_the_command_line, _) in &answers {
+        assert!(
+            printed_by_the_command_line.contains("--force"),
+            "{printed_by_the_command_line}"
+        );
+    }
+    // A directory that is not the laboratory's, given to the tools that read
+    // one: they are not told to run into another `out`.
+    fs::create_dir_all(scratch.join("empty")).unwrap();
+    for report in [
+        printed(&["lab", "report", &path("empty")]),
+        printed(&["lab", "compare", &path("empty"), &path("runs")]),
+    ] {
+        assert!(report.contains("choose another directory"), "{report}");
+        answers.push((report, Some("give a directory that `lab_run` made")));
+    }
+    // A memory gate on seeds that were never sampled.
+    let gate = EXPERIMENT.replace(
+        "\"metrics\"",
+        "\"sample_every_years\": 1, \"memory\": { \"warmup_years\": 0, \
+         \"max_bytes_per_century\": 1 }, \"metrics\"",
+    );
+    fs::write(scratch.join("soak.jsonc"), gate).unwrap();
+    let (file, out) = (path("soak.jsonc"), path("soak"));
+    printed(&["lab", "run", &file, "--out", &out]);
+    let unsampled = printed(&["lab", "report", &out]);
+    assert!(unsampled.contains("--force --sample-memory"), "{unsampled}");
+    answers.push((unsampled, Some("`lab_run` with `sample_memory`")));
+    // Where memory is measured, a report on seeds that lack samples hints too.
+    #[cfg(target_os = "linux")]
+    {
+        printed(&[
+            "lab",
+            "run",
+            &file,
+            "--out",
+            &out,
+            "--force",
+            "--sample-memory",
+        ]);
+        fs::remove_file(scratch.join("soak").join("memory.json")).unwrap();
+        // One seed is played again and sampled; the other has no samples.
+        let rows = scratch.join("soak").join("runs.jsonl");
+        let first = fs::read_to_string(&rows).unwrap();
+        fs::write(&rows, format!("{}\n", first.lines().next().unwrap())).unwrap();
+        printed(&["lab", "run", &file, "--out", &out, "--sample-memory"]);
+        let report = printed(&["lab", "report", &out]);
+        assert!(report.contains("1 of 2 seed(s)"), "{report}");
+        answers.push((report, Some("`lab_run` with `sample_memory`")));
+    }
+    answers.push((printed(&["schema", "errors"]), None));
+    for command in parva_cli::OutputCommand::ALL {
+        answers.push((printed(&["schema", "output", command.name()]), None));
+    }
+    for target in ["content", "docs", "rules"] {
+        answers.push((printed(&["schema", target]), None));
+    }
+
+    let mut client = Client::new(&setup.args(), setup.script(r#"cat "$bin/answer""#));
+    // The answer to an envelope, and all of it: from its file when it is long.
+    let mut answer = |envelope: &str| {
+        fs::write(setup.bin("answer"), envelope).unwrap();
+        let result = client.call("describe", json!({}));
+        let text = result.to_string();
+        assert!(!text.contains("--force"), "{text}");
+        match result["structuredContent"]["truncated"]["file"].as_str() {
+            Some(file) => {
+                let file = file.strip_prefix("work:").unwrap();
+                fs::read_to_string(setup.work().join(file)).unwrap()
+            }
+            None => text,
+        }
+    };
+    for (envelope, hint) in &answers {
+        let whole = answer(envelope);
+        assert!(!whole.contains("--force"), "{whole}");
+        if let Some(hint) = hint {
+            assert!(whole.contains(hint), "{whole}");
+        }
+    }
+    // Of the capabilities only that flag is left out.
+    let whole = answer(&printed(&["capabilities"]));
+    assert!(whole.contains("--save-out"), "{whole}");
+    client.close();
+}
+
 // --- ceilings -------------------------------------------------------------------------
 
 #[test]

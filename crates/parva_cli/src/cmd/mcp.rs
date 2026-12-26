@@ -18,6 +18,9 @@
 //! - **A result** of more than 48000 bytes is written to the work directory and
 //!   summed up. A server leaves at most 64 MiB of such files; the oldest of its
 //!   own go first, and the summary of the call that removed them says so.
+//! - **No advice it cannot follow:** where a command line hints at a flag that
+//!   no tool passes, the result carries the server's own hint, and no list of
+//!   commands names the flag that replaces files.
 //!
 //! Text of the content, of saves and of error messages reaches the client as
 //! data of a result. The names and descriptions of the tools are fixed.
@@ -75,6 +78,22 @@ const DATA_DIR: &str = ".mcp-data";
 const MAX_KEPT_BYTES: u64 = 64 << 20;
 /// The most removed files a summary names; the rest are only counted.
 const MAX_REMOVED_NAMED: usize = 20;
+
+/// The flag that replaces what is there, which no tool passes.
+const REPLACE_FLAG: &str = "--force";
+/// What the server says instead of the hint of `io.would_overwrite`.
+const OVERWRITE_HINT: &str = "no tool replaces a file: give a path that does not exist yet";
+/// What the server says instead of the hint of `lab.output_mismatch` of
+/// `lab_run`, which writes its directory.
+const RUN_MISMATCH_HINT: &str = "no tool starts a directory over: give `lab_run` another `out` \
+    directory, or delete the line of `runs.jsonl` the message names, if it names one, to keep the \
+    other runs";
+/// The same for the tools that only read the directory of a `lab_run`.
+const READ_MISMATCH_HINT: &str = "give a directory that `lab_run` made, or delete the line of \
+    `runs.jsonl` the message names, if it names one";
+/// What the server says instead of the hint about missing memory samples.
+const SAMPLE_HINT: &str =
+    "`lab_run` with `sample_memory` and a new `out` directory samples every seed";
 
 /// What the server tells the model about the tools.
 const INSTRUCTIONS: &str = "Tools of a game built on ParvaMachina Engine. Every path is relative, \
@@ -289,6 +308,58 @@ impl Invocation {
             self.value(flag, path);
         }
         Ok(())
+    }
+}
+
+/// Replaces what an envelope of the command line says about flags no tool
+/// passes: every hint by the server's own (or by nothing, for one it does not
+/// know), and in the lists of commands (of `capabilities` and `schema docs`)
+/// the flag that replaces files.
+fn reword(envelope: &mut Value) {
+    let command = envelope.get("command").and_then(Value::as_str);
+    let error_hint = match envelope.pointer("/error/code").and_then(Value::as_str) {
+        Some(code) if code == codes::IO_OVERWRITE.code => Some(OVERWRITE_HINT),
+        Some(code) if code == codes::LAB_OUTPUT_MISMATCH.code => Some(match command {
+            Some("lab-run") => RUN_MISMATCH_HINT,
+            _ => READ_MISMATCH_HINT,
+        }),
+        Some(code) if code == codes::LAB_MEMORY_GATE_FAILED.code => Some(SAMPLE_HINT),
+        _ => None,
+    };
+    for (holder, hint) in [
+        ("/error/details", error_hint),
+        ("/error/details/memory", Some(SAMPLE_HINT)),
+        ("/result/memory", Some(SAMPLE_HINT)),
+    ] {
+        let Some(holder) = envelope.pointer_mut(holder).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if holder.remove("hint").is_some()
+            && let Some(hint) = hint
+        {
+            holder.insert("hint".to_owned(), hint.into());
+        }
+    }
+    let commands = match envelope.get("command").and_then(Value::as_str) {
+        Some("capabilities") => "/result/commands",
+        Some("schema") => "/result/document/commands",
+        _ => return,
+    };
+    if let Some(commands) = envelope.pointer_mut(commands) {
+        leave_out_replacing(commands);
+    }
+}
+
+/// Takes [`REPLACE_FLAG`] out of the arguments of `commands` and of their
+/// subcommands.
+fn leave_out_replacing(commands: &mut Value) {
+    for command in commands.as_array_mut().into_iter().flatten() {
+        if let Some(arguments) = command.get_mut("arguments").and_then(Value::as_array_mut) {
+            arguments.retain(|argument| argument["flag"] != REPLACE_FLAG);
+        }
+        if let Some(subcommands) = command.get_mut("subcommands") {
+            leave_out_replacing(subcommands);
+        }
     }
 }
 
@@ -522,6 +593,7 @@ impl Shared {
 
     /// The envelope of a command as the result of a call.
     fn answer(&self, command: &str, mut envelope: Value) -> ToolOutput {
+        reword(&mut envelope);
         self.area.show(&mut envelope);
         let Value::Object(envelope) = envelope else {
             return ToolOutput::error(format!("`{command}` printed no JSON object"));

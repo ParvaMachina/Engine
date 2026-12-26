@@ -379,7 +379,7 @@ expression: run
       "description": "A file a command would write (`--dry-run`).",
       "properties": {
         "exists": {
-          "description": "Whether a file is there already (then `--force` was given).",
+          "description": "Whether a file is there already, which the command would then replace.",
           "type": "boolean"
         },
         "kind": {

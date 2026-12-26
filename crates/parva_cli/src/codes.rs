@@ -55,7 +55,7 @@ pub const IO_WRITE: ErrorCode = entry(
 pub const IO_OVERWRITE: ErrorCode = entry(
     "io.would_overwrite",
     exit::USAGE,
-    "an output file exists already; pass `--force` to replace it",
+    "an output file exists already and is not replaced unasked; `details.hint` says how to go on",
 );
 /// A content layer directory could not be opened.
 pub const CONTENT_LAYER: ErrorCode = entry(
@@ -295,7 +295,7 @@ pub const LAB_MEMORY_GATE_FAILED: ErrorCode = entry(
 pub const LAB_OUTPUT_MISMATCH: ErrorCode = entry(
     "lab.output_mismatch",
     exit::INPUT,
-    "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only",
+    "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; only a laboratory's own directory can be started over, and `details.hint` says how to go on where it can",
 );
 /// A seed of a lab run that did not reach the end.
 pub const LAB_SEED_FAILED: ErrorCode = entry(

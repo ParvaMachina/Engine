@@ -112,6 +112,12 @@ fn ok(out: &Out) -> &Value {
     &out.value["result"]
 }
 
+/// The hint of a failed call: what to do about it, which is not part of the
+/// message.
+fn hint(out: &Out) -> &str {
+    out.value["error"]["details"]["hint"].as_str().unwrap()
+}
+
 fn bytes(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (
         std::fs::read(dir.join("manifest.json")).unwrap(),
@@ -261,7 +267,9 @@ fn a_directory_of_other_runs_is_not_overwritten() {
         let call = lab(&game, experiment, out_dir, extra);
         assert_eq!(call.code, 3, "{}", call.value);
         assert_eq!(call.value["error"]["code"], "lab.output_mismatch");
-        call.value["error"]["message"].as_str().unwrap().to_owned()
+        let message = call.value["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("--force"), "{message}");
+        format!("{message}; {}", hint(&call))
     };
     let message = refused(&out, &other, &[]);
     assert!(message.contains("experiment"), "{message}");
@@ -331,8 +339,8 @@ fn a_directory_that_is_not_the_laboratorys_is_left_alone() {
             assert_eq!(error["code"], "lab.output_mismatch", "{name}");
             let message = error["message"].as_str().unwrap();
             assert!(message.contains(part), "{name}: {message}");
-            assert!(message.contains("choose another directory"), "{message}");
-            assert!(!message.contains("--force"), "{name}: {message}");
+            assert_eq!(hint(&call), "choose another directory", "{name}");
+            assert!(!error.to_string().contains("--force"), "{name}: {error}");
             assert_eq!(contents(&out), before, "{name}");
         }
     };
@@ -482,7 +490,25 @@ fn every_limit_of_an_experiment_is_enforced() {
     let long = "n".repeat(65);
 
     let padding = format!("//{}\n", " ".repeat(1 << 20));
-    check(padding + &with("x", 1, 1, ""), "larger than 1048576 bytes");
+    check(
+        padding.clone() + &with("x", 1, 1, ""),
+        "larger than 1048576 bytes",
+    );
+    // A file that is refused as a whole has no line and column.
+    for (bytes, problem) in [
+        (
+            (padding + &with("x", 1, 1, "")).into_bytes(),
+            "the file is larger than 1048576 bytes",
+        ),
+        (vec![b'{', 0xff, b'}'], "the file is not valid UTF-8"),
+    ] {
+        let file = dir.join("whole.jsonc");
+        std::fs::write(&file, bytes).unwrap();
+        let call = lab(&game, &file, &out, &[]);
+        let message = failed_with(&call, 3, "lab.invalid_experiment");
+        assert_eq!(message, format!("{}: {problem}", p(&file)));
+        assert_eq!(call.value["error"]["details"], Value::Null);
+    }
     check(with(&long, 1, 1, ""), "1 to 64 characters");
     check(with("x", 10_001, 1, ""), "from 1 to 10000");
     check(with("x", 1, 100_001, ""), "from 1 to 100000");
@@ -953,7 +979,8 @@ fn only_a_laboratorys_directory_is_reported_on() {
         ] {
             let message = failed_with(&call, 3, "lab.output_mismatch");
             assert!(message.contains(part), "{message}, not {part}");
-            assert!(!message.contains("--force"), "{message}");
+            let error = &call.value["error"];
+            assert!(!error.to_string().contains("--force"), "{error}");
         }
         assert_eq!(directory.is_dir().then(|| contents(directory)), before);
     };
@@ -1245,7 +1272,8 @@ fn a_row_ends_in_a_hash_or_in_an_error() {
         ] {
             let message = failed_with(&call, 3, "lab.output_mismatch");
             assert!(message.contains("line 3"), "{message}");
-            assert!(message.contains("`lab run --force`"), "{message}");
+            assert!(!message.contains("--force"), "{message}");
+            assert!(hint(&call).contains("`lab run --force`"), "{message}");
         }
         std::fs::write(out.join("runs.jsonl"), &runs).unwrap();
     }
@@ -1510,18 +1538,25 @@ fn a_gate_without_samples_does_not_hold() {
     let memory = &held.value["result"]["memory"];
     assert_eq!(memory["holds"], false);
     assert_eq!(memory["bytes_per_century"], Value::Null);
-    assert!(
-        memory["problem"]
-            .as_str()
-            .unwrap()
-            .contains("--sample-memory")
-    );
+    // What to do is a hint, not part of the problem.
+    let sample = "`lab run --force --sample-memory` samples every seed";
+    assert_eq!(memory["problem"], "no memory was sampled");
+    assert_eq!(memory["hint"], sample);
+    assert_eq!(hint(&held), sample);
+    let message = held.value["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("--sample-memory"), "{message}");
     assert_eq!(held.value["error"]["details"]["memory"], *memory);
     let (code, stdout, stderr) = text_of(&game, &["lab", "report", p(&out)]);
     assert_eq!(code, 8, "{stderr}");
     assert!(
-        stdout.contains("the gate of 1000000000000 bytes does not hold; no memory was sampled"),
+        stdout.contains(&format!(
+            "the gate of 1000000000000 bytes does not hold; no memory was sampled; {sample}"
+        )),
         "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!("no memory was sampled; {sample}")),
+        "{stderr}"
     );
 
     // Nothing is played, so nothing is sampled: `--force` does it.
@@ -1557,6 +1592,9 @@ fn a_gate_without_samples_does_not_hold() {
     assert_eq!(memory["warmup_years"], 1, "a quarter of the run");
     assert_eq!(memory["holds"], Value::Null);
     assert_eq!(memory["max_bytes_per_century"], Value::Null);
+    if cfg!(target_os = "linux") {
+        assert_eq!(memory.get("hint"), None, "nothing to add");
+    }
     std::fs::remove_file(out.join("memory.json")).unwrap();
     assert_eq!(ok(&report(&game, &out, &[]))["memory"], Value::Null);
 }
@@ -1580,6 +1618,14 @@ fn a_seed_played_again_without_sampling_loses_its_samples() {
         failed_with(&held, 8, "lab.memory_gate_failed");
         let problem = held.value["result"]["memory"]["problem"].as_str().unwrap();
         assert!(problem.starts_with("1 of 2 seed(s)"), "{problem}");
+        assert!(!problem.contains("--force"), "{problem}");
+        let sample = "`lab run --force --sample-memory` samples every seed";
+        assert_eq!(held.value["result"]["memory"]["hint"], sample);
+        assert_eq!(hint(&held), sample);
+        let (_, stdout, stderr) = text_of(&game, &["lab", "report", p(&out)]);
+        for text in [stdout, stderr] {
+            assert!(text.contains(&format!("{problem}; {sample}")), "{text}");
+        }
     }
 
     // A file that is not the laboratory's is refused by the report and

@@ -24,8 +24,10 @@
 //!
 //! [`WorldMemory`] and [`SimMemory`] say how many bytes each table, index,
 //! queue and log holds. They count what the data takes (cells, keys, records,
-//! payloads), not the allocator's overhead or the slack of the trees, so they
-//! sit below the process's memory use; they are reports, not state.
+//! payloads) from how many there are, not the room set aside for them, the
+//! allocator's overhead or the slack of the trees, so they sit below the
+//! process's memory use and a world gives the same numbers however it was
+//! built; they are reports, not state.
 //!
 //! [`ChunkIdentities`] answers a different question: which allocations hold the
 //! chunks of a world, and how many bytes each is. Two worlds that share a chunk
@@ -549,9 +551,7 @@ struct ColumnBytes {
 
 impl ColumnBytes {
     fn add(&mut self, column: &dyn AnyColumn) {
-        self.total += (0..column.chunk_count())
-            .map(|chunk| column.chunk_bytes(chunk) as u64)
-            .sum::<u64>();
+        self.total += column.data_bytes();
     }
 }
 

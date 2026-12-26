@@ -13,7 +13,7 @@ expression: value
         "command_bytes": 0,
         "command_records": 0,
         "command_records_dropped": 0,
-        "tick_hash_bytes": 1024,
+        "tick_hash_bytes": 640,
         "tick_hashes": 40
       },
       "queue": {
@@ -22,19 +22,19 @@ expression: value
       },
       "tables": [
         {
-          "column_bytes": 12288,
+          "column_bytes": 12,
           "indexes": [],
           "name": "ledger",
           "rows": 1
         },
         {
-          "column_bytes": 25600,
+          "column_bytes": 75,
           "indexes": [],
           "name": "region",
           "rows": 3
         }
       ],
-      "total_bytes": 38912
+      "total_bytes": 727
     },
     "resources": [
       {

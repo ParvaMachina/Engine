@@ -7,7 +7,8 @@ mod common;
 use std::mem::size_of;
 
 use parva_sim::{
-    CanonWriter, EventKind, Fx, IndexMemory, Issuer, Ring, SimConfig, Table, TableMemory, World,
+    CanonWriter, CommandLog, CommandOutcome, CommandRecord, CommandSource, EventKind, Fx,
+    IndexMemory, Issuer, Ring, SimConfig, Table, TableMemory, World,
 };
 
 use common::*;
@@ -41,9 +42,6 @@ struct Border {
 
 const COUNTRIES: usize = 10;
 const PROVINCES: usize = 1500;
-/// Rows of a column chunk: storage comes in whole chunks.
-const CHUNK: usize = 1024;
-
 /// Key, list pointer, two reference counts and the list header.
 const PER_TARGET: usize = 8 + size_of::<usize>() * 3 + size_of::<Vec<u64>>();
 const PER_PAIR_KEY: usize =
@@ -104,27 +102,27 @@ fn a_table_of_a_known_size_is_counted_exactly() {
     let names: Vec<&str> = memory.tables.iter().map(|table| table.table).collect();
     assert_eq!(names, ["border", "country", "province"]);
 
-    // The allocator is two `u32` columns in every table.
-    let allocator = 2 * CHUNK * size_of::<u32>();
+    // The allocator is two `u32` columns in every table. Cells are counted per
+    // row, not per chunk of room set aside for them.
+    let allocator = 2 * COUNTRIES * size_of::<u32>();
     let country = table(&memory.tables, "country");
     assert_eq!(country.rows, COUNTRIES as u64);
     assert_eq!(
         country.column_bytes,
         // treasury, and `rank`, which is not saved but is memory all the same.
-        (allocator + CHUNK * size_of::<Fx>() + CHUNK * size_of::<u32>()) as u64
+        (allocator + COUNTRIES * size_of::<Fx>() + COUNTRIES * size_of::<u32>()) as u64
     );
     assert!(country.indexes.is_empty());
 
     let province = table(&memory.tables, "province");
     assert_eq!(province.rows, PROVINCES as u64);
-    let chunks = PROVINCES.div_ceil(CHUNK) * CHUNK;
     // A ring keeps its three samples on the heap, beside its own size.
-    let history = chunks * size_of::<Ring<u32, 3>>() + PROVINCES * 3 * size_of::<u32>();
+    let history = PROVINCES * (size_of::<Ring<u32, 3>>() + 3 * size_of::<u32>());
     assert_eq!(
         province.column_bytes,
-        (2 * chunks * size_of::<u32>()
-            + chunks * size_of::<CountryId>()
-            + chunks * size_of::<u32>()
+        (2 * PROVINCES * size_of::<u32>()
+            + PROVINCES * size_of::<CountryId>()
+            + PROVINCES * size_of::<u32>()
             + history) as u64
     );
     let owned: usize = {
@@ -213,13 +211,13 @@ fn run_with_gifts(sim: &mut parva_sim::Sim, ticks: u64, mut after: impl FnMut(&p
         let seq = sim.tick() + 1;
         let mut payload = CanonWriter::new_vec();
         parva_sim::Command::encode(&gift(seq), &mut payload);
-        sim.submit_record(&parva_sim::CommandRecord {
+        sim.submit_record(&CommandRecord {
             tick: sim.tick(),
             issuer: Issuer(1),
             seq,
             kind: "test.gift".to_owned(),
             payload: payload.into_inner(),
-            outcome: parva_sim::CommandOutcome::Applied,
+            outcome: CommandOutcome::Applied,
         })
         .unwrap();
         sim.step().unwrap();
@@ -299,7 +297,7 @@ fn the_log_limit_can_be_set_on_a_running_simulation() {
 struct Held {
     world: World,
     seqs: Vec<(Issuer, u64)>,
-    records: Vec<(parva_sim::CommandRecord, parva_sim::CommandSource)>,
+    records: Vec<(CommandRecord, CommandSource)>,
     hashes: Vec<parva_sim::TickHash>,
 }
 
@@ -320,7 +318,7 @@ fn hold(sim: &parva_sim::Sim) -> Held {
 fn rewind(
     sim: &mut parva_sim::Sim,
     state: &Held,
-    records: &[(parva_sim::CommandRecord, parva_sim::CommandSource)],
+    records: &[(CommandRecord, CommandSource)],
 ) -> u64 {
     sim.rewind_to(&state.world, &state.seqs, records, &state.hashes)
         .unwrap();
@@ -391,5 +389,59 @@ fn counting_memory_changes_nothing() {
     assert_eq!(
         counted.world().canonical_bytes(),
         plain.world().canonical_bytes()
+    );
+}
+
+#[test]
+fn a_write_after_a_snapshot_does_not_move_the_count() {
+    let (mut world, ids) = known_world();
+    let before = world.memory();
+    // A write while the chunk is shared copies it, and the copy sets aside room
+    // for its rows only, not for a whole chunk.
+    let snapshot = world.clone();
+    let countries = world.table_mut::<CountryTable>().unwrap();
+    countries.set_treasury(ids[0], Fx::from_int(7));
+    let provinces = world.table_mut::<ProvinceTable>().unwrap();
+    let province = provinces.by_owner(ids[1])[0];
+    provinces.set_population(province, 9);
+    assert_eq!(world.memory(), before);
+    assert_eq!(snapshot.memory(), before);
+}
+
+#[test]
+fn spare_room_is_not_counted() {
+    let roomy = |bytes: &[u8]| {
+        let mut spare = Vec::with_capacity(4096);
+        spare.extend_from_slice(bytes);
+        spare
+    };
+    let text = |value: &str| {
+        let mut spare = String::with_capacity(4096);
+        spare.push_str(value);
+        spare
+    };
+
+    let (mut exact, mut spare) = (World::new(), World::new());
+    exact.schedule_event(1, 0, EventKind(1), vec![3; 4]);
+    spare.schedule_event(1, 0, EventKind(1), roomy(&[3; 4]));
+    assert_eq!(exact.memory().queue, spare.memory().queue);
+
+    let record = |kind: String, payload: Vec<u8>, key: String| CommandRecord {
+        tick: 1,
+        issuer: Issuer(1),
+        seq: 1,
+        kind,
+        payload,
+        outcome: CommandOutcome::Rejected { key },
+    };
+    let exact =
+        CommandLog::from_records(vec![record("kind".to_owned(), vec![3; 4], "no".to_owned())]);
+    let mut records = Vec::with_capacity(64);
+    records.push(record(text("kind"), roomy(&[3; 4]), text("no")));
+    let spare = CommandLog::from_records(records);
+    assert_eq!(exact.memory_bytes(), spare.memory_bytes());
+    assert_eq!(
+        exact.memory_bytes(),
+        (size_of::<CommandRecord>() + size_of::<CommandSource>() + 4 + 4 + 2) as u64
     );
 }

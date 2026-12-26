@@ -131,6 +131,11 @@ pub trait AnyColumn {
     /// Bytes chunk `chunk` holds (`0` past the last chunk): the room its
     /// cells are allocated in, and what the cells keep on the heap.
     fn chunk_bytes(&self, chunk: usize) -> usize;
+    /// Bytes the cells of the column take, counted from their number and not
+    /// from the room set aside for them: what memory accounting reports.
+    /// Unlike [`AnyColumn::chunk_bytes`] it depends on the content of the
+    /// column alone, so equal columns give equal counts however they were built.
+    fn data_bytes(&self) -> u64;
 }
 
 #[derive(Debug)]
@@ -575,6 +580,10 @@ impl<T: Cell> AnyColumn for Column<T> {
         self.inner.chunks.get(chunk).map_or(0, |chunk| {
             chunk.cells.capacity() * std::mem::size_of::<T>() + chunk.cells.len() * T::HEAP_BYTES
         })
+    }
+
+    fn data_bytes(&self) -> u64 {
+        (Column::len(self) * (std::mem::size_of::<T>() + T::HEAP_BYTES)) as u64
     }
 }
 

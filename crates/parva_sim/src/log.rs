@@ -235,20 +235,21 @@ impl CommandLog {
         self.records().is_empty()
     }
 
-    /// Bytes the log holds: its storage and what the records keep on the heap,
-    /// records past a limit that are not freed yet included.
+    /// Bytes the log's records take: the records themselves and what they keep
+    /// on the heap, counted from lengths, records past a limit that are not
+    /// freed yet included.
     pub fn memory_bytes(&self) -> u64 {
-        let storage = self.records.capacity() * std::mem::size_of::<CommandRecord>()
-            + self.sources.capacity() * std::mem::size_of::<CommandSource>();
+        let storage = self.records.len() * std::mem::size_of::<CommandRecord>()
+            + self.sources.len() * std::mem::size_of::<CommandSource>();
         let heap: usize = self
             .records
             .iter()
             .map(|record| {
-                record.kind.capacity()
-                    + record.payload.capacity()
+                record.kind.len()
+                    + record.payload.len()
                     + match &record.outcome {
                         CommandOutcome::Applied => 0,
-                        CommandOutcome::Rejected { key } => key.capacity(),
+                        CommandOutcome::Rejected { key } => key.len(),
                     }
             })
             .sum();
@@ -316,9 +317,9 @@ impl TickHashLog {
         self.entries.len()
     }
 
-    /// Bytes the log's storage holds.
+    /// Bytes the log's entries take.
     pub fn memory_bytes(&self) -> u64 {
-        (self.entries.capacity() * std::mem::size_of::<TickHash>()) as u64
+        (self.entries.len() * std::mem::size_of::<TickHash>()) as u64
     }
 
     /// Whether nothing was recorded.

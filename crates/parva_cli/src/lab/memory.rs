@@ -36,6 +36,9 @@ const SUPPORTED: bool = cfg!(target_os = "linux");
 pub(crate) const MAX_MEMORY_SAMPLES: u64 = 100_000;
 /// The fewest sample years after the warm-up a slope is fitted through.
 pub(crate) const MIN_FIT_SAMPLES: usize = 3;
+/// The hint for seeds that lack samples. A plain `--sample-memory` would not
+/// do: it plays no seed that has a run already.
+const SAMPLE_REMEDY: &str = "`lab run --force --sample-memory` samples every seed";
 
 /// The resident set size of this process in bytes, `None` where the system
 /// does not say.
@@ -220,6 +223,10 @@ pub struct MemoryReportOut {
     pub holds: Option<bool>,
     /// Why there is no slope or no verdict.
     pub problem: Option<String>,
+    /// What to do about `problem` on the command line; absent when there is
+    /// nothing to add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// The slope of the least squares line through `points` of years and bytes, in
@@ -303,13 +310,14 @@ pub(crate) fn judge(held: &Runs, log: Option<&MemoryLog>) -> Option<MemoryReport
         peak_rss_bytes: None,
         holds: None,
         problem: None,
+        hint: None,
     };
     // A gate that was asked for and has nothing to judge does not hold.
     let failed = gate.map(|_| false);
     let Some(log) = log else {
         report.holds = failed;
-        report.problem =
-            Some("no memory was sampled: play the seeds with `lab run --sample-memory`".to_owned());
+        report.problem = Some("no memory was sampled".to_owned());
+        report.hint = Some(SAMPLE_REMEDY.to_owned());
         return Some(report);
     };
     if !log.supported {
@@ -346,10 +354,11 @@ pub(crate) fn judge(held: &Runs, log: Option<&MemoryLog>) -> Option<MemoryReport
         report.holds = failed;
         report.problem = Some(format!(
             "{} of {} seed(s) lack the resident set at {MIN_FIT_SAMPLES} or more sample years from \
-             year {warmup} on; `lab run --force --sample-memory` samples every seed",
+             year {warmup} on",
             ended.len() - fitted.len(),
             ended.len()
         ));
+        report.hint = Some(SAMPLE_REMEDY.to_owned());
     } else {
         report.holds = gate
             .zip(report.bytes_per_century)

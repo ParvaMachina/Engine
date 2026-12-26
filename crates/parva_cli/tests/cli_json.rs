@@ -15,7 +15,8 @@ use parva_cli::codes::{self, CATALOGUE};
 use parva_cli::{Game, Io, OutputCommand, SimStart, exit, output_schema, run_game, run_tools};
 use parva_content::{DiskSource, Vfs};
 use parva_save::{
-    Limits, Replay, ReplayStart, SaveIdentity, SaveOptions, read_replay_file, write_replay_file,
+    Limits, Replay, ReplayStart, SaveIdentity, SaveOptions, encode_sim, read_replay_file,
+    write_replay_file, write_save_file,
 };
 use parva_sim::Issuer;
 use serde_json::Value;
@@ -898,7 +899,8 @@ fn run_writes_no_replay_of_a_log_that_dropped_records() {
     assert_eq!(out.code, 0, "{}", out.stdout);
 }
 
-/// A replay with commands in its log, written the way a game would.
+/// A replay with commands in its log, written the way a game would, and a save
+/// of the same world beside it (`commands.prva`).
 fn replay_with_commands(dir: &Path) -> PathBuf {
     let game = TestGame::default();
     let mut vfs = Vfs::new();
@@ -945,6 +947,9 @@ fn replay_with_commands(dir: &Path) -> PathBuf {
     );
     let path = dir.join("commands.prvr");
     write_replay_file(&path, &replay, &SaveOptions::default()).unwrap();
+    let registry = game.content_registry(&db).unwrap();
+    let save = encode_sim(&sim, &replay.identity, &registry, &SaveOptions::default()).unwrap();
+    write_save_file(&dir.join("commands.prva"), &save).unwrap();
     path
 }
 
@@ -1848,6 +1853,33 @@ fn inspect_describes_the_tables_of_a_save_and_the_systems_of_a_replay() {
     assert_eq!(result["resources"][0]["name"], "test.tuning");
     assert_eq!(result["memory"]["logs"]["tick_hashes"], 40);
     snapshot("inspect_replay_json", value, Some(&dir));
+}
+
+#[test]
+fn a_save_and_a_replay_of_one_world_report_the_same_memory() {
+    let dir = scratch("inspect_memory");
+    // Commands write into chunks a backup still shares, so the played world
+    // holds copies of them with less room than the loaded ones have.
+    let replay = replay_with_commands(&dir);
+    let save = dir.join("commands.prva");
+    let memory = |file: &Path| {
+        let out = game(&clean(), &["inspect", p(file), "--format", "json"]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let value = envelope(&out, OutputCommand::Inspect);
+        value["result"]["memory"].clone()
+    };
+    let (saved, played) = (memory(&save), memory(&replay));
+    assert_eq!(saved["tables"], played["tables"]);
+    assert_eq!(saved["queue"], played["queue"]);
+    // Only a replay has a simulation, and with it logs.
+    assert!(saved["logs"].is_null(), "{saved}");
+    let number = |value: &Value| value.as_u64().unwrap();
+    assert_eq!(
+        number(&played["total_bytes"]),
+        number(&saved["total_bytes"])
+            + number(&played["logs"]["command_bytes"])
+            + number(&played["logs"]["tick_hash_bytes"])
+    );
 }
 
 #[test]
@@ -3797,6 +3829,21 @@ fn an_existing_output_is_replaced_only_with_force() {
     assert_eq!(value["error"]["code"], "io.would_overwrite");
     assert_eq!(value["error"]["details"]["kind"], "save");
     assert_eq!(std::fs::read(&save).unwrap(), b"precious");
+    // The flag is a hint, not part of the message; text output shows both.
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("the file exists"), "{message}");
+    assert_eq!(
+        value["error"]["details"]["hint"],
+        "pass --force to replace it"
+    );
+    let text = game(&clean(), &args);
+    assert_eq!(text.code, 2);
+    assert!(
+        text.stderr
+            .contains(&format!("{message}; pass --force to replace it")),
+        "{}",
+        text.stderr
+    );
 
     let mut forced = args.to_vec();
     forced.push("--force");

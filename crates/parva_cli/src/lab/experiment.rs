@@ -17,9 +17,11 @@
 //!
 //! The file is read strictly: an unknown key, a wrong type or a bad expression
 //! is `lab.invalid_experiment`, reported as `file:line:column` before anything
-//! runs or is written. `where` and `value` are rule-language expressions with
-//! the metric's table as their scope; they are compiled against the tables of
-//! the game's world ([`sample`](super::sample)).
+//! runs or is written; a file that is too large or not UTF-8 is refused as a
+//! whole, with the file alone and no `details`. `where` and `value` are
+//! rule-language expressions with the metric's table as their scope; they are
+//! compiled against the tables of the game's world
+//! ([`sample`](super::sample)).
 
 use std::collections::BTreeSet;
 use std::io::Read as _;

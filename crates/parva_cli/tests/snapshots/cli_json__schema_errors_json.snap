@@ -250,7 +250,7 @@ expression: value
         {
           "code": "io.would_overwrite",
           "exit_code": 2,
-          "summary": "an output file exists already; pass `--force` to replace it"
+          "summary": "an output file exists already and is not replaced unasked; `details.hint` says how to go on"
         },
         {
           "code": "io.write_failed",
@@ -275,7 +275,7 @@ expression: value
         {
           "code": "lab.output_mismatch",
           "exit_code": 3,
-          "summary": "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only"
+          "summary": "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; only a laboratory's own directory can be started over, and `details.hint` says how to go on where it can"
         },
         {
           "code": "lab.seed_failed",

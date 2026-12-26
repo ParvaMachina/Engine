@@ -332,7 +332,7 @@ The report has the tick time (p50, p99, max, mean); the same per phase of the ti
 
 #### The `memory` section
 
-`bench` and `inspect` report the bytes the data takes: `total_bytes`; `tables`, each with `rows`, `column_bytes` (every column, history rings and the slot allocator included) and `indexes` (one per relation column, `$pair` for a pair table, with `entries` and `bytes`); `queue` (the scheduled events and their payloads); and `logs` (`command_records`, `command_records_dropped`, `command_bytes`, `tick_hashes`, `tick_hash_bytes`), which is `null` for a save. They count cells, keys, records and payloads, not the allocator's overhead or the slack of the trees, so they are below the memory use of the process.
+`bench` and `inspect` report the bytes the data takes: `total_bytes`; `tables`, each with `rows`, `column_bytes` (every column, history rings and the slot allocator included) and `indexes` (one per relation column, `$pair` for a pair table, with `entries` and `bytes`); `queue` (the scheduled events and their payloads); and `logs` (`command_records`, `command_records_dropped`, `command_bytes`, `tick_hashes`, `tick_hash_bytes`), which is `null` for a save. They count cells, keys, records and payloads from how many there are, not the room set aside for them, the allocator's overhead or the slack of the trees, so they are below the memory use of the process. A save and a replay of the same world therefore report the same `tables` and `queue`; a replay also holds `logs`, and its `total_bytes` includes their `command_bytes` and `tick_hash_bytes`.
 
 ### `sandbox lab run <EXPERIMENT>`
 
@@ -355,7 +355,7 @@ runs in /tmp/balance
 
 #### The experiment file
 
-A JSONC file of at most 1 MiB. An unknown key is an error, and every problem of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example.
+A JSONC file of at most 1 MiB, in UTF-8. An unknown key is an error, and every problem in the text of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. A file that is larger than 1 MiB or is not UTF-8 is not read as JSONC and gets the same code without a position: the message names the file alone and `details` is `null`. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example.
 
 | Key | Meaning |
 |---|---|
@@ -428,7 +428,7 @@ $ sandbox lab report /tmp/soak
 
 The gate is not on the size of the resident set, which depends on the content, the map and the allocator, but on its growth: for every seed that ran to the end, the slope of the least squares line through the samples from `warmup_years` on, in bytes per 100 years. The steepest seed is judged. The warm-up is for what grows and then stops: allocator pools, caches and logs with a limit (the laboratory keeps the newest 65536 commands).
 
-`result.memory` of `lab report` has `warmup_years` (a quarter of the run without a `memory` section), `max_bytes_per_century`, `seeds` (with a slope), `seed` (the steepest), its `bytes_per_century`, and beside it `log_bytes_per_century` and `state_bytes_per_century` as the engine counts them, `peak_rss_bytes`, `holds` and `problem`. The tick hash log keeps every tick, so logs grow without a leak; that share is what `log_bytes_per_century` says. `report.json` holds none of this.
+`result.memory` of `lab report` has `warmup_years` (a quarter of the run without a `memory` section), `max_bytes_per_century`, `seeds` (with a slope), `seed` (the steepest), its `bytes_per_century`, and beside it `log_bytes_per_century` and `state_bytes_per_century` as the engine counts them, `peak_rss_bytes`, `holds` and `problem`. When the command line has something to do about the `problem` (seeds without samples), `hint` says what; otherwise the key is absent, not `null`. The tick hash log keeps every tick, so logs grow without a leak; that share is what `log_bytes_per_century` says. `report.json` holds none of this.
 
 `holds` is `false`, and the command exits `8` with `lab.memory_gate_failed`, when the growth is above the gate, and also when there is nothing to judge: no `memory.json`, a seed with fewer than 3 samples from the warm-up on (played without `--sample-memory`; `--force` starts over) or no seed that ran to the end. On a system other than Linux the samples have no resident set and `holds` is `null`: the gate is not judged.
 
@@ -496,7 +496,7 @@ The server ends when its stdin does. A client therefore keeps stdin open until i
 
 "Nothing" leaves one thing out: a long result of any tool is kept in `work:.mcp-results/` (see [Results and limits](#results-and-limits)).
 
-The arguments of a tool are the flags of its command with `_` for `-` (`where`, `order_by`, `ignore_identity`); `tools/list` gives the JSON Schema of each. No tool writes content or replaces a save or a replay, and `--force`, `--inject-fault`, `--watch-content`, the other development flags and `bench` are not offered. `run_simulation` reads no `config.jsonc` of the user and keeps the crash bundle of a failed run below `.mcp-data` in the work directory.
+The arguments of a tool are the flags of its command with `_` for `-` (`where`, `order_by`, `ignore_identity`); `tools/list` gives the JSON Schema of each. No tool writes content or replaces a save or a replay, and `--force`, `--inject-fault`, `--watch-content`, the other development flags and `bench` are not offered. Where the command line hints at such a flag, the result carries the server's own `hint`, and `describe` lists the commands without `--force`, both as the capabilities and as `schema` `docs`. `run_simulation` reads no `config.jsonc` of the user and keeps the crash bundle of a failed run below `.mcp-data` in the work directory.
 
 #### Paths
 

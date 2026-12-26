@@ -17,7 +17,7 @@ pub struct PlannedFile {
     pub kind: String,
     /// Where.
     pub path: String,
-    /// Whether a file is there already (then `--force` was given).
+    /// Whether a file is there already, which the command would then replace.
     pub exists: bool,
 }
 
@@ -66,11 +66,9 @@ pub(crate) fn check(
         if exists && !force {
             return Err(CliError::new(
                 codes::IO_OVERWRITE,
-                format!(
-                    "{}: the file exists; pass --force to replace it",
-                    path.display()
-                ),
+                format!("{}: the file exists", path.display()),
             )
+            .with_hint("pass --force to replace it")
             .with_details(serde_json::json!({ "path": path_text(path), "kind": kind })));
         }
         planned.push(PlannedFile {

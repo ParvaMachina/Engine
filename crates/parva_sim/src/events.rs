@@ -150,7 +150,7 @@ impl EventQueue {
         let entry = std::mem::size_of::<EventHandle>() + std::mem::size_of::<EventBody>();
         self.entries
             .values()
-            .map(|body| (entry + body.payload.capacity()) as u64)
+            .map(|body| (entry + body.payload.len()) as u64)
             .sum()
     }
 
