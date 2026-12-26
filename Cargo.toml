@@ -47,7 +47,7 @@ crc32fast = "1"
 schemars = "1"
 jsonc-parser = "0.34"
 # Schema validation only; the HTTP and TLS resolvers stay off.
-jsonschema = { version = "0.66", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 png = "0.18"
 
 # Localization (parva_l10n only): Fluent messages, locale identifiers, ICU4X number formatting and
