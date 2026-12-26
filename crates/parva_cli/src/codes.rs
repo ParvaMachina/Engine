@@ -261,6 +261,12 @@ pub const SAVE_MISSING_CONTENT: ErrorCode = entry(
     exit::CONTAINER,
     "the save refers to a content id the current content no longer has",
 );
+/// A queued command a load cannot carry over.
+pub const SAVE_UNMAPPABLE_COMMAND: ErrorCode = entry(
+    "save.unmappable_command",
+    exit::CONTAINER,
+    "a command waiting in the save's queue cannot be carried over to the changed content or rows",
+);
 /// An option that needs a replay was given a save.
 pub const STATE_NEEDS_REPLAY: ErrorCode = entry(
     "state.needs_replay",
@@ -353,6 +359,7 @@ pub const CATALOGUE: &[ErrorCode] = &[
     SAVE_MIGRATION_FAILED,
     SAVE_MISSING_CONTENT,
     SAVE_NO_MIGRATION,
+    SAVE_UNMAPPABLE_COMMAND,
     SIM_CACHE_MISMATCH,
     SIM_FAILED,
     SIM_UNDECLARED_EVENT_ACCESS,

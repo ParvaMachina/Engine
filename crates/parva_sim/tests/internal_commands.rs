@@ -12,7 +12,7 @@ use parva_sim::{
     TickError,
 };
 
-use common::{AgentId, AgentTable, Gift, RegionTable, Roll, SetGold};
+use common::{AgentId, AgentTable, Gift, Promise, RegionTable, Roll, SetGold};
 
 fn agent(index: u32) -> AgentId {
     AgentId::new(index, 0)
@@ -406,5 +406,48 @@ fn the_engine_reserves_the_kind_it_queues_internal_commands_under() {
     assert_eq!(
         error,
         SimError::Event(EventError::ReservedKind(EventKind::INTERNAL_COMMAND))
+    );
+}
+
+/// Tick 0: asks for a command that breaks its promise.
+fn ask_broken_promise(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() == 0 {
+        out.command(
+            Issuer(1),
+            Promise {
+                agent: agent(0),
+                broken: true,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_internal_command_that_breaks_its_promise_halts_the_simulation() {
+    let mut builder = builder_with(ask_broken_promise, SimConfig::default());
+    builder.register_command::<Promise>().unwrap();
+    let mut sim = builder.build(common::test_world()).unwrap();
+    sim.step().unwrap();
+    let error = sim.step().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            TickError::CommandApplyRefused {
+                tick: 1,
+                kind: "test.promise",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(sim.is_halted());
+    let (record, source) = sim.command_log().sourced().next().unwrap();
+    assert!(matches!(source, CommandSource::Internal { .. }));
+    assert_eq!(
+        record.outcome,
+        CommandOutcome::Rejected {
+            key: "promise.broken".to_owned()
+        }
     );
 }

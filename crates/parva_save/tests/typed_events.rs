@@ -405,14 +405,14 @@ fn a_kind_that_declared_nothing_still_refuses_a_load_that_moved_content() {
         );
     }
 
-    // The engine's own internal commands are opaque too.
+    // A queued command that cannot be read back is refused too.
     let internal = world_with(&OLD, |world| {
         world.schedule_event(80, 0, EventKind::INTERNAL_COMMAND, vec![0; 8]);
     });
     let bytes = save(&internal, &registry(&OLD, None));
     let error = load(bytes, &registry(&NEW_CONTENT, None)).unwrap_err();
     assert!(
-        matches!(&error, SaveError::MigrationFailed { step, .. } if step == "events"),
+        matches!(&error, SaveError::UnmappableCommand { tick: 80, .. }),
         "{error}"
     );
 }
@@ -594,8 +594,7 @@ fn the_internal_command_kind_cannot_be_declared_plain() {
     new.declare_plain_events(&[EventKind::INTERNAL_COMMAND.0]);
     let error = load(bytes.clone(), &new).unwrap_err();
     assert!(
-        matches!(&error, SaveError::MigrationFailed { step, reason }
-            if step == "events" && reason.contains("kind 4294967295")),
+        matches!(&error, SaveError::UnmappableCommand { tick: 80, .. }),
         "{error}"
     );
     // A step that rewrites it by hand is the one way through.

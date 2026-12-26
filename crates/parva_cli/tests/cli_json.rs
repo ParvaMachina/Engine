@@ -493,6 +493,65 @@ fn a_save_with_content_ids_resumes_into_other_content_and_says_so() {
     assert_eq!(out.code, 0, "{}", out.stdout);
 }
 
+/// A command of the test game declares no payload layout: a save that holds one
+/// in its queue does not load into content whose ids moved.
+#[test]
+fn a_save_with_a_queued_command_that_cannot_follow_is_refused_with_its_code() {
+    let subject = TestGame {
+        tracked: true,
+        bounded_log: true,
+        ..TestGame::default()
+    };
+    let dir = scratch("run_unmappable");
+    let save = dir.join("a.prva");
+    let out = game(
+        &subject,
+        &[
+            "run",
+            "--ticks",
+            "10",
+            "--seed",
+            SEED,
+            "--save-out",
+            p(&save),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    // The regions of the default content in another order.
+    let turned = dir.join("turned");
+    std::fs::create_dir_all(&turned).unwrap();
+    let text = std::fs::read_to_string(fixtures().join("content/regions.jsonc")).unwrap();
+    let (north, south) = (r#""id": "north""#, r#""id": "south""#);
+    let swapped = text
+        .replace(north, r#""id": "@""#)
+        .replace(south, north)
+        .replace(r#""id": "@""#, south);
+    assert_ne!(swapped, text);
+    std::fs::write(turned.join("regions.jsonc"), swapped).unwrap();
+
+    let out = game(
+        &subject,
+        &[
+            "run",
+            "--ticks",
+            "1",
+            "--from-save",
+            p(&save),
+            "--content",
+            p(&turned),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Run);
+    assert_failure(&out, &value, "save.unmappable_command");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("test.gift"), "{message}");
+}
+
 #[test]
 fn run_lengths_have_an_upper_bound() {
     use parva_cli::cmd::run::{MAX_TICKS, MAX_YEARS};

@@ -8,10 +8,12 @@ use std::fs;
 
 use common::*;
 use parva_cli::{Game, SimStart};
+use parva_det::rng::RngStream;
 use parva_save::{Replay, ReplayStart, SaveIdentity, verify_replay};
 use parva_sim::{
-    Access, CommandOutcome, CommandRecord, CommandSource, DecideCtx, EffectSink, Fx, Issuer,
-    ProcessTable, Schedule, Sim, SimBuilder, SubmitError, SystemError, SystemSpec, World,
+    Access, ByteReader, CanonWriter, Command, CommandOutcome, CommandRecord, CommandSource,
+    DecideCtx, EffectSink, Fx, Issuer, PayloadSchema, ProcessTable, RefMapper, Schedule, Sim,
+    SimBuilder, SubmitError, SystemError, SystemSpec, World,
 };
 use sandbox::SandboxGame;
 use sandbox::sim::BUILD_COST;
@@ -19,6 +21,7 @@ use sandbox::sim::assemble;
 use sandbox::sim::calendar::calendar;
 use sandbox::sim::commands::{
     Build, DeclareWar, MoveArmy, SetController, SetTaxRate, controller_issuer, issuer_of,
+    remap_issuer,
 };
 use sandbox::sim::construction::under_way;
 use sandbox::sim::diplomacy::opinion;
@@ -687,8 +690,7 @@ fn a_table_the_world_lacks_refuses_the_command_and_does_not_halt_the_sim() {
 }
 
 fn encode(command: &MoveArmy) -> Vec<u8> {
-    use parva_sim::Command;
-    let mut out = parva_sim::CanonWriter::new_vec();
+    let mut out = CanonWriter::new_vec();
     command.encode(&mut out);
     out.into_inner()
 }
@@ -919,4 +921,264 @@ fn orders_the_ai_gave_before_a_player_took_the_country_are_refused() {
             .key,
         "command.not_your_country"
     );
+}
+
+// --- never refused in `apply`, and followed by saves ----------------------------
+
+/// A number below `bound` from `stream`.
+fn below(stream: &mut RngStream, bound: usize) -> usize {
+    let bound = u64::try_from(bound).expect("a small bound");
+    usize::try_from(stream.next_below(bound)).expect("below a small bound")
+}
+
+fn pick<T: Copy>(stream: &mut RngStream, list: &[T]) -> T {
+    list[below(stream, list.len())]
+}
+
+/// The record of `command`, as a replay would queue it: nothing has checked it.
+fn record<C: Command>(issuer: Issuer, seq: u64, tick: u64, command: &C) -> CommandRecord {
+    let mut payload = CanonWriter::new_vec();
+    command.encode(&mut payload);
+    CommandRecord {
+        tick,
+        issuer,
+        seq,
+        kind: C::KIND.to_owned(),
+        payload: payload.into_inner(),
+        outcome: CommandOutcome::Applied,
+    }
+}
+
+/// A random order of one of the five kinds, legal or not, from someone who may
+/// or may not give it.
+fn random_order(sim: &Sim, stream: &mut RngStream, seq: u64) -> CommandRecord {
+    let snapshot = sim.snapshot();
+    let countries = snapshot.table::<CountryTable>().expect("the countries");
+    let armies = snapshot.table::<ArmyTable>().expect("the armies");
+    let provinces = snapshot.table::<ProvinceTable>().expect("the provinces");
+    let all: Vec<CountryId> = countries.ids().collect();
+    let tick = sim.tick();
+    let speaker = |stream: &mut RngStream, country: CountryId| {
+        // Mostly the country itself, now and then its AI or somebody else.
+        match below(stream, 10) {
+            0 => controller_issuer(country, true),
+            1 => issuer_of(all[below(stream, all.len())]),
+            _ => controller_issuer(country, countries.get_ai(country) == Some(true)),
+        }
+    };
+    let someone = pick(stream, &all);
+    match below(stream, 5) {
+        0 => {
+            let rate = Fx::from_ratio(i64::try_from(below(stream, 140)).unwrap() - 20, 100);
+            let command = SetTaxRate {
+                country: someone,
+                rate,
+            };
+            record(speaker(stream, someone), seq, tick, &command)
+        }
+        1 => {
+            let army = pick(stream, &armies.ids().collect::<Vec<_>>());
+            let owner = armies.get(army).map_or(someone, |army| army.owner);
+            // Near the army half of the time, so that routes exist.
+            let land: Vec<ProvinceId> = provinces.ids().collect();
+            let own = provinces.by_owner(owner);
+            let destination = if below(stream, 2) == 0 && !own.is_empty() {
+                pick(stream, own)
+            } else {
+                pick(stream, &land)
+            };
+            record(
+                speaker(stream, owner),
+                seq,
+                tick,
+                &MoveArmy { army, destination },
+            )
+        }
+        2 => {
+            let command = DeclareWar {
+                aggressor: someone,
+                target: pick(stream, &all),
+            };
+            record(speaker(stream, someone), seq, tick, &command)
+        }
+        3 => {
+            let own = provinces.by_owner(someone);
+            let province = if below(stream, 8) == 0 || own.is_empty() {
+                pick(stream, &provinces.ids().collect::<Vec<_>>())
+            } else {
+                pick(stream, own)
+            };
+            record(speaker(stream, someone), seq, tick, &Build { province })
+        }
+        _ => {
+            let command = SetController {
+                country: someone,
+                ai: below(stream, 2) == 0,
+            };
+            record(speaker(stream, someone), seq, tick, &command)
+        }
+    }
+}
+
+const _: () = {
+    assert!(SetTaxRate::APPLY_NEVER_REFUSES);
+    assert!(MoveArmy::APPLY_NEVER_REFUSES);
+    assert!(DeclareWar::APPLY_NEVER_REFUSES);
+    assert!(Build::APPLY_NEVER_REFUSES);
+    assert!(SetController::APPLY_NEVER_REFUSES);
+};
+
+/// The property the sandbox's commands declare: what `validate` accepts at the
+/// boundary, `apply` does not refuse. A refusal there would halt the simulation,
+/// so every tick succeeding is the property; thousands of random orders, legal
+/// and not, several of them competing within one tick, over two years of a world
+/// that the AI keeps changing.
+#[test]
+fn a_command_that_validate_accepted_is_never_refused_by_apply() {
+    let db = base_db();
+    let mut applied = std::collections::BTreeMap::<String, u32>::new();
+    let mut rejected = std::collections::BTreeMap::<String, u32>::new();
+    for seed in [SEED, 7, 11] {
+        let mut sim = new_sim(&db, seed);
+        let mut stream = RngStream::new(seed, 0, 0, 0, 0);
+        let mut seq = 0;
+        for _ in 0..730 {
+            for _ in 0..6 {
+                seq += 1;
+                let order = random_order(&sim, &mut stream, seq);
+                sim.submit_record(&order).expect("the order is queued");
+            }
+            let logged = sim.command_log().len();
+            sim.step()
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            for (order, source) in sim.command_log().sourced().skip(logged) {
+                if source != CommandSource::External {
+                    continue;
+                }
+                let tally = match order.outcome {
+                    CommandOutcome::Applied => &mut applied,
+                    CommandOutcome::Rejected { .. } => &mut rejected,
+                };
+                *tally.entry(order.kind.clone()).or_default() += 1;
+            }
+        }
+    }
+    // Every kind was both applied and refused often enough to mean something.
+    for kind in [
+        SetTaxRate::KIND,
+        MoveArmy::KIND,
+        DeclareWar::KIND,
+        Build::KIND,
+        SetController::KIND,
+    ] {
+        assert!(
+            applied.get(kind).copied() >= Some(20),
+            "{kind}: {applied:?}"
+        );
+        assert!(
+            rejected.get(kind).copied() >= Some(20),
+            "{kind}: {rejected:?}"
+        );
+    }
+}
+
+/// Moves every row of a table by a number of its own.
+struct ShiftRows;
+
+impl ShiftRows {
+    fn by(table: &str) -> u32 {
+        match table {
+            "country" => 100,
+            "province" => 200,
+            "army" => 300,
+            other => panic!("no command names a row of `{other}`"),
+        }
+    }
+}
+
+impl RefMapper for ShiftRows {
+    fn content(&mut self, kind: &str, _: u32) -> Result<u32, String> {
+        Err(format!("no command holds content of kind `{kind}`"))
+    }
+
+    fn row(&mut self, table: &str, index: u32) -> Result<u32, String> {
+        Ok(index + ShiftRows::by(table))
+    }
+}
+
+/// The payload of `command` after [`ShiftRows`] moved its rows, through the
+/// layout the command declares.
+fn shifted<C: Command>(command: &C) -> C {
+    let PayloadSchema::Declared(layout) = C::PAYLOAD else {
+        panic!("`{}` declares its payload", C::KIND);
+    };
+    let mut payload = CanonWriter::new_vec();
+    command.encode(&mut payload);
+    let (_, moved) = layout
+        .remap(0, &payload.into_inner(), &mut ShiftRows)
+        .expect("the layout reads what the command writes");
+    C::decode(&mut ByteReader::new(&moved)).expect("and writes what it reads")
+}
+
+#[test]
+fn every_payload_layout_names_the_rows_its_command_holds() {
+    let country = |row| CountryId::new(row, 0);
+    let province = |row| ProvinceId::new(row, 0);
+    assert_eq!(
+        shifted(&SetTaxRate {
+            country: country(1),
+            rate: Fx::from_ratio(3, 10)
+        }),
+        SetTaxRate {
+            country: country(101),
+            rate: Fx::from_ratio(3, 10)
+        }
+    );
+    assert_eq!(
+        shifted(&MoveArmy {
+            army: ArmyId::new(2, 5),
+            destination: province(4)
+        }),
+        MoveArmy {
+            army: ArmyId::new(302, 5),
+            destination: province(204)
+        }
+    );
+    assert_eq!(
+        shifted(&DeclareWar {
+            aggressor: country(1),
+            target: country(2)
+        }),
+        DeclareWar {
+            aggressor: country(101),
+            target: country(102)
+        }
+    );
+    assert_eq!(
+        shifted(&Build {
+            province: province(9)
+        }),
+        Build {
+            province: province(209)
+        }
+    );
+    assert_eq!(
+        shifted(&SetController {
+            country: country(3),
+            ai: true
+        }),
+        SetController {
+            country: country(103),
+            ai: true
+        }
+    );
+
+    // The issuer follows the country it speaks for, whoever controls it.
+    for ai in [false, true] {
+        assert_eq!(
+            remap_issuer(controller_issuer(country(4), ai), &mut ShiftRows),
+            Ok(controller_issuer(country(104), ai))
+        );
+    }
+    assert_eq!(remap_issuer(Issuer(0), &mut ShiftRows), Ok(Issuer(0)));
 }

@@ -20,6 +20,11 @@
 //! A layout is **not state**: it is in neither the world hash nor a save. It is
 //! part of what the game registers, like a handler.
 //!
+//! **Commands** declare the same layouts
+//! ([`Command::PAYLOAD`](crate::Command::PAYLOAD)), so that a command waiting in
+//! the queue ([`InternalEnvelope`](crate::InternalEnvelope)) follows the same
+//! changes. A command has no order key of its own, so its layout declares none.
+//!
 //! References use the same conventions as table columns: a content reference is
 //! a `u32` index into the ids of its kind, a row reference is the slot index
 //! (`RowSlot`, a `u32`) or the packed raw id (`RowRaw`, a `u64`, whose low 32
@@ -40,6 +45,8 @@
 //! the game declares now.
 //!
 //! [`EventHandler::with_payload`]: crate::EventHandler::with_payload
+
+use std::borrow::Cow;
 
 use parva_det::CanonWriter;
 
@@ -99,6 +106,16 @@ pub enum FieldKind {
     /// A `u64` packed row id; its low 32 bits are the slot (`u32::MAX`: none).
     /// The generation in the high bits is kept as it is.
     RowRaw(RowTable),
+    /// A `u16` index into the options of the content definition that the row an
+    /// earlier field names holds (`u16::MAX`: none), as the `option` of
+    /// [`ChooseOption`](crate::ChooseOption) does. The definition is not in the
+    /// payload: whoever remaps it reads it from the row
+    /// ([`RefMapper::row_option`]).
+    RowOption {
+        /// Position of the [`FieldKind::RowRaw`] field, of a
+        /// [`RowTable::Fixed`] table, in the payload's field list.
+        row_field: usize,
+    },
 }
 
 /// What one half (32 bits) of an event's order key holds.
@@ -125,6 +142,17 @@ pub enum LayoutError {
         field: usize,
         /// The field it names.
         content_field: usize,
+    },
+    /// A row option field points at a field that is not an earlier row id of a
+    /// fixed table.
+    #[error(
+        "field {field}: it follows field {row_field}, which is not an earlier row id of a fixed table"
+    )]
+    BadRowField {
+        /// The option field.
+        field: usize,
+        /// The field it names.
+        row_field: usize,
     },
     /// A content kind or table name is empty (the position past the last field
     /// is the order key).
@@ -179,12 +207,25 @@ pub trait RefMapper {
     ///
     /// Refuses (with the reason) when the row no longer exists.
     fn row(&mut self, table: &str, index: u32) -> Result<u32, String>;
+
+    /// The index the option at `option` has now, of the definition held by the
+    /// row of `table` whose packed id is `row`; `row` is as the payload was
+    /// written ([`FieldKind::RowOption`]). The default keeps it, for a mapper
+    /// that knows nothing about option lists.
+    ///
+    /// # Errors
+    ///
+    /// Refuses (with the reason) when the definition no longer has the option.
+    fn row_option(&mut self, table: &str, row: u64, option: u16) -> Result<u16, String> {
+        let _ = (table, row);
+        Ok(option)
+    }
 }
 
 /// The declared layout of an event payload and order key. See the [module docs](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayloadLayout {
-    fields: Vec<FieldKind>,
+    fields: Cow<'static, [FieldKind]>,
     key_high: KeyHalf,
     key_low: KeyHalf,
 }
@@ -216,6 +257,19 @@ impl PayloadLayout {
     pub fn validate(&self) -> Result<(), LayoutError> {
         for (position, field) in self.fields.iter().enumerate() {
             let table = match field {
+                FieldKind::RowOption { row_field } => {
+                    let fixed = matches!(
+                        self.fields.get(*row_field),
+                        Some(FieldKind::RowRaw(RowTable::Fixed(_)))
+                    );
+                    if *row_field >= position || !fixed {
+                        return Err(LayoutError::BadRowField {
+                            field: position,
+                            row_field: *row_field,
+                        });
+                    }
+                    None
+                }
                 FieldKind::Content("") => return Err(LayoutError::EmptyName(position)),
                 FieldKind::ContentOption { content_field } => {
                     self.check_content_field(position, *content_field)?;
@@ -255,7 +309,19 @@ impl PayloadLayout {
     /// A payload of plain values: no reference anywhere.
     pub fn plain(fields: Vec<FieldKind>) -> PayloadLayout {
         PayloadLayout {
-            fields,
+            fields: Cow::Owned(fields),
+            key_high: KeyHalf::Plain,
+            key_low: KeyHalf::Plain,
+        }
+    }
+
+    /// A layout of fixed `fields` whose order key holds no reference, usable in a
+    /// constant, as [`Command::PAYLOAD`](crate::Command::PAYLOAD) is. It is
+    /// checked where it is registered.
+    #[must_use]
+    pub const fn from_static(fields: &'static [FieldKind]) -> PayloadLayout {
+        PayloadLayout {
+            fields: Cow::Borrowed(fields),
             key_high: KeyHalf::Plain,
             key_low: KeyHalf::Plain,
         }
@@ -297,6 +363,7 @@ impl PayloadLayout {
                         | FieldKind::ContentOption { .. }
                         | FieldKind::RowSlot(_)
                         | FieldKind::RowRaw(_)
+                        | FieldKind::RowOption { .. }
                 )
             })
     }
@@ -331,6 +398,8 @@ impl PayloadLayout {
         let mut out = CanonWriter::new_vec();
         // The index of every content field read so far: as written, and now.
         let mut contents: Vec<Option<(u32, u32)>> = vec![None; self.fields.len()];
+        // Every row id read so far, as written.
+        let mut rows: Vec<Option<u64>> = vec![None; self.fields.len()];
         for (position, field) in self.fields.iter().enumerate() {
             match field {
                 FieldKind::U8 => {
@@ -380,7 +449,13 @@ impl PayloadLayout {
                     let old = reader.read_u64()?;
                     let slot = u32::try_from(old & 0xFFFF_FFFF).unwrap_or(NO_REFERENCE);
                     let new = map_row(position, table, slot, &contents, mapper)?;
+                    rows[position] = Some(old);
                     out.write_u64((old & !0xFFFF_FFFF) | u64::from(new));
+                }
+                FieldKind::RowOption { row_field } => {
+                    let old = reader.read_u16()?;
+                    let new = map_row_option(&self.fields, *row_field, old, &rows, mapper)?;
+                    out.write_u16(new);
                 }
             }
         }
@@ -412,6 +487,26 @@ fn map_option(
         {
             mapper
                 .option(kind, content, option)
+                .map_err(PayloadError::Mapper)
+        }
+        _ => Ok(option),
+    }
+}
+
+fn map_row_option(
+    fields: &[FieldKind],
+    row_field: usize,
+    option: u16,
+    rows: &[Option<u64>],
+    mapper: &mut dyn RefMapper,
+) -> Result<u16, PayloadError> {
+    let row = rows.get(row_field).copied().flatten();
+    match (fields.get(row_field), row) {
+        (Some(FieldKind::RowRaw(RowTable::Fixed(table))), Some(row))
+            if option != u16::MAX && row & 0xFFFF_FFFF != u64::from(NO_REFERENCE) =>
+        {
+            mapper
+                .row_option(table, row, option)
                 .map_err(PayloadError::Mapper)
         }
         _ => Ok(option),

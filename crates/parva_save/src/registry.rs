@@ -22,9 +22,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use parva_sim::{
-    ColumnMeta, EventHandlers, EventKind, FieldKind, KeyHalf, MAX_CHOICE_OPTIONS, OPTION_COLUMNS,
-    PayloadLayout, PayloadSchema, Reflect, RowColumn, RowRefColumn, RowTable, Snapshot, Table,
-    TableMeta, TableParts, TableVisitor, TagSource, World, framework,
+    ColumnMeta, CommandRegistry, EventHandlers, EventKind, FieldKind, IssuerMapFn, KeyHalf,
+    MAX_CHOICE_OPTIONS, OPTION_COLUMNS, PayloadLayout, PayloadSchema, Reflect, RowColumn,
+    RowRefColumn, RowTable, Snapshot, Table, TableMeta, TableParts, TableVisitor, TagSource, World,
+    framework,
 };
 
 use crate::cell::ring_type_name;
@@ -135,6 +136,8 @@ pub struct TableRegistry {
     option_ids: BTreeMap<String, Vec<Vec<String>>>,
     plain_events: BTreeSet<u32>,
     typed_events: BTreeMap<u32, PayloadLayout>,
+    command_layouts: BTreeMap<&'static str, PayloadLayout>,
+    issuer_map: Option<IssuerMapFn>,
     row_columns: Vec<RowColumn>,
     event_kinds: BTreeSet<String>,
     row_refs: Vec<RowRefColumn>,
@@ -153,6 +156,8 @@ impl Default for TableRegistry {
             option_ids: BTreeMap::new(),
             plain_events: BTreeSet::new(),
             typed_events: BTreeMap::new(),
+            command_layouts: BTreeMap::new(),
+            issuer_map: None,
             row_columns: Vec::new(),
             event_kinds: BTreeSet::new(),
             row_refs: Vec::new(),
@@ -413,14 +418,14 @@ impl TableRegistry {
 
     /// The content kinds whose options a save of this game may refer to: the
     /// ones of the engine's event tables and of the option fields of the
-    /// declared event payloads, in ascending order. These take option ids
+    /// declared event and command payloads, in ascending order. These take option ids
     /// ([`set_option_ids`](Self::set_option_ids)).
     pub fn option_content_kinds(&self) -> Vec<String> {
         let mut kinds: BTreeSet<&str> = OPTION_COLUMNS
             .iter()
             .filter_map(|column| self.content_ref_kind(column.table, column.content_column))
             .collect();
-        for layout in self.typed_events.values() {
+        for layout in self.queue_layouts() {
             for field in layout.fields() {
                 if let FieldKind::ContentOption { content_field } = field
                     && let Some(FieldKind::Content(kind)) = layout.fields().get(*content_field)
@@ -477,7 +482,9 @@ impl TableRegistry {
     /// other kind unless a `MigrationOp::MapEvents` rewrites that kind: an event
     /// that still points at the old index would fire on the wrong target.
     /// The engine's internal-command kind (`EventKind::INTERNAL_COMMAND`) is
-    /// ignored here: it is refused whenever something moves.
+    /// ignored here: the commands it carries are rewritten by the layouts their
+    /// types declared
+    /// ([`declare_command_payloads`](Self::declare_command_payloads)).
     /// A kind that declared its payload layout needs neither:
     /// [`declare_event_payloads`](Self::declare_event_payloads).
     pub fn declare_plain_events(&mut self, kinds: &[u32]) -> &mut TableRegistry {
@@ -486,9 +493,8 @@ impl TableRegistry {
     }
 
     /// Whether `kind` was declared plain. The engine's internal-command kind is
-    /// never plain, whatever was declared: it carries a command whose payload
-    /// the save cannot read (`ChooseOption` holds a `pending_choice` row), so a
-    /// load that moved anything refuses it.
+    /// never plain, whatever was declared: it carries a command, whose
+    /// references are declared by its type.
     pub(crate) fn is_plain_event(&self, kind: u32) -> bool {
         kind != EventKind::INTERNAL_COMMAND.0 && self.plain_events.contains(&kind)
     }
@@ -496,6 +502,63 @@ impl TableRegistry {
     /// The payload layout `kind` declared, when it holds references.
     pub(crate) fn typed_event(&self, kind: u32) -> Option<&PayloadLayout> {
         self.typed_events.get(&kind)
+    }
+
+    /// The payload layout the command type `kind` declared.
+    pub(crate) fn command_layout(&self, kind: &str) -> Option<&PayloadLayout> {
+        self.command_layouts.get(kind)
+    }
+
+    /// The game's issuer mapping, when it declared its command payloads.
+    pub(crate) fn issuer_map(&self) -> Option<IssuerMapFn> {
+        self.issuer_map
+    }
+
+    /// Every layout a queued event or command declared.
+    pub(crate) fn queue_layouts(&self) -> impl Iterator<Item = &PayloadLayout> {
+        self.typed_events
+            .values()
+            .chain(self.command_layouts.values())
+    }
+
+    /// Reads what each command type declared about its payload
+    /// ([`Command::PAYLOAD`](parva_sim::Command::PAYLOAD);
+    /// `SimBuilder::command_registry` / `Sim::command_registry`), so that the
+    /// commands waiting in the queue of a save follow a change of content or of
+    /// rows. `issuers` says which row an issuer speaks for and who speaks for it
+    /// now ([`IssuerMapFn`]); issuers that stand for no row are returned as they
+    /// are.
+    ///
+    /// The same mapping moves the other issuer numbers a save holds when its
+    /// rows move: who may answer an open choice (`pending_choice.owner`, so a
+    /// migration step must not rewrite it itself) and the applied `seq` of every
+    /// issuer. An open choice of an issuer the mapping refuses refuses the load;
+    /// an applied `seq` of such an issuer stays under its number.
+    ///
+    /// Without this declaration, and for a command type that declared no layout,
+    /// a load that moved anything refuses a queue that holds such a command
+    /// ([`SaveError::UnmappableCommand`]).
+    ///
+    /// The declaration is all or nothing: on an error the registry is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Registry`] for a content kind with an unusable name.
+    pub fn declare_command_payloads(
+        &mut self,
+        commands: &CommandRegistry,
+        issuers: IssuerMapFn,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        let mut staged = self.clone();
+        for (kind, layout) in commands.payload_layouts() {
+            for content_kind in layout_content_kinds(layout) {
+                staged.declare_content_kind(content_kind)?;
+            }
+            staged.command_layouts.insert(kind, layout.clone());
+        }
+        staged.issuer_map = Some(issuers);
+        *self = staged;
+        Ok(self)
     }
 
     /// The table columns that hold a row reference picked by another column.
@@ -774,7 +837,15 @@ impl TableRegistry {
                 tables: column.scope_tables.clone(),
             });
         }
-        for (event, layout) in &self.typed_events {
+        let events = self
+            .typed_events
+            .iter()
+            .map(|(event, layout)| (format!("payload {event}"), layout));
+        let commands = self
+            .command_layouts
+            .iter()
+            .map(|(command, layout)| (format!("command {command}"), layout));
+        for (name, layout) in events.chain(commands) {
             for (position, field) in layout.fields().iter().enumerate() {
                 let (FieldKind::RowSlot(table) | FieldKind::RowRaw(table)) = field else {
                     continue;
@@ -790,7 +861,7 @@ impl TableRegistry {
                     continue;
                 };
                 found.push(ScopeDeclaration {
-                    label: format!("payload {event}.{position}"),
+                    label: format!("{name}.{position}"),
                     kind: (*kind).to_owned(),
                     tables: tables.clone(),
                 });

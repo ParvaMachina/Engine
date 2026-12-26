@@ -26,7 +26,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use parva_sim::{CellValue, EventKind, RefMapper};
+use parva_sim::{
+    CellValue, EventKind, FieldKind, InternalEnvelope, Issuer, IssuerMapFn, OPTION_COLUMNS,
+    RefMapper, RowTable,
+};
 
 use crate::codec::Codec;
 use crate::container::{Container, encode_container};
@@ -105,6 +108,8 @@ impl EventMapContext<'_> {
 /// (`parva_sim::RefMapper`).
 struct ContextMapper<'c, 'a> {
     context: &'c EventMapContext<'a>,
+    /// For the options named by a row (`RefMapper::row_option`).
+    definitions: Option<&'c RowDefinitions>,
     /// The `(kind, id)` of a reference refused because the content lost the id:
     /// `RefMapper` can only say so in words.
     lost: Option<(String, String)>,
@@ -114,6 +119,7 @@ impl<'c, 'a> ContextMapper<'c, 'a> {
     fn new(context: &'c EventMapContext<'a>) -> ContextMapper<'c, 'a> {
         ContextMapper {
             context,
+            definitions: None,
             lost: None,
         }
     }
@@ -142,6 +148,104 @@ impl RefMapper for ContextMapper<'_, '_> {
     fn row(&mut self, table: &str, index: u32) -> Result<u32, String> {
         self.context.row(table, index)
     }
+
+    fn row_option(&mut self, table: &str, row: u64, option: u16) -> Result<u16, String> {
+        let Some(rows) = self.definitions.and_then(|known| known.get(table)) else {
+            // Options that did not move need no definition.
+            if self.context.content.is_identity() {
+                return Ok(option);
+            }
+            return Err(format!(
+                "nothing says which definition the options of a row of `{table}` belong to"
+            ));
+        };
+        let slot = u32::try_from(row & INDEX_MASK).unwrap_or(u32::MAX);
+        let slot = self.context.row(table, slot)?;
+        let generation = u32::try_from(row >> 32).unwrap_or(0);
+        let Some(definition) = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| rows.rows.get(slot).copied().flatten())
+            .filter(|definition| definition.generation == generation)
+        else {
+            // The row is gone: the command is refused when it runs, whatever it
+            // picks.
+            return Ok(option);
+        };
+        let new = self.option(&rows.kind, definition.def, u32::from(option))?;
+        u16::try_from(new).map_err(|_| format!("option {new} does not fit the payload"))
+    }
+}
+
+/// The content definition a live row of a table with options held when the save
+/// was written.
+#[derive(Clone, Copy)]
+struct RowDefinition {
+    generation: u32,
+    def: u32,
+}
+
+/// The definitions of the rows of one table, by slot.
+struct TableDefinitions {
+    kind: String,
+    rows: Vec<Option<RowDefinition>>,
+}
+
+/// By table.
+type RowDefinitions = BTreeMap<&'static str, TableDefinitions>;
+
+/// Reads the definitions that the row option fields of the declared layouts
+/// refer to. Rows are where `RemapRows` left them and content indices are still
+/// the ones the save wrote, so this goes before the content columns are
+/// rewritten.
+fn row_definitions(doc: &SaveDoc, registry: &TableRegistry) -> Result<RowDefinitions, SaveError> {
+    let mut found = RowDefinitions::new();
+    for column in &OPTION_COLUMNS {
+        let named = registry.queue_layouts().any(|layout| {
+            layout.fields().iter().any(|field| {
+                let FieldKind::RowOption { row_field } = field else {
+                    return false;
+                };
+                matches!(
+                    layout.fields().get(*row_field),
+                    Some(FieldKind::RowRaw(RowTable::Fixed(table))) if *table == column.table
+                )
+            })
+        });
+        let kind = registry.content_ref_kind(column.table, column.content_column);
+        let (true, Some(kind), Some(table)) = (named, kind, doc.tables.get(column.table)) else {
+            continue;
+        };
+        let (Some(defs), Some(generations)) = (
+            table.column(column.content_column),
+            table.column(GENERATIONS_COLUMN),
+        ) else {
+            continue;
+        };
+        let cells = |column: &DocColumn| -> Vec<u32> {
+            column
+                .cells()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|cell| u32::from_le_bytes(*cell))
+                .collect()
+        };
+        let rows = table
+            .live_flags()?
+            .into_iter()
+            .zip(cells(generations))
+            .zip(cells(defs))
+            .map(|((live, generation), def)| live.then_some(RowDefinition { generation, def }))
+            .collect();
+        found.insert(
+            column.table,
+            TableDefinitions {
+                kind: kind.to_owned(),
+                rows,
+            },
+        );
+    }
+    Ok(found)
 }
 
 /// One change of the saved shape: the ops that turn a save of schema `from`
@@ -247,6 +351,11 @@ pub enum MigrationOp {
     /// whose kind the registry neither declared plain nor gave a payload layout
     /// (`TableRegistry::declare_event_payloads`, which rewrites such events by
     /// itself) refuses the load. A `MapEvents` for a kind with a layout wins.
+    ///
+    /// The commands waiting in the queue (`EventKind::INTERNAL_COMMAND`) are
+    /// rewritten by the layouts of their types
+    /// (`TableRegistry::declare_command_payloads`) unless a `MapEvents` takes
+    /// that kind, which wins here too.
     MapEvents {
         /// The event kind.
         kind: u32,
@@ -606,6 +715,15 @@ pub(crate) fn migrate_container(
             &mut manifest,
         )
         .map_err(|error| failed("row references", error))?;
+        if let Some(issuers) = registry.issuer_map() {
+            remap_issuers(
+                &mut doc,
+                issuers,
+                &mut ContextMapper::new(&context),
+                &mut manifest,
+            )
+            .map_err(|error| failed("issuers", error))?;
+        }
     }
     // A content index the engine tables hold that the game did not declare would
     // stay at its old value. Other content is reason enough: an undeclared
@@ -620,6 +738,8 @@ pub(crate) fn migrate_container(
             ),
         });
     }
+    let definitions =
+        row_definitions(&doc, registry).map_err(|error| failed("queued commands", error))?;
     // By the content indices as the save wrote them, so before they are
     // rewritten.
     remap
@@ -634,6 +754,7 @@ pub(crate) fn migrate_container(
         remap,
         fingerprints,
         &events,
+        &definitions,
         &mut manifest,
     )
     .map_err(|error| failed("events", error))?;
@@ -665,6 +786,58 @@ pub(crate) fn migrate_container(
             map_fingerprint_accepted: fingerprints.map_accepted,
         },
     })
+}
+
+/// The issuer numbers the engine keeps outside the queue follow the rows they
+/// stand for, as those of the queued commands do: who may answer an open choice,
+/// and the highest applied `seq` of every issuer.
+fn remap_issuers(
+    doc: &mut SaveDoc,
+    issuers: IssuerMapFn,
+    mapper: &mut dyn RefMapper,
+    manifest: &mut Vec<ManifestEntry>,
+) -> Result<(), SaveError> {
+    const TABLE: &str = "pending_choice";
+    const COLUMN: &str = "owner";
+    if let Some(table) = doc.tables.get_mut(TABLE) {
+        let live = table.live_flags()?;
+        if let Some(column) = table.column_mut(COLUMN) {
+            let mut rewritten = false;
+            let cells = column.cells_mut().as_chunks_mut::<4>().0;
+            for (cell, live) in cells.iter_mut().zip(live) {
+                if !live {
+                    continue;
+                }
+                let old = Issuer(u32::from_le_bytes(*cell));
+                let new = issuers(old, mapper).map_err(|reason| {
+                    fail(format!(
+                        "`{TABLE}.{COLUMN}` holds issuer {}: {reason}",
+                        old.0
+                    ))
+                })?;
+                if new != old {
+                    *cell = new.0.to_le_bytes();
+                    rewritten = true;
+                }
+            }
+            if rewritten {
+                manifest.push(ManifestEntry::ColumnMapped {
+                    table: TABLE.to_owned(),
+                    column: COLUMN.to_owned(),
+                });
+            }
+        }
+    }
+    let mut marks = BTreeMap::new();
+    for &(issuer, seq) in &doc.applied_seqs {
+        // Anybody may have sent a command once: a number the game cannot map
+        // names no row, so nothing moved under it.
+        let now = issuers(issuer, mapper).unwrap_or(issuer);
+        let mark = marks.entry(now).or_insert(seq);
+        *mark = (*mark).max(seq);
+    }
+    doc.applied_seqs = marks.into_iter().collect();
+    Ok(())
 }
 
 /// Names the stage in a failure raised without one; every other error already
@@ -1045,14 +1218,16 @@ fn remap_row_columns(
 }
 
 /// Rewrites the queued events the steps map or whose kind declared a payload
-/// layout, and refuses a queue that holds an event nobody answers for when rows
-/// or content ids moved. A `MapEvents` for a kind goes before its layout.
+/// layout, and the queued commands whose type declared one, and refuses a queue
+/// that holds an event or command nobody answers for when rows or content ids
+/// moved. A `MapEvents` for a kind goes before the layouts.
 fn map_events(
     doc: &mut SaveDoc,
     registry: &TableRegistry,
     remap: &ContentRemap,
     fingerprints: &Fingerprints,
     plan: &EventPlan,
+    definitions: &RowDefinitions,
     manifest: &mut Vec<ManifestEntry>,
 ) -> Result<(), SaveError> {
     // Content or a map the save was not made with (a step accepted the
@@ -1061,12 +1236,12 @@ fn map_events(
         || !remap.is_identity()
         || fingerprints.content_accepted
         || fingerprints.map_accepted;
-    // Options nobody can vouch for: the queued answers are read to be refused,
-    // and so is a queued command, which may be one.
+    // Options nobody can vouch for: the queued answers and commands are read to
+    // be refused, as one may name an option.
     let unvouched = remap.lacks_option_tables(registry);
-    if (moved || unvouched)
+    if moved
         && let Some(event) = doc.events.iter().find(|event| {
-            (moved || event.kind == EventKind::INTERNAL_COMMAND.0)
+            event.kind != EventKind::INTERNAL_COMMAND.0
                 && !plan.mappers.contains_key(&event.kind)
                 && registry.typed_event(event.kind).is_none()
                 && !registry.is_plain_event(event.kind)
@@ -1110,10 +1285,22 @@ fn map_events(
     }
     if moved || unvouched {
         let mut mapper = ContextMapper::new(&context);
+        mapper.definitions = Some(definitions);
         let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
         doc.events.rewrite(|event| {
             if plan.mappers.contains_key(&event.kind) {
                 return Ok(None);
+            }
+            if event.kind == EventKind::INTERNAL_COMMAND.0 {
+                let payload = remap_command(event.tick, event.payload, registry, &mut mapper)?;
+                if payload == event.payload {
+                    return Ok(None);
+                }
+                *counts.entry(event.kind).or_default() += 1;
+                return Ok(Some(SavedEvent {
+                    payload,
+                    ..event.to_event()
+                }));
             }
             let Some(layout) = registry.typed_event(event.kind) else {
                 return Ok(None);
@@ -1143,6 +1330,51 @@ fn map_events(
     }
     doc.events.sort();
     Ok(())
+}
+
+/// Carries one queued command over: the references of its payload, through the
+/// layout its type declared, and its issuer. `bytes` is the event's payload; the
+/// result is the new one. An excess command of a system (`overflow`) only keeps
+/// its issuer: it has no payload and is refused when it runs.
+fn remap_command(
+    tick: u64,
+    bytes: &[u8],
+    registry: &TableRegistry,
+    mapper: &mut ContextMapper<'_, '_>,
+) -> Result<Vec<u8>, SaveError> {
+    let unmappable = |command: &str, reason: String| SaveError::UnmappableCommand {
+        tick,
+        command: command.to_owned(),
+        reason,
+    };
+    let mut envelope = InternalEnvelope::decode(bytes)
+        .map_err(|error| unmappable("?", format!("it cannot be read back: {error}")))?;
+    let kind = envelope.kind.clone();
+    let Some(issuers) = registry.issuer_map() else {
+        return Err(unmappable(
+            &kind,
+            "the game declares no command payloads (declare_command_payloads)".to_owned(),
+        ));
+    };
+    if !envelope.overflow {
+        let Some(layout) = registry.command_layout(&kind) else {
+            return Err(unmappable(
+                &kind,
+                "its type declares no payload layout (Command::PAYLOAD)".to_owned(),
+            ));
+        };
+        let (_, payload) =
+            layout
+                .remap(0, &envelope.payload, mapper)
+                .map_err(|error| match mapper.lost.take() {
+                    Some((kind, id)) => SaveError::MissingContentId { kind, id },
+                    None => unmappable(&kind, error.to_string()),
+                })?;
+        envelope.payload = payload;
+    }
+    envelope.issuer = issuers(envelope.issuer, mapper)
+        .map_err(|reason| unmappable(&kind, format!("its issuer: {reason}")))?;
+    Ok(envelope.encode())
 }
 
 /// Puts the columns of every table the game declares in the order it declares

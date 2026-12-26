@@ -363,6 +363,11 @@ expression: value
           "summary": "the save is older than this build's save schema and no chain of migration steps leads to it"
         },
         {
+          "code": "save.unmappable_command",
+          "exit_code": 5,
+          "summary": "a command waiting in the save's queue cannot be carried over to the changed content or rows"
+        },
+        {
           "code": "sim.cache_mismatch",
           "exit_code": 1,
           "summary": "with `--verify-caches`, a cache disagrees with its recomputation; the simulation halted"

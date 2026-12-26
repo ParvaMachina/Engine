@@ -31,7 +31,7 @@ use crate::command::{ByteReader, Command, DecodeError, Denial, DenialValue, Issu
 use crate::effect::ApplyCtx;
 use crate::events::EventKind;
 use crate::id::RowId;
-use crate::payload::{FieldKind, KeyHalf, PayloadLayout, RowColumn, RowTable};
+use crate::payload::{FieldKind, KeyHalf, PayloadLayout, PayloadSchema, RowColumn, RowTable};
 use crate::system::SystemError;
 use crate::world::Snapshot;
 
@@ -423,6 +423,10 @@ fn check_choice(
 
 impl Command for ChooseOption {
     const KIND: &'static str = "engine.choose_option";
+    const PAYLOAD: PayloadSchema = PayloadSchema::Declared(PayloadLayout::from_static(&[
+        FieldKind::RowRaw(RowTable::Fixed("pending_choice")),
+        FieldKind::RowOption { row_field: 0 },
+    ]));
 
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
         out.write_u64(self.choice.to_raw()).write_u16(self.option);

@@ -61,6 +61,7 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `save.migration_failed` | `5` (container) | a migration step or the remapping of content ids failed, or a content item moved to another table |
 | `save.missing_content_id` | `5` (container) | the save refers to a content id the current content no longer has |
 | `save.no_migration_path` | `5` (container) | the save is older than this build's save schema and no chain of migration steps leads to it |
+| `save.unmappable_command` | `5` (container) | a command waiting in the save's queue cannot be carried over to the changed content or rows |
 | `sim.cache_mismatch` | `1` (failure) | with `--verify-caches`, a cache disagrees with its recomputation; the simulation halted |
 | `sim.failed` | `1` (failure) | a tick returned an error or panicked; the simulation halted |
 | `sim.undeclared_event_access` | `1` (failure) | with `--shuffle-order`, a system schedules, publishes or cancels events without declaring it, so its order cannot be shuffled safely |

@@ -46,6 +46,20 @@ pub enum SaveError {
         /// Why.
         reason: String,
     },
+    /// A command waiting in the queue for its tick cannot be carried over to
+    /// changed content or moved rows: its type declared no payload layout
+    /// (`TableRegistry::declare_command_payloads`), or a reference in it or its
+    /// issuer cannot be mapped. It is never dropped. A lost content id or option
+    /// is [`SaveError::MissingContentId`], as for any other reference.
+    #[error("the queued command `{command}` (due at tick {tick}) cannot be carried over: {reason}")]
+    UnmappableCommand {
+        /// The tick it was to run at.
+        tick: u64,
+        /// The command kind.
+        command: String,
+        /// Why.
+        reason: String,
+    },
     /// A content reference points at an id the current content no longer has.
     #[error("content.missing_id: `{id}` of kind `{kind}` is not in the current content")]
     MissingContentId {

@@ -227,6 +227,7 @@ pub(crate) fn prepare(
                 |error| {
                     let code = match error {
                         SaveError::MissingContentId { .. } => codes::SAVE_MISSING_CONTENT,
+                        SaveError::UnmappableCommand { .. } => codes::SAVE_UNMAPPABLE_COMMAND,
                         _ => codes::SAVE_INVALID,
                     };
                     CliError::new(

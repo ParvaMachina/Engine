@@ -1,7 +1,9 @@
-//! A save of M1 loads into M2 (ADR-018): the migration step, what it changes and
-//! what it keeps, and the M1 map's provinces the carried rows rely on.
+//! Saves of earlier milestones load (ADR-018). The M1 save: the migration step,
+//! what it changes and what it keeps, and the M1 map's provinces the carried rows
+//! rely on. The M3a save: the orders of the AI that wait in its queue follow
+//! changed content and moved rows.
 //!
-//! The fixture was written by M1 and is never regenerated.
+//! The fixtures were written by their milestones and are never regenerated.
 
 mod common;
 
@@ -12,18 +14,20 @@ use parva_cli::{BoxError, Game, SimStart};
 use parva_content::ContentDb;
 use parva_det::StableHasher;
 use parva_save::{
-    Codec, Expect, Limits, LoadedSave, ManifestEntry, SaveIdentity, SaveOptions, encode_sim,
-    load_save_file, read_save_header, write_save_file,
+    Codec, Expect, Limits, LoadedSave, ManifestEntry, MigrationOp, MigrationStep, SaveIdentity,
+    SaveOptions, TableRegistry, encode_sim, load_save_file, read_save_header, write_save_file,
 };
 use parva_sim::{
-    Access, ApplyCtx, CanonWriter, EventHistoryTable, RowId, Schedule, Sim, SystemError,
-    SystemSpec, TickError,
+    Access, ApplyCtx, ByteReader, CanonWriter, Command, CommandOutcome, CommandSource,
+    EventHistoryTable, EventKind, InternalEnvelope, RowId, Schedule, Sim, SystemError, SystemSpec,
+    TickError, World,
 };
 use sandbox::SandboxGame;
 use sandbox::sim::assemble;
+use sandbox::sim::commands::{DeclareWar, MoveArmy};
 use sandbox::sim::events::{EVENT_M1_CONTENT, M1_EVENT_IDS};
 use sandbox::sim::map::graph;
-use sandbox::sim::tables::CountryTable;
+use sandbox::sim::tables::{ArmyTable, CountryId, CountryTable, ProvinceId};
 
 /// The world hash of the M1 save, as its header records it.
 const M1_HASH: u64 = 0x81b1_d755_8a76_294d;
@@ -282,4 +286,234 @@ fn a_content_event_m1_left_in_the_queue_still_happens() -> Result<(), TickError>
     assert_eq!(italy_harvests(&plain), 0);
     assert_eq!(italy_harvests(&queued), 1);
     Ok(())
+}
+
+// --- the orders of an M3a save (ADR-018) -------------------------------------------
+
+fn m3a_fixture() -> PathBuf {
+    manifest_dir().join("tests/fixtures/m3a/seed1.prvs")
+}
+
+/// A queued order by what it means, whatever rows its countries stand in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Meaning {
+    War {
+        aggressor: u32,
+        target: u32,
+    },
+    March {
+        owner: u32,
+        army: u64,
+        destination: ProvinceId,
+    },
+}
+
+fn tag_of(world: &World, id: CountryId) -> u32 {
+    world
+        .table::<CountryTable>()
+        .and_then(|countries| countries.get_tag(id))
+        .expect("a country")
+}
+
+fn decoded<C: Command>(payload: &[u8]) -> C {
+    C::decode(&mut ByteReader::new(payload)).expect("the payload decodes")
+}
+
+/// The orders waiting in the queue of `world`: what each asks, the country its
+/// issuer speaks for, and the envelope as it is.
+fn waiting_orders(world: &World) -> Vec<(Meaning, u32, InternalEnvelope)> {
+    world
+        .events()
+        .iter()
+        .filter(|event| event.kind == EventKind::INTERNAL_COMMAND)
+        .map(|event| {
+            let envelope = InternalEnvelope::decode(event.payload).expect("an envelope");
+            let slot = (envelope.issuer.0 & !(1 << 31)) - 1;
+            let speaker = tag_of(world, CountryId::new(slot, 0));
+            let meaning = if envelope.kind == DeclareWar::KIND {
+                let war: DeclareWar = decoded(&envelope.payload);
+                Meaning::War {
+                    aggressor: tag_of(world, war.aggressor),
+                    target: tag_of(world, war.target),
+                }
+            } else {
+                assert_eq!(envelope.kind, MoveArmy::KIND);
+                let march: MoveArmy = decoded(&envelope.payload);
+                let owner = world
+                    .table::<ArmyTable>()
+                    .and_then(|armies| armies.get(march.army))
+                    .expect("the army")
+                    .owner;
+                Meaning::March {
+                    owner: tag_of(world, owner),
+                    army: march.army.to_raw(),
+                    destination: march.destination,
+                }
+            };
+            (meaning, speaker, envelope)
+        })
+        .collect()
+}
+
+/// The base content with one more event at the head of the list, so that every
+/// event has another index.
+fn content_with_a_new_event(dir: &std::path::Path) -> PathBuf {
+    const NEW_EVENT: &str = r#"    { "kind": "event", "id": "a_new_event",
+      "data": {
+        "title": "event.war_fever.title",
+        "scope": "actor",
+        "triggered_only": true,
+        "immediate": [{ "op": "add", "target": "actor.stability", "value": "1" }],
+      } },
+"#;
+    let layer = dir.join("base");
+    std::fs::create_dir_all(&layer).expect("the layer directory");
+    for entry in std::fs::read_dir(base_layer()).expect("the base layer") {
+        let path = entry.expect("an entry").path();
+        // The content files are at the top; `l10n/` holds no content.
+        if path.is_file() {
+            let name = path.file_name().expect("a file name");
+            std::fs::copy(&path, layer.join(name)).expect("the file is copied");
+        }
+    }
+    let events = layer.join("events.jsonc");
+    let text = std::fs::read_to_string(&events).expect("the events read");
+    let changed = text.replacen(
+        "\"definitions\": [\n",
+        &format!("\"definitions\": [\n{NEW_EVENT}"),
+        1,
+    );
+    assert_ne!(changed, text);
+    std::fs::write(&events, changed).expect("the events are written");
+    layer
+}
+
+/// The registry of `db` with one more step: the countries in the reverse order.
+fn registry_that_turns_the_countries(db: &ContentDb, world: &World) -> TableRegistry {
+    let countries = world.table::<CountryTable>().expect("the countries");
+    let mut keys: Vec<u64> = countries
+        .ids()
+        .filter_map(|id| countries.get_tag(id))
+        .map(u64::from)
+        .collect();
+    keys.reverse();
+    let mut registry = SandboxGame
+        .content_registry(db)
+        .expect("the registry builds");
+    registry
+        .set_save_schema(3)
+        .expect("a later schema")
+        .add_migration(MigrationStep {
+            from: 2,
+            to: 3,
+            ops: vec![MigrationOp::RemapRows {
+                table: "country".to_owned(),
+                key_column: "tag".to_owned(),
+                keys,
+            }],
+        })
+        .expect("the step is added");
+    registry
+}
+
+#[test]
+fn the_pending_orders_of_m3a_go_to_the_right_rows_of_changed_content() {
+    let dir = scratch("compat_m3a");
+    let base = base_db();
+    let changed = build_db(&[content_with_a_new_event(&dir)]);
+    let original = load(&m3a_fixture(), &base);
+    let asked = waiting_orders(&original.world);
+    assert_eq!(asked.len(), 3);
+
+    let registry = registry_that_turns_the_countries(&changed, &original.world);
+    let moved = load_save_file(
+        &m3a_fixture(),
+        &registry,
+        &expect_current(&changed),
+        &Limits::default(),
+    )
+    .unwrap_or_else(|error| panic!("the save loads: {error}"));
+    let carried = waiting_orders(&moved.world);
+    let meanings = |orders: &[(Meaning, u32, InternalEnvelope)]| {
+        orders
+            .iter()
+            .map(|(meaning, speaker, _)| (meaning.clone(), *speaker))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(meanings(&carried), meanings(&asked));
+    for ((_, _, before), (_, _, after)) in asked.iter().zip(&carried) {
+        assert_ne!(before.issuer, after.issuer, "the countries did move");
+        // A declaration of war names two countries; a march names none.
+        assert_eq!(
+            before.payload != after.payload,
+            before.kind == DeclareWar::KIND,
+            "{}",
+            before.kind
+        );
+    }
+
+    // They run as they would have, on the rows their countries are in now.
+    let mut sim = SandboxGame
+        .build_sim(&changed, SEED, SimStart::Loaded { world: moved.world })
+        .expect("the simulation builds");
+    sim.step().expect("a day runs");
+    let outcomes: Vec<CommandOutcome> = sim
+        .command_log()
+        .sourced()
+        .filter(|(_, source)| *source != CommandSource::External)
+        .map(|(record, _)| record.outcome.clone())
+        .collect();
+    assert_eq!(outcomes, vec![CommandOutcome::Applied; 3]);
+    let world = sim.world();
+    let countries = world.table::<CountryTable>().expect("the countries");
+    let armies = world.table::<ArmyTable>().expect("the armies");
+    for (meaning, _, _) in &asked {
+        match meaning {
+            Meaning::War { aggressor, target } => {
+                let side = countries
+                    .ids()
+                    .find(|id| countries.get_tag(*id) == Some(*aggressor))
+                    .expect("the aggressor");
+                assert_eq!(countries.get_at_war(side), Some(true));
+                let enemy = countries.get_enemy(side).expect("an enemy");
+                assert_eq!(countries.get_tag(enemy), Some(*target));
+            }
+            Meaning::March {
+                owner,
+                army,
+                destination,
+            } => {
+                let army = armies
+                    .ids()
+                    .find(|id| id.to_raw() == *army)
+                    .expect("the army");
+                let army = armies.get(army).expect("the army");
+                assert_eq!(countries.get_tag(army.owner), Some(*owner));
+                assert_eq!(army.destination, *destination);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_m3a_save_runs_in_changed_content_from_the_command_line() {
+    let dir = scratch("compat_m3a_run");
+    let changed = content_with_a_new_event(&dir);
+    let fixture = m3a_fixture();
+    let out = sandbox(&[
+        "run",
+        "--headless",
+        "--from-save",
+        text(&fixture),
+        "--content",
+        text(&changed),
+        "--ticks",
+        "30",
+        "--data-dir",
+        text(&dir),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(document(&out)["result"]["content_changed"], true);
 }

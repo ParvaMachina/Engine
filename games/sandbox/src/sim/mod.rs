@@ -369,7 +369,10 @@ impl Game for SandboxGame {
         registry
             .declare_content_ref("group", "def", "group")?
             .declare_content_ref("template_origin", "template", "template")?;
-        registry.declare_event_payloads(configure(content, 0)?.event_handlers())?;
+        let declared = configure(content, 0)?;
+        registry
+            .declare_event_payloads(declared.event_handlers())?
+            .declare_command_payloads(declared.command_registry(), commands::remap_issuer)?;
         set_content_ids(&mut registry, content)?;
         Ok(registry)
     }

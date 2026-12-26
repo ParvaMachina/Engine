@@ -7,11 +7,11 @@ use parva_cli::{BoxError, ContentLayer, DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_save::TableRegistry;
 use parva_sim::{
-    Access, Calendar, Date, Day, DayCalendar, EventHandler, Schedule, Sim, SimBuilder, SimConfig,
-    SystemSpec,
+    Access, Calendar, CommandRegistry, Date, Day, DayCalendar, EventHandler, Schedule, Sim,
+    SimBuilder, SimConfig, SystemSpec,
 };
 
-use crate::commands::SetFocus;
+use crate::commands::{SetFocus, remap_issuer};
 use crate::content::{self, Tuning};
 use crate::map::{Atlas, StressMap};
 use crate::options::{Load, Scenario};
@@ -153,6 +153,9 @@ impl Game for StressGame {
             .register::<CohortTable>()?;
         // A pulse names a province row, and province rows never move.
         registry.declare_plain_events(&[EVENT_PULSE.0]);
+        let mut commands = CommandRegistry::new();
+        commands.register::<SetFocus>()?;
+        registry.declare_command_payloads(&commands, remap_issuer)?;
         Ok(registry)
     }
 

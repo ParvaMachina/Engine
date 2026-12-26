@@ -239,6 +239,25 @@ pub enum TickError {
         /// What went wrong.
         source: SystemError,
     },
+    /// A command that declared [`Command::APPLY_NEVER_REFUSES`] refused in
+    /// `apply` all the same. Nothing was kept to restore, so what it had written
+    /// stays. The command is in the command log, as rejected, like any command
+    /// that reached a boundary: a replay of the run fails the same way.
+    #[error(
+        "tick {tick}: command `{kind}` (issuer {issuer}, seq {seq}) refused in apply with `{key}` although it declares that it never does", issuer = .issuer.0
+    )]
+    CommandApplyRefused {
+        /// The tick.
+        tick: u64,
+        /// Who issued the command.
+        issuer: Issuer,
+        /// Its sequence number.
+        seq: u64,
+        /// [`Command::KIND`].
+        kind: &'static str,
+        /// The localisation key of the refusal.
+        key: String,
+    },
     /// An event has no handler.
     #[error("event kind {0:?} has no handler")]
     UnhandledEvent(EventKind),
@@ -400,6 +419,12 @@ impl SimBuilder {
     /// What every kind declared about its event payload, for the save side.
     pub fn event_handlers(&self) -> &EventHandlers {
         &self.handlers
+    }
+
+    /// The command types registered so far, with what each declared about its
+    /// payload, for the save side.
+    pub fn command_registry(&self) -> &CommandRegistry {
+        &self.commands
     }
 
     /// Registers command type `C`.
@@ -1182,7 +1207,7 @@ impl Sim {
                 origin,
                 CommandSource::External,
                 report,
-            );
+            )?;
         }
         // Internal lane: what decide systems asked for in the previous tick.
         while let Some((handle, payload)) = self.world.pop_due_internal(info.tick) {
@@ -1213,7 +1238,7 @@ impl Sim {
             match decoded {
                 Ok(command) => {
                     let origin = Origin::internal_command(key.issuer, key.seq);
-                    self.run_command(info, key, command.as_ref(), origin, source, report);
+                    self.run_command(info, key, command.as_ref(), origin, source, report)?;
                 }
                 Err(reason) => {
                     report.commands_rejected += 1;
@@ -1260,7 +1285,7 @@ impl Sim {
         origin: Origin,
         source: CommandSource,
         report: &mut TickReport,
-    ) {
+    ) -> Result<(), TickError> {
         let snapshot = self.world.snapshot();
         let checked = command.dyn_validate(&snapshot, key.issuer);
         // Release the snapshot first: while it lives, every write copies a chunk.
@@ -1269,6 +1294,8 @@ impl Sim {
         // What the causality log keeps: the whole refusal, and the draws taken.
         let mut refusal: Option<Denial> = None;
         let mut draws = 0u32;
+        // Set when a command refused although it declared it never does.
+        let mut broken_promise: Option<TickError> = None;
         let outcome = match checked {
             Err(denial) if keep => {
                 let outcome = CommandOutcome::Rejected {
@@ -1280,8 +1307,10 @@ impl Sim {
             Err(denial) => CommandOutcome::Rejected { key: denial.key },
             Ok(()) => {
                 // A failed `apply` may have written before it refused; keep the
-                // pre-command state (a pointer copy) to restore.
-                let backup = self.world.clone();
+                // pre-command state (a pointer copy) to restore. While it lives
+                // every write copies a chunk, so a command that does not refuse
+                // here goes without it.
+                let backup = (!command.dyn_apply_never_refuses()).then(|| self.world.clone());
                 // A refused command takes its notifications with it.
                 let mut raised = Notes::new(self.config.max_notifications);
                 let result = {
@@ -1308,7 +1337,21 @@ impl Sim {
                         CommandOutcome::Applied
                     }
                     Err(denial) => {
-                        self.world = backup;
+                        match backup {
+                            Some(backup) => self.world = backup,
+                            // What it wrote stays and the tick fails, once the
+                            // command is on record: a replay of the run has to
+                            // feed it to reach the same refusal.
+                            None => {
+                                broken_promise = Some(TickError::CommandApplyRefused {
+                                    tick: info.tick,
+                                    issuer: key.issuer,
+                                    seq: key.seq,
+                                    kind: command.dyn_kind(),
+                                    key: denial.key.clone(),
+                                });
+                            }
+                        }
                         if keep {
                             let outcome = CommandOutcome::Rejected {
                                 key: denial.key.clone(),
@@ -1368,6 +1411,7 @@ impl Sim {
             },
             source,
         );
+        broken_promise.map_or(Ok(()), Err)
     }
 
     fn run_events(&mut self, info: &TickInfo, report: &mut TickReport) -> Result<(), TickError> {

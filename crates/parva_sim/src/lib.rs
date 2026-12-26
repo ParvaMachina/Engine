@@ -143,8 +143,8 @@ pub use column::{
 };
 pub use command::{
     ByteReader, CONTENT_SWAP_KIND, Command, CommandRegistry, CommandRegistryError, CommandTicket,
-    DecodeError, Denial, DenialValue, DynCommand, ENGINE_ISSUER, Issuer, SubmitError,
-    content_swap_payload, parse_content_swap_payload,
+    DecodeError, Denial, DenialValue, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer,
+    IssuerMapFn, SubmitError, content_swap_payload, parse_content_swap_payload,
 };
 pub use diff::{CellChange, Change, WorldDiff, diff};
 pub use effect::{ApplyCtx, Effect, EffectSink, Probe, RngCoord};
