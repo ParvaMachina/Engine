@@ -133,6 +133,7 @@ impl<T: Cell, const N: usize> Default for Ring<T, N> {
 
 impl<T: Cell, const N: usize> Cell for Ring<T, N> {
     const TYPE_NAME: &'static str = "Ring";
+    const HEAP_BYTES: usize = N * (std::mem::size_of::<T>() + T::HEAP_BYTES);
 
     fn write_canon<S: ByteSink>(&self, writer: &mut CanonWriter<S>) {
         for slot in &self.slots {

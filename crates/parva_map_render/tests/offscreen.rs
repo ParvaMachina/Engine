@@ -17,10 +17,11 @@ use parva_map_render::export::{
     ExportError, ExportRequest, MAX_EXPORT_SIDE, MapRegion, export, export_png,
 };
 use parva_map_render::{
-    BORDER_SHADER, Camera, FrameStats, LabelLayer, LabelStyle, MAP_SHADER, MapFrame, MapMode,
-    MapRenderError, MapRenderer, MapTheme, ProvinceFacts, Viewport, debug_color, owner_color,
+    BORDER_SHADER, Camera, FrameStats, LabelLayer, LabelLevel, LabelStyle, MAP_SHADER, MapFrame,
+    MapLabelStyle, MapLabels, MapMode, MapRenderError, MapRenderer, MapTheme, ProvinceFacts,
+    Viewport, debug_color, owner_color,
 };
-use parva_text::{DEFAULT_ATLAS_SIZE, GlyphAtlas, TextSystem};
+use parva_text::{DEFAULT_ATLAS_SIZE, GlyphAtlas, GlyphPose, TextStyle, TextSystem};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The tiny map at 8 screen pixels per map pixel fills exactly 96 x 48.
@@ -1017,4 +1018,175 @@ fn a_reloaded_map_shader_draws_the_next_frame_and_a_broken_one_changes_nothing()
         "{:?}",
         gpu.last_uncaptured_error()
     );
+}
+
+/// A text system with the system's fonts, or `None` (with a message) on a machine without any.
+fn text_or_skip(test: &str) -> Option<TextSystem> {
+    let mut text = TextSystem::new();
+    if text.fonts.family_count() == 0 {
+        assert!(
+            !env_is_one("PARVA_REQUIRE_FONTS"),
+            "PARVA_REQUIRE_FONTS=1 but no font is installed"
+        );
+        eprintln!("SKIP {test}: no system fonts");
+        return None;
+    }
+    Some(text)
+}
+
+#[test]
+fn the_renderer_draws_the_labels_of_the_view_it_draws() {
+    let test = "the_renderer_draws_the_labels_of_the_view_it_draws";
+    let (Some(gpu), Some(mut text)) = (gpu_or_skip(test), text_or_skip(test)) else {
+        return;
+    };
+    let map = tiny_map();
+    let (width, height) = (384u32, 192u32);
+    let view = Viewport::new(width, height);
+    let mut camera = Camera::new(map.size());
+    camera.center_x = 6.0;
+    camera.center_y = 3.0;
+    camera.scale = 32.0;
+    camera.normalize(view);
+
+    let style = MapLabelStyle {
+        province_zoom: 1.0e6,
+        ..MapLabelStyle::default()
+    };
+    let mut labels = MapLabels::new(&map, style);
+    labels.set_country_name(1, "Abc");
+    let axes = parva_map::region_axes(&map, &[ALPHA, BETA, GAMMA, DELTA]).expect("axes");
+    labels.set_country_territory(&map, 1, &[ALPHA, BETA, GAMMA, DELTA], &axes);
+    let placed = labels.layout(&map, &mut text, &camera, view, 1.0);
+    assert!(!placed.labels().is_empty(), "no country name");
+    assert!(
+        placed
+            .labels()
+            .iter()
+            .all(|l| l.level == LabelLevel::Country && l.text == "Abc")
+    );
+
+    let mut renderer =
+        MapRenderer::new(map.clone(), MapTheme::default(), FORMAT).expect("renderer");
+    let target = OffscreenTarget::new(&gpu, "names", width, height, FORMAT).expect("target");
+    let draw = |renderer: &mut MapRenderer, camera: Camera| {
+        renderer
+            .render(
+                &gpu,
+                PassTarget::Offscreen(&target),
+                &frame(camera, width, height, true),
+                None,
+            )
+            .expect("map");
+        target.read_pixels(&gpu).expect("pixels")
+    };
+    let bare = draw(&mut renderer, camera);
+    renderer.set_labels(Some(placed));
+    let named = draw(&mut renderer, camera);
+    dump("country_name", &named, width, height);
+    assert!(differing(&bare, &named) > 100, "the name is not drawn");
+    // Drawn again without a new frame of labels, and after other views.
+    assert_eq!(draw(&mut renderer, camera), named);
+
+    // Labels laid out for another camera would be out of place: none are drawn.
+    let mut moved = camera;
+    moved.center_x += 1.0;
+    let with_stale = draw(&mut renderer, moved);
+    assert_eq!(draw(&mut renderer, camera), named);
+    renderer.set_labels(None);
+    assert_eq!(draw(&mut renderer, camera), bare);
+    assert_eq!(draw(&mut renderer, moved), with_stale);
+    assert!(
+        gpu.last_uncaptured_error().is_none(),
+        "{:?}",
+        gpu.last_uncaptured_error()
+    );
+}
+
+/// The box `[left, top, right, bottom]` of the pixels of `frame` that are not black.
+fn lit(pixels: &[u8], width: u32) -> [u32; 4] {
+    let mut found = [u32::MAX, u32::MAX, 0, 0];
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[0] > 32 {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            found = [
+                found[0].min(x),
+                found[1].min(y),
+                found[2].max(x),
+                found[3].max(y),
+            ];
+        }
+    }
+    found
+}
+
+#[test]
+fn a_glyph_turns_and_scales_about_its_anchor() {
+    let test = "a_glyph_turns_and_scales_about_its_anchor";
+    let (Some(gpu), Some(mut text)) = (gpu_or_skip(test), text_or_skip(test)) else {
+        return;
+    };
+    let size = 64;
+    let target = OffscreenTarget::new(&gpu, "glyph", size, size, FORMAT).expect("target");
+    let mut resources = Resources::new();
+    let mut sharp = GlyphAtlas::new(&gpu, &mut resources, 256).expect("atlas");
+    let mut smooth = GlyphAtlas::smooth(&gpu, &mut resources, 256).expect("atlas");
+    let mut batcher = Batcher2d::new(&gpu, FORMAT).expect("batcher");
+    resources.sync(&gpu).expect("sync");
+    let shaped = text
+        .shape("I", &TextStyle::system_ui(32.0).bold(), None, 1.0)
+        .clone();
+    let run = &shaped.runs()[0];
+    let white = parva_gfx::Color::rgba(1.0, 1.0, 1.0, 1.0);
+
+    let mut draw = |atlas: &mut GlyphAtlas, scale: f32, angle: f32| {
+        batcher.begin(size, size);
+        let pose = GlyphPose {
+            origin: [32.0, 32.0],
+            anchor: 0.0,
+            scale,
+            angle,
+        };
+        atlas
+            .draw_glyph(
+                &gpu,
+                &mut resources,
+                &mut batcher,
+                run,
+                run.glyphs[0].id,
+                &pose,
+                white,
+            )
+            .expect("glyph");
+        batcher.prepare(&gpu, &resources).expect("prepare");
+        let mut passes = PassList::new("glyph");
+        let list = &batcher;
+        passes.pass(
+            "glyph",
+            PassTarget::Offscreen(&target),
+            Some(parva_gfx::Color::rgba(0.0, 0.0, 0.0, 1.0)),
+            move |pass| list.draw(pass),
+        );
+        passes.submit(&gpu, None).expect("submit");
+        target.read_pixels(&gpu).expect("pixels")
+    };
+
+    // Unscaled, unturned and on whole pixels the smooth atlas is as sharp as the other.
+    let plain = draw(&mut sharp, 1.0, 0.0);
+    assert_eq!(draw(&mut smooth, 1.0, 0.0), plain);
+    let upright = lit(&plain, size);
+    let (w, h) = (upright[2] - upright[0], upright[3] - upright[1]);
+    assert!(h > 2 * w, "{upright:?}");
+    assert!(upright[3] < 32 && upright[0] >= 32, "{upright:?}");
+
+    // A quarter turn clockwise about the pen position: above it goes right of it.
+    let turned = draw(&mut smooth, 1.0, std::f32::consts::FRAC_PI_2);
+    dump("glyph_turned", &turned, size, size);
+    let turned = lit(&turned, size);
+    assert!((turned[2] - turned[0]).abs_diff(h) <= 1, "{turned:?}");
+    assert!((turned[3] - turned[1]).abs_diff(w) <= 1, "{turned:?}");
+    assert!(turned[0] >= 32 && turned[1] >= 32, "{turned:?}");
+
+    let half = lit(&draw(&mut smooth, 0.5, 0.0), size);
+    assert!((half[3] - half[1]).abs_diff(h / 2) <= 2, "{half:?}");
 }

@@ -1,0 +1,23 @@
+[package]
+name = "parva_mcp"
+description = "Model Context Protocol server over stdio: protocol and tool interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+insta.workspace = true
+
+[lints]
+workspace = true

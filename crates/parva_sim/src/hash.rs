@@ -15,7 +15,7 @@
 //! path recomputes everything. Both give the same value by construction, and
 //! the property tests assert it.
 
-use parva_det::{CanonWriter, StableHasher};
+use parva_det::{ByteSink, CanonWriter, StableHasher};
 
 use crate::column::{AnyColumn, Cell};
 use crate::reflect::ColumnMeta;
@@ -24,9 +24,56 @@ use crate::visit::TableVisitor;
 const TAG_COLUMN: u8 = 0x43;
 const TAG_SCALAR: u8 = 0x53;
 
+/// Bytes [`Gathered`] holds before it hands them to the hasher.
+const GATHERED_BYTES: usize = 1024;
+
+/// Gathers the few bytes of one cell after another and feeds the hasher in
+/// blocks. The hash is the one of the same bytes fed one by one (the hasher is
+/// a stream); only the cost a cell pays is smaller.
+struct Gathered {
+    hasher: StableHasher,
+    bytes: [u8; GATHERED_BYTES],
+    len: usize,
+}
+
+impl Gathered {
+    fn new() -> Self {
+        Gathered {
+            hasher: StableHasher::new(),
+            bytes: [0; GATHERED_BYTES],
+            len: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        self.hasher.write(&self.bytes[..self.len]);
+        self.len = 0;
+    }
+
+    fn finish(mut self) -> u64 {
+        self.flush();
+        self.hasher.finish()
+    }
+}
+
+impl ByteSink for Gathered {
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() > GATHERED_BYTES - self.len {
+            self.flush();
+            if bytes.len() > GATHERED_BYTES {
+                self.hasher.write(bytes);
+                return;
+            }
+        }
+        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+}
+
 /// Hash of the canonical bytes of `cells`.
 pub(crate) fn leaf_hash<T: Cell>(cells: &[T]) -> u64 {
-    let mut writer = CanonWriter::new(StableHasher::new());
+    let mut writer = CanonWriter::new(Gathered::new());
     for cell in cells {
         cell.write_canon(&mut writer);
     }
@@ -89,5 +136,88 @@ impl TableVisitor for HashVisitor {
             .write_u8(TAG_SCALAR)
             .write_str(name)
             .write_u64(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{ByteReader, DecodeError};
+    use crate::reflect::CellValue;
+    use parva_det::Fx;
+
+    /// The hash of the canonical bytes, collected in one buffer first.
+    fn of_all_bytes<T: Cell>(cells: &[T]) -> u64 {
+        let mut writer = CanonWriter::new_vec();
+        for cell in cells {
+            cell.write_canon(&mut writer);
+        }
+        parva_det::hash_bytes(writer.as_bytes())
+    }
+
+    /// A cell of `0` bytes or more, to cross the gathering buffer anywhere.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Blob(Vec<u8>);
+
+    impl Cell for Blob {
+        const TYPE_NAME: &'static str = "Blob";
+
+        fn write_canon<S: ByteSink>(&self, writer: &mut CanonWriter<S>) {
+            writer.write_raw(&self.0);
+        }
+
+        fn read_canon(_: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+            Ok(Blob::default())
+        }
+
+        fn to_value(&self) -> CellValue {
+            CellValue::Unsigned(0)
+        }
+    }
+
+    fn check<T: Cell>(cell: impl Fn(u32) -> T) {
+        // Lengths around one and two buffers for every cell width.
+        for len in [
+            0u32, 1, 31, 32, 33, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025,
+            2048, 2049,
+        ] {
+            let cells: Vec<T> = (0..len).map(&cell).collect();
+            assert_eq!(leaf_hash(&cells), of_all_bytes(&cells), "{len} cells");
+        }
+    }
+
+    #[test]
+    fn a_leaf_is_the_hash_of_its_canonical_bytes() {
+        let mix = |i: u32| u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        check(|i| mix(i) as u8);
+        check(|i| mix(i) as u16);
+        check(|i| mix(i) as u32);
+        check(mix);
+        check(|i| mix(i) as i64);
+        check(|i| i % 3 == 0);
+        check(|i| Fx::from_raw(mix(i) as i64));
+    }
+
+    #[test]
+    fn bytes_that_do_not_fit_the_buffer_are_hashed_in_their_place() {
+        let lengths = [
+            0,
+            7,
+            GATHERED_BYTES - 1,
+            1,
+            1,
+            GATHERED_BYTES,
+            3,
+            GATHERED_BYTES + 1,
+            5000,
+            9,
+        ];
+        let cells: Vec<Blob> = (0u8..)
+            .zip(lengths)
+            .map(|(mark, len)| Blob(vec![mark; len]))
+            .collect();
+        for end in 0..=cells.len() {
+            assert_eq!(leaf_hash(&cells[..end]), of_all_bytes(&cells[..end]));
+        }
     }
 }

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use parva_content::Fingerprint;
-use parva_mapbake::{BakeError, BakeReport, Severity};
+use parva_mapbake::{BakeError, BakeReport, BakeStats, Severity};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -81,6 +81,24 @@ pub struct BakeStatsOut {
     pub polylines: u32,
     /// Border polyline points.
     pub polyline_points: u32,
+}
+
+impl From<&BakeStats> for BakeStatsOut {
+    fn from(stats: &BakeStats) -> BakeStatsOut {
+        BakeStatsOut {
+            width: stats.width,
+            height: stats.height,
+            provinces: stats.provinces,
+            land: stats.land,
+            water: stats.water,
+            impassable: stats.impassable,
+            links: stats.links,
+            border_links: stats.border_links,
+            override_links: stats.override_links,
+            polylines: stats.polylines,
+            polyline_points: stats.polyline_points,
+        }
+    }
 }
 
 /// Result of `bake-map`.
@@ -190,19 +208,7 @@ pub fn run(args: &BakeMapArgs) -> Done<BakeMapResult> {
                 errors,
                 warnings,
                 diagnostics: diagnostics(&output.report),
-                stats: stats.map(|stats| BakeStatsOut {
-                    width: stats.width,
-                    height: stats.height,
-                    provinces: stats.provinces,
-                    land: stats.land,
-                    water: stats.water,
-                    impassable: stats.impassable,
-                    links: stats.links,
-                    border_links: stats.border_links,
-                    override_links: stats.override_links,
-                    polylines: stats.polylines,
-                    polyline_points: stats.polyline_points,
-                }),
+                stats: stats.map(BakeStatsOut::from),
                 source_hash: stats.map(|stats| hash(stats.source_hash)),
                 artifact: None,
                 artifact_bytes: None,

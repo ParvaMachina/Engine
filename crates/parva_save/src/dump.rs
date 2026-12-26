@@ -15,11 +15,12 @@ use crate::container::{Container, Count, VALUES_PER_COLUMN, VALUES_PER_EVENT};
 use crate::doc::{count_content_ids, read_content_ids};
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
+use crate::lanes::ReplayOutcomeRef;
 use crate::limits::Limits;
-use crate::replay::{ReplayOutcome, ReplayStart, decode_replay_with};
+use crate::replay::{ReplayStart, decode_replay_with};
 use crate::scope::{count_scope_tables, read_scope_columns};
 use crate::section::names;
-use crate::state::{TableMetaPayload, check_shape, decode_events, read_sim_state};
+use crate::state::{TableMetaPayload, check_shape, read_events, read_sim_state};
 
 const FX_SCALE: i64 = 10_000;
 
@@ -133,21 +134,23 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
         "tables": tables,
     });
     if reader.has(names::EVENTS) {
-        let bytes = reader.bytes(names::EVENTS, container.limits().max_section_len)?;
-        // The queue's length is the second word; charge it before decoding.
-        if let Some(count) = bytes.get(8..16).and_then(|word| word.try_into().ok()) {
-            reader.charge(u64::from_le_bytes(count).saturating_mul(VALUES_PER_EVENT))?;
+        // The queue's length is the second word; charge it before the section
+        // is read.
+        if let Some(prefix) = reader.prefix(names::EVENTS)
+            && let Some(count) = prefix.last_chunk()
+        {
+            reader.charge(u64::from_le_bytes(*count).saturating_mul(VALUES_PER_EVENT))?;
         }
-        let events = decode_events(&bytes, container.limits())?;
-        reader.charge_bytes(events.events.iter().map(|e| e.payload.len() as u64).sum())?;
+        let events = read_events(&reader, container.limits())?;
+        reader.charge_bytes(events.iter().map(|e| e.payload.len() as u64).sum())?;
         out["events"] = json!({
-            "next_seq": events.next_seq,
-            "queue": events.events.iter().map(|event| json!({
+            "next_seq": events.next_seq(),
+            "queue": events.iter().map(|event| json!({
                 "tick": event.tick,
                 "order_key": event.order_key,
                 "seq": event.seq,
                 "kind": event.kind,
-                "payload": hex(&event.payload),
+                "payload": hex(event.payload),
             })).collect::<Vec<_>>(),
         });
     }
@@ -283,10 +286,10 @@ fn dump_replay(container: &Container) -> Result<Value, SaveError> {
             "issuer": command.issuer,
             "seq": command.seq,
             "kind": command.kind,
-            "payload": hex(&command.payload),
-            "outcome": match &command.outcome {
-                ReplayOutcome::Applied => json!("applied"),
-                ReplayOutcome::Rejected(key) => json!({ "rejected": key }),
+            "payload": hex(command.payload),
+            "outcome": match command.outcome {
+                ReplayOutcomeRef::Applied => json!("applied"),
+                ReplayOutcomeRef::Rejected(key) => json!({ "rejected": key }),
             },
         })).collect::<Vec<_>>(),
         "tick_hashes": replay.tick_hashes.iter().map(|(tick, hash)| json!({

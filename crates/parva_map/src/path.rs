@@ -140,7 +140,7 @@ pub fn shortest_path(
 // ---------------------------------------------------------------------------------------------
 
 /// Marks a province no route reaches.
-const UNREACHED: u64 = u64::MAX;
+pub(crate) const UNREACHED: u64 = u64::MAX;
 /// Marks the origin (and unreached provinces) in a predecessor array.
 const NO_PREDECESSOR: u32 = u32::MAX;
 
@@ -192,7 +192,7 @@ impl<'a> NavQuery<'a> {
 
     /// Cost of stepping along directed edge `edge` (which leaves province index `from` and
     /// enters province index `to`), `None` when the step is forbidden.
-    fn step(&self, from: usize, edge: usize, to: usize) -> Option<u64> {
+    pub(crate) fn step(&self, from: usize, edge: usize, to: usize) -> Option<u64> {
         let graph = self.map.graph();
         let provinces = graph.provinces();
         let link = &graph.edges()[edge];
@@ -284,6 +284,14 @@ impl PathTree {
     /// The origin.
     pub fn source(&self) -> ProvinceId {
         self.source
+    }
+
+    /// Bytes the tree holds on the heap, about 22 per province of its map.
+    pub fn memory_bytes(&self) -> usize {
+        self.ids.len() * size_of::<ProvinceId>()
+            + self.cost.len() * size_of::<u64>()
+            + self.distance.len() * size_of::<i64>()
+            + self.predecessor.len() * size_of::<u32>()
     }
 
     /// Cheapest cost from the origin to `to`; `None` when unknown or unreachable.

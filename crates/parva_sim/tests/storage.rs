@@ -5,7 +5,7 @@ use parva_det::{CanonWriter, Fx, StableHasher};
 use std::cmp::Ordering;
 
 use parva_sim::{
-    AnyColumn, Arena, Cell, CellValue, Column, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT, ValueKind,
+    AnyColumn, Arena, Cell, CellValue, Column, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT, Slice, ValueKind,
 };
 
 /// Independent restatement of the column hash definition (see `parva_sim::hash`).
@@ -394,4 +394,91 @@ fn cell_values_compare_by_meaning_and_refuse_nonsense() {
     assert!(ValueKind::Unsigned.comparable_with(ValueKind::Signed));
     assert!(!ValueKind::Fx.comparable_with(ValueKind::Unsigned));
     assert!(!ValueKind::Series.comparable_with(ValueKind::Series));
+}
+
+#[test]
+fn update_rows_leaves_what_an_update_for_each_row_leaves() {
+    // Ascending, unsorted, repeated, past the end (of the column and of its
+    // last chunk), one chunk only, and nothing at all.
+    let cases: [&[usize]; 6] = [
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        &[9, 1, 8, 1, 0],
+        &[5, 5, 5],
+        &[10, 11, 400, 2],
+        &[4, 6],
+        &[],
+    ];
+    for rows in cases {
+        let mut one_by_one = column_of(2, 10); // 4 rows per chunk
+        one_by_one.clear_dirty();
+        let mut at_once = one_by_one.clone();
+        let before = one_by_one.clone();
+
+        for &row in rows {
+            one_by_one.update(row, |cell| *cell = *cell * 3 + row as u64);
+        }
+        at_once.update_rows(rows, |row, cell| *cell = *cell * 3 + row as u64);
+
+        assert_eq!(at_once, one_by_one, "{rows:?}");
+        assert_eq!(
+            at_once.dirty_chunks().collect::<Vec<_>>(),
+            one_by_one.dirty_chunks().collect::<Vec<_>>(),
+            "{rows:?}"
+        );
+        for chunk in 0..before.chunk_count() {
+            assert_eq!(
+                at_once.shares_chunk(&before, chunk),
+                one_by_one.shares_chunk(&before, chunk),
+                "{rows:?}, chunk {chunk}"
+            );
+        }
+        assert_eq!(at_once.root_hash(), at_once.root_hash_from_scratch());
+        assert_eq!(at_once.root_hash(), one_by_one.root_hash());
+        // The snapshot never moves.
+        assert_eq!(before, column_of(2, 10));
+    }
+}
+
+#[test]
+fn update_rows_that_writes_nothing_keeps_the_storage_shared() {
+    let mut column = column_of(2, 10);
+    let snapshot = column.clone();
+    column.update_rows(&[10, 99], |_, cell| *cell = 0);
+    column.update_rows(&[], |_, cell| *cell = 0);
+    assert!(column.shares_storage(&snapshot));
+}
+
+#[test]
+fn arena_walks_the_slots_a_slice_owns() {
+    let mut arena = Arena::new();
+    // Three chunks of the allocator's columns, with holes and reused slots.
+    let slots: Vec<_> = (0..2500).map(|_| arena.alloc().unwrap()).collect();
+    for slot in slots.iter().filter(|slot| slot.index % 11 < 3) {
+        assert!(arena.free(slot.index, slot.generation));
+    }
+    for _ in 0..100 {
+        arena.alloc().unwrap();
+    }
+
+    let slices = [
+        Slice::ALL,
+        Slice::new(0, 7),
+        Slice::new(6, 7),
+        Slice::new(3, 28),
+        Slice::new(1024, 1025),
+        Slice::new(2499, 2500),
+        Slice::new(4000, 5000),
+        Slice::new(0, u64::MAX),
+        Slice::new(u64::MAX - 1, u64::MAX),
+        Slice::new(0, 0),
+    ];
+    for slice in slices {
+        let filtered: Vec<_> = arena
+            .live_slots()
+            .filter(|(index, _)| slice.contains(u64::from(*index)))
+            .collect();
+        let stepped: Vec<_> = arena.live_slots_in(slice).collect();
+        assert_eq!(stepped, filtered, "{slice:?}");
+    }
+    assert_eq!(Arena::new().live_slots_in(Slice::ALL).count(), 0);
 }

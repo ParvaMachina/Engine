@@ -1,0 +1,70 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "lab-report",
+  "error": null,
+  "ok": true,
+  "result": {
+    "broken": 0,
+    "complete": true,
+    "content_fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",
+    "dir": "<tmp>/runs",
+    "done": 2,
+    "expectations": [
+      {
+        "holds": true,
+        "max": null,
+        "metric": "open",
+        "min": "2",
+        "stat": "min",
+        "value": "2",
+        "year": 1
+      }
+    ],
+    "experiment": "open",
+    "failed": 0,
+    "failures": [],
+    "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909",
+    "memory": null,
+    "metrics": [
+      {
+        "end": {
+          "distribution": {
+            "histogram": [
+              2,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "max": "2",
+            "mean": "2",
+            "min": "2",
+            "p25": "2",
+            "p5": "2",
+            "p50": "2",
+            "p75": "2",
+            "p95": "2",
+            "seeds": 2
+          },
+          "year": 1
+        },
+        "id": "open",
+        "saturated_seeds": 0
+      }
+    ],
+    "report": "<tmp>/runs/report.json",
+    "run_ms": 0,
+    "series": "<tmp>/runs/series.csv",
+    "standard_error_points": "35.3553",
+    "total": 2
+  },
+  "schema_version": 1
+}

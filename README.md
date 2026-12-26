@@ -17,7 +17,8 @@ What exists today:
 - **Saves and replays:** a versioned, checksummed container, replay verification and `bisect`, which finds the first tick where two builds disagree and, with a trace or a second replay, the tables, columns, rows or cells.
 - **Maps:** an offline baker and a runtime reader with a province graph, regions, terrain and weighted pathfinding.
 - **Presentation:** a wgpu map renderer, a retained UI defined as data, Fluent localisation, hot reload in development, developer tools, behind a thin platform layer.
-- **Tooling for agents and scripts:** every command takes `--format json`, has a published output schema and documented exit codes; saves and replays can be inspected, queried, diffed and explained.
+- **Tooling for agents and scripts:** every command takes `--format json`, has a published output schema and documented exit codes; saves and replays can be inspected, queried, diffed and explained; a game can be served to an agent as a Model Context Protocol server (`sandbox mcp`).
+- **Balance laboratory and scale:** `sandbox lab` plays many seeds of an experiment and reports their distribution; a synthetic stress world (`games/stress`) measures the engine with up to 30000 provinces ([numbers](docs/architecture.md#tick-time-at-scale)).
 
 Not there yet: a 3D globe, multiplayer, audio, a `parva run` wrapper around a game, and a distributable build (a package lacks the licence texts of its dependencies).
 

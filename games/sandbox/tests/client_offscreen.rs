@@ -31,6 +31,9 @@ use parva_det::Fx;
 use parva_devtools::{CellEdit, EditHandler, TableSource, decode_table, format_cell};
 use parva_gfx::GfxError;
 use parva_host::{Host, HostConfig, Mode, Speed};
+use parva_l10n::{Locale, Localization};
+use parva_map::{BakedMap, ProvinceId, ProvinceKind};
+use parva_map_render::{Camera, LabelLevel, MapRenderer, MapTheme, ShownLabel, Viewport};
 use parva_platform::InputEvent;
 use parva_rules::ModifierSource;
 use parva_rules::event::EventRuntime;
@@ -43,6 +46,7 @@ use sandbox::client::commands::{
     CommandPort, DenialText, TaxGate, stepped_rate, submit_controller,
 };
 use sandbox::client::devtools::{SandboxEdits, SandboxTables, ToolContent};
+use sandbox::client::map_labels::ClientLabels;
 use sandbox::client::map_modes::ModeKind;
 use sandbox::client::notices::{NoticeKind, NoticeLog};
 use sandbox::client::panels::{Frame, Panels, texts_under};
@@ -53,7 +57,7 @@ use sandbox::client::strings::EventText;
 use sandbox::client::{
     ClientMode, ClientOptions, MIN_SMOKE_FRAMES, SandboxClient, Script, UI_FONT_FAMILY, UI_FONTS,
     app_config, content_layers, explain, new_game, new_panels, parse_args, save, strings,
-    wants_client,
+    text_layers, wants_client,
 };
 use sandbox::sim::commands::{id_from_raw, issuer_of};
 use sandbox::sim::map::{baked_map, graph};
@@ -221,6 +225,56 @@ fn the_command_line_tells_the_client_from_the_commands() {
     assert!(native.bench.native_scale && native.bench.is_ablation());
     assert!(parse_args(&args(&["--bench-gpu-filler", "0"])).is_err());
     assert!(parse_args(&args(&["--bench-gpu-filler", "lots"])).is_err());
+}
+
+/// Runs the real binary's `--bench` where it has to stop before its first run. No display is
+/// named and one frame is asked for, so that a run that started anyway could not linger.
+fn refused_bench(extra: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_sandbox"))
+        .args(["--bench", "--frames", "1"])
+        .args(extra)
+        .envs(envs.iter().copied())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("the sandbox binary runs")
+}
+
+fn assert_refused(output: &std::process::Output, why: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains(why), "{why} in {stdout}");
+    assert!(!stdout.contains("-- run"), "{stdout}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some("RESULT: INVALID worst_work_ms=- gate_ms=8")
+    );
+}
+
+#[test]
+fn a_bench_does_not_overwrite_a_dump_that_is_there() {
+    let dir = common::scratch("client_bench_dump");
+    // The name of the third run; the name on the command line itself is free.
+    let taken = dir.join("out-3.csv");
+    std::fs::write(&taken, "keep").expect("the old dump is written");
+    let output = refused_bench(&["--bench-dump", common::text(&dir.join("out.csv"))], &[]);
+    assert_refused(&output, "--bench-dump would overwrite");
+    assert_refused(&output, "out-3.csv");
+    assert_eq!(
+        std::fs::read_to_string(&taken).expect("still there"),
+        "keep"
+    );
+    let files = std::fs::read_dir(&dir).expect("the directory").count();
+    assert_eq!(files, 1);
+}
+
+/// `TMPDIR` names the temporary directory on Unix only.
+#[cfg(unix)]
+#[test]
+fn a_bench_that_cannot_start_is_invalid_not_failed() {
+    let missing = common::scratch("client_bench_tmp").join("missing");
+    let output = refused_bench(&[], &[("TMPDIR", common::text(&missing))]);
+    assert_refused(&output, "could not create");
 }
 
 #[test]
@@ -1511,4 +1565,272 @@ fn the_shipped_fonts_provide_the_family_the_client_configures() {
         text.ui_family(),
         &FamilyChoice::Named(UI_FONT_FAMILY.to_owned())
     );
+}
+
+/// The map labels of the client without a GPU: the renderer keeps what it is given to draw.
+struct Labelled {
+    labels: ClientLabels,
+    renderer: MapRenderer,
+    text: TextSystem,
+    db: Arc<ContentDb>,
+}
+
+const LABEL_VIEW: (u32, u32) = (1280, 720);
+
+impl Labelled {
+    fn new() -> Labelled {
+        let map = Arc::new(baked_map().expect("the map").clone());
+        let mut text = TextSystem::without_system_fonts();
+        for font in UI_FONTS {
+            text.fonts.register_font(font.to_vec()).expect("a font");
+        }
+        Labelled {
+            labels: ClientLabels::new(&map),
+            renderer: MapRenderer::new(
+                map,
+                MapTheme::default(),
+                parva_gfx::wgpu::TextureFormat::Rgba8Unorm,
+            )
+            .expect("a renderer"),
+            text,
+            db: Arc::new(base_db()),
+        }
+    }
+
+    /// Returns how many territories were asked for.
+    fn refresh(&mut self, snapshot: &Snapshot, panels: &Panels) -> usize {
+        let map = Arc::clone(self.renderer.map());
+        self.refresh_in(snapshot, &map, panels.l10n())
+    }
+
+    fn refresh_in(&mut self, snapshot: &Snapshot, map: &BakedMap, l10n: &Localization) -> usize {
+        let asked = self.labels.refresh(snapshot, map, l10n, &self.db);
+        self.labels.wait();
+        asked
+    }
+
+    fn shown(&mut self, camera: Camera) -> Vec<ShownLabel> {
+        self.shown_in(camera, LABEL_VIEW)
+    }
+
+    fn shown_in(&mut self, camera: Camera, view: (u32, u32)) -> Vec<ShownLabel> {
+        self.labels
+            .show(&mut self.renderer, &mut self.text, camera, view, 1.0);
+        self.renderer
+            .labels()
+            .expect("a label frame")
+            .labels()
+            .to_vec()
+    }
+
+    fn whole_map(&self) -> Camera {
+        self.opening(LABEL_VIEW)
+    }
+
+    /// The camera a game starts with in a window of this size.
+    fn opening(&self, view: (u32, u32)) -> Camera {
+        let mut camera = Camera::new(self.renderer.map().size());
+        camera.fit(Viewport::new(view.0, view.1));
+        camera
+    }
+
+    /// The share of the middle line of a straight label that lies on land the country `held`
+    /// (rows of the province table) does not hold.
+    fn foreign_share(
+        &self,
+        label: &ShownLabel,
+        held: &[usize],
+        camera: Camera,
+        view: (u32, u32),
+    ) -> f32 {
+        let map = self.renderer.map();
+        let viewport = Viewport::new(view.0, view.1);
+        let y = (label.bounds[1] + label.bounds[3]) / 2.0;
+        // The bounds reach half a letter past the middle of the first and the last one.
+        let inset = label.size * 0.35;
+        let (mut x, mut samples, mut foreign) = (label.bounds[0] + inset, 0u16, 0u16);
+        while x <= label.bounds[2] - inset {
+            let (at_x, at_y) = camera.screen_to_map(f64::from(x), f64::from(y), viewport);
+            let graph = map.graph();
+            if let Some(row) = map
+                .raster()
+                .id_at(at_x as u32, at_y as u32)
+                .and_then(|id| graph.index_of(ProvinceId(id)))
+                && graph.provinces()[row].kind != ProvinceKind::Water
+                && !held.contains(&row)
+            {
+                foreign += 1;
+            }
+            samples += 1;
+            x += 1.0;
+        }
+        f32::from(foreign) / f32::from(samples.max(1))
+    }
+}
+
+/// The provinces of every country that holds any, by row.
+fn territories(snapshot: &Snapshot) -> BTreeMap<u32, Vec<usize>> {
+    let provinces = snapshot.table::<ProvinceTable>().expect("provinces");
+    let mut held: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (row, owner) in provinces.owner_column().iter().enumerate() {
+        if !owner.is_none() {
+            held.entry(owner.index()).or_default().push(row);
+        }
+    }
+    held
+}
+
+fn named<'a>(labels: &'a [ShownLabel], text: &str) -> Option<&'a ShownLabel> {
+    labels.iter().find(|label| label.text == text)
+}
+
+#[test]
+fn the_map_names_countries_from_afar_and_provinces_up_close() {
+    let mut panels = new_panels(&ClientOptions::default()).expect("the panels");
+    let mut labelled = Labelled::new();
+    let snapshot = new_sim(&labelled.db, SEED).snapshot();
+
+    let countries = territories(&snapshot).len();
+    assert_eq!(labelled.refresh(&snapshot, &panels), countries);
+    assert_eq!(labelled.refresh(&snapshot, &panels), 0, "nothing moved");
+
+    let far = labelled.whole_map();
+    let labels = labelled.shown(far);
+    assert!(
+        labels
+            .iter()
+            .all(|label| label.level == LabelLevel::Country)
+    );
+    for name in ["Italy", "France", "Spain", "Germany"] {
+        assert!(named(&labels, name).is_some(), "{name}: {labels:?}");
+    }
+    // The long ones follow their shape, the compact ones are straight.
+    for (name, curved) in [("Italy", true), ("Portugal", true), ("France", false)] {
+        assert_eq!(
+            named(&labels, name).expect(name).curved,
+            curved,
+            "{name}: {labels:?}"
+        );
+    }
+
+    // Another language renames; no territory is read again for that.
+    panels.switch_language();
+    assert_eq!(labelled.refresh(&snapshot, &panels), 0);
+    let labels = labelled.shown(far);
+    assert!(named(&labels, "İtalya").is_some(), "{labels:?}");
+    assert!(named(&labels, "Italy").is_none());
+    // Its neighbour's longer name reaches further here: it is made smaller, not left out.
+    assert!(named(&labels, "Portekiz").is_some(), "{labels:?}");
+
+    // Up close the provinces take over, under their names without the country's tag.
+    let graph = labelled.renderer.map().graph();
+    let bern = graph
+        .provinces()
+        .iter()
+        .find(|province| province.key == "che_bern")
+        .expect("Bern");
+    let center = bern.center;
+    let mut near = far;
+    near.scale *= 7.0;
+    near.look_at(
+        f64::from(center[0]),
+        f64::from(center[1]),
+        Viewport::new(LABEL_VIEW.0, LABEL_VIEW.1),
+    );
+    let labels = labelled.shown(near);
+    assert!(
+        labels
+            .iter()
+            .all(|label| label.level == LabelLevel::Province && !label.curved)
+    );
+    assert!(named(&labels, "Bern").is_some(), "{labels:?}");
+}
+
+/// Translations read again while the game runs keep the language and the content, and still
+/// rename the map.
+#[test]
+fn translations_that_change_rename_the_map() {
+    let mut labelled = Labelled::new();
+    let map = Arc::clone(labelled.renderer.map());
+    let mut l10n = strings::localization(0).expect("the translations");
+    let layers = text_layers(&ClientOptions::default());
+    let loaded = strings::translation_layers(&layers)
+        .expect("the layers open")
+        .load_into(&mut l10n);
+    assert!(loaded.is_ok(), "the translations load");
+    let snapshot = new_sim(&labelled.db, SEED).snapshot();
+    labelled.refresh_in(&snapshot, &map, &l10n);
+    let far = labelled.whole_map();
+    assert!(named(&labelled.shown(far), "Italy").is_some());
+
+    let locale = Locale::parse(strings::LOCALES[0]).expect("a locale");
+    let diags = l10n.add_source(&locale, "edit", "edit.ftl", "country-ita-name = Italia\n");
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(
+        labelled.refresh_in(&snapshot, &map, &l10n),
+        0,
+        "no new axes"
+    );
+    let labels = labelled.shown(far);
+    assert!(named(&labels, "Italia").is_some(), "{labels:?}");
+    assert!(named(&labels, "Italy").is_none(), "{labels:?}");
+}
+
+/// A straight name lies on its own country, and a narrow country is still named: the room is
+/// read from the map, not guessed from the axis.
+#[test]
+fn straight_names_lie_on_their_own_country_at_the_opening_view() {
+    let mut panels = new_panels(&ClientOptions::default()).expect("the panels");
+    panels.switch_language();
+    let mut labelled = Labelled::new();
+    let snapshot = new_sim(&labelled.db, SEED).snapshot();
+    labelled.refresh(&snapshot, &panels);
+    let countries = snapshot.table::<CountryTable>().expect("countries");
+    let held: BTreeMap<String, Vec<usize>> = territories(&snapshot)
+        .into_iter()
+        .map(|(owner, rows)| {
+            let id = countries.ids().find(|id| id.index() == owner);
+            let tag = id.and_then(|id| countries.get_tag(id)).expect("a tag");
+            (
+                strings::country_name(panels.l10n(), &labelled.db, tag),
+                rows,
+            )
+        })
+        .collect();
+
+    for (view, narrow) in [((1280, 720), "Yunanistan"), ((800, 520), "Portekiz")] {
+        let camera = labelled.opening(view);
+        let labels = labelled.shown_in(camera, view);
+        assert!(named(&labels, narrow).is_some(), "{view:?}: {labels:?}");
+        for label in labels.iter().filter(|label| !label.curved) {
+            let rows = held.get(&label.text).expect("a country");
+            let share = labelled.foreign_share(label, rows, camera, view);
+            assert!(share <= 0.05, "{view:?} {label:?}: {share}");
+        }
+    }
+}
+
+#[test]
+fn only_the_countries_whose_territory_changed_get_new_axes() {
+    let panels = new_panels(&ClientOptions::default()).expect("the panels");
+    let mut labelled = Labelled::new();
+    let mut sim = new_sim(&labelled.db, SEED);
+    let before = territories(&sim.snapshot());
+    assert_eq!(labelled.refresh(&sim.snapshot(), &panels), before.len());
+
+    // The wars of the AI move a border sooner or later.
+    let mut days = 0;
+    while territories(&sim.snapshot()) == before {
+        sim.step().expect("a day runs");
+        days += 1;
+        assert!(days < 5_000, "no province changed hands");
+    }
+    let after = territories(&sim.snapshot());
+    let changed = after
+        .iter()
+        .filter(|(owner, held)| before.get(owner) != Some(held))
+        .count();
+    assert!(changed < after.len());
+    eprintln!("{changed} of {} territories after {days} days", after.len());
+    assert_eq!(labelled.refresh(&sim.snapshot(), &panels), changed);
 }

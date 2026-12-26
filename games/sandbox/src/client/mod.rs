@@ -20,7 +20,8 @@
 //!   that selects a province, sends a tax command, reads the explanation, saves and loads, swaps
 //!   the content, follows an event chain to the player's choice and checks that the map and the
 //!   UI were drawn ([`smoke`]);
-//! - `--bench`: the frame-time measurement of ADR-023 in a window ([`mod@bench`]).
+//! - `--bench`: the frame-time measurement of ADR-023 in a window, the median of several runs
+//!   ([`mod@bench`]).
 
 #![allow(
     clippy::disallowed_types,
@@ -32,6 +33,7 @@ pub mod commands;
 pub mod devtools;
 pub mod event_pause;
 pub mod explain;
+pub mod map_labels;
 pub mod map_modes;
 pub mod notices;
 pub mod numbers;
@@ -69,6 +71,7 @@ use self::commands::{
     Attempt, CommandPort, Status, failure_status, submit_choice, submit_controller, submit_tax,
 };
 use self::event_pause::{AfterAnswer, EventPause};
+use self::map_labels::ClientLabels;
 use self::map_modes::{DEBUG_COLUMNS, FactsCache, IMPASSABLE_COLOR, ModeKind};
 use self::notices::{NoticeKind, NoticeLog, Problem, Tone};
 use self::panels::{
@@ -157,8 +160,12 @@ pub struct ClientOptions {
     /// verdict `INVALID`).
     pub bench: bench::BenchSwitches,
     /// Where a bench run writes one CSV row per measured frame (a diagnostic; it does not change
-    /// the verdict).
+    /// the verdict). Every run of a `--bench` writes its own file ([`bench::run_dump_path`]);
+    /// none of them may exist before the first run.
     pub bench_dump: Option<PathBuf>,
+    /// Internal: set on the processes `--bench` starts, one per run. Such a process measures once
+    /// and writes what it measured here ([`bench::RunRecord`]).
+    pub bench_run_record: Option<PathBuf>,
     /// Where a smoke run leaves a picture of its last frame (`PARVA_DUMP_DIR` also sets it).
     pub screenshot: Option<PathBuf>,
 }
@@ -176,6 +183,7 @@ impl Default for ClientOptions {
             devtools: true,
             bench: bench::BenchSwitches::default(),
             bench_dump: None,
+            bench_run_record: None,
             screenshot: None,
         }
     }
@@ -186,16 +194,20 @@ pub const USAGE: &str = "\
 sandbox client:
   sandbox [--play]                 play in a window
   sandbox --smoke-offscreen        draw frames without a window and check them
-  sandbox --bench                  measure the frame work time at 1920x1080 pixels (ADR-023)
+  sandbox --bench                  measure the frame work time at 1920x1080 pixels, five runs in
+                                   a row, judged by the per-frame median (ADR-023)
 options:
-  --frames N        frames of a smoke or bench run (a smoke run needs at least 180; default 240)
+  --frames N        frames of a smoke run (at least 180; default 240) or of each bench run
+                    (default 1500)
   --seed N          world seed of a new game (default 1)
   --save FILE       the file Save writes and Load reads (default sandbox.prvs)
   --content DIR     a content layer, base first; repeat for more
   --ui-layer DIR    a layer of panels and texts (DIR/ui, DIR/l10n) over the built-in one
   --locale en|tr    the language of the game (default en)
   --screenshot FILE write the last frame of a smoke run as a PNG
-  --bench-dump FILE with --bench: write one CSV row per measured frame (the verdict stands)
+  --bench-dump FILE with --bench: write one CSV row per measured frame, one file per run
+                    (FILE with -1 to -5 before its extension; no run starts if one of
+                    them exists)
 diagnostic switches of --bench (each makes the verdict INVALID):
   --bench-native-scale  draw at the display's own resolution and scale
   --bench-no-lod    draw the baked border geometry at every zoom
@@ -255,6 +267,9 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
                     })?;
             }
             "--bench-dump" => options.bench_dump = Some(PathBuf::from(value("--bench-dump")?)),
+            "--bench-run-record" => {
+                options.bench_run_record = Some(PathBuf::from(value("--bench-run-record")?));
+            }
             "--frames" => {
                 options.frames = Some(
                     value("--frames")?
@@ -495,7 +510,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
     match options.mode {
         ClientMode::Play => play(&options),
         ClientMode::SmokeOffscreen => smoke::main(&options),
-        ClientMode::Bench => bench::main(&options),
+        ClientMode::Bench => bench::main(&options, args),
     }
 }
 
@@ -613,6 +628,10 @@ pub struct SandboxClient {
     save_path: PathBuf,
     panels: Panels,
     facts: Option<FactsCache>,
+    /// The names on the map.
+    labels: Option<ClientLabels>,
+    /// Whether every frame waits for the label axes it asked for.
+    waits_for_labels: bool,
     player: Option<CountryId>,
     selected: Option<ProvinceId>,
     mode: ModeKind,
@@ -660,6 +679,8 @@ impl SandboxClient {
             save_path,
             panels,
             facts: None,
+            labels: None,
+            waits_for_labels: false,
             player: None,
             selected: None,
             mode: ModeKind::Political,
@@ -915,6 +936,31 @@ impl SandboxClient {
         }
         self.mode = mode;
         cx.map.set_mode(mode.map_mode());
+    }
+
+    /// From now on every frame waits until the label axes it asked for are there, so that a
+    /// run without a window draws the same pictures however fast its machine is.
+    pub fn wait_for_labels(&mut self) {
+        self.waits_for_labels = true;
+    }
+
+    /// Brings the names on the map up to date with `published` and the view.
+    fn label_map(&mut self, cx: &mut FrameCx<'_>, published: &Published) {
+        let Some(labels) = &mut self.labels else {
+            return;
+        };
+        labels.refresh(
+            &published.snapshot,
+            cx.map.map(),
+            self.panels.l10n(),
+            &self.db,
+        );
+        if self.waits_for_labels {
+            labels.wait();
+        } else {
+            labels.poll();
+        }
+        labels.show(cx.map, cx.text, *cx.camera, cx.viewport, cx.scale);
     }
 
     /// Shows the panels in the next language.
@@ -1387,6 +1433,9 @@ impl GameModule for SandboxClient {
             Some(facts) => facts.invalidate(),
             None => self.facts = Some(FactsCache::new(cx.map)),
         }
+        if self.labels.is_none() {
+            self.labels = Some(ClientLabels::new(cx.map.map()));
+        }
         self.panels.build(cx.ui).map_err(AppError::Module)?;
         if self.stops_for_choices && !self.condition_given {
             cx.host
@@ -1410,7 +1459,7 @@ impl GameModule for SandboxClient {
         }
         let published = cx.host.latest();
         self.follow(cx, &published);
-        self.show(cx, published);
+        self.show(cx, Arc::clone(&published));
         self.frames += 1;
         if self.frames % 30 == 1
             && let Some(strings) = &self.strings
@@ -1422,6 +1471,8 @@ impl GameModule for SandboxClient {
             script.step(self, cx);
             self.script = Some(script);
         }
+        // Last, when the camera and the language of this frame are settled.
+        self.label_map(cx, &published);
     }
 
     fn ui_event(&mut self, cx: &mut FrameCx<'_>, event: UiEvent) {

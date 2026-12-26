@@ -160,7 +160,15 @@ fn assert_failure(out: &Out, value: &Value, code: &str) {
 /// crate directory, path separators, timings and the size of a replay (it names
 /// the build that recorded it).
 fn normalise(value: &mut Value, scratch: Option<&Path>) {
-    const TIMINGS: [&str; 5] = ["total_ns", "ticks_per_second", "p50_ns", "p99_ns", "max_ns"];
+    const TIMINGS: [&str; 7] = [
+        "total_ns",
+        "ticks_per_second",
+        "p50_ns",
+        "p99_ns",
+        "max_ns",
+        "wall_ms",
+        "run_ms",
+    ];
     match value {
         Value::String(text) => {
             let mut result = text.replace('\\', "/");
@@ -847,6 +855,49 @@ fn replay_reproduces_a_recorded_run() {
     snapshot("replay_ok_json", value, Some(&dir));
 }
 
+/// A log that dropped records is not the whole run: no replay is written from
+/// it. The run itself is fine.
+#[test]
+fn run_writes_no_replay_of_a_log_that_dropped_records() {
+    let dir = scratch("run_bounded_log");
+    let replay = dir.join("run.prvr");
+    let bounded = TestGame {
+        bounded_log: true,
+        ..TestGame::default()
+    };
+    let run = ["run", "--ticks", "10", "--seed", SEED, "--format", "json"];
+    let out = game(&bounded, &run);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    // The other files the run was asked for are written all the same.
+    let (save, trace) = (dir.join("run.prvs"), dir.join("run.json"));
+    let mut args = run.to_vec();
+    args.extend_from_slice(&[
+        "--replay-out",
+        p(&replay),
+        "--save-out",
+        p(&save),
+        "--trace-out",
+        p(&trace),
+    ]);
+    let out = game(&bounded, &args);
+    assert_eq!(out.code, exit::FAILURE, "{}", out.stdout);
+    let error = envelope(&out, OutputCommand::Run)["error"].clone();
+    assert_eq!(error["code"], "replay.log_incomplete");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("command_log_limit"),
+        "{error}"
+    );
+    assert!(!replay.exists(), "no replay was written");
+    assert!(save.is_file(), "the state of the run is kept");
+    assert!(trace.is_file());
+    let out = game(&bounded, &["inspect", p(&save), "--format", "json"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+}
+
 /// A replay with commands in its log, written the way a game would.
 fn replay_with_commands(dir: &Path) -> PathBuf {
     let game = TestGame::default();
@@ -1140,6 +1191,33 @@ fn bisect_rejects_a_trace_that_is_not_one() {
     assert_failure(&out, &value, "trace.invalid");
 }
 
+/// `--against-content` belongs to `--against`; beside `--trace` it would be read
+/// by nothing.
+#[test]
+fn bisect_rejects_against_content_beside_a_trace() {
+    let dir = scratch("bisect_trace_content");
+    let (replay, trace) = recorded_run(&dir, &[]);
+    let alt = fixtures().join("content_alt");
+    let out = game(
+        &clean(),
+        &[
+            "bisect",
+            p(&replay),
+            "--trace",
+            p(&trace),
+            "--against-content",
+            p(&alt),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Bisect);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+    assert_eq!(out.code, exit::USAGE);
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--against-content"), "{message}");
+}
+
 // --- a game that panics ---------------------------------------------------------------
 
 /// A panic in a tick is a failure like any other: one JSON document, the
@@ -1362,6 +1440,12 @@ fn bench_reports_tick_time_and_checks_a_budget() {
     let value = envelope(&out, OutputCommand::Bench);
     assert_eq!(value["result"]["ticks"], 200);
     assert!(value["result"]["budget"].is_null());
+    let phases = value["result"]["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), parva_sim::TickPhase::ALL.len());
+    assert!(phases.iter().all(|phase| phase["runs"] == 200));
+    let memory = &value["result"]["memory"];
+    assert!(memory["total_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(memory["logs"]["tick_hashes"], 220, "warm-up included");
     snapshot("bench_json", value, None);
 
     let roomy = game(
@@ -1470,6 +1554,98 @@ fn bake_map_failures_have_catalogue_codes() {
     ]);
     let value = envelope(&out, OutputCommand::BakeMap);
     assert_failure(&out, &value, "bake.source_unreadable");
+}
+
+#[test]
+fn gen_map_writes_the_same_artifact_for_the_same_seed() {
+    let dir = scratch("gen_map");
+    let generate = |name: &str, seed: &str| {
+        let path = dir.join(name);
+        let out = tool(&[
+            "gen-map",
+            "--provinces",
+            "200",
+            "--seed",
+            seed,
+            "--out",
+            p(&path),
+            "--format",
+            "json",
+        ]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let value = envelope(&out, OutputCommand::GenMap);
+        (std::fs::read(&path).unwrap(), value)
+    };
+    let (first, value) = generate("first.pmap", SEED);
+    assert_eq!(value["result"]["stats"]["provinces"], 200);
+    assert_eq!(value["result"]["artifact_bytes"], first.len());
+    snapshot("gen_map_json", value, Some(&dir));
+    let (again, _) = generate("again.pmap", SEED);
+    assert_eq!(first, again);
+    let (other, _) = generate("other.pmap", "8");
+    assert_ne!(first, other);
+}
+
+#[test]
+fn gen_map_refuses_bad_counts_and_keeps_existing_files() {
+    let dir = scratch("gen_map_refusals");
+    let map = dir.join("map.pmap");
+    for count in ["0", "65536", "-1", "many"] {
+        let out = tool(&[
+            "gen-map",
+            "--provinces",
+            count,
+            "--out",
+            p(&map),
+            "--format",
+            "json",
+        ]);
+        let value = envelope(&out, OutputCommand::GenMap);
+        assert_failure(&out, &value, "usage.invalid_arguments");
+        assert!(!map.exists());
+    }
+
+    let small = [
+        "gen-map",
+        "--provinces",
+        "4",
+        "-o",
+        p(&map),
+        "--format",
+        "json",
+    ];
+    let mut dry = small.to_vec();
+    dry.push("--dry-run");
+    let out = tool(&dry);
+    let value = envelope(&out, OutputCommand::GenMap);
+    assert_eq!(out.code, 0, "{value}");
+    assert_eq!(value["result"]["would_write"], p(&map));
+    assert!(value["result"]["artifact"].is_null());
+    assert!(!map.exists(), "a dry run writes nothing");
+
+    std::fs::write(&map, b"old").unwrap();
+    let out = tool(&small);
+    let value = envelope(&out, OutputCommand::GenMap);
+    assert_failure(&out, &value, "io.would_overwrite");
+    assert_eq!(std::fs::read(&map).unwrap(), b"old");
+    let mut forced = small.to_vec();
+    forced.push("--force");
+    let out = tool(&forced);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_ne!(std::fs::read(&map).unwrap(), b"old");
+
+    let nowhere = dir.join("missing").join("map.pmap");
+    let out = tool(&[
+        "gen-map",
+        "--provinces",
+        "4",
+        "--out",
+        p(&nowhere),
+        "--format",
+        "json",
+    ]);
+    let value = envelope(&out, OutputCommand::GenMap);
+    assert_failure(&out, &value, "io.write_failed");
 }
 
 #[test]
@@ -1652,6 +1828,9 @@ fn inspect_describes_the_tables_of_a_save_and_the_systems_of_a_replay() {
     assert_eq!(region["columns"][0]["name"], "income");
     assert_eq!(region["columns"][0]["ty"], "Fx");
     assert!(region["columns"][0]["chunk_rows"].as_u64().unwrap() > 0);
+    assert!(result["memory"]["logs"].is_null(), "a save holds no log");
+    assert_eq!(result["memory"]["tables"][1]["name"], "region");
+    assert_eq!(result["memory"]["tables"][1]["rows"], 3);
     snapshot("inspect_save_json", value, Some(&dir));
 
     let out = game(
@@ -1667,6 +1846,7 @@ fn inspect_describes_the_tables_of_a_save_and_the_systems_of_a_replay() {
     assert_eq!(result["systems"][0]["name"], "earn");
     assert_eq!(result["systems"][0]["phase"], "decide");
     assert_eq!(result["resources"][0]["name"], "test.tuning");
+    assert_eq!(result["memory"]["logs"]["tick_hashes"], 40);
     snapshot("inspect_replay_json", value, Some(&dir));
 }
 
@@ -2235,12 +2415,9 @@ fn the_new_commands_print_for_people() {
 /// recording this build does not reproduce from there on.
 fn damaged_replay(replay: &Path, tick: u64, to: PathBuf) -> PathBuf {
     let mut recorded = read_replay_file(replay, &Limits::default()).unwrap();
-    let entry = recorded
-        .tick_hashes
-        .iter_mut()
-        .find(|(at, _)| *at == tick)
-        .unwrap();
-    entry.1 ^= 1;
+    let mut hashes = recorded.tick_hashes.to_vec();
+    hashes.iter_mut().find(|(at, _)| *at == tick).unwrap().1 ^= 1;
+    recorded.tick_hashes = hashes.into();
     write_replay_file(&to, &recorded, &SaveOptions::default()).unwrap();
     to
 }
@@ -3100,6 +3277,141 @@ fn the_catalogue_is_consistent() {
     assert_eq!(exits, sorted_exits, "exit codes are ascending and unique");
 }
 
+// --- lab ------------------------------------------------------------------------------
+
+#[test]
+fn lab_run_reports_the_seeds_it_played() {
+    let dir = scratch("lab");
+    let experiment = dir.join("experiment.jsonc");
+    std::fs::write(
+        &experiment,
+        r#"{ "name": "open", "years": 1, "seeds": { "count": 2 },
+  "metrics": [ { "id": "open", "table": "region", "where": "region.open", "fold": "count" } ] }"#,
+    )
+    .unwrap();
+    let out = dir.join("runs");
+    let args = [
+        "lab",
+        "run",
+        p(&experiment),
+        "--out",
+        p(&out),
+        "--jobs",
+        "2",
+    ];
+    let (code, value) = json_of(&clean(), OutputCommand::LabRun, &args);
+    assert_eq!(code, 0, "{value}");
+    snapshot("lab_run_json", value, Some(&dir));
+
+    // Every failure of the command keeps to the published schema.
+    let failure = |subject: &TestGame, args: &[&str], code: &str| {
+        let mut argv = args.to_vec();
+        argv.extend(["--format", "json"]);
+        let out = game(subject, &argv);
+        let value = envelope(&out, OutputCommand::LabRun);
+        assert_failure(&out, &value, code);
+    };
+    std::fs::write(
+        &experiment,
+        r#"{ "name": "other", "years": 1, "seeds": { "count": 2 } }"#,
+    )
+    .unwrap();
+    failure(&clean(), &args, "lab.output_mismatch");
+    let mut forced = args.to_vec();
+    forced.push("--force");
+    failure(&panicky(), &forced, "lab.seed_failed");
+    std::fs::write(&experiment, "{}").unwrap();
+    failure(&clean(), &args, "lab.invalid_experiment");
+}
+
+#[test]
+fn lab_report_judges_the_memory_gate() {
+    let dir = scratch("lab-memory");
+    let experiment = dir.join("experiment.jsonc");
+    std::fs::write(
+        &experiment,
+        r#"{ "name": "soak", "years": 4, "sample_every_years": 1, "seeds": { "count": 1 },
+  "memory": { "warmup_years": 1, "max_bytes_per_century": 1000000000000 } }"#,
+    )
+    .unwrap();
+    let out = dir.join("runs");
+    let lab = ["lab", "run", p(&experiment), "--out", p(&out)];
+    assert_eq!(json_of(&clean(), OutputCommand::LabRun, &lab).0, 0);
+
+    // Nothing was sampled, so the gate has nothing to judge.
+    let report = ["lab", "report", p(&out), "--format", "json"];
+    let failed = game(&clean(), &report);
+    let value = envelope(&failed, OutputCommand::LabReport);
+    assert_failure(&failed, &value, "lab.memory_gate_failed");
+
+    let mut sampled = lab.to_vec();
+    sampled.extend(["--sample-memory", "--force"]);
+    let (code, value) = json_of(&clean(), OutputCommand::LabRun, &sampled);
+    assert_eq!(code, 0, "{value}");
+    assert!(value["result"]["memory"].is_string(), "{value}");
+    // What is measured differs from call to call: only the schema is checked.
+    let (code, value) = json_of(&clean(), OutputCommand::LabReport, &report[..3]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["memory"]["warmup_years"], 1);
+}
+
+#[test]
+fn lab_report_and_compare_judge_the_runs() {
+    let dir = scratch("lab-report");
+    let experiment = dir.join("experiment.jsonc");
+    let write = |most: u32| {
+        std::fs::write(
+            &experiment,
+            format!(
+                r#"{{ "name": "open", "years": 1, "seeds": {{ "count": 2 }},
+  "metrics": [ {{ "id": "open", "table": "region", "where": "region.open", "fold": "count" }} ],
+  "expect": [ {{ "metric": "open", "at": "end", "stat": "min", "min": {most} }} ] }}"#
+            ),
+        )
+        .unwrap();
+    };
+    write(2);
+    let out = dir.join("runs");
+    let lab = ["lab", "run", p(&experiment), "--out", p(&out)];
+    assert_eq!(json_of(&clean(), OutputCommand::LabRun, &lab).0, 0);
+
+    let report = ["lab", "report", p(&out), "--csv"];
+    let (code, value) = json_of(&clean(), OutputCommand::LabReport, &report);
+    assert_eq!(code, 0, "{value}");
+    snapshot("lab_report_json", value, Some(&dir));
+    let compare = ["lab", "compare", p(&out), p(&out)];
+    let (code, mut value) = json_of(&clean(), OutputCommand::LabCompare, &compare);
+    assert_eq!(code, 0, "{value}");
+    // The hash of the test executable differs from build to build.
+    for side in ["a", "b"] {
+        value["result"][side]["build"] = Value::from("<build>");
+    }
+    snapshot("lab_compare_json", value, Some(&dir));
+
+    // Every failure of the commands keeps to the published schemas.
+    let failure = |command: OutputCommand, args: &[&str], code: &str| {
+        let mut argv = args.to_vec();
+        argv.extend(["--format", "json"]);
+        let out = game(&clean(), &argv);
+        let value = envelope(&out, command);
+        assert_failure(&out, &value, code);
+    };
+    write(3);
+    assert_eq!(json_of(&clean(), OutputCommand::LabRun, &lab).0, 0);
+    failure(OutputCommand::LabReport, &report, "lab.expectation_failed");
+    let missing = dir.join("missing");
+    failure(
+        OutputCommand::LabReport,
+        &["lab", "report", p(&missing)],
+        "io.read_failed",
+    );
+    failure(
+        OutputCommand::LabCompare,
+        &["lab", "compare", p(&out), p(&dir)],
+        "lab.output_mismatch",
+    );
+}
+
 // --- capabilities and schema docs ----------------------------------------------------
 
 fn scoped() -> TestGame {
@@ -3139,7 +3451,15 @@ fn capabilities_lists_every_command_and_schema() {
     // Every command of the binary that has output is listed, and has a schema.
     for command in OutputCommand::ALL {
         let name = command.name();
-        if !matches!(command, OutputCommand::BakeMap | OutputCommand::SaveDump) {
+        if !matches!(
+            command,
+            OutputCommand::BakeMap
+                | OutputCommand::GenMap
+                | OutputCommand::SaveDump
+                | OutputCommand::LabRun
+                | OutputCommand::LabReport
+                | OutputCommand::LabCompare
+        ) {
             assert!(
                 commands.contains(&name),
                 "{name} is not listed: {commands:?}"
@@ -3148,9 +3468,21 @@ fn capabilities_lists_every_command_and_schema() {
         assert!(strings(&result["output_schemas"]).contains(&name), "{name}");
         assert_eq!(output_schema(command)["type"], "object", "{name}");
     }
-    assert_eq!(commands.len(), OutputCommand::ALL.len() - 2);
+    assert_eq!(commands.len(), OutputCommand::ALL.len() - 5);
     for command in result["commands"].as_array().unwrap() {
-        assert_eq!(command["output_schema"], command["name"], "{command}");
+        // `lab` has no output of its own; its subcommands do.
+        if command["name"] == "lab" {
+            assert_eq!(command["output_schema"], Value::Null, "{command}");
+            let schemas: Vec<&Value> = command["subcommands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|subcommand| &subcommand["output_schema"])
+                .collect();
+            assert_eq!(schemas, ["lab-run", "lab-report", "lab-compare"]);
+        } else {
+            assert_eq!(command["output_schema"], command["name"], "{command}");
+        }
     }
     let run = &result["commands"].as_array().unwrap()[0];
     let flags: Vec<&str> = run["arguments"]
@@ -3180,6 +3512,65 @@ fn capabilities_lists_every_command_and_schema() {
         exit::DOCUMENTED.len()
     );
     assert!(strings(&result["tool_commands"]).contains(&"bake-map"));
+
+    // What an agent needs to write a command line without parsing help texts.
+    let argument = |command: &str, name: &str| {
+        let commands = result["commands"].as_array().unwrap();
+        let command = commands
+            .iter()
+            .chain(
+                commands
+                    .iter()
+                    .flat_map(|command| command["subcommands"].as_array().unwrap()),
+            )
+            .find(|known| known["name"] == command)
+            .unwrap();
+        command["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|argument| argument["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let years = argument("run", "years");
+    assert_eq!(years["value_type"], "integer");
+    assert_eq!(
+        years["range"],
+        serde_json::json!({ "minimum": 0, "maximum": 10_000 })
+    );
+    assert_eq!(years["conflicts_with"], serde_json::json!(["--ticks"]));
+    assert_eq!(
+        argument("run", "seed")["range"]["maximum"],
+        serde_json::json!(u64::MAX)
+    );
+    assert_eq!(
+        argument("run", "from_save")["conflicts_with"],
+        serde_json::json!(["--seed", "--scenario"])
+    );
+    assert_eq!(argument("run", "from_save")["file_access"], "read");
+    assert_eq!(argument("run", "save_out")["file_access"], "write");
+    assert_eq!(argument("run", "mode")["value_type"], "choice");
+    assert_eq!(argument("run", "force")["value_type"], "switch");
+    assert_eq!(argument("run", "settings")["value_type"], "string");
+    assert_eq!(
+        argument("explain", "cell")["conflicts_with"],
+        serde_json::json!(["--expr", "--scope", "--decisions", "--event"])
+    );
+    let content = argument("run", "content");
+    assert_eq!(content["value_type"], "path");
+    assert_eq!(content["range"], Value::Null);
+    assert_eq!(argument("mcp", "work_dir")["file_access"], "read_write");
+    assert_eq!(argument("report", "dir")["file_access"], "read_write");
+
+    // `mcp` sums up a result of more than 48000 bytes, and `describe` would
+    // then give a client no commands.
+    let document = game(&clean(), &["capabilities", "--format", "json"]);
+    assert!(
+        document.stdout.len() < 48_000,
+        "{} bytes",
+        document.stdout.len()
+    );
 
     let text = game(&clean(), &["capabilities"]);
     assert_eq!(text.code, 0);

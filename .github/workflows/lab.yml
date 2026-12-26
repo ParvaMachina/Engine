@@ -1,0 +1,156 @@
+# The balance laboratory (`lab run`, `lab report`; docs/cli.md). A push or pull request plays a
+# small smoke run. The nightly run plays the whole balance experiment and two soaks, of the
+# sandbox and of the 30000 province stress world, whose memory growth is gated.
+name: Lab
+
+on:
+  push:
+    branches: [main, 'plan/**']
+  pull_request:
+  # GitHub runs schedules on the default branch only.
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The event is part of the group: a push to the default branch must not cancel the nightly run,
+# which has the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: lab
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Build the sandbox
+        run: |
+          cargo build --release -p sandbox --no-default-features
+      # The metrics of the nightly experiment on 4 seeds of 5 years. Its expectations are written
+      # for year 150, so a broken one only warns here: it is the nightly run that judges the
+      # balance. The one on the mean stability is left out, which at year 5 is still below its
+      # bound: it would warn on every run and bury a warning that means something.
+      - name: Smoke run
+        run: |
+          experiment="$RUNNER_TEMP/smoke.jsonc"
+          sed -e 's/"years": 150/"years": 5/' -e 's/"count": 200/"count": 4/' \
+            -e 's/"sample_every_years": 10/"sample_every_years": 1/' \
+            -e '/"metric": "stability-mean"/d' \
+            games/sandbox/lab/default-balance.jsonc > "$experiment"
+          grep -q '"years": 5,' "$experiment"
+          result="$RUNNER_TEMP/run.json"
+          status=0
+          target/release/sandbox lab run "$experiment" --out "$RUNNER_TEMP/smoke" --format json \
+            > "$result" || status=$?
+          cat "$result"
+          [ "$status" = 0 ]
+          jq -e '.result.total == 4 and .result.complete' "$result"
+      - name: Smoke report
+        run: |
+          result="$RUNNER_TEMP/report.json"
+          status=0
+          target/release/sandbox lab report "$RUNNER_TEMP/smoke" --csv --format json \
+            > "$result" || status=$?
+          cat "$result"
+          if [ "$status" != 0 ]; then
+            jq -e '.error.code == "lab.expectation_failed"' "$result"
+            echo "::warning::lab smoke: $(jq -r .error.message "$result")"
+          fi
+
+  nightly:
+    name: lab (nightly)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # The resident set of the soaks depends on the allocator of the image, so it is pinned.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Build the sandbox
+        run: |
+          cargo build --release -p sandbox --no-default-features
+      # `lab report` exits with an error on a broken expectation or a failed seed.
+      - name: Balance experiment
+        run: |
+          out="$RUNNER_TEMP/lab/balance"
+          target/release/sandbox lab run games/sandbox/lab/default-balance.jsonc --out "$out"
+          target/release/sandbox lab report "$out" --csv
+      # One seed a call, so that every seed is measured in a process of its own: in a shared one
+      # the memory an earlier seed leaves behind hides growth of a later one.
+      # `holds` must be `true`: `null` would mean that nothing was measured.
+      - name: Sandbox soak
+        if: ${{ !cancelled() }}
+        run: |
+          out="$RUNNER_TEMP/lab/soak"
+          result="$RUNNER_TEMP/soak.json"
+          complete=false
+          while [ "$complete" = false ]; do
+            status=0
+            target/release/sandbox lab run games/sandbox/lab/soak.jsonc --out "$out" \
+              --sample-memory --max-seconds 0 --format json > "$result" || status=$?
+            cat "$result"
+            [ "$status" = 0 ]
+            complete=$(jq -r .result.complete "$result")
+          done
+          status=0
+          target/release/sandbox lab report "$out" --format json > "$result" || status=$?
+          cat "$result"
+          [ "$status" = 0 ]
+          jq -e '.result.memory.holds == true' "$result"
+      # The stress world at 30000 provinces, on a map made here. Its command log reaches the
+      # limit of the laboratory after about 12 years, so the warm-up is 15.
+      - name: Stress soak (s30k)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --release -p stress -p parva_cli
+          map="$RUNNER_TEMP/s30k.pmap"
+          target/release/parva gen-map --provinces 30000 -o "$map"
+          experiment="$RUNNER_TEMP/s30k.jsonc"
+          cat > "$experiment" <<'EOF'
+          {
+            "name": "s30k-soak",
+            "years": 40,
+            "seeds": { "from": 1, "count": 2 },
+            "sample_every_years": 1,
+            "memory": { "warmup_years": 15, "max_bytes_per_century": 67108864 }
+          }
+          EOF
+          stress() { target/release/stress --map "$map" --profile s30k "$@"; }
+          out="$RUNNER_TEMP/lab/s30k"
+          result="$RUNNER_TEMP/s30k.json"
+          complete=false
+          while [ "$complete" = false ]; do
+            status=0
+            stress lab run "$experiment" --out "$out" --sample-memory --max-seconds 0 \
+              --format json > "$result" || status=$?
+            cat "$result"
+            [ "$status" = 0 ]
+            complete=$(jq -r .result.complete "$result")
+          done
+          status=0
+          stress lab report "$out" --format json > "$result" || status=$?
+          cat "$result"
+          [ "$status" = 0 ]
+          jq -e '.result.memory.holds == true' "$result"
+      - name: Upload the runs and reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lab
+          path: ${{ runner.temp }}/lab/
+          if-no-files-found: ignore

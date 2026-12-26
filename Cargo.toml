@@ -32,6 +32,7 @@ parva_ui = { path = "crates/parva_ui" }
 parva_app = { path = "crates/parva_app" }
 parva_devtools = { path = "crates/parva_devtools" }
 parva_cli = { path = "crates/parva_cli" }
+parva_mcp = { path = "crates/parva_mcp" }
 parva_mapbake = { path = "crates/parva_mapbake" }
 parva_l10n = { path = "crates/parva_l10n" }
 parva_watch = { path = "crates/parva_watch" }
@@ -68,6 +69,7 @@ profiling = "1"
 # Concurrency.
 arc-swap = "1"
 crossbeam-channel = "0.5"
+rayon = "1"
 
 # Command line.
 clap = { version = "4", features = ["derive"] }

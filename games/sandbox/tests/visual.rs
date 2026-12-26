@@ -1,7 +1,8 @@
 //! Visual regression: fixed frames of the windowed client, drawn offscreen and compared with the
 //! reference pictures in `tests/visual/`. The client is put together as for a game to be played,
 //! with the developer tools closed; the frames with an event are taken after the running game
-//! was stopped by the host for the player's choice.
+//! was stopped by the host for the player's choice. The map labels wait for their axes, so that
+//! a picture does not depend on how fast the machine is.
 //!
 //! The pictures are rendered on lavapipe (the software Vulkan driver of Mesa), on Linux only:
 //! the file is empty elsewhere, and a run on another adapter skips with a message
@@ -59,12 +60,13 @@ const FRAMES: u64 = 90;
 const SETTLE: u32 = 3;
 const SIZE: (u32, u32) = (1280, 720);
 /// Twice what CI measured against references rendered elsewhere (ubuntu x86_64 with Mesa 26.2.4,
-/// references from aarch64 with Mesa 22.3.6): at most 1 pixel differing by more than the noise,
-/// its channels by at most 51, none of them hard. Measure again when a runner fails on it
+/// references from aarch64 with Mesa 22.3.6): at most 4 pixels differing by more than the
+/// noise (scattered along the borders of `countries-en`), their channels by at most 51, none of
+/// them hard. Measure again when a runner fails on it
 /// without a change of the interface.
 const TOLERANCE: Tolerance = Tolerance {
     noise: 8,
-    max_pixels: 2,
+    max_pixels: 8,
     hard: 102,
     max_hard: 0,
 };
@@ -79,6 +81,8 @@ enum Action {
     SelectCapital(&'static str),
     Hover(&'static str),
     Mode(ModeKind),
+    /// Zooms in by this factor on the capital of a country.
+    ZoomTo(&'static str, f64),
 }
 
 struct Shot {
@@ -100,6 +104,9 @@ const DEVELOPMENT: &[Action] = &[
     Action::SelectCapital("ita"),
     Action::Mode(ModeKind::Development),
 ];
+
+const BALKANS: &[Action] = &[Action::ZoomTo("bih", 2.0)];
+const NORTH_ITALY: &[Action] = &[Action::SelectCapital("ita"), Action::ZoomTo("che", 7.0)];
 
 const SHOTS: &[Shot] = &[
     Shot {
@@ -164,6 +171,26 @@ const SHOTS: &[Shot] = &[
         words: &["Tax rate"],
         tooltip: false,
     },
+    // Country names, curved where the country is long.
+    Shot {
+        name: "countries-en",
+        locale: "en",
+        size: SIZE,
+        event: false,
+        actions: BALKANS,
+        words: &["Political"],
+        tooltip: false,
+    },
+    // Province names, up close.
+    Shot {
+        name: "provinces-tr",
+        locale: "tr",
+        size: SIZE,
+        event: false,
+        actions: NORTH_ITALY,
+        words: &["Vergi oranı"],
+        tooltip: false,
+    },
 ];
 
 fn env_is_one(name: &str) -> bool {
@@ -198,18 +225,30 @@ fn visible_text(ui: &Ui) -> String {
     out.join("\n")
 }
 
+/// The capital of the country tagged `tag`, as an index into the map's provinces.
+fn capital_of(cx: &FrameCx<'_>, tag: &str) -> usize {
+    let published = cx.host.latest();
+    let country = country(&published.snapshot, tag);
+    let capital = published
+        .snapshot
+        .table::<CountryTable>()
+        .and_then(|countries| countries.get_capital(country))
+        .expect("a capital");
+    capital.index() as usize
+}
+
 fn apply(action: Action, client: &mut SandboxClient, cx: &mut FrameCx<'_>) {
     match action {
         Action::SelectCapital(tag) => {
-            let published = cx.host.latest();
-            let country = country(&published.snapshot, tag);
-            let capital = published
-                .snapshot
-                .table::<CountryTable>()
-                .and_then(|countries| countries.get_capital(country))
-                .expect("a capital");
-            let province = cx.map.map().graph().provinces()[capital.index() as usize].id;
+            let province = cx.map.map().graph().provinces()[capital_of(cx, tag)].id;
             client.select(cx, Some(province));
+        }
+        Action::ZoomTo(tag, factor) => {
+            let center = cx.map.map().graph().provinces()[capital_of(cx, tag)].center;
+            let viewport = cx.camera_viewport();
+            cx.camera.scale *= factor;
+            cx.camera
+                .look_at(f64::from(center[0]), f64::from(center[1]), viewport);
         }
         Action::Hover(id) => {
             let node = cx.ui.node_by_id(id).expect("the node to hover");
@@ -317,6 +356,7 @@ fn draw(shot: &Shot) -> Option<Frame> {
         // Whether the game still has to run into the choice, and whether it was told to run.
         let (mut to_the_choice, mut running) = (shot.event, false);
         Box::new(move |client: &mut SandboxClient, cx: &mut FrameCx<'_>| {
+            client.wait_for_labels();
             if settle > 0 {
                 settle -= 1;
             } else if to_the_choice {

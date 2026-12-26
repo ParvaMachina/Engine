@@ -180,6 +180,8 @@ fn every_code_the_prose_names_exists() {
                 | "mode"
                 | "query"
                 | "state"
+                | "lab"
+                | "mcp"
         );
         if looks_like_code && owned_area {
             assert!(

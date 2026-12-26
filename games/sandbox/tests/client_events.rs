@@ -110,7 +110,16 @@ fn play(name: &str, timeline: bool, steps: Vec<Step>) {
 }
 
 fn play_sized(name: &str, size: (u32, u32), timeline: bool, steps: Vec<Step>) {
-    let options = game_options(name);
+    play_options(name, game_options(name), size, timeline, steps);
+}
+
+fn play_options(
+    name: &str,
+    options: ClientOptions,
+    size: (u32, u32),
+    timeline: bool,
+    steps: Vec<Step>,
+) {
     let game = new_game(&options).expect("the game");
     let panels = new_panels(&options).expect("the panels");
     let total = steps.len();
@@ -154,6 +163,31 @@ fn play_sized(name: &str, size: (u32, u32), timeline: bool, steps: Vec<Step>) {
     assert_eq!(outcome.gpu_errors.0, 0, "{:?}", outcome.gpu_errors.1);
     let remaining = *remaining.borrow();
     assert_eq!(remaining, 0, "{name}: stuck at step {}", total - remaining);
+}
+
+/// The harvest fails once, so no second choice comes up while a test lets the game run on.
+const ONE_HARVEST: &str =
+    r#"{ "op": "patch", "kind": "event", "id": "harvest_failure", "patch": { "once": true } }"#;
+
+/// The demands are not answered for the player, however long the game runs.
+const PATIENT_DEMANDS: &str = r#"{ "op": "patch", "kind": "event", "id": "peasant_demands",
+    "patch": { "choice_timeout_days": 365000 } }"#;
+
+/// [`game_options`] with the definition `patches` layered on top. A test that lets the game run
+/// after the choice came up needs them: at speed, 30 days and the next harvest are a second or
+/// two of wall clock away, and a slow machine gets there before the test does.
+fn patched_game_options(name: &str, patches: &[&str]) -> ClientOptions {
+    let layer = scratch(&format!("{name}_patch"));
+    std::fs::write(layer.join("layer.jsonc"), r#"{ "namespace": "patch" }"#).expect("written");
+    let definitions = patches.join(",\n");
+    std::fs::write(
+        layer.join("patch.jsonc"),
+        format!(r#"{{ "definitions": [ {definitions} ] }}"#),
+    )
+    .expect("written");
+    let mut options = game_options(name);
+    options.content.push(layer);
+    options
 }
 
 fn asked(client: &SandboxClient) -> bool {
@@ -271,8 +305,11 @@ fn a_choice_stops_the_running_game_and_the_answer_lets_it_go_on() {
 fn a_choice_is_not_missed_at_the_highest_speed_while_no_frame_is_drawn() {
     let held_at = Rc::new(RefCell::new(0));
     let (noted, checked) = (Rc::clone(&held_at), Rc::clone(&held_at));
-    play(
+    play_options(
         "events_asleep",
+        // The demands keep their 30 days: stopping before they are over is what is tried.
+        patched_game_options("events_asleep", &[ONE_HARVEST]),
+        SIZE,
         false,
         vec![
             once(|_, cx| {
@@ -403,8 +440,10 @@ fn a_game_the_player_paused_stays_paused_after_the_answer() {
 
 #[test]
 fn the_player_may_run_on_without_answering_and_a_speed_set_by_hand_is_kept() {
-    play(
+    play_options(
         "events_by_hand",
+        patched_game_options("events_by_hand", &[ONE_HARVEST, PATIENT_DEMANDS]),
+        SIZE,
         false,
         vec![
             run(),

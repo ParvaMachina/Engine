@@ -20,6 +20,7 @@
 
 use crate::column::{AnyColumn, Column};
 use crate::reflect::ColumnMeta;
+use crate::schedule::Slice;
 use crate::visit::TableVisitor;
 
 /// End of the free list.
@@ -314,6 +315,27 @@ impl Arena {
             .filter_map(|(index, (_, generation))| {
                 u32::try_from(index).ok().map(|index| (index, *generation))
             })
+    }
+
+    /// The occupied slots whose index `slice` owns, in index order: what
+    /// [`Arena::live_slots`] filtered by `slice.contains(index)` gives, but
+    /// stepping from one owned slot to the next instead of visiting them all.
+    pub fn live_slots_in(&self, slice: Slice) -> impl Iterator<Item = (u32, u32)> + '_ {
+        // A slice of no slices owns nothing. Values past `usize` are past the
+        // last slot too.
+        let end = if slice.count() == 0 {
+            0
+        } else {
+            self.links.len()
+        };
+        let first = usize::try_from(slice.index()).unwrap_or(usize::MAX);
+        let step = usize::try_from(slice.count()).map_or(usize::MAX, |count| count.max(1));
+        (first..end).step_by(step).filter_map(|slot| {
+            if self.links.get(slot) != Some(&ALIVE) {
+                return None;
+            }
+            Some((u32::try_from(slot).ok()?, *self.generations.get(slot)?))
+        })
     }
 
     /// The generation of the slot `index` and whether it is occupied; `None`

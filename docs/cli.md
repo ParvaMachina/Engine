@@ -4,8 +4,8 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 
 | Binary | Commands | Built with |
 |---|---|---|
-| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench` | `cargo run -p sandbox [--no-default-features] -- <command>` |
-| `parva` (no game) | `bake-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
+| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab`, `mcp` | `cargo run -p sandbox [--no-default-features] -- <command>` |
+| `parva` (no game) | `bake-map`, `gen-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
 `sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
 
@@ -13,9 +13,9 @@ In the examples below, `sandbox ...` stands for `cargo run -q -p sandbox --no-de
 
 ## Conventions for agents and scripts
 
-- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts: a command that would replace a file exits `2` with `io.would_overwrite` unless `--force` is given, and `--dry-run` (on `run` and `bake-map`) checks everything without writing anything.
+- Every command takes `--format text|json` (default `text`) and `--log-level off|error|warn|info|debug|trace` (default `off`; logs go to stderr). No command ever prompts: a command that would replace a file exits `2` with `io.would_overwrite` unless `--force` is given, and `--dry-run` (on `run`, `bake-map` and `gen-map`) checks everything without writing anything.
 - `capabilities` lists the commands, their flags, the schemas and the codes of a binary as data.
-- With `--format json`, **exactly one JSON document goes to stdout and nothing to stderr**, on success and on failure. With `--format text`, results go to stdout and errors to stderr as `error[<code>]: <message>`.
+- With `--format json`, **exactly one JSON document goes to stdout and nothing to stderr**, on success and on failure. With `--format text`, results go to stdout and errors to stderr as `error[<code>]: <message>`. [`mcp`](#sandbox-mcp) is the exception: its stdout carries its protocol, and it prints a document only when it cannot start.
 - **Exit code `0` always and only means success.** Any other exit code comes with an error code from the [catalogue](error-codes.md).
 - Nothing in the output depends on the clock except the timing fields, which are fields of their own. `run` with the same game, content, scenario and seed prints the same final hash on every platform.
 - The shape of every JSON output is published: `schema output <command>` prints its JSON Schema.
@@ -64,6 +64,7 @@ Runs the simulation without a window.
 | `--scenario <SCENARIO>` | Scenario to start from (default: the game's ordinary new game). Not with `--from-save`. |
 | `--from-save <FILE>` | Resume the world of a save (written by `--save-out`) instead of starting a new game. The save must come from this game and map, or the command exits `5` with `save.identity_mismatch`; a file that is not a save exits `5` with `save.invalid`. Its content may differ, see below. `--replay-out` then embeds the save, so the replay reproduces from it. |
 | `--content <DIR>` | A content layer directory; repeat for more layers, base first. Without any, the game's default layers are used. The `ui/` directory of a layer is its interface, not content, and is skipped. |
+| `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`). Only the decide systems run side by side, each of them as one task; commands, events, effects and exclusive systems stay on one thread. Hashes, saves, replays and traces are the same with any number. A tick uses the threads only when the tables its due decide systems declare hold at least `16384` rows beside those of the system with the most, so a small game stays on one thread whatever the number, and so do systems that compute long over few rows. A large tick gains only when more than one system has much to do, and can be a little slower than on one thread: compare with `bench`. No speed-up has been measured so far ([architecture](architecture.md#time-and-the-tick)). |
 | `--replay-out <FILE>` | Write the run as a replay file. |
 | `--hash-interval <N>` | Keep every N-th tick hash in the replay (default `1`; the last is always kept). |
 | `--save-out <FILE>` | Write the final state as a save file. |
@@ -87,7 +88,7 @@ Development flags work in `dev` mode only; in `release` mode they exit `2` with 
 | `--replay-content <embed\|fingerprint>` | With `--watch-content`: whether the replay carries the swapped content (default `embed`) or only its fingerprint. |
 | `--inject-fault <panic@TICK\|error@TICK>` | Make tick `TICK` fail on purpose, to test what follows a halt: the run exits `1` with `sim.failed` and writes its replay and crash bundle. The tick must be one the run computes. |
 
-A run that fails writes a crash bundle into the data directory (`details.crash_bundle`), unless `--set recovery.enabled=false`. Its `replay.prvr` reproduces a failure of the simulation; for a fault made by `--inject-fault`, which is no failure of the simulation, it ends before that tick and replays cleanly. With `log.file` (on by default) the run's log is also written below `logs/` in the data directory.
+A run that fails writes a crash bundle into the data directory (`details.crash_bundle`), unless `--set recovery.enabled=false`. Its `replay.prvr` reproduces a failure of the simulation; for a fault made by `--inject-fault`, which is no failure of the simulation, it ends before that tick and replays cleanly. A game that bounds its command log and had records drop out of it gets a bundle without `replay.prvr`; `replay.refused` in the bundle's `manifest.json` says why. With `log.file` (on by default) the run's log is also written below `logs/` in the data directory.
 
 ```console
 $ sandbox run --headless --years 1
@@ -133,11 +134,14 @@ Re-runs a replay and verifies every recorded hash.
 | `<FILE>` | The replay file (written by `run --replay-out`). |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
 | `--ignore-identity` | Run even when the replay was recorded with other content or another map. |
+| `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`), as for `run`. The recording may have run on any number. |
 
 ```console
 $ sandbox replay run.replay
 run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db458b1a2fdc
 ```
+
+A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents), and a save at most `1048576` queued events; more exits `5` with `save.invalid`, whether it is being written or read.
 
 A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
 
@@ -152,7 +156,7 @@ Finds where a replay diverges from the current build, as narrowly as what it can
 | `<FILE>` | The replay file. |
 | `--trace <FILE>` | A trace from the reference build (`run --trace-out`, format `parva-trace-2`); adds the table, column and chunk levels. |
 | `--against <FILE>` | A second replay, played next to the first from the same start tick; adds the cell level. Excludes `--trace`. |
-| `--against-content <DIR>` | Content layers of the second replay (repeat for more; default: the same as the first's). Needs `--against`. |
+| `--against-content <DIR>` | Content layers of the second replay (repeat for more; default: the same as the first's). Needs `--against`; without it, `--trace` included, it is a usage error. |
 | `--limit <N>` | With `--against`: most cell differences to list (default `16`, at most `1000`). |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
 | `--ignore-identity` | Run even when a replay was recorded with other content or another map. |
@@ -180,13 +184,13 @@ A typical hunt for a nondeterminism bug: on the reference build run `run --repla
 
 ### `sandbox inspect <FILE>`
 
-Describes what a world is made of: its tables with their columns (type, relation, history ring, rows per chunk), live rows and hash; the resources it carries; the events waiting; and, for a replay, the systems that run.
+Describes what a world is made of: its tables with their columns (type, relation, history ring, rows per chunk), live rows and hash; the resources it carries; the events waiting; the [memory](#the-memory-section) it takes; and, for a replay, the systems that run.
 
 | Option | Meaning |
 |---|---|
 | `<FILE>` | A save or a replay (told apart by their magic bytes). |
 | `--tick <TICK>` | For a replay: play it to this tick first (from its start tick to its end tick; default its end). A save is at the one tick it was written at; another tick is `state.tick_out_of_range`. |
-| `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. |
+| `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. `memory` still covers the whole world. |
 | `--content <DIR>`, `--ignore-identity` | As for `replay`: a replay is built from content; a save needs none. |
 
 A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
@@ -283,6 +287,19 @@ The names above are examples; `schema rules` lists the tables, columns and scope
 
 Lists what the binary can do, as data: the commands with their flags, the names `schema output` knows, the schema targets, the content kinds, the exit codes and the error codes.
 
+Every argument of a command (and of `global_arguments`) has its `name`, `flag`, `short`, `value` (the name of the value it takes), `positional`, `required`, `repeatable`, `default`, `values` and `help`, and:
+
+| Field | Meaning |
+|---|---|
+| `value_type` | `switch` (takes no value), `integer`, `path`, `choice` (one of `values`) or `string` (`value` and `help` say its shape). |
+| `range` | For an `integer`: `minimum` and `maximum`, both accepted. An argument without a bound of its own has the bounds of its type, up to 18446744073709551615, which a reader of JSON numbers as floating point rounds. A number inside the range can still be refused by what the run reads (a tick past the end of a replay). |
+| `conflicts_with` | The other arguments of the same command that cannot be given with this one, by flag. Absent when there are none. It does not say what another argument requires, nor list what only some values exclude (`lab run --sample-memory` with `--jobs` above 1). |
+| `file_access` | `read`, `write` or `read_write`: what the command does with the files or directories the argument names. Absent when it names none. It does not cover files written without being named, such as the log and the crash bundle of [`run`](#sandbox-run). |
+
+Fields are added without a new `schema_version`; one that is removed or changes its meaning raises it.
+
+The Rust API of the library crates is published the same way, as data: CI uploads an `api-json` artefact with one rustdoc JSON document per crate of layers 0 to 4 and a `manifest.json` that names the format version. To write it yourself, with the nightly that `.github/workflows/api-json.yml` pins: `cargo +nightly-YYYY-MM-DD xtask api-json [--out <FILE>]` (by default `target/api-json.tar.gz`).
+
 ### `sandbox schema`
 
 Prints a published schema. Subcommands:
@@ -290,7 +307,7 @@ Prints a published schema. Subcommands:
 | Subcommand | Prints |
 |---|---|
 | `schema content` | The JSON Schema of the content files (generated from the game's Rust types). |
-| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`. |
+| `schema output <COMMAND>` | The JSON Schema of a command's `--format json` output. `<COMMAND>` is one of `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map`, `save-dump`, `gen-map`, `lab-run`, `lab-report`, `lab-compare`, `mcp`. |
 | `schema errors` | The error code catalogue and the exit codes (see [error-codes.md](error-codes.md)). |
 | `schema docs` | The documentation of the content kinds (every field) and of the commands. |
 | `schema rules` | The rule dictionary of the game: scopes, tables, columns, modifier keys, functions, operators and ceilings. |
@@ -309,8 +326,203 @@ Times the simulation tick by tick.
 | `--scenario <SCENARIO>` | Scenario to start from. |
 | `--content <DIR>` | A content layer directory; repeat for more, base first. |
 | `--budget-p99-ns <NS>` | Fail when the 99th percentile tick time is above this many nanoseconds. |
+| `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`), as for `run`. With more than one, the time of a decide system is what it took on its thread, beside the others, so their sum can exceed the time of the `decide` phase. |
 
-The report has the tick time (p50, p99, max, mean), the same per system and stage (`decide` and `effects`), and how many chunks of state changed per tick. When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
+The report has the tick time (p50, p99, max, mean); the same per phase of the tick (`phases`: `commands`, `events`, `decide` with the snapshot, `apply`, `exclusive`, `queue`, `invariants`, `hash`) and per system and stage (`systems`: `decide`, `effects` and `exclusive`); the effects applied per tick (`effects`); how many chunks of state changed per tick (`chunks`); and the [memory](#the-memory-section) held at the end of the run (`memory`). When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
+
+#### The `memory` section
+
+`bench` and `inspect` report the bytes the data takes: `total_bytes`; `tables`, each with `rows`, `column_bytes` (every column, history rings and the slot allocator included) and `indexes` (one per relation column, `$pair` for a pair table, with `entries` and `bytes`); `queue` (the scheduled events and their payloads); and `logs` (`command_records`, `command_records_dropped`, `command_bytes`, `tick_hashes`, `tick_hash_bytes`), which is `null` for a save. They count cells, keys, records and payloads, not the allocator's overhead or the slack of the trees, so they are below the memory use of the process.
+
+### `sandbox lab run <EXPERIMENT>`
+
+The balance laboratory: plays many seeds of the game, measures each the same way and leaves the series in a directory.
+
+| Option | Meaning |
+|---|---|
+| `--out <DIR>` | The directory of the runs; made when it does not exist. Required. |
+| `--content <DIR>` | A content layer directory; repeat for more, base first. |
+| `--jobs <N>` | Worker threads, `1` to `256` (default: the processors of the machine). The runs do not depend on it. |
+| `--max-seconds <SECONDS>` | Start no further seed after this long. The seeds already started run to their end and at least one seed is played, so repeating the call always makes progress; `result.complete` says whether every seed has a run. |
+| `--force` | Discard the runs the directory holds and start over. Only a directory whose `manifest.json` is the laboratory's is cleared; see *Resuming*. |
+| `--sample-memory` | Sample the memory of the seeds this call plays into `memory.json`, for a [soak](#soaks-and-the-memory-gate). One thread plays them, so `--jobs` above `1` is a usage error, and so is a call of more than 100000 samples (seeds times sample years). |
+
+```console
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/balance
+default-balance: 200 of 200 seed(s) done, 200 played in this call with 12 thread(s), 93202 ms
+runs in /tmp/balance
+```
+
+#### The experiment file
+
+A JSONC file of at most 1 MiB. An unknown key is an error, and every problem of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example.
+
+| Key | Meaning |
+|---|---|
+| `name` | 1 to 64 characters. Required. |
+| `years` | Simulated years of every run, `1` to `10000`. Required. |
+| `seeds` | `{ "from": 1, "count": 200 }`: the seeds `from`, `from + 1`, ... `from` defaults to `1`, `count` is at most `100000`. Required. |
+| `sample_every_years` | Years between two samples (default: `years`). A series is sampled at the start (year `0`), every so many years and at the end; at most 1001 samples. |
+| `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game; `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
+| `expect` | At most 256 of `{ "metric", "at", "stat", "min", "max" }`: bounds on the distribution over the seeds. `at` is `"end"` or a sample year; `stat` is `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max` or `mean`; `min` and `max` (at least one) are whole numbers or decimals in a string (`"2.5"`). `lab run` checks that they are well formed and records them; [`lab report`](#sandbox-lab-report-dir) judges them. |
+| `memory` | `{ "warmup_years": 200, "max_bytes_per_century": 8388608 }`: the gate of a [soak](#soaks-and-the-memory-gate) on the growth of the resident set. Both keys are required; at least 3 sample years are at or after `warmup_years`. [`lab report`](#sandbox-lab-report-dir) judges it. |
+
+Seeds times samples times metrics is at most 20000000.
+
+#### The output directory
+
+| File | Content |
+|---|---|
+| `manifest.json` | What the runs are of: `format` (`parva-lab-1`), `game`, `game_version`, `build` (a hash of the executable), `content_fingerprint`, `map_fingerprint`, `sample_years` and the `experiment`. |
+| `runs.jsonl` | One line per seed, in seed order: `seed`, `ticks`, `final_hash` (what `run --seed <seed> --years <years>` prints), `events_run` (scheduled events), `commands` (`applied` and `rejected` per command kind), `series` (per metric its values at `sample_years`, as decimal text, `null` where `mean`, `min` or `max` had no row), `saturated` (metrics of which a sum did not fit) and `error` (`null`, or `tick`, `code` and `message` of a seed that failed). |
+| `timing.json` | `wall_ms` of all calls and `ms` per seed. |
+| `memory.json` | Only with `--sample-memory`: `format` (`parva-lab-memory-1`), `supported` (whether the system says what the resident set is) and per seed its `samples`, one per sample year: `year`, `rss_bytes` (resident set of the process, from `/proc/self/statm`; `null` on a system other than Linux), `log_bytes` (command and tick hash logs) and `state_bytes` (tables, indexes and event queue), the last two as in the [`memory` section](#the-memory-section). A measurement, not a result: it differs from call to call. |
+| `report.json`, `series.csv` | Written by [`lab report`](#sandbox-lab-report-dir). |
+
+`manifest.json` and `runs.jsonl` hold no time and no measurement: they are the same bytes whatever `--jobs` was and however often the work was resumed. While seeds run, their lines are appended as they end; at the end of a call the file is rewritten in seed order.
+
+**Resuming:** the same command plays only the seeds that have no line. A call that plays a seed first removes `report.json` and `series.csv`, which were made from fewer runs; `lab report` makes them again. A last line without a newline, left by a killed process, is dropped and its seed runs again. If a line cannot be written (a full disk), no further line is appended, the file is cut back to its last whole line and the command exits with `io.write_failed`; the same command then continues. A line that is no run of the experiment is refused with `lab.output_mismatch`, which names it; deleting that line keeps the others. Do not run two calls on one directory at the same time.
+
+A directory is resumed when its `manifest.json` matches in everything but `experiment.expect` and `experiment.memory`. A change of the expectations or of the memory gate alone keeps the runs: the manifest is replaced and `report.json` and `series.csv`, which were judged by the old ones, are removed. Anything else that differs (experiment, build, content or map) is `lab.output_mismatch`, and `--force` starts over. It removes `runs.jsonl`, `timing.json`, `memory.json`, `report.json` and `series.csv` only where `manifest.json` has a `format` that starts with `parva-lab-`. A directory that has one of these files without such a manifest (none, another tool's, or one that cannot be read), or that has a link or a directory under one of the names, is refused with and without `--force` and left as it is: choose another directory.
+
+**Failed seeds:** a seed whose tick fails or panics gets a line with its `error` and the other seeds go on. The command then exits `1` with `lab.seed_failed`; `result.failures` lists the first twenty with a command that reproduces each. A failure is a result: it is not played again.
+
+The JSON `result` (`schema output lab-run`; the `command` of the document is `lab-run`, also for a usage error; a command line that names no subcommand of `lab` is `parse`) carries the game, the content summary, the experiment's name, `out`, the paths `manifest`, `runs`, `timing` and `memory` (`null` when the directory has no `memory.json`), `jobs`, `total`, `done`, `ran`, `complete`, `failed`, `failures` and `wall_ms`.
+
+### `sandbox lab report <DIR>`
+
+Makes a report from the directory of a `lab run`: how every metric is distributed over the seeds, and whether the expectations of the experiment hold.
+
+| Option | Meaning |
+|---|---|
+| `<DIR>` | The directory of a `lab run` of this game. |
+| `--csv` | Also write `series.csv`. |
+
+```console
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/balance
+$ sandbox lab report /tmp/balance
+```
+
+The report is made again from `manifest.json` and `runs.jsonl` on every call and holds no time, so the same runs give the same bytes. It writes `report.json` and, with `--csv`, `series.csv`; without `--csv` a `series.csv` of an earlier call is removed. Nothing else in the directory changes. A directory without a manifest of the laboratory, one of another game, or one with a link under one of the laboratory's names is refused with `lab.output_mismatch`.
+
+**Statistics.** A distribution is over the seeds that ran to the end; failed seeds are listed and left out. It has the number of `seeds` with a value, `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max`, the `mean` (truncated toward zero) and a `histogram` of ten equally wide bins from `min` to `max` (a value is in bin `10 * (value - min) / (max - min + 0.0001)`, rounded down). Percentiles are nearest ranks: the least value that the given share of the seeds does not exceed. Numbers are decimal text, `null` when no seed has a value. `standard_error_points` is the most the standard error of a share of the seeds can be, in percentage points (`50 / sqrt(seeds)`, about `3.5` for 200 seeds): a smaller difference between two such shares says little about the balance.
+
+**Expectations.** Each expectation of the experiment is judged by its `stat` at its sample year and `holds` when the value is within `min` and `max`; one that has no value does not hold. When one does not hold the command exits `1` with `lab.expectation_failed`: `error.details.broken` and `result.expectations` name the metric, the statistic, the value and the bounds. Otherwise, when the [memory gate](#soaks-and-the-memory-gate) does not hold, it exits `8` with `lab.memory_gate_failed`, and otherwise, when a seed failed, `1` with `lab.seed_failed`. The report is written in all cases.
+
+A directory that is not complete is reported on as it is, expectations included, with `complete: false`; the exit code does not say so. The next `lab run` that plays a seed removes the report.
+
+`report.json` (`format` `parva-lab-report-1`) has the `experiment`, `game`, `game_version`, `build`, the two fingerprints, `years`, `seeds`, `total`, `done`, `complete`, `failed` (`seed`, `tick`, `code`, `message`), `standard_error_points`, `sample_years`, `metrics` (`id`, `saturated_seeds` and a `distribution` per sample `year` in `samples`), `events_run` and `commands` (distributions of the totals of a run, `applied` and `rejected` per command kind) and `expectations`. `series.csv` has the columns `seed`, `year` and one per metric, one line per seed and sample year reached, empty where there is no value.
+
+The JSON `result` (`schema output lab-report`; `command` is `lab-report`) carries `experiment`, `dir`, the two fingerprints, the paths `report` and `series`, `total`, `done`, `complete`, `failed`, `failures` (the first twenty, each with a command that reproduces it; the directory does not record content layers, so add the `--content` layers the run was given), `standard_error_points`, `run_ms` (the time all `lab run` calls took), `metrics` (per metric the distribution after the last sample year), `expectations`, `broken` and `memory` (`null` when the directory has no `memory.json` and the experiment no `memory` gate).
+
+#### Soaks and the memory gate
+
+A soak plays few seeds for a long time to find what grows without end. [`games/sandbox/lab/soak.jsonc`](../games/sandbox/lab/soak.jsonc) is an example:
+
+```console
+$ sandbox lab run games/sandbox/lab/soak.jsonc --out /tmp/soak --sample-memory
+$ sandbox lab report /tmp/soak
+```
+
+**One process per seed.** The seeds of one call run one after another in the same process, and the allocator keeps part of the memory of a finished simulation. A later seed starts with a larger resident set and grows into that room first, so its growth is measured too low (by about a quarter for the second seed of the sandbox soak). A leak that every seed has still shows in the first seed; growth that only the world of a later seed has can be missed. To measure every seed from a fresh process, repeat `lab run ... --sample-memory --max-seconds 0`, which plays one seed a call, until `result.complete`; the nightly job does so.
+
+The gate is not on the size of the resident set, which depends on the content, the map and the allocator, but on its growth: for every seed that ran to the end, the slope of the least squares line through the samples from `warmup_years` on, in bytes per 100 years. The steepest seed is judged. The warm-up is for what grows and then stops: allocator pools, caches and logs with a limit (the laboratory keeps the newest 65536 commands).
+
+`result.memory` of `lab report` has `warmup_years` (a quarter of the run without a `memory` section), `max_bytes_per_century`, `seeds` (with a slope), `seed` (the steepest), its `bytes_per_century`, and beside it `log_bytes_per_century` and `state_bytes_per_century` as the engine counts them, `peak_rss_bytes`, `holds` and `problem`. The tick hash log keeps every tick, so logs grow without a leak; that share is what `log_bytes_per_century` says. `report.json` holds none of this.
+
+`holds` is `false`, and the command exits `8` with `lab.memory_gate_failed`, when the growth is above the gate, and also when there is nothing to judge: no `memory.json`, a seed with fewer than 3 samples from the warm-up on (played without `--sample-memory`; `--force` starts over) or no seed that ran to the end. On a system other than Linux the samples have no resident set and `holds` is `null`: the gate is not judged.
+
+**In CI.** `.github/workflows/lab.yml` plays a smoke run of the balance experiment (4 seeds of 5 years; a broken expectation only warns) on pushes and pull requests. Its nightly run (also started by hand) plays the whole experiment (200 seeds of 150 years), the sandbox soak and a soak of the [stress world](../games/stress/README.md) at 30000 provinces, both soaks one seed a call, and uploads the runs and reports.
+
+### `sandbox lab compare <DIR_A> <DIR_B>`
+
+Sets the runs of two directories side by side, seed by seed: before and after a change of the content or the engine, or a game with and without a mod. Nothing is written.
+
+| Option | Meaning |
+|---|---|
+| `<DIR_A>`, `<DIR_B>` | Directories of `lab run`s of this game. |
+| `--at <YEAR>` | Compare the metrics after this many years, a sample year of both (default: the last one they share). |
+
+```console
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/before
+$ sandbox lab run games/sandbox/lab/default-balance.jsonc --out /tmp/after \
+    --content games/sandbox/content/base --content games/sandbox/content/mods/test_mod
+$ sandbox lab compare /tmp/before /tmp/after
+```
+
+The same seed in both directories is one pair. A metric is compared when both define it alike (`table`, `where`, `value`, `fold`), over the pairs that ran to the end in both and have a value there: the distribution of each side, the `difference` of every statistic (`b` minus `a`) and how many seeds `increased`, `decreased` or stayed `unchanged`. `saturated_pairs` counts the pairs in which a `sum` did not fit on either side at some sample year of the run, so the values compared may be the limit instead of the sum. No significance is claimed. When the two run for the same number of years, `counters` compares the totals of the runs the same way (`events_run`, `commands.<kind>.applied` and `commands.<kind>.rejected`) and `same_final_hash` counts the pairs that end in the same world.
+
+The JSON `result` (`schema output lab-compare`; `command` is `lab-compare`) carries `a` and `b` (the directory, experiment, game version, build, fingerprints, `years`, `total`, `done`, `failed`, `complete`), `year`, `paired`, `only_in_a`, `only_in_b`, `failed_pairs`, `standard_error_points`, `same_final_hash` (`null` when the years differ), `metrics`, `counters`, `metrics_only_in_a`, `metrics_only_in_b` and `redefined_metrics`. A difference does not change the exit code. Two directories without a seed that ran to the end in both are `lab.output_mismatch`, and a `--at` that is not a sample year of both is `usage.invalid_arguments`.
+
+### `sandbox mcp`
+
+Serves the game to an agent as a [Model Context Protocol](https://modelcontextprotocol.io/) server over stdio (revisions `2026-07-28` and `2025-11-25`, tools only). Every tool call runs one command of the same binary as a process of its own with `--format json`, so a tool answers what the command line answers.
+
+| Option | Meaning |
+|---|---|
+| `--root <DIR>` | A directory the tools may read; repeat for more. Required. |
+| `--work-dir <DIR>` | The only directory the tools may write to ([Paths](#paths) says what another process can do about that). Required. It must exist. It may lie in a root, but it may not be one or hold one (`mcp.directory_invalid`, exit `3`). |
+| `--max-seconds <SECONDS>` | The longest a tool call may take, `1` to `86400` (default `600`). A command that takes longer is killed. |
+| `--max-years <YEARS>` | The most years a `run_simulation` (`ticks`: 366 a year) or a `lab_run` experiment may simulate (default `1000`, at most `10000`). |
+| `--max-seeds <SEEDS>` | The most seeds of a `lab_run` experiment (default `1000`). |
+
+A client is configured with the command, for example:
+
+```json
+{
+  "mcpServers": {
+    "sandbox": {
+      "command": "/path/to/sandbox",
+      "args": ["mcp", "--root", "/path/to/project", "--work-dir", "/path/to/project/target/mcp"]
+    }
+  }
+}
+```
+
+The server ends when its stdin does. A client therefore keeps stdin open until it has its answers.
+
+#### Tools
+
+| Tool | Command | Writes |
+|---|---|---|
+| `describe` | `capabilities`; `schema <...>` with `schema` (and `command` for `output`) | nothing |
+| `validate_content` | `validate` | nothing |
+| `test_rules` | `test-rules` | nothing |
+| `run_simulation` | `run`, with `--save-out` (`save_out`, `.prvs`) and `--replay-out` (`replay_out`, `.prvr`) | new files of the work directory |
+| `inspect_state`, `query_state`, `explain_state` | `inspect`, `query`, `explain` | nothing |
+| `diff_states`, `verify_replay`, `bisect_replay` | `diff`, `replay`, `bisect` | nothing |
+| `lab_run`, `lab_report` | `lab run`, `lab report` | a directory of the work directory |
+| `lab_compare` | `lab compare` | nothing |
+
+"Nothing" leaves one thing out: a long result of any tool is kept in `work:.mcp-results/` (see [Results and limits](#results-and-limits)).
+
+The arguments of a tool are the flags of its command with `_` for `-` (`where`, `order_by`, `ignore_identity`); `tools/list` gives the JSON Schema of each. No tool writes content or replaces a save or a replay, and `--force`, `--inject-fault`, `--watch-content`, the other development flags and `bench` are not offered. `run_simulation` reads no `config.jsonc` of the user and keeps the crash bundle of a failed run below `.mcp-data` in the work directory.
+
+#### Paths
+
+Every path a tool takes is relative, with `/` separators:
+
+| Written | Names |
+|---|---|
+| `content/base` | that path of the first read root that has it |
+| `root2:content/base` | that path of the second `--root` |
+| `work:runs/a.prvs` | that path of the work directory |
+
+Files to write (`save_out`, `replay_out`, `out` of `lab_run`, `dir` of `lab_report`) are always in the work directory, with or without `work:`; names starting with `.mcp-` are the server's own. Absolute paths, `..`, `.`, backslashes, colons, control characters, names ending in a dot or a space and Windows device names are refused, and so is every symbolic link (or other reparse point) below a root or the work directory: links are not followed. The paths in a result are written the same way, so they can be passed to the next call.
+
+The checks happen before the command opens the files, and are repeated when it ends: a result is withheld when a link was put in the way meanwhile. **This does not close the race.** A second local process that can write to a read root or to the work directory can swap a directory for a link at the right moment and make a command write a file outside these directories (through the work directory or a directory above it) or read one from outside them. A file written that way is not taken back, also when the result is withheld, and a link that is swapped back before the command ends is not seen at all: the call answers as usual. In the same way an experiment file of `lab_run` that changes after the server has read it is not held to `--max-years` and `--max-seeds`, only to the limits of `lab run` itself and to `--max-seconds`. Hard links and mounts are not seen either.
+
+**The server is not a sandbox**: it bounds what its client can name, not what other programs of the user can do. Open the roots, the work directory and the directories above them for writing only to processes you trust as much as the server. A process that is confined more tightly than the server, such as the shell of a sandboxed agent, could otherwise use it to write where it may not.
+
+#### Results and limits
+
+The result of a call that ran a command is its envelope as `structuredContent` (and as text), with `isError` set when `ok` is `false`. A call the server refuses or has to stop is a text result with `isError`. A result longer than 48000 bytes is written to `work:.mcp-results/` and returned summed up: the envelope with the short fields of `result`, its error message cut to 2000 bytes, and `truncated: { bytes, file, omitted }`. `omitted` names what is left out: fields of `result`, `result` when all of it is, and `error.details`. When the file cannot be written, `file` is `null` and `file_error` says why.
+
+A server leaves at most 64 MiB of these files: when a new one does not fit, it removes the oldest of the files it wrote (never the new one). The summary of that call says so in `truncated.removed: { count, files }`, which names the first 20; a tool that is later given the path of a result that is not there says that it was probably removed. A client that reads the files with its own tools only finds them gone, so it should read a result before it makes many more long calls. Files of earlier or other servers on the same work directory stay, and so do the last 64 MiB after the server has ended; removing them is up to you.
+
+Calls run one at a time, in the order they arrive; `ping`, `tools/list` and `server/discover` are answered while one runs. `notifications/cancelled` kills the command of a call, and so does the end of stdin; a command also ends by itself when the server is killed. A client that sends a `progressToken` gets the seconds a call has taken, once a second.
+
+`lab_run` starts no further seed after half of `--max-seconds` (or after its `max_seconds`, if that is less); when `complete` is `false`, the same call again continues. A call that is cancelled or killed keeps the seeds that ended. The text of content, saves and error messages reaches the client as data of a result: treat it as untrusted.
 
 ## parva
 
@@ -336,6 +548,24 @@ baked 1952x1720 map: 710 provinces (566 land, 143 water, 1 impassable), 2048 lin
 ```
 
 Diagnostics are printed as `error[MAPBAKE_...]` or `warning[MAPBAKE_...]`; see [error-codes.md](error-codes.md#map-baker-diagnostics). A source with errors exits `7` (`bake.rejected`) and produces no artifact; unreadable source files exit `3` (`bake.source_unreadable`). Warnings do not fail the bake.
+
+### `parva gen-map`
+
+Generates a synthetic map and bakes it, for stress and scale tests. The map is a jittered grid that wraps horizontally, about twice as wide as high, with water (30% of the provinces), impassable mountains, terrain and a two level region tree. Everything is integer: equal `--provinces` and `--seed` give a bit-equal artifact on every platform, so keep the two numbers and not the file (30000 provinces are about 8 MB).
+
+| Option | Meaning |
+|---|---|
+| `--provinces <N>` | How many provinces, `1` to `65535`; outside that range is a usage error (exit `2`). |
+| `--seed <SEED>` | Seed of the map (default `1`). |
+| `-o, --out <FILE>` | Where to write the artifact. |
+| `--dry-run` | Generate, bake and report where the artifact would be written (`result.would_write`), without writing it. |
+| `--force` | Replace the artifact file if it exists; without it an existing file exits `2` with `io.would_overwrite`. |
+
+```console
+$ parva gen-map --provinces 1000 --seed 1 --out stress.pmap
+generated 552x264 map from seed 1: 1000 provinces (672 land, 300 water, 28 impassable), 2854 links
+wrote stress.pmap (261812 bytes)
+```
 
 ### `parva save-dump <FILE>`
 
@@ -364,7 +594,7 @@ A file that is corrupt, truncated, above a limit or of an unsupported version ex
 |---|---|
 | (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches between the political and the development map (from the debug map, back to political), `F12` opens and closes the developer tools (closed at the start). |
 | `--smoke-offscreen [--frames N]` | `N` is at least `180` (default `240`); a smaller value is a command line error (exit `2`), because the script needs about 110 frames and its result would depend on the machine. The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, shows the debug map and the Turkish panels, swaps the content of the running game, follows an event chain to the player's choice, answers it, loads the save made before the swap and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
-| `--bench` | The frame-time measurement, in a window. The frames are drawn into 1920 by 1080 physical pixels at interface scale 1 on every display (see below). The verdict is the `RESULT:` line (`PASS`, `FAIL` or `INVALID`). |
+| `--bench` | The frame-time measurement, five runs one after the other, each in a window of its own. The frames are drawn into 1920 by 1080 physical pixels at interface scale 1 on every display (see below). The one `RESULT:` line at the end is the verdict: `PASS` (exit `0`), `FAIL` (`1`) or `INVALID` (`2`). |
 
 Modifiers: `--seed <N>`, `--save <FILE>` (where Save writes and Load reads; default `sandbox.prvs`), `--content <DIR>` (repeatable), `--ui-layer <DIR>` (repeatable), `--locale <en|tr>` (default `en`; the button on the panel switches it in the window), `--no-devtools` (leaves the developer tools out), `--screenshot <FILE>` (writes the last frame of a smoke run as a PNG), `--frames <N>`.
 
@@ -382,8 +612,10 @@ The debug map mode paints a column of the province table; choosing it again move
 
 In a debug build the client reloads changed content, UI definitions, translations and shaders while it runs, and records a timeline for the developer tools. A change of content that adds, removes or reorders definitions or event options is refused with a notification (`swap.needs_restart`) that names the content kinds; restart the game. Content that does not build leaves the old content running: the notification shows the first problem and how many more there are, and the log has all of them. The notification is taken back when the files load again (the same holds for UI definitions and translations). Release builds (and `--bench`) reload nothing.
 
+**The verdict of `--bench`.** Each run is a process of its own, with 120 warm-up frames and then `--frames` measured ones (default `1500`). The *work time* of a frame is its CPU work, without the wait for a drawable, plus its GPU time. For every frame the median of the work time over the five runs is taken, and the worst of those medians passes at `8` ms or less. Each run prints its own report, and the summary lists the raw worst frame of each run and the heaviest frames of the median. The verdict counts on an external display at scale `1`: on another scale the result line adds `scope=information-only` (the word and the exit code are the same), and the program cannot tell an external display from a built-in one at scale 1. A run that does not finish or does not measure every frame (a closed window, for example) stops the measurement; it is `INVALID`, as are runs on different adapters or display scales. A measurement that cannot start is `INVALID` too.
+
 `--bench` measures one surface whatever the display: 1920 by 1080 physical pixels at interface scale 1, in a window of 1920 by 1080 logical points without decorations. On a HiDPI Mac the system stretches that surface over the window, so the picture looks soft; on other systems the window itself is 1920 by 1080 physical pixels. The `window:` line of the report says what was drawn and, separately, the display's scale and the window's size; a run that did not draw every measured frame into 1920 by 1080 at scale 1 is `INVALID`. A change of the window or of the display during the run is marked on that line. It is the shipped game that is measured: a run with `--content` or `--ui-layer`, or one in which the country table or the nested tooltip the script works with did not come on screen, is `INVALID` too. `--bench-native-scale` draws at the display's own resolution and scale, to see what that costs; its verdict is always `INVALID`.
 
-`--bench` has diagnostic switches (`--bench-native-scale`, `--bench-no-borders`, `--bench-no-lod`, `--bench-split-passes`, `--bench-no-vsync`, `--bench-gpu-filler <1-64>`, `--bench-dump <FILE>`). Any switch that changes what is measured makes the verdict `INVALID`: a diagnostic run explains a result, it never passes one.
+`--bench` has diagnostic switches (`--bench-native-scale`, `--bench-no-borders`, `--bench-no-lod`, `--bench-split-passes`, `--bench-no-vsync`, `--bench-gpu-filler <1-64>`, `--bench-dump <FILE>`). Any switch that changes what is measured makes the verdict `INVALID`: a diagnostic run explains a result, it never passes one. `--bench-dump` changes nothing of the measurement: it writes one CSV row per measured frame, one file per run (`bench.csv` gives `bench-1.csv` to `bench-5.csv`), and when one of those files is already there no run starts (`INVALID`, exit `2`).
 
 The client opens a window, so do not run `--play` or `--bench` in a container or over SSH without a display. `PARVA_REQUIRE_GPU=1` turns a missing adapter into an error instead of a skip.

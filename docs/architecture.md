@@ -39,6 +39,7 @@ graph TD
   maprender --> app
   app --> devtools[parva_devtools]
   map --> mapbake[parva_mapbake]
+  mcp[parva_mcp] --> cli
   sim --> cli[parva_cli]
   l10n[parva_l10n] --> ui
   l10n --> app
@@ -61,17 +62,17 @@ graph TD
 | 2, data | `parva_content`, `parva_save` | layered content pipeline; save, replay and command-log formats |
 | 3, host | `parva_host` | simulation thread, command queue, speed control, snapshot publishing, headless runner |
 | presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | window and input; GPU; text; map drawing; retained UI |
-| 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli` | the client loop; developer tools overlay; the command line library |
-| tool | `parva_mapbake` | offline map baker |
+| 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli`, `parva_mcp` | the client loop; developer tools overlay; the command line library; the Model Context Protocol server (no workspace dependencies) |
+| tool | `parva_mapbake` | offline map baker and synthetic map generator |
 | shared, outside the layers | `parva_l10n`, `parva_watch` | Fluent localisation; polling file watcher. Closed to layers 0 to 3 |
-| game | `games/sandbox` | the reference game |
+| game | `games/sandbox`, `games/stress` | the reference game; a synthetic, headless world that loads the engine for measurement |
 
 The rules for layers 0 to 3 are checked by `cargo xtask check-layers`. The presentation, layer 4 and tool rows of the table are a convention that review enforces; the tool does not look at crates outside its `LAYERS` table. The rules it checks:
 
 - Layers 0 to 3 never reach `wgpu`, `winit`, `egui`, `eframe`, `parley`, `naga`, `fontique` or `swash`, directly or through any chain of dependencies. The check follows the resolved dependency graph, so a transitive route is caught as well as a direct one.
 - A layered crate may depend on workspace crates of the same or a lower layer only. A workspace crate that is not in the layer table at all is also a violation for a layered crate, which is what keeps `parva_l10n` (it formats with floats) and `parva_watch` (it reads file times) out of the simulation.
 - A new layer 0 to 3 crate is added to the `LAYERS` table in `xtask/src/main.rs`.
-- `cargo xtask check-headless -p sandbox` builds the game with `--no-default-features` and checks that no presentation crate is reachable through its normal or build dependencies.
+- `cargo xtask check-headless -p sandbox` (or `-p stress`) resolves the game with `--no-default-features` and checks that no presentation crate is reachable through its normal or build dependencies.
 
 Games are Rust code linked statically. There is no plugin system and no dynamic loading: a game is a binary that links the engine crates and registers its tables, systems, commands and content kinds.
 
@@ -128,7 +129,11 @@ Any error halts the simulation, because a failed system may have left a half-app
 
 A system may also ask for a **command** (this is how the AI acts). It waits in the event queue, is validated and applied at the next tick boundary like a command from outside, and is logged with its source; a refused order is a recorded refusal, not a lost effect.
 
-Each system declares the tables it reads and writes (`Access`) and its frequency (`Schedule`: daily, monthly or yearly, optionally *staggered* so that entities are spread over the period instead of all acting on one day). The executor is sequential today; declared accesses and the Decide/Apply split are what a parallel executor will rely on, and they already make the order independent of which system finished first.
+Each system declares the tables it reads and writes (`Access`) and its frequency (`Schedule`: daily, monthly or yearly, optionally *staggered* so that entities are spread over the period instead of all acting on one day). Because Decide only reads the snapshot, and effects are sorted before they are applied, the order does not depend on which system finished first.
+
+Decide systems can run on several threads: `--threads <N>` on `run`, `bench` and `replay`; code that embeds the engine calls `Sim::set_threads`. The default is `1`. Each due system is one task; commands, events, effects and exclusive systems stay on one thread. The number of threads never changes a hash, a save or a replay. A tick goes to the threads only when the tables its due decide systems declare hold at least 16384 rows beside those of the system with the most, so a small game stays on one thread whatever the number.
+
+**No speed-up has been measured yet.** On the 30000 province stress world, 4, 8 and 12 threads were no faster than one, because nearly all of the Decide time there is in a single system (measured in a Linux VM with 12 vCPUs, not on bare hardware). Before the row threshold, the sandbox was several times slower with threads; with it, its mean tick was 4 to 7% slower at 4 and 12 threads (about 1 µs). Keep the default unless `bench` on your own game shows otherwise. A game whose heavy work is spread over several systems with many rows is the case that could gain.
 
 ## Commands
 
@@ -180,6 +185,15 @@ A save also carries the game's **save schema** and the ids of the content it ref
 
 The same state answers questions from the command line: `inspect`, `query` and `diff` read a save or a replay at a tick; `explain` shows a value's sub-expressions, who wrote a cell last, or what a tick's commands and events decided. In development mode, write attribution, a causality log, order shuffling, cache verification and a seekable timeline are observers around the simulation: the world hash is the same with each on or off.
 
+## Laboratory and agents
+
+Both are part of the command line library (`parva_cli`), so every game that embeds it has them.
+
+- **`lab run`, `lab report`, `lab compare`** play many seeds of an experiment file, write their series to a directory, report how each metric is distributed and judge the expectations of the experiment; a soak also gates the growth of memory. The runs do not depend on the number of worker threads, and an interrupted call resumes.
+- **`mcp`** serves the game to an agent as a Model Context Protocol server over stdio (`parva_mcp`). Every tool call runs one command of the same binary in a process of its own, reads only below the given roots and the work directory and writes only to the latter. The path checks do not close the race with another local process that can write to those directories: the server is not a sandbox.
+
+See [cli.md](cli.md) for both.
+
 ## Host and presentation
 
 `parva_host` runs a finished simulation. A `Session` is a host on its own thread, paced by wall time; its `HostView` is what a UI or an AI holds: it submits commands (`Busy` when the queue is full, `Denied` with an explanation when pre-validation refuses) and reads the newest published snapshot without ever blocking the simulation. `run_headless` steps a simulation to a target tick without waiting for a clock, which is what the command line and the tests use. Pacing and metrics are host concerns and never reach the state hash. A game may give a host a `PauseCondition`, a read-only rule that names what waits for somebody in a world: the host then pauses itself at the tick something new waits, so that a decision of the player cannot pass by at any speed.
@@ -193,8 +207,8 @@ The host also owns what surrounds a run:
 
 The presentation crates are independent of the simulation:
 
-- `parva_platform` wraps `winit` behind the engine's own input event type; `parva_gfx` wraps `wgpu` (resources, pass list, shaders with reload, batchers, frame capture, device-loss recovery); `parva_text` shapes styled text with `parley` and keeps a glyph atlas.
-- `parva_map_render` draws the map from the province id raster plus a palette texture. Map modes write the palette, never the raster, so changing the mode or one province's colour is a small upload. Borders are baked polylines with level of detail; the camera wraps horizontally. A debug mode colours provinces by any per-province number, and the whole map or a region can be exported as an image independently of the camera.
+- `parva_platform` wraps `winit` behind the engine's own input event type; `parva_gfx` wraps `wgpu` (resources, pass list, shaders with reload, batchers, turned glyph quads, frame capture, device-loss recovery); `parva_text` shapes styled text with `parley` and keeps a glyph atlas.
+- `parva_map_render` draws the map from the province id raster plus a palette texture. Map modes write the palette, never the raster, so changing the mode or one province's colour is a small upload. Borders are baked polylines with level of detail; the camera wraps horizontally. Country names run along their territory from afar and province names appear up close. A debug mode colours provinces by any per-province number, and the whole map or a region can be exported as an image independently of the camera.
 - `parva_ui` is a retained UI on `taffy` with a data layer (snapshot queries, bindings that re-run only when a column they read changed, virtual row sources) that knows nothing about widgets. It never sees the simulation: the game maps simulation values onto its types. Screens can be defined as data: widgets, styles, theme colours, bindings and action names.
 - `parva_app` ties them together. A game implements `GameModule`; the loop draws one render pass per frame: the map, then the UI, then an optional overlay. It loads UI definitions and translations through the content pipeline, so mods can change them, and in development mode reloads them and the shaders. `parva_devtools` is such an overlay (an `egui` window with table, event, command, write, rule, timeline, console, text and profile panels), in its own failure domain: if it panics, the loop switches it off and the game continues.
 
@@ -204,7 +218,9 @@ The client never writes the world. It reads published snapshots and sends comman
 
 A map is authored as a *source*: a province id raster (PNG), a definitions file (`provinces.jsonc`), optional adjacency overrides and optional geography (`geography.jsonc`: a region tree, terrain, link kinds, features and a georeference). `parva_mapbake` validates the source against a contract, extracts border polylines and the province graph, and writes one binary artifact (`.pmap`). The artifact is committed and distributed; it is not regenerated on every machine, which is what keeps graph distances (integers) identical everywhere. `parva_map` reads it: province graph in compressed-sparse-row form, deterministic shortest paths and travel time, wrap-aware coordinates, and a CPU picking raster. The artifact format is version 2; version 1 is still read.
 
-Weighted routes are data too. `nav` combines the map with a mover's integer cost factors, what it may cross and what the game has closed for now; `path_cache` keeps a bounded number of shortest path trees keyed by a digest of those inputs, and returns exactly what a fresh search would.
+Weighted routes are data too. `nav` combines the map with a mover's integer cost factors, what it may cross and what the game has closed for now; `path_cache` keeps shortest path trees within a budget of bytes, keyed by a digest of those inputs, and returns exactly what a fresh search would.
+
+Besides routes, `parva_map` answers questions about many provinces at once (`analysis`: a distance field from several sources, connected components, hop and box queries) and computes the lines along which map labels are written (`axis`). Synthetic maps for scale tests are generated from two integers, a province count and a seed (`parva gen-map`), and baked by the ordinary baker.
 
 The sandbox map is derived from Natural Earth; see `games/sandbox/map/ATTRIBUTION.md` and `games/sandbox/tools/mapsrc/README.md`.
 
@@ -217,10 +233,24 @@ The sandbox map is derived from Natural Earth; see `games/sandbox/map/ATTRIBUTIO
 - Rule tests are content (`sandbox test-rules`), and scenario files play orders against the sandbox and check the results.
 - Fuzz targets cover the save container, replays, baked maps, content and rule expressions (`fuzz/`). CI runs them on a pinned nightly; `cargo test` replays the committed corpus on stable.
 - A visual test compares fixed frames of the sandbox client, drawn on a software Vulkan driver, with reference pictures.
+- The `Perf` CI job counts the instructions of the headless sandbox under Cachegrind (`cargo xtask perf-gate --gate`) and fails above the committed baseline plus 1%. It does not see cache or parallelism regressions, and it does not run the stress world.
+- The `Lab` CI workflow plays a small laboratory run on pushes and pull requests; the nightly run plays the whole balance experiment and two memory soaks (sandbox, and the stress world at 30000 provinces).
+- The `API JSON` workflow uploads the rustdoc JSON of the library crates of layers 0 to 4 (`cargo xtask api-json`).
 - `cargo xtask package` and `package-smoke` check that the built game runs from its own files, without the checkout.
 - GPU tests render offscreen on a software rasteriser. They skip with a message when no adapter is found, unless `PARVA_REQUIRE_GPU=1` makes a missing adapter an error (CI sets it for the offscreen smoke run).
 - Tests that need a window (the frame-time measurement, `sandbox --bench`) run on a developer's machine only.
 
 ## Frame time
 
-The client's limit is 8 ms of work per frame at 1920 by 1080, interface scale 1, judged by the worst frame of `sandbox --bench`. On an Apple M4 Pro it was met on an external display (worst frame 6.98 ms). It is not met on that machine's built-in display.
+The client's limit is 8 ms of work per frame at 1920 by 1080, interface scale 1. `sandbox --bench` runs its scenario five times, takes for every frame the median of its work time over the five runs, and judges the worst of those medians. A spike that only one or two runs have drops out; a frame that is heavy in three of the five stays. The verdict counts on an external display at scale 1. On an Apple M4 Pro it passed on an external display (worst medians between 4.06 and 6.28 ms over three measurements) and did not pass on that machine's built-in display.
+
+## Tick time at scale
+
+The tick budget of the engine at scale is **p50 at most 4 ms and p99 at most 8 ms**, on an Apple M4 Pro with one thread, for 30000 provinces, 1000 actors, 5000 armies, a population table of 100000 rows and 10000 queued events (the `s30k` profile of [the stress world](../games/stress/README.md)). It applies to the tick on its own, without a snapshot held by a reader.
+
+| `s30k` on an Apple M4 Pro, one thread | p50 | p99 |
+|---|---|---|
+| tick on its own (the budget) | 2.26 ms | 7.52 ms |
+| while the host holds the snapshot of the last tick (information) | 2.39 ms | 8.33 ms |
+
+These are medians of five runs, which differed by 2 to 3%, on a machine that was not completely idle. They say nothing about other hardware. `games/stress/scripts/measure.sh` takes the measurement again.

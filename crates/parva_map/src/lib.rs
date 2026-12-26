@@ -1,4 +1,5 @@
-//! Baked map reader, province graph, pathfinding, wrap-aware coordinates and the CPU picking raster (layer 1).
+//! Baked map reader, province graph, pathfinding, map analysis, label axes, wrap-aware coordinates
+//! and the CPU picking raster (layer 1).
 //!
 //! The crate reads the artifact produced by `parva_mapbake` (ADR-020) and never sees a float: distances
 //! are [`parva_det::Fx`] and every route is decided with integer arithmetic. The crate root enforces the
@@ -10,7 +11,11 @@
 //!   paths ([`find_path`]) with their shortest-path trees ([`PathTree`]).
 //! - [`nav`]: the data a weighted path reads: [`NavMap`], [`NavProfile`] (cost per mover class),
 //!   [`Passability`] (movement restrictions) and [`NavOverrides`] (what the game state closes).
-//! - [`path_cache`]: the bounded, deterministic [`PathCache`] of shortest-path trees.
+//! - [`path_cache`]: the deterministic [`PathCache`] of shortest-path trees, bounded in bytes.
+//! - [`analysis`]: questions about many provinces at once: [`distance_field`] from several
+//!   sources, connected [`components`], [`within_hops`] and [`within_box`].
+//! - [`axis`]: the lines labels are written along, one per connected piece of a set of
+//!   provinces ([`region_axes`]).
 //! - [`coord`]: wrap-aware map coordinates ([`MapSize`], [`MapPos`]).
 //! - [`raster`]: the province id raster and CPU picking ([`IdRaster`]).
 //! - [`border`]: baked border polylines for rendering.
@@ -20,6 +25,8 @@
 
 #![deny(clippy::float_arithmetic)]
 
+pub mod analysis;
+pub mod axis;
 pub mod border;
 pub mod coord;
 pub mod feature;
@@ -34,6 +41,11 @@ pub mod raster;
 pub mod region;
 pub mod terrain;
 
+pub use analysis::{
+    AnalysisError, Components, DistanceField, PixelBox, components, distance_field, within_box,
+    within_hops,
+};
+pub use axis::{AxisPoint, RegionAxis, region_axes};
 pub use border::{BorderError, BorderPolyline, Borders};
 pub use coord::{MAX_PIXELS, MapPos, MapSize};
 pub use feature::{
@@ -52,7 +64,7 @@ pub use path::{
     Mobility, NavQuery, Path, PathTree, WeightedPath, find_path, shortest_path, shortest_path_tree,
     travel_time,
 };
-pub use path_cache::{CacheStats, DEFAULT_CAPACITY, PathCache};
+pub use path_cache::{CacheStats, DEFAULT_BUDGET, PathCache};
 pub use projection::{Georef, GeorefError};
 pub use raster::{IdRaster, RasterError};
 pub use region::{Region, RegionError, RegionId, check_regions};

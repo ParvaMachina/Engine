@@ -4,8 +4,8 @@
 //! [`Effect`]s pushed into an [`EffectSink`]; after all decide systems ran,
 //! the tick sorts every effect by `(system order, entity, sequence)` and
 //! applies them one by one. The order depends only on what was emitted, never
-//! on which system finished first, which keeps a future parallel Decide phase
-//! deterministic.
+//! on which system finished first, which keeps a parallel Decide phase
+//! ([`Sim::set_threads`](crate::Sim::set_threads)) deterministic.
 //!
 //! Everything that mutates the world (effects, exclusive systems, event
 //! handlers, commands) does so through an [`ApplyCtx`]. A context created for a

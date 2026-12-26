@@ -26,6 +26,8 @@ use serde::Deserialize;
 pub const MAX_INCOME: i64 = 1_000;
 pub const GLITCH_TICK: u64 = 40;
 pub const PANIC_TICK: u64 = 40;
+/// Bytes [`TestGame::leak`] loses every tick.
+const LEAK_BYTES: usize = 2 << 10;
 /// The tick from which the broken cache of [`TestGame::broken_cache`] is wrong.
 pub const CACHE_TICK: u64 = 20;
 const PING: EventKind = EventKind(40);
@@ -127,6 +129,10 @@ pub struct TestGame {
     pub broken_cache: bool,
     /// The saves declare the content kind `region`, so they carry its ids.
     pub tracked: bool,
+    /// A system asks for a gift every day, and the command log keeps one record.
+    pub bounded_log: bool,
+    /// A system leaks memory every day; the state does not know of it.
+    pub leak: bool,
 }
 
 pub struct Gift {
@@ -224,6 +230,23 @@ fn glitch(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
 
 fn explode(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
     assert!(ctx.tick() != PANIC_TICK, "the test game blew up");
+    Ok(())
+}
+
+fn ask(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    out.command(
+        Issuer(3),
+        Gift {
+            region: 0,
+            amount: 1,
+        },
+    );
+    Ok(())
+}
+
+fn leak(_ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    // Written, so that the pages are resident.
+    std::hint::black_box(Box::leak(vec![1u8; LEAK_BYTES].into_boxed_slice()));
     Ok(())
 }
 
@@ -395,10 +418,30 @@ impl Game for TestGame {
                 plan_ping,
             ))?;
         }
+        if self.leak {
+            builder.add_system(SystemSpec::exclusive(
+                "leak",
+                Schedule::daily(),
+                Access::new(),
+                leak,
+            ))?;
+        }
         if self.broken_cache {
             builder.add_verifiable(Verifiable::new("test.broken", goes_wrong))?;
         }
         builder.register_command::<Gift>()?;
-        Ok(builder.build(world)?)
+        if self.bounded_log {
+            builder.add_system(SystemSpec::decide(
+                "ask",
+                Schedule::daily(),
+                Access::new(),
+                ask,
+            ))?;
+        }
+        let mut sim = builder.build(world)?;
+        if self.bounded_log {
+            sim.set_command_log_limit(Some(1));
+        }
+        Ok(sim)
     }
 }

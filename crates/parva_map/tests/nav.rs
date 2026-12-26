@@ -429,7 +429,7 @@ fn one_tree_serves_every_destination_and_a_closure_invalidates_it() {
     builder.terrains_from_attr(&world.geography, "movement_cost");
     let (profile, pass) = (builder.build(), Passability::new());
     let mut overrides = NavOverrides::new();
-    let mut cache = PathCache::new(8);
+    let mut cache = PathCache::default();
 
     let ask = |cache: &mut PathCache, overrides: &NavOverrides, to: u16| {
         let query = NavQuery::new(&map, &profile, &pass, overrides);
@@ -498,29 +498,37 @@ fn eviction_is_bounded_deterministic_and_never_changes_an_answer() {
     );
     let query = NavQuery::new(&map, &profile, &pass, &overrides);
 
-    let run = |capacity: usize| {
-        let mut cache = PathCache::new(capacity);
+    let one = tree_charge(&query);
+    let run = |budget: usize| {
+        let mut cache = PathCache::with_budget(budget);
         let mut answers = Vec::new();
         for origin in [1u16, 2, 3, 1, 4, 2, 1, 3] {
             for to in 1..=4u16 {
                 answers.push(cache.find_path(&query, id(origin), id(to)));
             }
-            assert!(cache.len() <= capacity);
+            assert!(cache.used_bytes() <= budget);
+            assert_eq!(cache.used_bytes(), cache.len() * one);
         }
         (answers, cache.stats())
     };
-    let (reference, _) = run(64);
-    for capacity in [1, 2, 3] {
-        let (answers, stats) = run(capacity);
-        assert_eq!(answers, reference, "capacity {capacity}");
+    let (reference, _) = run(usize::MAX);
+    // One byte short of two trees keeps one: a bound that is off by a byte shows here.
+    for budget in [one, 2 * one - 1, 2 * one, 3 * one + one / 2] {
+        let (answers, stats) = run(budget);
+        assert_eq!(answers, reference, "budget {budget}");
         assert!(stats.evictions > 0);
-        assert_eq!(run(capacity).1, stats, "same calls, same statistics");
+        assert_eq!(run(budget).1, stats, "same calls, same statistics");
     }
-    assert_eq!(PathCache::new(0).capacity(), 1);
-    assert_eq!(PathCache::default().capacity(), parva_map::DEFAULT_CAPACITY);
+    // A budget that no tree fits in keeps nothing and still answers.
+    for budget in [0, one - 1] {
+        let (answers, stats) = run(budget);
+        assert_eq!(answers, reference, "budget {budget}");
+        assert_eq!((stats.hits, stats.evictions), (0, 0));
+    }
+    assert_eq!(PathCache::default().budget(), parva_map::DEFAULT_BUDGET);
 
     // Least recently used goes first: touching 1 keeps it, so 2 is the victim.
-    let mut cache = PathCache::new(2);
+    let mut cache = PathCache::with_budget(2 * one);
     cache.tree(&query, id(1));
     cache.tree(&query, id(2));
     cache.tree(&query, id(1));
@@ -530,6 +538,43 @@ fn eviction_is_bounded_deterministic_and_never_changes_an_answer() {
     assert_eq!(cache.stats().hits, before.hits + 1, "1 survived");
     cache.tree(&query, id(2));
     assert_eq!(cache.stats().misses, before.misses + 1, "2 was evicted");
+    cache.clear();
+    assert_eq!(cache.used_bytes(), 0);
+}
+
+/// The budget one tree of the query's map takes.
+fn tree_charge(query: &NavQuery<'_>) -> usize {
+    let mut cache = PathCache::with_budget(usize::MAX);
+    let first = query.map().graph().provinces()[0].id;
+    let tree_bytes = cache.tree(query, first).unwrap().memory_bytes();
+    assert!(cache.used_bytes() > tree_bytes, "the entry is charged too");
+    cache.used_bytes()
+}
+
+#[test]
+fn a_tree_larger_than_the_budget_leaves_the_kept_trees_alone() {
+    let small = two_routes(&[], &[]);
+    let large = World::new(land(200), &[link(1, 2, 5)], &[], &[]);
+    let (small_map, large_map) = (small.map(), large.map());
+    let (profile, pass, overrides) = (
+        NavProfile::neutral(),
+        Passability::new(),
+        NavOverrides::new(),
+    );
+    let small_query = NavQuery::new(&small_map, &profile, &pass, &overrides);
+    let large_query = NavQuery::new(&large_map, &profile, &pass, &overrides);
+    let budget = 2 * tree_charge(&small_query);
+    assert!(tree_charge(&large_query) > budget);
+
+    let mut cache = PathCache::with_budget(budget);
+    cache.tree(&small_query, id(1));
+    cache.tree(&small_query, id(2));
+    assert_eq!(
+        cache.find_path(&large_query, id(1), id(2)),
+        find_path(&large_query, id(1), id(2))
+    );
+    assert_eq!((cache.len(), cache.stats().evictions), (2, 0));
+    assert!(cache.used_bytes() <= budget);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -735,8 +780,8 @@ fn cached_and_uncached_paths_are_equal_and_optimal_over_random_worlds() {
         let query = NavQuery::new(&map, &case.profile, &case.pass, &case.overrides);
         let graph = &case.world.graph;
         // Two cache sizes: one that keeps everything and one that evicts (it is thrashed below).
-        let mut roomy = PathCache::new(64);
-        let mut tight = PathCache::new(1);
+        let mut roomy = PathCache::default();
+        let mut tight = PathCache::with_budget(tree_charge(&query));
 
         for source in graph.provinces() {
             let from = source.id;
@@ -887,7 +932,7 @@ fn the_cache_key_follows_content_not_construction_order() {
     two.block_province(id(2));
     assert_eq!(one.fingerprint(), two.fingerprint());
 
-    let mut cache = PathCache::new(4);
+    let mut cache = PathCache::default();
     let first = cache.find_path(&NavQuery::new(&map, &profile, &pass, &one), id(1), id(4));
     let second = cache.find_path(&NavQuery::new(&map, &profile, &pass, &two), id(1), id(4));
     assert_eq!(first, second);
@@ -952,8 +997,9 @@ fn the_cache_never_serves_a_stale_tree_while_the_state_changes() {
         ];
         let mut overrides = case.overrides.clone();
         // A cache that keeps everything and one so small it keeps evicting.
-        let mut roomy = PathCache::new(64);
-        let mut tight = PathCache::new(2);
+        let mut roomy = PathCache::default();
+        let one = tree_charge(&NavQuery::new(&map, &profiles[0], &passes[0], &overrides));
+        let mut tight = PathCache::with_budget(2 * one);
         let count = u64::try_from(graph.province_count()).unwrap();
 
         for step in 0..60 {
@@ -987,6 +1033,7 @@ fn the_cache_never_serves_a_stale_tree_while_the_state_changes() {
                 );
             }
         }
+        assert!(tight.used_bytes() <= tight.budget(), "case {number}");
         assert!(tight.stats().evictions > 0, "case {number}");
     }
     assert!(
@@ -1001,7 +1048,7 @@ fn repricing_a_link_changes_the_fingerprint_and_the_cached_route() {
     let map = world.map();
     let (profile, pass) = (NavProfile::neutral(), Passability::new());
     let mut overrides = NavOverrides::new();
-    let mut cache = PathCache::new(8);
+    let mut cache = PathCache::default();
     let mut seen = Vec::new();
 
     // The same link at three different prices: three digests, and the route follows the price.

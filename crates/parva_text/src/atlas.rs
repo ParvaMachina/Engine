@@ -8,6 +8,11 @@
 //! that one frame, so a size is chosen that one frame of UI text never fills (the default,
 //! 2048 x 2048, holds tens of thousands of glyphs). After a device loss the cache is dropped
 //! with the texture and refills lazily.
+//!
+//! A [smooth](GlyphAtlas::smooth) atlas is sampled with linear filtering and keeps a clear ring
+//! around every glyph, so that a glyph can be drawn scaled and turned
+//! ([`GlyphAtlas::draw_glyph`], the labels of a map). At scale one, unturned and on whole pixels
+//! it gives the same picture as the sharp atlas.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -37,6 +42,51 @@ pub struct GlyphBitmap {
     pub top: i32,
     /// `width * height` coverage bytes, row by row.
     pub coverage: Vec<u8>,
+}
+
+/// Where one glyph goes when text is set glyph by glyph (scaled, along a curve).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphPose {
+    /// The point of the screen (physical pixels) the glyph's anchor lands on.
+    pub origin: [f32; 2],
+    /// The anchor: this far right of the glyph's pen position on its baseline, in pixels of the
+    /// size the glyph is rasterised at. The glyph turns about it.
+    pub anchor: f32,
+    /// Screen pixels per rasterised pixel.
+    pub scale: f32,
+    /// Rotation, radians, clockwise on screen.
+    pub angle: f32,
+}
+
+impl GlyphPose {
+    /// Where the centre of a bitmap lands, given its centre relative to the pen position
+    /// (positive right and down, rasterised pixels).
+    fn place(&self, x: f32, y: f32) -> [f32; 2] {
+        let (x, y) = ((x - self.anchor) * self.scale, y * self.scale);
+        let (sin, cos) = self.angle.sin_cos();
+        [
+            self.origin[0] + x * cos - y * sin,
+            self.origin[1] + x * sin + y * cos,
+        ]
+    }
+}
+
+/// The bitmap with one clear texel on every side.
+fn padded(bitmap: &GlyphBitmap) -> GlyphBitmap {
+    let (width, height) = (bitmap.width + 2, bitmap.height + 2);
+    let mut coverage = vec![0; width as usize * height as usize];
+    let row = bitmap.width as usize;
+    for (y, source) in bitmap.coverage.chunks_exact(row).enumerate() {
+        let start = (y + 1) * width as usize + 1;
+        coverage[start..start + row].copy_from_slice(source);
+    }
+    GlyphBitmap {
+        width,
+        height,
+        left: bitmap.left - 1,
+        top: bitmap.top + 1,
+        coverage,
+    }
 }
 
 /// CPU glyph rasteriser (swash), independent of the GPU.
@@ -128,16 +178,31 @@ pub struct GlyphAtlas {
     rasterizer: GlyphRasterizer,
     texture_version: u64,
     stats: AtlasStats,
+    /// Linear filtering and a clear ring around every glyph.
+    smooth: bool,
 }
 
 impl GlyphAtlas {
     /// Creates the atlas texture (R8, `size` x `size`) in `resources`.
     pub fn new(gpu: &Gpu, resources: &mut Resources, size: u32) -> Result<Self, TextError> {
-        let texture = resources.create_texture(
-            gpu,
-            TextureDesc::new("glyph atlas", size, size, wgpu::TextureFormat::R8Unorm),
-            None,
-        )?;
+        Self::build(gpu, resources, size, false)
+    }
+
+    /// As [`GlyphAtlas::new`], for glyphs that are scaled and turned: see the module
+    /// documentation.
+    pub fn smooth(gpu: &Gpu, resources: &mut Resources, size: u32) -> Result<Self, TextError> {
+        Self::build(gpu, resources, size, true)
+    }
+
+    fn build(
+        gpu: &Gpu,
+        resources: &mut Resources,
+        size: u32,
+        smooth: bool,
+    ) -> Result<Self, TextError> {
+        let desc = TextureDesc::new("glyph atlas", size, size, wgpu::TextureFormat::R8Unorm);
+        let desc = if smooth { desc.linear() } else { desc };
+        let texture = resources.create_texture(gpu, desc, None)?;
         let texture_version = resources
             .texture(texture)
             .map_or(0, parva_gfx::TextureEntry::version);
@@ -151,6 +216,7 @@ impl GlyphAtlas {
             rasterizer: GlyphRasterizer::new(),
             texture_version,
             stats: AtlasStats::default(),
+            smooth,
         })
     }
 
@@ -214,7 +280,11 @@ impl GlyphAtlas {
         if let Some(known) = self.glyphs.get(&key) {
             return Ok(*known);
         }
-        let placed = match self.rasterizer.rasterize(run, glyph) {
+        let mut bitmap = self.rasterizer.rasterize(run, glyph);
+        if self.smooth {
+            bitmap = bitmap.as_ref().map(padded);
+        }
+        let placed = match bitmap {
             None => None,
             Some(bitmap) => match self.allocate(bitmap.width, bitmap.height) {
                 // Larger than the whole atlas: draw nothing rather than fail the frame.
@@ -255,17 +325,7 @@ impl GlyphAtlas {
         origin: (f32, f32),
         color: Color,
     ) -> Result<(), TextError> {
-        // Rebuild the texture if the device changed, without taking the sync report that the
-        // caller's own `Resources::sync` still has to see.
-        resources.ensure_built(gpu)?;
-        let version = resources
-            .texture(self.texture)
-            .map_or(0, parva_gfx::TextureEntry::version);
-        if version != self.texture_version {
-            // The texture was recreated blank: forget what it held.
-            self.clear();
-            self.texture_version = version;
-        }
+        self.refresh(gpu, resources)?;
         let inverse = 1.0 / self.size as f32;
         for run in text.runs() {
             for glyph in &run.glyphs {
@@ -289,5 +349,107 @@ impl GlyphAtlas {
             }
         }
         Ok(())
+    }
+
+    /// Queues one glyph of `face` (its font, size and variation; its glyphs and colour are not
+    /// read) as `pose` says. Meant for a [smooth](GlyphAtlas::smooth) atlas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glyph(
+        &mut self,
+        gpu: &Gpu,
+        resources: &mut Resources,
+        list: &mut DrawList,
+        face: &GlyphRun,
+        glyph: u32,
+        pose: &GlyphPose,
+        color: Color,
+    ) -> Result<(), TextError> {
+        self.refresh(gpu, resources)?;
+        let Some(placed) = self.placed(gpu, resources, face, glyph)? else {
+            return Ok(());
+        };
+        let inverse = 1.0 / self.size as f32;
+        // A smooth atlas draws half a texel inside its clear ring, so that filtering at the
+        // edges of the quad never reads a neighbour.
+        let inset = if self.smooth { 0.5 } else { 0.0 };
+        let (width, height) = (
+            placed.width as f32 - 2.0 * inset,
+            placed.height as f32 - 2.0 * inset,
+        );
+        let centre = pose.place(
+            placed.left as f32 + inset + width / 2.0,
+            inset - placed.top as f32 + height / 2.0,
+        );
+        let (w, h) = (width * pose.scale, height * pose.scale);
+        list.glyph_turned(
+            Rect::new(centre[0] - w / 2.0, centre[1] - h / 2.0, w, h),
+            [
+                (placed.x as f32 + inset) * inverse,
+                (placed.y as f32 + inset) * inverse,
+                (placed.x as f32 + inset + width) * inverse,
+                (placed.y as f32 + inset + height) * inverse,
+            ],
+            color,
+            self.texture,
+            pose.angle,
+        );
+        Ok(())
+    }
+
+    /// Rebuilds the texture if the device changed, without taking the sync report that the
+    /// caller's own `Resources::sync` still has to see; a texture that came back blank is
+    /// forgotten.
+    fn refresh(&mut self, gpu: &Gpu, resources: &mut Resources) -> Result<(), TextError> {
+        resources.ensure_built(gpu)?;
+        let version = resources
+            .texture(self.texture)
+            .map_or(0, parva_gfx::TextureEntry::version);
+        if version != self.texture_version {
+            self.clear();
+            self.texture_version = version;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_adds_a_clear_ring_and_keeps_the_place() {
+        let bitmap = GlyphBitmap {
+            width: 2,
+            height: 1,
+            left: 3,
+            top: 5,
+            coverage: vec![7, 9],
+        };
+        let ring = padded(&bitmap);
+        assert_eq!((ring.width, ring.height), (4, 3));
+        assert_eq!((ring.left, ring.top), (2, 6));
+        assert_eq!(ring.coverage, [0, 0, 0, 0, 0, 7, 9, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_pose_scales_and_turns_about_the_anchor() {
+        let pose = GlyphPose {
+            origin: [100.0, 50.0],
+            anchor: 4.0,
+            scale: 2.0,
+            angle: std::f32::consts::FRAC_PI_2,
+        };
+        // Ten right of the anchor becomes twenty down (clockwise, y grows downwards).
+        let [x, y] = pose.place(14.0, 0.0);
+        assert!(
+            (x - 100.0).abs() < 1e-4 && (y - 70.0).abs() < 1e-4,
+            "{x} {y}"
+        );
+        // Above the baseline becomes right of it.
+        let [x, y] = pose.place(4.0, -3.0);
+        assert!(
+            (x - 106.0).abs() < 1e-4 && (y - 50.0).abs() < 1e-4,
+            "{x} {y}"
+        );
     }
 }

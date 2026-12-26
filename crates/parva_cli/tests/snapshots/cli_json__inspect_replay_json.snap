@@ -8,6 +8,34 @@ expression: value
   "ok": true,
   "result": {
     "events_queued": 0,
+    "memory": {
+      "logs": {
+        "command_bytes": 0,
+        "command_records": 0,
+        "command_records_dropped": 0,
+        "tick_hash_bytes": 1024,
+        "tick_hashes": 40
+      },
+      "queue": {
+        "bytes": 0,
+        "events": 0
+      },
+      "tables": [
+        {
+          "column_bytes": 12288,
+          "indexes": [],
+          "name": "ledger",
+          "rows": 1
+        },
+        {
+          "column_bytes": 25600,
+          "indexes": [],
+          "name": "region",
+          "rows": 3
+        }
+      ],
+      "total_bytes": 38912
+    },
     "resources": [
       {
         "fingerprint": "a96534cfbe4fc40380398cfbb87fbf9505325c46ab96210ac976f44fc93e5cab",

@@ -26,8 +26,15 @@
 //! What the tick tells the presentation (a notification) is raised through the
 //! contexts and kept outside the state; see [`Sim::drain_notifications`].
 //!
-//! The executor is sequential (ADR-009); the phase split and the declared
-//! accesses are what a parallel executor will later rely on.
+//! The tick runs on the caller's thread. [`Sim::set_threads`] puts the decide
+//! systems, and nothing else, on worker threads (ADR-009): they read the same
+//! snapshot, and their effects and commands are collected in registration order
+//! and sorted as on one thread. Commands, events, effects and exclusive systems
+//! are sequential. The number of threads is not state: hashes, saves, replays
+//! and what the development tools record are the same with any number. A tick
+//! too small for the workers to pay off stays on the caller's thread. A tick
+//! with a failing system runs its decide phase a second time, on the caller's
+//! thread, so that it fails as it would have on one.
 //!
 //! # Development tools
 //!
@@ -68,18 +75,23 @@ use crate::command::{
     CommandTicket, Denial, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer, SubmitError,
     content_swap_payload,
 };
-use crate::effect::{ApplyCtx, EffectSink, Origin, Outputs, PendingCommand, PendingEffect, Probe};
+use crate::effect::{
+    ApplyCtx, EffectSink, Emitted, Origin, Outputs, PendingCommand, PendingEffect, Probe,
+};
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 use crate::notify::{Notes, NotificationBatch};
-use crate::observe::{Boundary, Observers, Stage, TickObserver};
+use crate::observe::{
+    Boundary, LogMemory, Observers, SimMemory, Stage, SystemSpan, TickObserver, TickPhase,
+};
+use crate::parallel::{MAX_THREADS, MIN_SIDE_ROWS, ThreadsError, Workers, worth_dispatching};
 use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, SwapError};
 use crate::schedule::Slice;
 use crate::shuffle::{Shuffle, entity_order, row_allocators, shuffle_effects, shuffle_exclusive};
 use crate::system::{
-    DecideCtx, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn, SystemRegistry,
-    SystemSpec,
+    DecideCtx, DecideFn, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn,
+    SystemRegistry, SystemSpec,
 };
 use crate::verify::{CacheMismatch, Verifiable, Verification};
 use crate::world::{Snapshot, World};
@@ -117,6 +129,13 @@ pub struct SimConfig {
     pub max_notifications: u32,
     /// Most rows the `event_history` table keeps; the oldest are dropped past it.
     pub event_history_capacity: u32,
+    /// Most records the command log keeps, the newest ones; `None` (the
+    /// default) keeps every record. For long batch runs that must not grow.
+    /// The state and its hashes do not depend on it. A run whose log dropped
+    /// records ([`CommandLog::dropped`] above zero) has no replay: writing one
+    /// is refused (`parva_save`), and so is a seek of a timeline that was
+    /// recording when records dropped (`parva_host`).
+    pub command_log_limit: Option<u32>,
 }
 
 impl Default for SimConfig {
@@ -131,6 +150,7 @@ impl Default for SimConfig {
             record_hashes: true,
             max_notifications: 1024,
             event_history_capacity: 4096,
+            command_log_limit: None,
         }
     }
 }
@@ -451,7 +471,11 @@ impl SimBuilder {
         let clock = Clock::new(self.calendar, self.config.start_day);
         clock.info_at(world.tick())?;
         world.bind_resources(self.resources);
+        // The simulation's history starts here, whatever the world was copied from.
+        world.set_logged_commands(0);
         let notes = Notes::new(self.config.max_notifications);
+        let mut command_log = CommandLog::new();
+        command_log.set_limit(self.config.command_log_limit);
         Ok(Sim {
             world,
             notes,
@@ -462,7 +486,7 @@ impl SimBuilder {
             commands: self.commands,
             invariants: self.invariants,
             queue: CommandQueue::default(),
-            command_log: CommandLog::new(),
+            command_log,
             hash_log: TickHashLog::new(),
             observers: Observers::default(),
             halted: false,
@@ -471,6 +495,8 @@ impl SimBuilder {
             shuffle: None,
             probe: None,
             verification: self.verification,
+            workers: None,
+            dispatch_threshold: MIN_SIDE_ROWS,
         })
     }
 }
@@ -495,6 +521,10 @@ pub struct Sim {
     shuffle: Option<Shuffle>,
     probe: Option<Probe>,
     verification: Verification,
+    /// The worker threads of the decide phase; `None` on one thread.
+    workers: Option<Workers>,
+    /// See [`Sim::set_dispatch_threshold`]. Not state.
+    dispatch_threshold: u64,
 }
 
 impl std::fmt::Debug for Sim {
@@ -671,6 +701,61 @@ impl Sim {
         self.shuffle
     }
 
+    /// Runs the decide systems of the next ticks on `threads` threads (see the
+    /// [module docs](self)); `1`, the default, runs them on the caller's thread
+    /// and keeps none. Above `1` the simulation owns that many worker threads.
+    /// Each due system is one task, so a tick is no faster than its longest
+    /// system.
+    ///
+    /// Handing work to the threads costs tens to hundreds of microseconds a
+    /// tick, so they are used only in a tick whose due decide systems declare
+    /// tables with at least 16384 rows beside those of the system with the most
+    /// (a staggered system counts its share of them). A smaller tick stays on
+    /// the caller's thread. Only rows count: systems that compute long over few
+    /// rows run one after the other. A tick on the threads can still be slower
+    /// than on one. Every tick stays on the caller's thread while a [`Probe`] is
+    /// installed ([`Sim::set_probe`]): what it is told depends on the order.
+    ///
+    /// A decide system on a worker finds nothing the caller's thread keeps for
+    /// itself: its thread locals, a log subscriber set for that thread only. Do
+    /// not hold the lock of a standard stream across a step: a system that
+    /// writes to it would wait for the caller, which waits for the system.
+    ///
+    /// # Errors
+    ///
+    /// [`ThreadsError`] for a number outside `1..=`[`MAX_THREADS`], or when the
+    /// threads cannot be started. The simulation keeps what it had.
+    pub fn set_threads(&mut self, threads: u32) -> Result<(), ThreadsError> {
+        if !(1..=MAX_THREADS).contains(&threads) {
+            return Err(ThreadsError::OutOfRange(threads));
+        }
+        if threads != self.threads() {
+            self.workers = match threads {
+                1 => None,
+                _ => Some(Workers::new(threads)?),
+            };
+        }
+        Ok(())
+    }
+
+    /// The threads the decide systems run on.
+    pub fn threads(&self) -> u32 {
+        self.workers.as_ref().map_or(1, Workers::threads)
+    }
+
+    /// **For tests.** Replaces the rows a tick needs beside its largest system
+    /// to go to the worker threads (16384, see [`Sim::set_threads`]); with `0`
+    /// every tick with two or more due decide systems goes there. A test of a
+    /// small game uses it to run its systems side by side at all. It chooses
+    /// only where the systems run: it is not state, and no result, hash, save
+    /// or replay depends on it. It does nothing on one thread. Not a setting
+    /// for players: nothing in the engine's command line or configuration
+    /// reaches it.
+    #[doc(hidden)]
+    pub fn set_dispatch_threshold(&mut self, rows: u64) {
+        self.dispatch_threshold = rows;
+    }
+
     /// Verifies the caches (see [`crate::verify`]) after every `every`-th tick;
     /// `0` switches it off.
     pub fn set_cache_verification(&mut self, every: u64) {
@@ -695,7 +780,9 @@ impl Sim {
     /// `commands` and `hashes` are the command log and the tick hash log as they
     /// stood at that state (the entries of the ticks before it, as the caller kept
     /// them: the state may be ahead of the simulation as well as behind it); the
-    /// simulation takes them as its logs.
+    /// simulation takes them as its logs. The state knows how many records its
+    /// history has: what `commands` and the limit leave out of them is counted
+    /// in [`CommandLog::dropped`].
     ///
     /// Everything that belongs to the ticks after it is dropped: the commands
     /// still waiting for a boundary, the notifications waiting for a drain, the
@@ -743,6 +830,10 @@ impl Sim {
                 .cloned()
                 .collect(),
         );
+        self.command_log.set_limit(self.config.command_log_limit);
+        // The records given may be what a bounded log still showed.
+        self.command_log.raise_total(self.world.logged_commands());
+        self.world.set_logged_commands(self.command_log.total());
         let mut log = TickHashLog::new();
         for entry in hashes.iter().filter(|entry| entry.tick < tick) {
             log.push(*entry);
@@ -791,12 +882,8 @@ impl Sim {
     pub fn apply_content_swap(&mut self, swap: ContentSwap) -> Result<(), SwapError> {
         self.check_content_swap(&swap)?;
         self.world.swap_resources(&swap);
-        let seq = self
-            .command_log
-            .sourced()
-            .filter(|(_, source)| *source == CommandSource::Engine)
-            .count() as u64;
-        self.command_log.push(
+        let seq = self.command_log.engine_total();
+        self.log_command(
             CommandRecord {
                 tick: self.world.tick(),
                 issuer: ENGINE_ISSUER,
@@ -810,14 +897,43 @@ impl Sim {
         Ok(())
     }
 
+    /// Logs a command, and notes in the world how long its history now is.
+    fn log_command(&mut self, record: CommandRecord, source: CommandSource) {
+        self.command_log.push(record, source);
+        self.world.set_logged_commands(self.command_log.total());
+    }
+
     /// Whether an error stopped the simulation.
     pub fn is_halted(&self) -> bool {
         self.halted
     }
 
-    /// Every command that reached a tick boundary.
+    /// Every command that reached a tick boundary (the newest ones, under
+    /// [`SimConfig::command_log_limit`]).
     pub fn command_log(&self) -> &CommandLog {
         &self.command_log
+    }
+
+    /// Changes [`SimConfig::command_log_limit`] of this simulation. Records past
+    /// a new limit are dropped at once.
+    pub fn set_command_log_limit(&mut self, limit: Option<u32>) {
+        self.config.command_log_limit = limit;
+        self.command_log.set_limit(limit);
+    }
+
+    /// The bytes the state and the logs hold (see [`SimMemory`]). Reads the
+    /// relation columns: a report to ask for now and then, not every tick.
+    pub fn memory(&self) -> SimMemory {
+        SimMemory {
+            world: self.world.memory(),
+            logs: LogMemory {
+                command_records: self.command_log.len() as u64,
+                command_records_dropped: self.command_log.dropped(),
+                command_bytes: self.command_log.memory_bytes(),
+                tick_hashes: self.hash_log.len() as u64,
+                tick_hash_bytes: self.hash_log.memory_bytes(),
+            },
+        }
     }
 
     /// The world hash after every completed tick.
@@ -1016,10 +1132,15 @@ impl Sim {
 
         self.observers.tick(tick, Boundary::Begin);
         self.attribution.mark(&self.world, tick, Writer::Engine);
+        self.observers.phase(TickPhase::Commands, Boundary::Begin);
         self.run_commands(&info, &mut report)?;
+        self.observers.phase(TickPhase::Commands, Boundary::End);
+        self.observers.phase(TickPhase::Events, Boundary::Begin);
         self.run_events(&info, &mut report)?;
+        self.observers.phase(TickPhase::Events, Boundary::End);
         self.run_systems(&info, &mut report)?;
 
+        self.observers.phase(TickPhase::Invariants, Boundary::Begin);
         self.world.advance_tick();
         let interval = self.config.invariant_interval;
         if interval != 0 && self.world.tick().is_multiple_of(interval) {
@@ -1027,7 +1148,10 @@ impl Sim {
                 .check(&self.world)
                 .map_err(|violation| TickError::Invariant { tick, violation })?;
         }
+        self.observers.phase(TickPhase::Invariants, Boundary::End);
+        self.observers.phase(TickPhase::Hash, Boundary::Begin);
         report.hash = self.world.hash();
+        self.observers.phase(TickPhase::Hash, Boundary::End);
         if self.verification.due(self.world.tick()) {
             self.verification
                 .check(&self.world)
@@ -1108,7 +1232,7 @@ impl Sim {
                             }),
                         );
                     }
-                    self.command_log.push(
+                    self.log_command(
                         CommandRecord {
                             tick: key.tick,
                             issuer: key.issuer,
@@ -1233,7 +1357,7 @@ impl Sim {
                 }),
             );
         }
-        self.command_log.push(
+        self.log_command(
             CommandRecord {
                 tick: key.tick,
                 issuer: key.issuer,
@@ -1335,6 +1459,7 @@ impl Sim {
             .collect();
 
         // Observe + Decide.
+        self.observers.phase(TickPhase::Decide, Boundary::Begin);
         let mut pending: Vec<PendingEffect> = Vec::new();
         let mut asked: Vec<PendingCommand> = Vec::new();
         if due
@@ -1342,36 +1467,72 @@ impl Sim {
             .any(|(system, _)| system.phase() == Phase::Decide)
         {
             let snapshot = self.world.snapshot();
-            for (system, slice) in &due {
-                let SystemFn::Decide(run) = system.run else {
-                    continue;
-                };
-                let ctx = DecideCtx {
-                    snapshot: &snapshot,
-                    access: system.access(),
+            // Set when a system failed or panicked on a worker.
+            let mut failed_on_workers = Vec::new();
+            // With a probe the systems report as they run: one after the other.
+            let tried = match &self.workers {
+                Some(workers) if self.probe.is_none() => decide_on_workers(
+                    workers,
+                    &mut self.observers,
+                    &snapshot,
                     info,
-                    slice: *slice,
-                    system: system.id(),
-                    seed: self.config.seed,
-                    probe: self.probe.as_ref(),
-                };
-                let mut sink = EffectSink::new(system.id());
-                self.observers
-                    .system(system.id(), system.name(), Stage::Decide, Boundary::Begin);
-                let ran = run(&ctx, &mut sink);
-                self.observers
-                    .system(system.id(), system.name(), Stage::Decide, Boundary::End);
-                ran.map_err(|source| TickError::System {
-                    name: system.name(),
-                    source,
-                })?;
-                let emitted = sink.into_emitted();
-                pending.extend(emitted.effects);
-                asked.extend(emitted.commands);
-                report.decide_systems_run += 1;
+                    self.config.seed,
+                    &due,
+                    self.dispatch_threshold,
+                )
+                .map_err(|failed| failed_on_workers = failed)
+                .ok(),
+                _ => None,
+            };
+            if let Some(tried) = tried {
+                for emitted in tried {
+                    pending.extend(emitted.effects);
+                    asked.extend(emitted.commands);
+                    report.decide_systems_run += 1;
+                }
+            } else {
+                for (system, slice) in &due {
+                    let SystemFn::Decide(run) = system.run else {
+                        continue;
+                    };
+                    let ctx = DecideCtx {
+                        snapshot: &snapshot,
+                        access: system.access(),
+                        info,
+                        slice: *slice,
+                        system: system.id(),
+                        seed: self.config.seed,
+                        probe: self.probe.as_ref(),
+                    };
+                    let mut sink = EffectSink::new(system.id());
+                    self.observers.system(
+                        system.id(),
+                        system.name(),
+                        Stage::Decide,
+                        Boundary::Begin,
+                    );
+                    let ran = run(&ctx, &mut sink);
+                    self.observers
+                        .system(system.id(), system.name(), Stage::Decide, Boundary::End);
+                    ran.map_err(|source| TickError::System {
+                        name: system.name(),
+                        source,
+                    })?;
+                    let emitted = sink.into_emitted();
+                    pending.extend(emitted.effects);
+                    asked.extend(emitted.commands);
+                    report.decide_systems_run += 1;
+                }
+                // Every system ran here, so what failed on a worker did so only
+                // there.
+                for system in failed_on_workers {
+                    self.observers.decide_repeated(system.id(), system.name());
+                }
             }
             // Dropped here: applying effects must not copy chunks the snapshot shares.
         }
+        self.observers.phase(TickPhase::Decide, Boundary::End);
+        self.observers.phase(TickPhase::Apply, Boundary::Begin);
 
         // Apply: effects in a total order, then the exclusive systems.
         pending.sort_by_key(|effect| (effect.system, effect.entity, effect.seq));
@@ -1418,6 +1579,8 @@ impl Sim {
                 .mark(&self.world, info.tick, Writer::Effects { system: id });
             check_event_access(&mut queue_mark, &self.world, &self.systems, id, info.tick)?;
         }
+        self.observers.phase(TickPhase::Apply, Boundary::End);
+        self.observers.phase(TickPhase::Exclusive, Boundary::Begin);
         // Registration order, unless shuffling reorders it (the only case that
         // builds a list).
         let shuffled: Option<Vec<&RegisteredSystem>> = self.shuffle.map(|shuffle| {
@@ -1479,7 +1642,11 @@ impl Sim {
             )?;
             report.exclusive_systems_run += 1;
         }
-        self.queue_internal_commands(info, asked)
+        self.observers.phase(TickPhase::Exclusive, Boundary::End);
+        self.observers.phase(TickPhase::Queue, Boundary::Begin);
+        self.queue_internal_commands(info, asked)?;
+        self.observers.phase(TickPhase::Queue, Boundary::End);
+        Ok(())
     }
 
     /// Queues the commands decide systems asked for at the next tick boundary,
@@ -1534,6 +1701,103 @@ impl Sim {
         }
         Ok(())
     }
+}
+
+/// One due decide system, to be run on a worker.
+struct DecideJob<'a> {
+    system: &'a RegisteredSystem,
+    run: DecideFn,
+    slice: Slice,
+    span: Option<Box<dyn SystemSpan>>,
+}
+
+/// The rows of the tables `system` declares, its share of them when staggered.
+fn declared_rows(snapshot: &Snapshot, system: &RegisteredSystem, slice: Slice) -> u64 {
+    let rows: u64 = system
+        .access()
+        .tables()
+        .map(|table| snapshot.as_world().live_rows(table))
+        .sum();
+    rows / slice.count().max(1)
+}
+
+/// Runs the due decide systems on the workers and returns what each emitted, in
+/// registration order, after telling the observer of them in that order.
+///
+/// An error, with the observer told of no stage, when the caller has to run them
+/// one by one: empty when the tick is not worth the workers, otherwise the
+/// systems that failed or panicked on one.
+fn decide_on_workers<'a>(
+    workers: &Workers,
+    observers: &mut Observers,
+    snapshot: &Snapshot,
+    info: &TickInfo,
+    seed: u64,
+    due: &[(&'a RegisteredSystem, Slice)],
+    threshold: u64,
+) -> Result<Vec<Emitted>, Vec<&'a RegisteredSystem>> {
+    let rows = due
+        .iter()
+        .filter(|(system, _)| system.phase() == Phase::Decide)
+        .map(|&(system, slice)| declared_rows(snapshot, system, slice));
+    if !worth_dispatching(rows, threshold) {
+        return Err(Vec::new());
+    }
+    let mut jobs: Vec<DecideJob<'a>> = due
+        .iter()
+        .filter_map(|&(system, slice)| match system.run {
+            SystemFn::Decide(run) => Some(DecideJob {
+                system,
+                run,
+                slice,
+                span: None,
+            }),
+            SystemFn::Exclusive(_) => None,
+        })
+        .collect();
+    for job in &mut jobs {
+        job.span = observers.decide_span(job.system.id(), job.system.name());
+    }
+    let tried = workers.try_all(&mut jobs, |job| {
+        let ctx = DecideCtx {
+            snapshot,
+            access: job.system.access(),
+            info,
+            slice: job.slice,
+            system: job.system.id(),
+            seed,
+            probe: None,
+        };
+        let mut sink = EffectSink::new(job.system.id());
+        if let Some(span) = job.span.as_mut() {
+            span.boundary(Boundary::Begin);
+        }
+        let ran = (job.run)(&ctx, &mut sink);
+        if let Some(span) = job.span.as_mut() {
+            span.boundary(Boundary::End);
+        }
+        ran.ok()?;
+        Some(sink.into_emitted())
+    });
+    if tried.iter().any(Option::is_none) {
+        return Err(jobs
+            .iter()
+            .zip(&tried)
+            .filter(|(_, emitted)| emitted.is_none())
+            .map(|(job, _)| job.system)
+            .collect());
+    }
+    for job in jobs {
+        match job.span {
+            Some(span) => span.join(),
+            None => {
+                let (id, name) = (job.system.id(), job.system.name());
+                observers.system(id, name, Stage::Decide, Boundary::Begin);
+                observers.system(id, name, Stage::Decide, Boundary::End);
+            }
+        }
+    }
+    Ok(tried.into_iter().flatten().collect())
 }
 
 /// What the effects of one entity take from the allocators the engine hands out

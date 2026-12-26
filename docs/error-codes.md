@@ -11,14 +11,14 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | Exit code | Name | Meaning |
 |---|---|---|
 | `0` | `ok` | the command did what it was asked to |
-| `1` | `failure` | the game could not set up, a tick failed, or an internal error occurred |
+| `1` | `failure` | the game could not set up, a tick failed, a rule test or a lab expectation does not hold, or an internal error occurred |
 | `2` | `usage` | the command line is wrong |
 | `3` | `input` | a file or directory could not be read or written |
 | `4` | `content` | the content has errors |
 | `5` | `container` | a save, replay or trace is corrupt, unsupported, or does not belong to this game or content |
 | `6` | `diverged` | a replay did not reproduce: the simulation diverged from the recording |
 | `7` | `map` | the map source was rejected |
-| `8` | `budget` | a performance budget was exceeded |
+| `8` | `budget` | a performance or memory budget was exceeded, or a memory gate had nothing to judge |
 
 `0` always and only means success. A script can branch on the number; an agent can read the code.
 
@@ -40,11 +40,18 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `io.read_failed` | `3` (input) | a file could not be read |
 | `io.would_overwrite` | `2` (usage) | an output file exists already; pass `--force` to replace it |
 | `io.write_failed` | `3` (input) | a file could not be written |
+| `lab.expectation_failed` | `1` (failure) | one or more expectations of the experiment do not hold; the result and the details say which |
+| `lab.invalid_experiment` | `3` (input) | an experiment file is not valid; the message and the details say where |
+| `lab.memory_gate_failed` | `8` (budget) | the memory gate of the experiment does not hold: the resident set grows faster than allowed, or the runs have no samples to judge; `result.memory` says which |
+| `lab.output_mismatch` | `3` (input) | a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only |
+| `lab.seed_failed` | `1` (failure) | one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it |
+| `mcp.directory_invalid` | `3` (input) | a read root or the work directory of `mcp` cannot be used: it is not a directory, or the work directory is or holds a read root |
 | `mode.dev_only` | `2` (usage) | a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev` |
 | `query.invalid_expression` | `2` (usage) | a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where |
 | `query.rejected` | `2` (usage) | the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range |
 | `replay.commands_differ` | `6` (diverged) | the commands that ran differ from the recorded log |
 | `replay.diverged` | `6` (diverged) | a tick hash differs from the recording |
+| `replay.log_incomplete` | `1` (failure) | the command log is bounded and had dropped records, so no replay of the run can be written |
 | `replay.start_failed` | `5` (container) | the replay could not be started from its recorded start state |
 | `replay.swap_failed` | `5` (container) | a content swap of the replay could not be redone: its content is not embedded or does not build, or the game cannot bind it |
 | `rules.test_failed` | `1` (failure) | one or more rule tests did not hold; the result says which and why |
@@ -75,12 +82,15 @@ Notes:
 - `replay.diverged` and `replay.commands_differ` mean the replay did not reproduce. `sandbox bisect` is the tool that finds out where; bisect itself exits `0` when it finds a divergence, because that is its result.
 - `query.invalid_expression` carries `details.rule_code` (a `rules.*` code), `message`, `line` and `column` of the offending part of the expression; `query.rejected` and `state.tick_out_of_range` name what was refused.
 - `state.needs_replay` and `state.tick_out_of_range` come from the commands that read a state (`inspect`, `query`, `diff`, `explain`): a save is one state at one tick, a replay is played to the tick asked for, and never more than `4000000` ticks (the most `run --ticks` accepts; `bisect` holds the same ceiling).
+- `replay.log_incomplete` comes from `run --replay-out` of a game that bounds its command log (`SimConfig::command_log_limit`) once records have dropped out: no replay file is written, and a failed run reports it in `details.replay_error`.
 - `replay.swap_failed` is a replay of a run that swapped content (a development run) whose swap cannot be redone here: the replay was recorded without the content bundle, the bundle does not build, or the game does not bind content (`Game::bind_content`). A panic inside `bind_content` is the game's bug and is `game.panicked`, not this.
 - `config.*` and `mode.dev_only` are the errors of the engine configuration (the `config.jsonc` file, `--set`, `--data-dir`) and of the development tools: `run` refuses `--shuffle-order`, `--verify-caches`, `--watch-content`, `--replay-content`, `--inject-fault` and a `dev.*` setting in release mode.
-- `io.would_overwrite` comes from `run` (`--replay-out`, `--save-out`, `--trace-out`) and `bake-map` (`--out`) when the file exists and `--force` is absent; `details` names the `path` and its `kind`. Nothing was run.
+- `io.would_overwrite` comes from `run` (`--replay-out`, `--save-out`, `--trace-out`), `bake-map` and `gen-map` (`--out`) when the file exists and `--force` is absent; `details` names the `path` and its `kind`. Nothing was run.
 - A failed `run` writes a crash bundle into the data directory (unless `recovery.enabled` is `false`): `details.crash_bundle` names its `directory`, `failed_tick` and `recovery_tick`, or `details.crash_bundle_error` says why there is none. A fault injected with `--inject-fault` is marked `details.injected`; it is not part of the simulation, so the replay in its bundle ends before that tick and replaying it exits `0`. The bundle of a real failure replays the failing tick and reproduces it.
 - `swap.*` are the reasons a changed content file is not swapped into a `run --watch-content`. They are reported in `result.watch.errors` and do not fail the run, which goes on with the content it had.
 - `rules.test_failed` comes with a `result` listing every test; `rules.test_invalid` names the file, line and column.
+- `lab.invalid_experiment` names `file:line:column` in its message and carries `details.file`, `line`, `column`, `message` and, for an expression, `rule_code` (a `rules.*` code); nothing was run or written. `lab.seed_failed` comes with the `result` of the call, and so does `lab.expectation_failed`, whose `details.broken` lists the expectations of `lab report` that do not hold. `lab.memory_gate_failed` comes with the `result` of `lab report` too, and `details.memory` is its `result.memory`; a report with a broken expectation and a failed gate answers `lab.expectation_failed`.
+- `mcp.directory_invalid` is the only failure `mcp` reports in an envelope besides a bad command line: it serves its client only once its directories are usable. What a tool call runs into afterwards is either the envelope of the command it ran, with its own code, or a plain text result of the server (a refused path or ceiling, a command it had to kill).
 - `game.panicked` is a bug in the game's own code (its simulation builder, content compiler, save registry or `bind_content`); `internal.error` is a bug in the tool.
 
 ## Validate diagnostics

@@ -135,6 +135,12 @@ pub const REPLAY_COMMANDS: ErrorCode = entry(
     exit::DIVERGED,
     "the commands that ran differ from the recorded log",
 );
+/// A replay cannot be written: the command log it would be made from is not whole.
+pub const REPLAY_INCOMPLETE_LOG: ErrorCode = entry(
+    "replay.log_incomplete",
+    exit::FAILURE,
+    "the command log is bounded and had dropped records, so no replay of the run can be written",
+);
 /// The map source is invalid.
 pub const BAKE_REJECTED: ErrorCode = entry(
     "bake.rejected",
@@ -267,6 +273,42 @@ pub const STATE_TICK_RANGE: ErrorCode = entry(
     exit::USAGE,
     "the requested tick is outside the range the file spans, or too many ticks away for a command to play",
 );
+/// A report whose distributions are outside what the experiment expects.
+pub const LAB_EXPECTATION_FAILED: ErrorCode = entry(
+    "lab.expectation_failed",
+    exit::FAILURE,
+    "one or more expectations of the experiment do not hold; the result and the details say which",
+);
+/// An experiment file of the laboratory that cannot be used.
+pub const LAB_INVALID_EXPERIMENT: ErrorCode = entry(
+    "lab.invalid_experiment",
+    exit::INPUT,
+    "an experiment file is not valid; the message and the details say where",
+);
+/// A soak whose memory grows faster than the experiment allows.
+pub const LAB_MEMORY_GATE_FAILED: ErrorCode = entry(
+    "lab.memory_gate_failed",
+    exit::BUDGET,
+    "the memory gate of the experiment does not hold: the resident set grows faster than allowed, or the runs have no samples to judge; `result.memory` says which",
+);
+/// A laboratory's directory that cannot be used: other runs, or none.
+pub const LAB_OUTPUT_MISMATCH: ErrorCode = entry(
+    "lab.output_mismatch",
+    exit::INPUT,
+    "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only",
+);
+/// A seed of a lab run that did not reach the end.
+pub const LAB_SEED_FAILED: ErrorCode = entry(
+    "lab.seed_failed",
+    exit::FAILURE,
+    "one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it",
+);
+/// `mcp` cannot serve the directories it was given.
+pub const MCP_DIRECTORY: ErrorCode = entry(
+    "mcp.directory_invalid",
+    exit::INPUT,
+    "a read root or the work directory of `mcp` cannot be used: it is not a directory, or the work directory is or holds a read root",
+);
 /// A bug in the tool.
 pub const INTERNAL: ErrorCode = entry(
     "internal.error",
@@ -290,11 +332,18 @@ pub const CATALOGUE: &[ErrorCode] = &[
     IO_READ,
     IO_OVERWRITE,
     IO_WRITE,
+    LAB_EXPECTATION_FAILED,
+    LAB_INVALID_EXPERIMENT,
+    LAB_MEMORY_GATE_FAILED,
+    LAB_OUTPUT_MISMATCH,
+    LAB_SEED_FAILED,
+    MCP_DIRECTORY,
     MODE_DEV_ONLY,
     QUERY_EXPRESSION,
     QUERY_REJECTED,
     REPLAY_COMMANDS,
     REPLAY_DIVERGED,
+    REPLAY_INCOMPLETE_LOG,
     REPLAY_START,
     REPLAY_SWAP,
     RULES_TEST_FAILED,

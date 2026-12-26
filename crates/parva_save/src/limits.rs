@@ -34,13 +34,19 @@ pub struct Limits {
     /// sections of a save and for the ids of all its content kinds, 32 times for
     /// the option ids of an `option_ids/<kind>` section.
     pub max_list_names: u64,
-    /// Most queued events a save may carry.
+    /// Most queued events a save may carry: a world that queues more cannot
+    /// be saved, and a file that declares more is refused before its event
+    /// section is inflated. Loading this many events without payloads takes
+    /// under 200 MB; payloads come on top of that and are bounded by the
+    /// length of the section (`max_section_len`), not by this ceiling.
     pub max_events: u64,
     /// Largest event sequence counter a save may carry (a sanity ceiling: the
     /// counter only grows, one per event ever scheduled).
     pub max_event_seq: u64,
     /// Most command log records a replay may carry.
     pub max_records: u64,
+    /// Most content swaps a replay may carry, and so most embedded contents.
+    pub max_swaps: u64,
     /// Longest single command or event payload, in bytes.
     pub max_payload_len: u64,
     /// Longest bookkeeping section (a table's column declarations, replay
@@ -90,9 +96,11 @@ impl Default for Limits {
             max_rows: 1 << 24,
             // `parva_content::limits::MAX_DEFINITIONS`.
             max_list_names: 1 << 18,
-            max_events: 1 << 24,
+            max_events: 1 << 20,
             max_event_seq: 1 << 62,
             max_records: 1 << 24,
+            // A swap is a development-time content reload.
+            max_swaps: 1 << 16,
             max_payload_len: 1 << 24,
             max_meta_len: 1 << 20,
             max_dump_cells: 1 << 25,

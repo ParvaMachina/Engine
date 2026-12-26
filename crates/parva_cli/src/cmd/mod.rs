@@ -4,9 +4,9 @@
 //!
 //! - a game's binary calls [`run_game`]: `run`, `validate`, `replay`, `bisect`,
 //!   `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`,
-//!   `schema`, `bench`, all of which need the game;
-//! - the `parva` binary calls [`run_tools`]: `bake-map`, `save-dump` and the
-//!   game-independent parts of `schema`.
+//!   `schema`, `bench`, `lab`, `mcp`, all of which need the game;
+//! - the `parva` binary calls [`run_tools`]: `bake-map`, `gen-map`, `save-dump`
+//!   and the game-independent parts of `schema`.
 //!
 //! Every command takes `--format text|json` (default `text`), never prompts,
 //! and ends with a documented [exit code](crate::exit).
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use parva_content::{ContentDb, Diagnostic, Diagnostics, DiskSource, Vfs};
 use parva_save::{SaveError, SaveIdentity};
+use parva_sim::{MAX_THREADS, Sim};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -30,13 +31,19 @@ pub mod bake_map;
 pub mod bench;
 pub mod bisect;
 pub mod capabilities;
-mod cells;
+pub(crate) mod cells;
 mod columns;
 pub mod diff;
 pub mod explain;
 mod explain_events;
+pub mod gen_map;
 mod hosted;
 pub mod inspect;
+pub mod lab;
+pub mod mcp;
+mod mcp_child;
+mod mcp_paths;
+pub mod memory;
 mod outputs;
 mod playback;
 pub mod query;
@@ -101,12 +108,38 @@ pub struct ContentArgs {
     pub content: Vec<PathBuf>,
 }
 
+/// The thread count of the commands that run a simulation.
+#[derive(Args, Clone, Copy, Debug)]
+pub struct ThreadsArgs {
+    /// Threads the decide systems run on (1 to 256); the hashes do not depend on
+    /// it.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_THREADS))
+    )]
+    pub threads: u32,
+}
+
+impl ThreadsArgs {
+    /// Gives `sim` its worker threads.
+    pub(crate) fn apply_to(self, sim: &mut Sim) -> Result<(), CliError> {
+        sim.set_threads(self.threads)
+            .map_err(|error| CliError::new(codes::INTERNAL, error.to_string()))
+    }
+}
+
 /// The commands of a game's binary.
 #[derive(Parser, Debug)]
 #[command(about = "Run, check and debug a game headlessly", version)]
 struct GameCli {
     #[command(flatten)]
     global: Global,
+    /// Ends the command when its stdin ends. `mcp` gives it to the commands it
+    /// starts, so that none outlives the server.
+    #[arg(long, global = true, hide = true)]
+    exit_on_stdin_eof: bool,
     #[command(subcommand)]
     command: GameCommand,
 }
@@ -137,6 +170,10 @@ enum GameCommand {
     Schema(schema::SchemaArgs),
     /// Time the simulation tick by tick.
     Bench(bench::BenchArgs),
+    /// Measure many seeds of the game: the balance laboratory.
+    Lab(lab::LabArgs),
+    /// Serve the game to an agent over stdio (Model Context Protocol).
+    Mcp(mcp::McpArgs),
 }
 
 /// The commands of the `parva` binary.
@@ -153,6 +190,8 @@ struct ToolCli {
 enum ToolCommand {
     /// Bake a map source directory into a map artifact.
     BakeMap(bake_map::BakeMapArgs),
+    /// Generate a synthetic map of any province count and bake it.
+    GenMap(gen_map::GenMapArgs),
     /// Print a save or replay file as JSON.
     SaveDump(save_dump::SaveDumpArgs),
     /// Print a published schema: command output and error codes.
@@ -170,6 +209,9 @@ where
         Ok(cli) => cli,
         Err(code) => return code,
     };
+    if cli.exit_on_stdin_eof {
+        mcp_child::exit_with_stdin();
+    }
     let log_level = cli.global.log_level;
     init_logging(log_level);
     let format = cli.global.format;
@@ -186,6 +228,12 @@ where
         GameCommand::Capabilities(_) => "capabilities",
         GameCommand::Schema(_) => "schema",
         GameCommand::Bench(_) => "bench",
+        GameCommand::Lab(args) => match args.command {
+            lab::LabCommand::Run(_) => "lab-run",
+            lab::LabCommand::Report(_) => "lab-report",
+            lab::LabCommand::Compare(_) => "lab-compare",
+        },
+        GameCommand::Mcp(_) => "mcp",
     };
     contain(name, format, io, |io| {
         let game = &Guarded(game);
@@ -206,12 +254,24 @@ where
             }
             GameCommand::Schema(args) => emit("schema", format, schema::run(Some(game), &args), io),
             GameCommand::Bench(args) => emit("bench", format, bench::run(game, &args), io),
+            GameCommand::Lab(args) => match args.command {
+                lab::LabCommand::Run(args) => emit(name, format, lab::run(game, &args), io),
+                lab::LabCommand::Report(args) => {
+                    emit(name, format, lab::run_report(game, &args), io)
+                }
+                lab::LabCommand::Compare(args) => {
+                    emit(name, format, lab::run_compare(game, &args), io)
+                }
+            },
+            // Its commands are processes of their own; the server itself needs
+            // nothing of the game.
+            GameCommand::Mcp(args) => mcp::run(&args, format, io),
         }
     })
 }
 
 /// The commands of a game's binary, for naming the command of a usage error.
-const GAME_COMMANDS: [&str; 12] = [
+const GAME_COMMANDS: [&str; 14] = [
     "run",
     "validate",
     "replay",
@@ -224,10 +284,12 @@ const GAME_COMMANDS: [&str; 12] = [
     "capabilities",
     "schema",
     "bench",
+    "lab",
+    "mcp",
 ];
 
 /// The commands of the `parva` binary.
-const TOOL_COMMANDS: [&str; 3] = ["bake-map", "save-dump", "schema"];
+const TOOL_COMMANDS: [&str; 4] = ["bake-map", "gen-map", "save-dump", "schema"];
 
 /// Runs the `parva` binary's command line; returns the process exit code.
 pub fn run_tools<I, T>(args: I, io: &mut Io<'_>) -> u8
@@ -244,11 +306,13 @@ where
     let format = cli.global.format;
     let name = match &cli.command {
         ToolCommand::BakeMap(_) => "bake-map",
+        ToolCommand::GenMap(_) => "gen-map",
         ToolCommand::SaveDump(_) => "save-dump",
         ToolCommand::Schema(_) => "schema",
     };
     contain(name, format, io, |io| match cli.command {
         ToolCommand::BakeMap(args) => emit("bake-map", format, bake_map::run(&args), io),
+        ToolCommand::GenMap(args) => emit("gen-map", format, gen_map::run(&args), io),
         ToolCommand::SaveDump(args) => emit("save-dump", format, save_dump::run(&args), io),
         ToolCommand::Schema(args) => emit("schema", format, schema::run(None, &args), io),
     })
@@ -284,13 +348,25 @@ fn parse<P: Parser>(args: &[OsString], known: &[&str], io: &mut Io<'_>) -> Resul
 }
 
 /// The command a command line that did not parse was aimed at: the first
-/// argument that names one, else `parse`.
+/// argument that names one, else `parse`. `lab` only groups commands, which are
+/// named after both words.
 fn command_from<'a>(args: &[OsString], known: &[&'a str]) -> &'a str {
-    args.iter()
-        .skip(1)
+    let mut rest = args.iter().skip(1);
+    let name = rest
         .find_map(|arg| known.iter().find(|name| arg.to_string_lossy() == **name))
-        .copied()
-        .unwrap_or("parse")
+        .copied();
+    match name {
+        Some("lab") => rest
+            .find_map(|arg| match arg.to_str() {
+                Some("run") => Some("lab-run"),
+                Some("report") => Some("lab-report"),
+                Some("compare") => Some("lab-compare"),
+                _ => None,
+            })
+            .unwrap_or("parse"),
+        None => "parse",
+        Some(name) => name,
+    }
 }
 
 /// The `--format` asked for on a command line that did not parse.

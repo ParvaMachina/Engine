@@ -3,7 +3,8 @@
 //  * vs_quad / fs_quad: one instanced quad per rectangle. Kind 0 is a (rounded, bordered)
 //    rectangle, kind 1 a glyph sampled from an R8 coverage atlas, kind 2 an image sampled from a
 //    premultiplied RGBA texture and tinted. Every instance carries its own clip rectangle, so
-//    the whole UI is one draw call whatever the clip regions.
+//    the whole UI is one draw call whatever the clip regions. params.w turns the quad about its
+//    centre (glyphs of text set along a curve).
 //  * vs_mesh / fs_mesh: indexed triangles with premultiplied vertex colours (lines, egui
 //    meshes), multiplied by the bound texture.
 //
@@ -35,7 +36,8 @@ struct Instance {
     @location(3) color: vec4<f32>,
     @location(4) clip: vec4<f32>,
     @location(5) border_color: vec4<f32>,
-    // x: corner radius, y: border width, z: kind (0 rect, 1 glyph, 2 image)
+    // x: corner radius, y: border width, z: kind (0 rect, 1 glyph, 2 image), w: angle in radians,
+    // clockwise on screen
     @location(6) params: vec4<f32>,
 }
 
@@ -58,7 +60,16 @@ fn vs_quad(@builtin(vertex_index) vertex: u32, inst: Instance) -> QuadOut {
     );
     let corner = corners[vertex];
     var out: QuadOut;
-    out.position = to_ndc(inst.pos + corner * inst.size);
+    var px = inst.pos + corner * inst.size;
+    if (inst.params.w != 0.0) {
+        // Positions grow downwards, so this turns clockwise on screen.
+        let centre = inst.pos + inst.size * 0.5;
+        let offset = px - centre;
+        let c = cos(inst.params.w);
+        let s = sin(inst.params.w);
+        px = centre + vec2<f32>(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+    }
+    out.position = to_ndc(px);
     out.local = corner * inst.size;
     out.uv = mix(inst.uv.xy, inst.uv.zw, corner);
     out.size = inst.size;

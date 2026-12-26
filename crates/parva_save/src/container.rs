@@ -9,7 +9,10 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::marker::PhantomData;
 use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 
 use crate::codec::{Codec, compress};
 use crate::error::SaveError;
@@ -288,6 +291,28 @@ impl SectionReader<'_> {
         inflate(entry, stored)
     }
 
+    /// The first [`PREFIX_LEN`] bytes of section `name`, without inflating
+    /// the rest: what a count at the head of a section is checked by before
+    /// the memory for all of it is taken. `None` when the section is missing,
+    /// shorter or broken; reading it in full then says why.
+    pub(crate) fn prefix(&self, name: &str) -> Option<[u8; PREFIX_LEN]> {
+        let entry = self.container.header.section(name)?;
+        if entry.stored_len > self.container.limits.max_stored_section_len {
+            return None;
+        }
+        let stored = stored_bytes(&self.container.bytes, entry).ok()?;
+        match entry.codec {
+            Codec::Raw => stored.first_chunk().copied(),
+            Codec::Zstd => {
+                let mut prefix = [0; PREFIX_LEN];
+                let mut decoder = zstd::stream::read::Decoder::new(stored).ok()?;
+                decoder.read_exact(&mut prefix).ok()?;
+                Some(prefix)
+            }
+            Codec::Lz4 => lz4_prefix(stored),
+        }
+    }
+
     /// The inflated bytes of section `name`, which must be exactly `len` long.
     /// A section that declares another length is refused before it is inflated.
     pub fn exact_bytes(&self, name: &str, len: u64) -> Result<Vec<u8>, SaveError> {
@@ -317,6 +342,52 @@ impl SectionReader<'_> {
     ) -> Result<T, SaveError> {
         let bytes = self.bytes(name, max_len)?;
         self.decode(name, &bytes, count)
+    }
+
+    /// As [`SectionReader::postcard`] for a payload that is a `Vec` of `K`
+    /// records, which are kept encoded instead of deserialised into one: every
+    /// record is read once to check it, and the section's bytes become the
+    /// buffer they are read from again.
+    pub(crate) fn packed<K: Kind>(
+        &self,
+        name: &str,
+        max_len: u64,
+        count: Count,
+    ) -> Result<Packed<K>, SaveError> {
+        let mut bytes = self.bytes(name, max_len)?;
+        let declared = leading_count(name, &bytes)?;
+        if declared > count.max {
+            return Err(SaveError::limit(
+                format!("elements in section `{name}`"),
+                count.max,
+                declared,
+            ));
+        }
+        self.charge(declared.saturating_mul(count.dump_values_each))?;
+        let malformed = |error: postcard::Error| SaveError::malformed(name, error);
+        let (_, records) = postcard::take_from_bytes::<u64>(&bytes).map_err(malformed)?;
+        let prefix = bytes.len() - records.len();
+        let mut rest = records;
+        // A record takes at least a byte, so a count past the bytes ends early.
+        let mut len = 0usize;
+        for _ in 0..declared {
+            rest = postcard::take_from_bytes::<K::Record<'_>>(rest)
+                .map_err(malformed)?
+                .1;
+            len += 1;
+        }
+        if !rest.is_empty() {
+            return Err(SaveError::malformed(
+                name,
+                "trailing bytes after the payload",
+            ));
+        }
+        bytes.drain(..prefix);
+        Ok(Packed {
+            bytes,
+            len,
+            kind: PhantomData,
+        })
     }
 
     /// As [`SectionReader::postcard`], for a payload whose elements hold lists:
@@ -383,6 +454,84 @@ impl SectionReader<'_> {
     }
 }
 
+/// What a [`Packed`] buffer holds: the borrowed form of its records.
+pub(crate) trait Kind {
+    /// One record, borrowing what it can from the buffer.
+    type Record<'a>: Serialize + Deserialize<'a>;
+}
+
+/// Records kept in their `postcard` encoding, back to back. Filled by
+/// [`Packed::push`] or, from a file, by [`SectionReader::packed`], so it only
+/// ever holds records that decode.
+pub(crate) struct Packed<K> {
+    bytes: Vec<u8>,
+    len: usize,
+    kind: PhantomData<K>,
+}
+
+impl<K> Clone for Packed<K> {
+    fn clone(&self) -> Self {
+        Packed {
+            bytes: self.bytes.clone(),
+            len: self.len,
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<K> Default for Packed<K> {
+    fn default() -> Self {
+        Packed {
+            bytes: Vec::new(),
+            len: 0,
+            kind: PhantomData,
+        }
+    }
+}
+
+/// Appends to a vector that stays borrowed.
+struct Append<'a>(&'a mut Vec<u8>);
+
+impl Extend<u8> for Append<'_> {
+    fn extend<I: IntoIterator<Item = u8>>(&mut self, bytes: I) {
+        self.0.extend(bytes);
+    }
+}
+
+impl<K: Kind> Packed<K> {
+    /// Number of records.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Appends `record`.
+    pub(crate) fn push(&mut self, record: &K::Record<'_>) {
+        let before = self.bytes.len();
+        // Writing integers, strings and byte strings into memory cannot fail;
+        // should it ever, the buffer keeps what it had.
+        match postcard::to_extend(record, Append(&mut self.bytes)) {
+            Ok(_) => self.len += 1,
+            Err(_) => self.bytes.truncate(before),
+        }
+    }
+
+    /// The record that starts at byte `offset`, and where the next one starts.
+    pub(crate) fn read(&self, offset: usize) -> Option<(K::Record<'_>, usize)> {
+        let rest = self.bytes.get(offset..).filter(|rest| !rest.is_empty())?;
+        let (record, after) = postcard::take_from_bytes(rest).ok()?;
+        Some((record, self.bytes.len() - after.len()))
+    }
+
+    /// The `postcard` payload of a `Vec` of these records: the count, then them.
+    pub(crate) fn to_section(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.bytes.len() + 10);
+        // The count is a `u64`; writing it into memory cannot fail.
+        let _ = postcard::to_extend(&(self.len as u64), Append(&mut out));
+        out.extend_from_slice(&self.bytes);
+        out
+    }
+}
+
 /// Walks a `Vec` of elements that end in a `Vec<String>`, allocating nothing, and
 /// refuses it when the inner lists declare more than `lists.max_total` strings
 /// together. An outer count above `max_elements` is left to the caller's check.
@@ -443,6 +592,61 @@ fn leading_count(section: &str, bytes: &[u8]) -> Result<u64, SaveError> {
         section,
         "the element count is not a valid varint",
     ))
+}
+
+/// How much of a section [`SectionReader::prefix`] gives.
+pub(crate) const PREFIX_LEN: usize = 16;
+
+/// The first bytes an lz4 block decodes to. The block decoder of `lz4_flex`
+/// only fills a buffer that holds all of them, so the sequences are followed
+/// here until the prefix is full; nothing past it is read.
+fn lz4_prefix(mut block: &[u8]) -> Option<[u8; PREFIX_LEN]> {
+    fn byte(block: &mut &[u8]) -> Option<u8> {
+        let (first, rest) = block.split_first()?;
+        *block = rest;
+        Some(*first)
+    }
+    /// A length of the token, continued by further bytes while they are full.
+    fn length(block: &mut &[u8], nibble: u8) -> Option<usize> {
+        let mut length = usize::from(nibble);
+        if nibble == 15 {
+            loop {
+                let more = byte(block)?;
+                length = length.saturating_add(usize::from(more));
+                if more != u8::MAX {
+                    break;
+                }
+            }
+        }
+        Some(length)
+    }
+
+    let mut prefix = [0; PREFIX_LEN];
+    let mut filled = 0;
+    loop {
+        let token = byte(&mut block)?;
+        let literals = length(&mut block, token >> 4)?;
+        let take = literals.min(PREFIX_LEN - filled);
+        prefix[filled..filled + take].copy_from_slice(block.get(..take)?);
+        filled += take;
+        if filled == PREFIX_LEN {
+            return Some(prefix);
+        }
+        block = block.get(literals..)?;
+        let offset = usize::from(u16::from_le_bytes([byte(&mut block)?, byte(&mut block)?]));
+        if offset == 0 || offset > filled {
+            return None;
+        }
+        // A match is at least four bytes and may run into its own output.
+        let matched = length(&mut block, token & 15)?.saturating_add(4);
+        for _ in 0..matched.min(PREFIX_LEN - filled) {
+            prefix[filled] = prefix[filled - offset];
+            filled += 1;
+        }
+        if filled == PREFIX_LEN {
+            return Some(prefix);
+        }
+    }
 }
 
 /// Inflates `stored` into exactly the `raw_len` the (already ceiling-checked)
@@ -549,4 +753,57 @@ fn verify_layout(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PREFIX_LEN, lz4_prefix};
+
+    /// The prefix of a block is the first bytes it was compressed from, through
+    /// literals of any length and matches that run into their own output.
+    #[test]
+    fn the_prefix_of_an_lz4_block_is_the_head_of_what_it_holds() {
+        let mut state = 1u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state >> 33
+        };
+        for round in 0..2_000u64 {
+            let alphabet = 1 + round % 7;
+            let period = 1 + next() % 20;
+            let random = next() % 40;
+            let data: Vec<u8> = (0..16 + next() % 600)
+                .map(|at| {
+                    if at < random {
+                        next() as u8
+                    } else if round % 2 == 0 {
+                        (at % period) as u8
+                    } else {
+                        (next() % alphabet) as u8
+                    }
+                })
+                .collect();
+            let block = lz4_flex::block::compress(&data);
+            assert_eq!(
+                lz4_prefix(&block).as_ref(),
+                data.first_chunk::<PREFIX_LEN>(),
+                "{data:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_or_broken_lz4_block_has_no_prefix() {
+        assert_eq!(lz4_prefix(&lz4_flex::block::compress(b"short")), None);
+        let block = lz4_flex::block::compress(&[7; 100]);
+        for end in 0..4 {
+            assert_eq!(lz4_prefix(&block[..end]), None);
+        }
+        // A match before anything was written.
+        assert_eq!(lz4_prefix(&[0x00, 1, 0]), None);
+        // A length that never ends.
+        assert_eq!(lz4_prefix(&[0xF0, 255, 255, 255]), None);
+    }
 }

@@ -1,0 +1,149 @@
+//! The map of a stress world, read once from a baked artifact, and the route search over it.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use parva_content::Fingerprint;
+use parva_map::{
+    BakedMap, FormatError, MapGraph, Mobility, NavMap, NavOverrides, NavProfile, NavQuery,
+    Passability, PathCache, ProvinceKind, Traversal,
+};
+use parva_sim::Resource;
+
+/// The terrain attribute that scales the cost of a march, in thousandths.
+const MARCH_COST_ATTR: &str = "march_permille";
+
+/// A decoded map and what the world looks up in it.
+#[derive(Debug)]
+pub struct StressMap {
+    graph: &'static MapGraph,
+    nav: NavMap<'static>,
+    profile: NavProfile,
+    passability: Passability,
+    overrides: NavOverrides,
+    fingerprint: [u8; 32],
+    /// Rows of the passable land provinces, ascending.
+    land: Vec<u32>,
+    /// `neighbours[offsets[row]..offsets[row + 1]]` are the rows an army can march to.
+    offsets: Vec<usize>,
+    neighbours: Vec<u32>,
+}
+
+impl StressMap {
+    /// Decodes a baked map.
+    ///
+    /// The province graph lives as long as the process: the route search borrows from it,
+    /// and a run has one map. Do not call this in a loop. The rest of the artifact (raster,
+    /// borders) is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not a map this engine reads.
+    pub fn decode(bytes: &[u8]) -> Result<Arc<StressMap>, FormatError> {
+        let baked = BakedMap::decode(bytes)?;
+        let graph: &'static MapGraph = Box::leak(Box::new(baked.graph().clone()));
+        let mut profile = NavProfile::builder();
+        profile.terrains_from_attr(baked.geography(), MARCH_COST_ATTR);
+        let mut land = Vec::new();
+        let mut offsets = vec![0];
+        let mut neighbours = Vec::new();
+        for (row, province) in (0u32..).zip(graph.provinces()) {
+            if province.kind == ProvinceKind::Land {
+                land.push(row);
+                for edge in graph.edges_of(province.id) {
+                    let walks = graph.traversal(province.id, edge.to) == Some(Traversal::Land);
+                    if let Some(to) = graph.index_of(edge.to).filter(|_| walks)
+                        && let Ok(to) = u32::try_from(to)
+                    {
+                        neighbours.push(to);
+                    }
+                }
+            }
+            offsets.push(neighbours.len());
+        }
+        Ok(Arc::new(StressMap {
+            graph,
+            nav: NavMap::new(graph, baked.geography()),
+            profile: profile.build(),
+            passability: Passability::from_mobility(Mobility::Land),
+            overrides: NavOverrides::new(),
+            fingerprint: *Fingerprint::of_bytes(bytes).as_bytes(),
+            land,
+            offsets,
+            neighbours,
+        }))
+    }
+
+    /// The province graph.
+    pub fn graph(&self) -> &MapGraph {
+        self.graph
+    }
+
+    /// Fingerprint of the artifact's bytes.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
+    /// Rows of the passable land provinces, ascending.
+    pub fn land(&self) -> &[u32] {
+        &self.land
+    }
+
+    /// Rows an army standing in `row` can march to; none for water and impassable rows.
+    pub fn neighbours(&self, row: u32) -> &[u32] {
+        let range = usize::try_from(row).ok().and_then(|row| {
+            let start = *self.offsets.get(row)?;
+            let end = *self.offsets.get(row.checked_add(1)?)?;
+            self.neighbours.get(start..end)
+        });
+        range.unwrap_or(&[])
+    }
+}
+
+/// The map as a resource of the simulation, with the memo of its route searches.
+///
+/// A search tree is a pure function of the constant map, so the memo can change how long an
+/// answer takes, never the answer.
+#[derive(Debug)]
+pub struct Atlas {
+    map: Arc<StressMap>,
+    cache: Mutex<PathCache>,
+}
+
+impl Resource for Atlas {
+    const NAME: &'static str = "stress.map";
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.map.fingerprint
+    }
+}
+
+impl Atlas {
+    /// The atlas of `map`, remembering at most `budget` bytes of search trees.
+    pub fn new(map: Arc<StressMap>, budget: usize) -> Atlas {
+        Atlas {
+            map,
+            cache: Mutex::new(PathCache::with_budget(budget)),
+        }
+    }
+
+    /// The map.
+    pub fn map(&self) -> &StressMap {
+        &self.map
+    }
+
+    /// The cost of the cheapest march from province row `from` to row `to`; `None` when water
+    /// or impassable land keeps them apart.
+    pub fn route_cost(&self, from: u32, to: u32) -> Option<u64> {
+        let provinces = self.map.graph.provinces();
+        let from = provinces.get(usize::try_from(from).ok()?)?.id;
+        let to = provinces.get(usize::try_from(to).ok()?)?.id;
+        let query = NavQuery::new(
+            &self.map.nav,
+            &self.map.profile,
+            &self.map.passability,
+            &self.map.overrides,
+        );
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.cost(&query, from, to)
+    }
+}

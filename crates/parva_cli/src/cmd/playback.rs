@@ -17,8 +17,8 @@
 use parva_content::{ContentCompiler, Limits as ContentLimits};
 use parva_host::ReplaySwapSource;
 use parva_save::replay::{SwapReplayError, SwapSource};
-use parva_save::{Replay, ReplayError};
-use parva_sim::{CommandOutcome, CommandRecord, ContentSwap, Issuer, Sim, TickReport};
+use parva_save::{LaneCursor, Replay, ReplayError};
+use parva_sim::{CommandOutcome, ContentSwap, Sim, TickReport};
 
 use super::replay::{Prepared, replay_error};
 use crate::codes;
@@ -103,7 +103,7 @@ pub(crate) struct Player<'a> {
     pub(crate) replay: Replay,
     pub(crate) sim: Sim,
     swaps: ReplaySwaps<'a>,
-    next_command: usize,
+    next_command: LaneCursor,
     next_swap: usize,
 }
 
@@ -114,7 +114,7 @@ impl<'a> Player<'a> {
             replay: prepared.replay,
             sim: prepared.sim,
             swaps: ReplaySwaps::new(game),
-            next_command: 0,
+            next_command: LaneCursor::default(),
             next_swap: 0,
         }
     }
@@ -156,26 +156,20 @@ impl<'a> Player<'a> {
     pub(crate) fn step(&mut self) -> Result<TickReport, CliError> {
         let tick = self.sim.tick();
         self.apply_swaps(tick)?;
-        while let Some(command) = self.replay.commands.get(self.next_command) {
+        while let Some((command, after)) = self.replay.commands.read(self.next_command) {
             if command.tick != tick {
                 break;
             }
-            let record = CommandRecord {
-                tick: command.tick,
-                issuer: Issuer(command.issuer),
-                seq: command.seq,
-                kind: command.kind.clone(),
-                payload: command.payload.clone(),
-                outcome: CommandOutcome::Applied,
-            };
+            let mut record = command.to_record();
+            record.outcome = CommandOutcome::Applied;
             self.sim.submit_record(&record).map_err(|error| {
                 let failure = ReplayError::Submit {
-                    index: self.next_command,
+                    index: self.next_command.index(),
                     source: error,
                 };
                 CliError::new(codes::REPLAY_START, failure.to_string())
             })?;
-            self.next_command += 1;
+            self.next_command = after;
         }
         catch_sim(&mut self.sim, |sim| sim.step())?.map_err(|error| {
             CliError::new(codes::SIM_FAILED, format!("tick {tick} failed: {error}"))

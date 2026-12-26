@@ -29,11 +29,112 @@ expression: value
         "base"
       ]
     },
+    "effects": {
+      "max": 2,
+      "mean": 2,
+      "p50": 2,
+      "p99": 2,
+      "total": 400
+    },
     "final_hash": "0x5713b5d5498ea178",
     "game": {
       "id": "test-game",
       "version": "0.1.0"
     },
+    "memory": {
+      "logs": {
+        "command_bytes": 0,
+        "command_records": 0,
+        "command_records_dropped": 0,
+        "tick_hash_bytes": 4096,
+        "tick_hashes": 220
+      },
+      "queue": {
+        "bytes": 0,
+        "events": 0
+      },
+      "tables": [
+        {
+          "column_bytes": 12288,
+          "indexes": [],
+          "name": "ledger",
+          "rows": 1
+        },
+        {
+          "column_bytes": 25600,
+          "indexes": [],
+          "name": "region",
+          "rows": 3
+        }
+      ],
+      "total_bytes": 41984
+    },
+    "phases": [
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "commands",
+        "runs": 200
+      },
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "events",
+        "runs": 200
+      },
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "decide",
+        "runs": 200
+      },
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "apply",
+        "runs": 200
+      },
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "exclusive",
+        "runs": 200
+      },
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "queue",
+        "runs": 200
+      },
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "invariants",
+        "runs": 200
+      },
+      {
+        "max_ns": 0,
+        "mean_ns": 0,
+        "p50_ns": 0,
+        "p99_ns": 0,
+        "phase": "hash",
+        "runs": 200
+      }
+    ],
     "scenario": "default",
     "seed": 7,
     "systems": [

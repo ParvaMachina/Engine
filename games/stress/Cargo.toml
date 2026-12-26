@@ -1,0 +1,32 @@
+[package]
+name = "stress"
+description = "Stress world: a synthetic game that measures the engine at scale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+parva_det.workspace = true
+parva_table_derive.workspace = true
+parva_sim.workspace = true
+parva_rules.workspace = true
+parva_map.workspace = true
+parva_content.workspace = true
+parva_save.workspace = true
+parva_host.workspace = true
+parva_cli.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+parva_mapbake.workspace = true
+insta.workspace = true
+
+[lints]
+workspace = true

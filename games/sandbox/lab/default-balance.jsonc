@@ -1,0 +1,36 @@
+// The balance of the default game: 200 seeds of 150 years, sampled every ten.
+//
+//   sandbox lab run games/sandbox/lab/default-balance.jsonc --out <DIR>
+//   sandbox lab report <DIR>
+{
+  "name": "default-balance",
+  "years": 150,
+  "seeds": { "from": 1, "count": 200 },
+  "sample_every_years": 10,
+  "metrics": [
+    // Money.
+    { "id": "treasury-min", "table": "country", "value": "country.treasury", "fold": "min" },
+    { "id": "treasury-mean", "table": "country", "value": "country.treasury", "fold": "mean" },
+    { "id": "treasury-max", "table": "country", "value": "country.treasury", "fold": "max" },
+    { "id": "bankrupt", "table": "country", "where": "country.treasury < 0", "fold": "count" },
+    { "id": "tax-rate-mean", "table": "country", "value": "country.tax_rate", "fold": "mean" },
+    // Order and war.
+    { "id": "stability-mean", "table": "country", "value": "country.stability", "fold": "mean" },
+    { "id": "unstable", "table": "country", "where": "country.stability < 20", "fold": "count" },
+    { "id": "at-war", "table": "country", "where": "country.at_war", "fold": "count" },
+    { "id": "armies", "table": "army", "fold": "count" },
+    { "id": "army-strength", "table": "army", "value": "army.strength", "fold": "sum" },
+    // The land.
+    { "id": "development", "table": "province", "value": "province.development", "fold": "sum" },
+    { "id": "population", "table": "province", "value": "province.population", "fold": "sum" },
+  ],
+  // What a balanced game holds to, with room around what it does today.
+  "expect": [
+    { "metric": "bankrupt", "at": "end", "stat": "p95", "max": 2 },
+    { "metric": "unstable", "at": "end", "stat": "p95", "max": 2 },
+    { "metric": "stability-mean", "at": "end", "stat": "p5", "min": 65 },
+    { "metric": "treasury-mean", "at": "end", "stat": "p95", "max": 20000 },
+    { "metric": "armies", "at": "end", "stat": "p5", "min": 15 },
+    { "metric": "population", "at": "end", "stat": "min", "min": 3500000 },
+  ],
+}

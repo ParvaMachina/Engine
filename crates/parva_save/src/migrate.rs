@@ -1065,7 +1065,7 @@ fn map_events(
     // and so is a queued command, which may be one.
     let unvouched = remap.lacks_option_tables(registry);
     if (moved || unvouched)
-        && let Some(event) = doc.events.events.iter().find(|event| {
+        && let Some(event) = doc.events.iter().find(|event| {
             (moved || event.kind == EventKind::INTERNAL_COMMAND.0)
                 && !plan.mappers.contains_key(&event.kind)
                 && registry.typed_event(event.kind).is_none()
@@ -1084,25 +1084,25 @@ fn map_events(
     };
     for (kind, f) in &plan.mappers {
         let mut count = 0u64;
-        for event in doc
-            .events
-            .events
-            .iter_mut()
-            .filter(|event| event.kind == *kind)
-        {
-            let mapped = f(event.clone(), &context).map_err(|reason| {
-                fail(format!(
-                    "event of kind {kind} due at tick {}: {reason}",
-                    event.tick
-                ))
+        if doc.events.iter().any(|event| event.kind == *kind) {
+            doc.events.rewrite(|event| {
+                if event.kind != *kind {
+                    return Ok(None);
+                }
+                let mapped = f(event.to_event(), &context).map_err(|reason| {
+                    fail(format!(
+                        "event of kind {kind} due at tick {}: {reason}",
+                        event.tick
+                    ))
+                })?;
+                if mapped.seq != event.seq || mapped.kind != event.kind {
+                    return Err(fail(format!(
+                        "the mapping of event kind {kind} changed the event's seq or kind"
+                    )));
+                }
+                count += 1;
+                Ok(Some(mapped))
             })?;
-            if mapped.seq != event.seq || mapped.kind != event.kind {
-                return Err(fail(format!(
-                    "the mapping of event kind {kind} changed the event's seq or kind"
-                )));
-            }
-            *event = mapped;
-            count += 1;
         }
         if count > 0 {
             manifest.push(ManifestEntry::EventsMapped { kind: *kind, count });
@@ -1111,35 +1111,37 @@ fn map_events(
     if moved || unvouched {
         let mut mapper = ContextMapper::new(&context);
         let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
-        for event in doc.events.events.iter_mut() {
+        doc.events.rewrite(|event| {
             if plan.mappers.contains_key(&event.kind) {
-                continue;
+                return Ok(None);
             }
             let Some(layout) = registry.typed_event(event.kind) else {
-                continue;
+                return Ok(None);
             };
             let (order_key, payload) = layout
-                .remap(event.order_key, &event.payload, &mut mapper)
+                .remap(event.order_key, event.payload, &mut mapper)
                 .map_err(|error| match mapper.lost.take() {
-                Some((kind, id)) => SaveError::MissingContentId { kind, id },
-                None => fail(format!(
-                    "event of kind {} due at tick {}: {error}",
-                    event.kind, event.tick
-                )),
-            })?;
-            if order_key != event.order_key || payload != event.payload {
-                event.order_key = order_key;
-                event.payload = payload;
-                *counts.entry(event.kind).or_default() += 1;
+                    Some((kind, id)) => SaveError::MissingContentId { kind, id },
+                    None => fail(format!(
+                        "event of kind {} due at tick {}: {error}",
+                        event.kind, event.tick
+                    )),
+                })?;
+            if order_key == event.order_key && payload == event.payload {
+                return Ok(None);
             }
-        }
+            *counts.entry(event.kind).or_default() += 1;
+            Ok::<_, SaveError>(Some(SavedEvent {
+                order_key,
+                payload,
+                ..event.to_event()
+            }))
+        })?;
         for (kind, count) in counts {
             manifest.push(ManifestEntry::EventsMapped { kind, count });
         }
     }
-    doc.events
-        .events
-        .sort_by_key(|event| (event.tick, event.order_key, event.seq));
+    doc.events.sort();
     Ok(())
 }
 

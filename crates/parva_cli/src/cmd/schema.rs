@@ -23,7 +23,10 @@ use super::bisect::BisectResult;
 use super::capabilities::{self, CapabilitiesResult, CommandDoc};
 use super::diff::DiffResult;
 use super::explain::ExplainResult;
+use super::gen_map::GenMapResult;
 use super::inspect::InspectResult;
+use super::lab::{LabCompareResult, LabReportResult, LabRunResult};
+use super::mcp::McpResult;
 use super::query::QueryOut;
 use super::replay::ReplayResult;
 use super::run::RunResult;
@@ -94,11 +97,21 @@ pub enum OutputCommand {
     BakeMap,
     /// `save-dump`.
     SaveDump,
+    /// `gen-map`.
+    GenMap,
+    /// `lab run`.
+    LabRun,
+    /// `lab report`.
+    LabReport,
+    /// `lab compare`.
+    LabCompare,
+    /// `mcp`, when it cannot start.
+    Mcp,
 }
 
 impl OutputCommand {
     /// Every command with a schema.
-    pub const ALL: [OutputCommand; 14] = [
+    pub const ALL: [OutputCommand; 19] = [
         OutputCommand::Run,
         OutputCommand::Validate,
         OutputCommand::Replay,
@@ -113,9 +126,15 @@ impl OutputCommand {
         OutputCommand::Bench,
         OutputCommand::BakeMap,
         OutputCommand::SaveDump,
+        OutputCommand::GenMap,
+        OutputCommand::LabRun,
+        OutputCommand::LabReport,
+        OutputCommand::LabCompare,
+        OutputCommand::Mcp,
     ];
 
-    /// The command's name on the command line.
+    /// The command's name, as its documents carry it: a subcommand is joined to
+    /// its command by `-` (`lab-run` is `lab run`).
     pub fn name(self) -> &'static str {
         match self {
             OutputCommand::Run => "run",
@@ -132,6 +151,11 @@ impl OutputCommand {
             OutputCommand::Bench => "bench",
             OutputCommand::BakeMap => "bake-map",
             OutputCommand::SaveDump => "save-dump",
+            OutputCommand::GenMap => "gen-map",
+            OutputCommand::LabRun => "lab-run",
+            OutputCommand::LabReport => "lab-report",
+            OutputCommand::LabCompare => "lab-compare",
+            OutputCommand::Mcp => "mcp",
         }
     }
 }
@@ -153,6 +177,11 @@ pub fn output_schema(command: OutputCommand) -> Value {
         OutputCommand::Bench => schemars::schema_for!(Envelope<BenchResult>),
         OutputCommand::BakeMap => schemars::schema_for!(Envelope<BakeMapResult>),
         OutputCommand::SaveDump => schemars::schema_for!(Envelope<SaveDumpResult>),
+        OutputCommand::GenMap => schemars::schema_for!(Envelope<GenMapResult>),
+        OutputCommand::LabRun => schemars::schema_for!(Envelope<LabRunResult>),
+        OutputCommand::LabReport => schemars::schema_for!(Envelope<LabReportResult>),
+        OutputCommand::LabCompare => schemars::schema_for!(Envelope<LabCompareResult>),
+        OutputCommand::Mcp => schemars::schema_for!(Envelope<McpResult>),
     };
     serde_json::to_value(&schema).unwrap_or(Value::Null)
 }

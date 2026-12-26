@@ -36,8 +36,8 @@ use super::hosted::{self, Hosted, Watch};
 use super::outputs::{self, PlannedFile};
 use super::settings::{self, RunSettingsArgs, Settings};
 use super::{
-    ContentArgs, ContentInfo, DiagnosticOut, GameInfo, LogLevel, hash, identity, load_content,
-    path_text, read_file, save_error, write_file,
+    ContentArgs, ContentInfo, DiagnosticOut, GameInfo, LogLevel, ThreadsArgs, hash, identity,
+    load_content, path_text, read_file, save_error, write_file,
 };
 use crate::codes::{self, ErrorCode};
 use crate::game::{DEFAULT_SCENARIO, Game, SimStart};
@@ -86,6 +86,9 @@ pub struct RunArgs {
     /// Content layers.
     #[command(flatten)]
     pub content: ContentArgs,
+    /// The threads of the decide systems.
+    #[command(flatten)]
+    pub threads: ThreadsArgs,
     /// Write the run as a replay file.
     #[arg(long, value_name = "FILE")]
     pub replay_out: Option<PathBuf>,
@@ -875,7 +878,11 @@ fn keep_failed_replay(failure: &mut CliError, path: &Path, replay: &Replay) {
 
 fn replay_bytes(replay: &Replay) -> Result<Vec<u8>, CliError> {
     encode_replay(replay, &SaveOptions::default()).map_err(|error| {
-        CliError::new(codes::SAVE_INVALID, format!("encoding the replay: {error}"))
+        let code = match error {
+            SaveError::IncompleteCommandLog { .. } => codes::REPLAY_INCOMPLETE_LOG,
+            _ => codes::SAVE_INVALID,
+        };
+        CliError::new(code, format!("encoding the replay: {error}"))
     })
 }
 
@@ -911,6 +918,7 @@ fn execute(
         ));
     }
     settings.apply_to(&mut sim);
+    args.threads.apply_to(&mut sim)?;
     let identity = identity(game, &loaded.db);
     let content = ContentInfo::of(&loaded.db);
 
@@ -993,11 +1001,18 @@ fn execute(
     };
 
     let mut files = Vec::new();
+    // A replay the run cannot give is reported once the other files are
+    // written: the run itself ended well, and its state must not be lost.
+    let mut replay_error = None;
     if planned.is_none() {
         if let (Some(path), Some(replay)) = (&args.replay_out, &replay) {
-            let bytes = replay_bytes(replay)?;
-            write_file(path, &bytes)?;
-            files.push(written("replay", path, bytes.len()));
+            match replay_bytes(replay) {
+                Ok(bytes) => {
+                    write_file(path, &bytes)?;
+                    files.push(written("replay", path, bytes.len()));
+                }
+                Err(error) => replay_error = Some(error),
+            }
         }
         if let (Some(path), Some(mut registry)) = (&args.save_out, exit_registry) {
             // The replay names the content the run started with and carries the
@@ -1022,7 +1037,7 @@ fn execute(
         }
     }
 
-    if let Some(error) = exit_save_error {
+    if let Some(error) = replay_error.or(exit_save_error) {
         return Err(error);
     }
 

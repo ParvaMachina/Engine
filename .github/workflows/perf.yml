@@ -1,0 +1,68 @@
+# Instruction count of the headless simulation under Cachegrind (`cargo xtask perf-gate`).
+# The job fails when the count is above the one in xtask/perf-baseline.json by more than the
+# band written there. A lower count never fails it. Wall-clock times are only reported, and
+# regressions of cache use or parallelism are not seen here.
+#
+# The band is 100 basis points (1 %). Ten runs of one commit (656f4d1) on this image were
+# 0.023 % apart, so the band is about 40 times that noise: it leaves room for small shifts of
+# code generation and of system libraries, and a larger regression still fails. The baseline
+# does not move by itself, so small increases add up against it. The first count of the
+# baseline was the median of those ten runs.
+#
+# The count belongs to this runner image, so the image is pinned. The command refuses (exit 2)
+# a baseline of another target or rustc, but it does not check the version of valgrind or of
+# the system libraries. If the count moves with no change of the code, compare the `valgrind`
+# field of the report and the runner image version in the job log with those of an older run.
+#
+# Renew the baseline also after an improvement: when a change brings the count more than the
+# band below it, do so in that commit or the next one. Otherwise the job, which only prints the
+# change, stays green while the gain is lost again.
+#
+# To renew the baseline, take `instructions` (and `rustc`, after a toolchain change) from the
+# `perf-report` artifact of a run of this job, which is written also when the job fails, and
+# commit them with the reason. Never take a count of another machine. Before changing the
+# band, measure the noise again with ten runs of one commit (`gh run rerun`).
+name: Perf
+
+on:
+  push:
+    branches: [main, 'plan/**']
+  pull_request:
+  # For extra runs of one commit, to measure the noise.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs started by hand have a group of their own each, so that they do not cancel one another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf:
+    name: perf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+      - name: Count instructions
+        run: |
+          cargo xtask perf-gate --gate --out "${{ runner.temp }}/perf/report.json"
+      # The count, the baseline it was held against and the wall-clock tick times.
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-report
+          path: ${{ runner.temp }}/perf/report.json
+          if-no-files-found: ignore

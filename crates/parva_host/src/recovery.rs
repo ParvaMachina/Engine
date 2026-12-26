@@ -27,6 +27,11 @@
 //! content, and verifying `replay.prvr` on it, runs the same ticks and fails the
 //! same way: the replay is the reproduction.
 //!
+//! A simulation with a bounded command log
+//! ([`SimConfig::command_log_limit`](parva_sim::SimConfig::command_log_limit))
+//! that dropped records gets a bundle **without** `replay.prvr`; the `replay`
+//! entry of its manifest holds `refused` with the reason.
+//!
 //! A fault injected on purpose ([`Host::inject_fault`](crate::Host::inject_fault))
 //! is raised in place of its tick, so there is nothing of the simulation to
 //! reproduce: the replay of its bundle ends before that tick and verifies cleanly.
@@ -51,7 +56,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
 use parva_save::replay::ReplaySwap;
-use parva_save::{Replay, ReplayStart, SimResume, encode_replay, encode_snapshot, write_atomic};
+use parva_save::{
+    Replay, ReplayStart, SaveError, SimResume, encode_replay, encode_snapshot, write_atomic,
+};
 use parva_sim::{CommandOutcome, Sim, Snapshot};
 
 use crate::fault::FaultPlan;
@@ -111,7 +118,9 @@ impl CrashBundle {
         self.directory.join(RECOVERY_FILE)
     }
 
-    /// Path of `replay.prvr`.
+    /// Path of `replay.prvr`. A simulation whose bounded command log had
+    /// dropped records has no replay to write: the file is then not there, and
+    /// the manifest says why.
     pub fn replay_path(&self) -> PathBuf {
         self.directory.join(REPLAY_FILE)
     }
@@ -406,17 +415,28 @@ fn write_files(
     replay
         .derived
         .retain(|derived| derived.command.tick >= start.tick);
-    replay.tick_hashes.retain(|(tick, _)| *tick >= start.tick);
+    replay.tick_hashes.retain(|(tick, _)| tick >= start.tick);
     carry_swaps(&mut replay, start);
     replay.end_tick = failure.replay_end_tick();
-    let replay_bytes = encode_replay(&replay, &options)?;
+    // A bounded command log that dropped records is no recording of the run.
+    // The bundle is worth keeping without a replay, and says why it has none.
+    let replay_bytes = match encode_replay(&replay, &options) {
+        Ok(bytes) => Ok(bytes),
+        Err(error @ SaveError::IncompleteCommandLog { .. }) => {
+            tracing::warn!(%error, "the crash bundle has no replay");
+            Err(error.to_string())
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     if start.write_recovery_file
         && let ReplayStart::Save(bytes) = &start.replay_start
     {
         put(RECOVERY_FILE, bytes)?;
     }
-    put(REPLAY_FILE, &replay_bytes)?;
+    if let Ok(bytes) = &replay_bytes {
+        put(REPLAY_FILE, bytes)?;
+    }
     put(METRICS_FILE, metrics_json(metrics).as_bytes())?;
     put(
         LOG_TAIL_FILE,
@@ -428,7 +448,10 @@ fn write_files(
         ReplayStart::Save(_) => ("save", None),
         ReplayStart::Scenario { id } => ("scenario", Some(id.as_str())),
     };
-    let mut files = vec![json::string(REPLAY_FILE)];
+    let mut files = Vec::new();
+    if replay_bytes.is_ok() {
+        files.push(json::string(REPLAY_FILE));
+    }
     if start.write_recovery_file {
         files.insert(0, json::string(RECOVERY_FILE));
     }
@@ -437,6 +460,15 @@ fn write_files(
         json::string(LOG_TAIL_FILE),
         json::string(MANIFEST_FILE),
     ]);
+    let replay_entry = match &replay_bytes {
+        Ok(_) => Object::new()
+            .num("start_tick", replay.start_tick)
+            .num("end_tick", replay.end_tick)
+            .num("commands", replay.commands.len() as u64)
+            .num("derived_commands", replay.derived.len() as u64)
+            .num("tick_hashes", replay.tick_hashes.len() as u64),
+        Err(refused) => Object::new().str("refused", refused),
+    };
     let manifest = Object::new()
         .num("format", MANIFEST_FORMAT)
         .str("build_id", &config.build_id)
@@ -467,16 +499,7 @@ fn write_files(
                 .opt_str("scenario", scenario)
                 .render(1),
         )
-        .raw(
-            "replay",
-            Object::new()
-                .num("start_tick", replay.start_tick)
-                .num("end_tick", replay.end_tick)
-                .num("commands", replay.commands.len() as u64)
-                .num("derived_commands", replay.derived.len() as u64)
-                .num("tick_hashes", replay.tick_hashes.len() as u64)
-                .render(1),
-        )
+        .raw("replay", replay_entry.render(1))
         .raw("files", json::array(&files, 1))
         .render(0);
     put(MANIFEST_FILE, format!("{manifest}\n").as_bytes())

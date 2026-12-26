@@ -12,8 +12,15 @@
 //! - `package -p sandbox --out <dir>` and `package-smoke <dir> [--require-gpu]`: the release
 //!   package of the reference game and the test that it runs from its own files (ADR-022). See
 //!   the [`package`] module.
+//! - `perf-gate [--gate] [--baseline <file>] [--out <file>]`: the instructions that the headless
+//!   sandbox takes under Cachegrind, against a committed baseline. Reports only, unless `--gate`
+//!   is given. See the [`perf_gate`] module.
+//! - `api-json [--out <file>]`: the rustdoc JSON of the library crates of layers 0-4 in one
+//!   archive. Needs a nightly toolchain. See the [`api_json`] module.
 
+mod api_json;
 mod package;
+mod perf_gate;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::{Command, ExitCode};
@@ -55,6 +62,8 @@ fn main() -> ExitCode {
         Some("check-headless") => check_headless(args),
         Some("package") => package::package(args),
         Some("package-smoke") => package::package_smoke(args),
+        Some("perf-gate") => perf_gate::perf_gate(args),
+        Some("api-json") => api_json::api_json(args),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`");
             usage()
@@ -68,6 +77,8 @@ fn usage() -> ExitCode {
     eprintln!("       cargo xtask check-headless -p <package>");
     eprintln!("       cargo xtask package -p sandbox --out <directory>");
     eprintln!("       cargo xtask package-smoke <directory> [--require-gpu]");
+    eprintln!("       cargo xtask perf-gate [--gate] [--baseline <file>] [--out <file>]");
+    eprintln!("       cargo +<nightly> xtask api-json [--out <file>]");
     ExitCode::from(2)
 }
 

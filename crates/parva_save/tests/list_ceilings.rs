@@ -226,3 +226,79 @@ fn the_scope_tables_of_all_content_kinds_share_one_ceiling() {
     );
     assert!(error.to_string().contains("all content kinds"), "{error}");
 }
+
+/// A replay holding `sections` beside a meta section and no tick hash.
+fn replay_container(sections: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    let meta = postcard::to_allocvec(&(Some("s"), 0u64, 1u64)).unwrap();
+    let sections = [(names::REPLAY_META, meta)]
+        .into_iter()
+        .chain(sections)
+        .chain([(names::REPLAY_HASHES, 0u64.to_le_bytes().to_vec())])
+        .map(|(name, payload)| Section::new(name, Codec::Zstd, payload))
+        .collect();
+    let header = Header::new(ContainerKind::Replay, "g", "1");
+    encode_container(header, sections, &Limits::default()).unwrap()
+}
+
+#[test]
+fn content_swaps_have_a_low_ceiling_of_their_own() {
+    let limits = Limits::default();
+    assert_eq!(limits.max_swaps, 65_536);
+    let no_commands = || (names::REPLAY_COMMANDS, claim(0));
+
+    // The declared count is enough.
+    let bytes = replay_container(vec![no_commands(), ("replay/swaps", claim(65_537))]);
+    let error = decode_replay(bytes, &limits).unwrap_err();
+    assert!(
+        matches!(error, SaveError::LimitExceeded { limit: 65_536, .. }),
+        "{error}"
+    );
+
+    // Contents belong to swaps, one each, and share the ceiling.
+    let bytes = replay_container(vec![no_commands(), ("replay/content", claim(65_537))]);
+    let error = decode_replay(bytes, &limits).unwrap_err();
+    assert!(
+        matches!(error, SaveError::LimitExceeded { limit: 65_536, .. }),
+        "{error}"
+    );
+
+    // A section longer than the most swaps can take is refused on its declared
+    // length, before it is inflated.
+    let mut long = claim(16_777_216);
+    long.resize(long.len() + 65_536 * 43, 0);
+    let bytes = replay_container(vec![no_commands(), ("replay/swaps", long)]);
+    let error = decode_replay(bytes, &limits).unwrap_err();
+    assert!(error.to_string().contains("inflated section"), "{error}");
+}
+
+#[test]
+fn a_command_lane_is_checked_record_by_record() {
+    let limits = Limits::default();
+    let decode = |commands: Vec<u8>| {
+        decode_replay(
+            replay_container(vec![(names::REPLAY_COMMANDS, commands)]),
+            &limits,
+        )
+    };
+    // Three commands of six zero bytes each.
+    let mut commands = claim(3);
+    commands.resize(commands.len() + 3 * 6, 0);
+    let replay = decode(commands.clone()).unwrap();
+    assert_eq!(replay.commands.len(), 3);
+
+    let mut short = commands.clone();
+    short.pop();
+    let mut trailing = commands.clone();
+    trailing.push(0);
+    // The kind of the first command is not text.
+    let mut not_text = claim(1);
+    not_text.extend_from_slice(&[0, 0, 0, 1, 0xFF, 0, 0]);
+    // A count the bytes cannot hold ends early instead of being believed.
+    for bad in [short, trailing, not_text, claim(16_000_000)] {
+        let error = decode(bad).unwrap_err();
+        assert!(
+            matches!(error, SaveError::MalformedSection { .. }),
+            "{error}"
+        );
+    }
+}

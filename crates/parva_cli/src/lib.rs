@@ -1,4 +1,4 @@
-//! Command line library: `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `bake-map` and `save-dump` (tool crate, ADR-022).
+//! Command line library: `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab`, `mcp`, `bake-map`, `gen-map` and `save-dump` (tool crate, ADR-022).
 //!
 //! A game cannot be driven by a game-independent binary: games are Rust code
 //! linked statically (ADR-030). So this crate is a library. A game's binary
@@ -11,9 +11,11 @@
 //! ```
 //!
 //! giving `<game> run --headless`, `validate`, `replay`, `bisect`, `inspect`,
-//! `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`.
-//! The commands that need no game, `bake-map` and `save-dump`, live in the
-//! `parva` binary of this crate ([`tools_main`]).
+//! `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`,
+//! `lab`, and `mcp`, which offers them to an agent over the Model Context
+//! Protocol ([`cmd::mcp`]).
+//! The commands that need no game, `bake-map`, `gen-map` and `save-dump`, live
+//! in the `parva` binary of this crate ([`tools_main`]).
 //!
 //! # For agents and scripts
 //!
@@ -23,7 +25,9 @@
 //!
 //! - **Output:** with `--format json` exactly one JSON document goes to stdout
 //!   and nothing to stderr, on success and on failure ([`output::Envelope`]).
-//!   Its shape is published per command: `schema output <command>`.
+//!   Its shape is published per command: `schema output <command>`. `mcp` is
+//!   the exception: its stdout carries the protocol, and it prints an envelope
+//!   only when it cannot start.
 //! - **Errors:** every failure carries a code of the [`codes`] catalogue
 //!   (`schema errors` prints it) and the process exits with the code's
 //!   documented [exit code](exit). Exit `0` always and only means success.
@@ -41,6 +45,7 @@ pub mod codes;
 pub mod exit;
 pub mod game;
 mod guard;
+mod lab;
 pub mod output;
 
 pub use cmd::schema::{OutputCommand, output_schema};
@@ -53,9 +58,9 @@ use std::process::ExitCode;
 /// The whole of a game binary's `main`: runs its command line on the real
 /// stdout and stderr.
 pub fn game_main(game: &dyn Game) -> ExitCode {
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let (mut out, mut err) = (stdout.lock(), stderr.lock());
+    // Not locked for the run: other threads write them too, the log of a
+    // command's workers and the answers of the `mcp` server.
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     ExitCode::from(run_game(
         game,
         std::env::args_os(),

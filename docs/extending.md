@@ -138,6 +138,8 @@ Rules of thumb:
 
 - `Access` must name every table the system and its effects touch, every [resource](#add-a-resource) it reads and every event kind it may cancel (`Access::events(&[KIND])`). Touching an undeclared table, resource or event kind is a runtime error, which halts the simulation.
 - `Schedule::daily()`, `monthly()`, `yearly()`; `.staggered()` spreads entities over the period (a system with 200 countries then handles a fraction of them each day).
+- A staggered system walks only its share of the rows with the table's `ids_in(ctx.slice())`; an exclusive system or effect that writes many cells of one column does it with `Column::update_rows`, which prepares each chunk once. See `march` and `monthly` in `games/stress/src/systems.rs`.
+- Keep a Decide system a pure function of its context: with `--threads` above `1` it may run beside the others, and is run again on one thread if it fails or panics there.
 - The `u64` passed to `emit` is the entity key; effects are ordered by `(system, entity, seq)`, so use a stable key (a row's `to_raw()`), never a loop counter that depends on iteration order of something unordered.
 - For randomness use `ctx.rng(entity, purpose)`: a stateless stream keyed by tick, system, entity and a purpose number. Give every kind of draw its own purpose.
 - A system that must run alone and may write directly is an *exclusive* system (`SystemSpec::exclusive`); prefer Decide systems.
@@ -288,7 +290,7 @@ EventHandler::new(
 ```
 
 - `builder.add_event_handler` registers the only handler of a kind; `builder.subscribe` adds one of several. Subscribers run in registration order and may filter (`with_filter`).
-- A tick runs the events due at it in `(order_key, insertion)` order. `ctx.schedule_event(tick, order_key, kind, payload)` queues one; `ctx.publish(kind, order_key, payload)` queues it for the current tick. A system that schedules or cancels events declares the kinds (`Access::schedules`, `Access::events`).
+- A tick runs the events due at it in `(order_key, insertion)` order. `ctx.schedule_event(tick, order_key, kind, payload)` queues one; `ctx.publish(kind, order_key, payload)` queues it for the current tick. A save holds at most `1048576` queued events (`Limits::max_events`): a world that queues more cannot be saved. A system that schedules or cancels events declares the kinds (`Access::schedules`, `Access::events`).
 - The queue is part of the world, so saves carry it. Declare the payload layout (`with_payload`) so that a load into changed content or moved rows can rewrite the references inside it:
 
 ```rust

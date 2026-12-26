@@ -1,0 +1,22 @@
+// How hard each load of the stress world pushes. Which loads run at all, and how many rows
+// they push, is chosen on the command line (see the README).
+{
+  "definitions": [
+    {
+      "kind": "tuning",
+      "id": "default",
+      "data": {
+        // `scatter`: provinces written each day, in thousandths of all provinces.
+        "scatter_permille": 10,
+        // `march`: days between two steps of an army; armies are spread over the period.
+        "march_period_days": 10,
+        // `events`: longest delay of a queued event. A queue of N events fires about
+        // 2 * N / (delay + 1) of them a day.
+        "pulse_horizon_days": 360,
+        // `paths`: route queries each day, and the memory their search trees may take.
+        "route_queries_per_day": 1,
+        "route_cache_mib": 64
+      }
+    }
+  ]
+}

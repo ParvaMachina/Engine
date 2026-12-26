@@ -258,6 +258,36 @@ expression: value
           "summary": "a file could not be written"
         },
         {
+          "code": "lab.expectation_failed",
+          "exit_code": 1,
+          "summary": "one or more expectations of the experiment do not hold; the result and the details say which"
+        },
+        {
+          "code": "lab.invalid_experiment",
+          "exit_code": 3,
+          "summary": "an experiment file is not valid; the message and the details say where"
+        },
+        {
+          "code": "lab.memory_gate_failed",
+          "exit_code": 8,
+          "summary": "the memory gate of the experiment does not hold: the resident set grows faster than allowed, or the runs have no samples to judge; `result.memory` says which"
+        },
+        {
+          "code": "lab.output_mismatch",
+          "exit_code": 3,
+          "summary": "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only"
+        },
+        {
+          "code": "lab.seed_failed",
+          "exit_code": 1,
+          "summary": "one or more seeds of a lab run failed; the result says which, at what tick and how to reproduce it"
+        },
+        {
+          "code": "mcp.directory_invalid",
+          "exit_code": 3,
+          "summary": "a read root or the work directory of `mcp` cannot be used: it is not a directory, or the work directory is or holds a read root"
+        },
+        {
           "code": "mode.dev_only",
           "exit_code": 2,
           "summary": "a development tool was asked for in release mode; pass `--mode dev` or set `mode` to `dev`"
@@ -281,6 +311,11 @@ expression: value
           "code": "replay.diverged",
           "exit_code": 6,
           "summary": "a tick hash differs from the recording"
+        },
+        {
+          "code": "replay.log_incomplete",
+          "exit_code": 1,
+          "summary": "the command log is bounded and had dropped records, so no replay of the run can be written"
         },
         {
           "code": "replay.start_failed",
@@ -401,7 +436,7 @@ expression: value
         },
         {
           "exit_code": 1,
-          "meaning": "the game could not set up, a tick failed, or an internal error occurred",
+          "meaning": "the game could not set up, a tick failed, a rule test or a lab expectation does not hold, or an internal error occurred",
           "name": "failure"
         },
         {
@@ -436,7 +471,7 @@ expression: value
         },
         {
           "exit_code": 8,
-          "meaning": "a performance budget was exceeded",
+          "meaning": "a performance or memory budget was exceeded, or a memory gate had nothing to judge",
           "name": "budget"
         }
       ],
