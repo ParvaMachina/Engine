@@ -8,21 +8,31 @@
 //! **The measure** (ADR-023, as the user redefined it): the *work time* of a frame is the CPU work
 //! of the frame (its start to the end of `present`, without the wait for a drawable, `acquire`)
 //! plus the GPU time the frame's timestamps measured. The period of the frame is information only
-//! (with vsync it measures the display). The gate is the worst work time over every frame after
-//! the warm-up: it passes at 8 ms or less. The verdict is `INVALID`, never `PASS`, when the
-//! measurement does not fit the definition: the device has no timestamp support, a single
-//! measured frame came back without a GPU time (a frame without one is no frame that can be
-//! left out, it may be the worst), a measured frame was not drawn into 1920x1080 physical
-//! pixels at an interface scale of `1` ([`SURFACE_SIZE`]), or the game measured was not the
-//! shipped one: a content or UI layer was given, or a step of the scenario found nothing on
-//! screen to work with ([`scene_problem`]).
+//! (with vsync it measures the display).
+//!
+//! **The gate** is taken over [`RUNS`] runs of the scenario: for every frame index after the
+//! warm-up, the median of the work time of that frame over the runs; the worst of those medians
+//! passes at 8 ms or less. A spike that one run has on its own drops out, a frame that is heavy
+//! in every run stays. Each run is a process of its own (a process can open the event loop only
+//! once): `--bench` starts its own binary [`RUNS`] times, each run prints its report and leaves
+//! its frames in a temporary file ([`RunRecord`]), and the first process judges them
+//! ([`summary`]). The verdict is given for an external display at scale `1`; on a display with
+//! another scale the result line says that it is information only.
+//!
+//! The verdict is `INVALID`, never `PASS`, when the measurement does not fit the definition: a
+//! run did not finish or did not measure every frame, the runs were not on the same adapter and
+//! display scale, the device has no timestamp support, a single measured frame came back without
+//! a GPU time (a frame without one is no frame that can be left out, it may be the worst), a
+//! measured frame was not drawn into 1920x1080 physical pixels at an interface scale of `1`
+//! ([`SURFACE_SIZE`]), or the game measured was not the shipped one: a content or UI layer was
+//! given, or a step of the scenario found nothing on screen to work with ([`scene_problem`]).
 //!
 //! That surface does not depend on the display ([`parva_app::AppConfig::surface_size`]). The
 //! window is 1920x1080 logical points, without decorations so that the title bar does not take
 //! part of the screen; on a HiDPI display macOS stretches the surface over it. Elsewhere the
 //! window itself is 1920x1080 physical pixels.
 //!
-//! **The diagnostics** (printed before the `RESULT:` line, they change neither the verdict nor the
+//! **The diagnostics** (printed by every run, they change neither the verdict nor the
 //! scenario): what the scenario did in every frame (map mode change, selection, panel rebuild,
 //! zoom, tooltip depth) and what the map renderer and the UI uploaded and drew, kept in a buffer
 //! reserved before the first frame and written once per frame; the report then lists the worst 15
@@ -30,7 +40,8 @@
 //! The diagnostics also place each frame's GPU work in time (the raw stamps, the GPU idle time
 //! before it, how long after its submission it started), split its CPU work into phases, show the
 //! spread of the GPU time and list the GPU spikes (a frame far above its neighbours).
-//! `--bench-dump FILE` writes all of it as one CSV row per measured frame.
+//! `--bench-dump FILE` writes all of it as one CSV row per measured frame, one file per run
+//! ([`run_dump_path`]); if one of those files is already there, no run starts.
 //!
 //! **Diagnostic switches** ([`BenchSwitches`], each opt-in, each makes the verdict `INVALID`):
 //! `--bench-native-scale` (the display's own resolution and scale), `--bench-no-borders` (no
@@ -44,9 +55,11 @@
 //! the verdict arithmetic and the report.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::process::ExitCode;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus};
 use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use parva_app::{App, CpuPhases, FrameCx, FrameTimes, WindowFacts};
 use parva_gfx::{GpuFrameTime, MAX_TIMED_PASSES, StampTally};
@@ -62,7 +75,10 @@ use super::{
 
 /// The worst work time that passes, in milliseconds (ADR-023).
 pub const GATE_MS: f64 = 8.0;
-/// Frames measured when `--frames` is not given.
+/// Runs of one `--bench`; the gate is judged on the per-frame median over them. An odd number, so
+/// that the median is a measured time.
+pub const RUNS: usize = 5;
+/// Frames measured by each run when `--frames` is not given.
 pub const DEFAULT_FRAMES: u64 = 1500;
 /// Frames drawn and not measured first: shaders compile, atlases fill, caches warm up.
 pub const WARMUP_FRAMES: u64 = 120;
@@ -1332,10 +1348,25 @@ fn write_dump(path: &Path, text: &str) {
     }
 }
 
-/// The text of a finished run, ending with the result line.
+/// What a run's frames were drawn into, on the `window:` line of the reports.
+fn window_line(surface: Option<&SurfaceSpan>) -> String {
+    surface.map_or_else(
+        || "window: no frame was measured".to_owned(),
+        |span| {
+            format!(
+                "window: drew {} (wanted {}x{} px at scale 1.00); {}",
+                span.drawn(),
+                SURFACE_SIZE.0,
+                SURFACE_SIZE.1,
+                span.shown()
+            )
+        },
+    )
+}
+
+/// The report of one run. It carries no verdict: that is given over all runs ([`summary`]).
 pub fn render(
     samples: &[FrameSample],
-    verdict: &Verdict,
     surface: Option<&SurfaceSpan>,
     adapter: &str,
     stamps: Option<&StampTally>,
@@ -1351,25 +1382,11 @@ pub fn render(
         )
     };
     let gpu_values: Vec<f64> = samples.iter().filter_map(|sample| sample.gpu_ms).collect();
-    let worst = samples
-        .iter()
-        .filter_map(FrameSample::work_ms)
-        .fold(0.0_f64, f64::max);
     let mut out = String::new();
-    out.push_str("== sandbox bench (ADR-023) ==\n");
+    out.push_str("== sandbox bench (ADR-023), one run ==\n");
     out.push_str(&format!("adapter: {adapter}\n"));
-    match surface {
-        Some(span) => {
-            out.push_str(&format!(
-                "window: drew {} (wanted {}x{} px at scale 1.00); {}\n",
-                span.drawn(),
-                SURFACE_SIZE.0,
-                SURFACE_SIZE.1,
-                span.shown()
-            ));
-        }
-        None => out.push_str("window: no frame was measured\n"),
-    }
+    out.push_str(&window_line(surface));
+    out.push('\n');
     out.push_str(&format!(
         "frames measured: {} (warm-up of {WARMUP_FRAMES} not counted), {} with a GPU time\n",
         samples.len(),
@@ -1385,7 +1402,7 @@ pub fn render(
         ));
     }
     out.push_str(&format!(
-        "work time (gate): {}\n",
+        "work time:       {}\n",
         series(FrameSample::work_ms)
     ));
     out.push_str(&format!(
@@ -1407,19 +1424,471 @@ pub fn render(
         series(|s| Some(s.period_ms))
     ));
     out.push_str(diagnostics);
-    if let Verdict::Invalid(why) = verdict {
-        out.push_str(&format!("invalid: {why}\n"));
-    }
-    out.push_str(&format!(
-        "RESULT: {} worst_work_ms={worst:.3} gate_ms={GATE_MS}\n",
-        verdict.word()
-    ));
     out
 }
 
-/// The entry point of `--bench`.
-pub fn main(options: &ClientOptions) -> ExitCode {
+/// First line of a run record.
+const RECORD_HEADER: &str = "sandbox-bench-run 1";
+/// Last line of a run record: a record without it was cut off.
+const RECORD_END: &str = "end";
+
+/// What one run hands to the process that judges the runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunRecord {
+    /// The adapter that drew.
+    pub adapter: String,
+    /// The `window:` line of the run's report.
+    pub window: String,
+    /// Smallest and largest display scale over the measured frames; `None` without a window.
+    pub display_scale: Option<(f64, f64)>,
+    /// Why this run cannot be judged, if it cannot.
+    pub invalid: Option<String>,
+    /// Index and work time of every measured frame, ascending; no time for a frame whose GPU
+    /// time did not come back.
+    pub frames: Vec<(u64, Option<f64>)>,
+}
+
+impl RunRecord {
+    /// The record as the text a run writes.
+    pub fn to_text(&self) -> String {
+        let line = |text: &str| text.replace(['\n', '\r'], " ");
+        let mut out = format!(
+            "{RECORD_HEADER}\nadapter {}\nwindow {}\n",
+            line(&self.adapter),
+            line(&self.window)
+        );
+        if let Some((min, max)) = self.display_scale {
+            out.push_str(&format!("scale {min} {max}\n"));
+        }
+        if let Some(why) = &self.invalid {
+            out.push_str(&format!("invalid {}\n", line(why)));
+        }
+        for (index, work) in &self.frames {
+            match work {
+                // The shortest text that reads back as the same number.
+                Some(work) => out.push_str(&format!("frame {index} {work}\n")),
+                None => out.push_str(&format!("frame {index} -\n")),
+            }
+        }
+        out.push_str(RECORD_END);
+        out.push('\n');
+        out
+    }
+
+    /// Reads what [`RunRecord::to_text`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// A text that is no run record, or one that was cut off.
+    pub fn parse(text: &str) -> Result<RunRecord, String> {
+        let mut lines = text.lines();
+        if lines.next() != Some(RECORD_HEADER) {
+            return Err("this is no run record".to_owned());
+        }
+        let mut record = RunRecord::default();
+        for line in lines {
+            if line == RECORD_END {
+                return Ok(record);
+            }
+            let bad = || format!("unreadable line `{line}`");
+            let (key, value) = line.split_once(' ').ok_or_else(bad)?;
+            match key {
+                "adapter" => value.clone_into(&mut record.adapter),
+                "window" => value.clone_into(&mut record.window),
+                "invalid" => record.invalid = Some(value.to_owned()),
+                "scale" => {
+                    let (min, max) = value.split_once(' ').ok_or_else(bad)?;
+                    record.display_scale = Some((
+                        min.parse().map_err(|_| bad())?,
+                        max.parse().map_err(|_| bad())?,
+                    ));
+                }
+                "frame" => {
+                    let (index, work) = value.split_once(' ').ok_or_else(bad)?;
+                    let work = match work {
+                        "-" => None,
+                        work => Some(work.parse().map_err(|_| bad())?),
+                    };
+                    record
+                        .frames
+                        .push((index.parse().map_err(|_| bad())?, work));
+                }
+                _ => return Err(bad()),
+            }
+        }
+        Err("the record was cut off".to_owned())
+    }
+
+    /// Why the run did not measure the `frames` frames after the warm-up, if it did not: a
+    /// closed window ends a run early and leaves a record that looks complete otherwise.
+    pub fn incomplete(&self, frames: u64) -> Option<String> {
+        let wanted = WARMUP_FRAMES..WARMUP_FRAMES.saturating_add(frames);
+        let complete = self.frames.iter().map(|(index, _)| *index).eq(wanted);
+        (!complete).then(|| {
+            format!(
+                "it measured {} frame(s), not the {frames} after the warm-up (was the window \
+                 closed?)",
+                self.frames.len()
+            )
+        })
+    }
+
+    fn work_times(&self) -> Vec<f64> {
+        self.frames.iter().filter_map(|(_, work)| *work).collect()
+    }
+
+    /// The worst frame of this run alone: index and work time.
+    pub fn worst(&self) -> Option<(u64, f64)> {
+        self.frames
+            .iter()
+            .filter_map(|(index, work)| work.map(|work| (*index, work)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+}
+
+/// For every frame index, the median of its work time over `runs` (an odd number of them).
+/// `None` when the runs did not measure the same frames or a frame has no work time.
+pub fn median_frames(runs: &[RunRecord]) -> Option<Vec<(u64, f64)>> {
+    let first = runs.first()?;
+    if runs
+        .iter()
+        .any(|run| run.frames.len() != first.frames.len())
+    {
+        return None;
+    }
+    first
+        .frames
+        .iter()
+        .enumerate()
+        .map(|(at, (index, _))| {
+            let mut times = runs
+                .iter()
+                .map(|run| {
+                    run.frames
+                        .get(at)
+                        .filter(|(other, _)| other == index)
+                        .and_then(|(_, work)| *work)
+                })
+                .collect::<Option<Vec<f64>>>()?;
+            times.sort_by(f64::total_cmp);
+            Some((*index, times[times.len() / 2]))
+        })
+        .collect()
+}
+
+/// Judges the runs of one `--bench`: `frames` is how many frames each was to measure, `broken`
+/// why a run did not finish, if one did not.
+pub fn combined_verdict(
+    runs: &[RunRecord],
+    frames: u64,
+    broken: Option<&str>,
+    gate_ms: f64,
+) -> Verdict {
+    if let Some(why) = broken {
+        return Verdict::Invalid(why.to_owned());
+    }
+    for (n, run) in runs.iter().enumerate() {
+        if let Some(why) = run.incomplete(frames).or_else(|| run.invalid.clone()) {
+            return Verdict::Invalid(format!("run {}: {why}", n + 1));
+        }
+    }
+    if runs.len() != RUNS {
+        return Verdict::Invalid(format!("{} of {RUNS} runs were measured", runs.len()));
+    }
+    let first = &runs[0];
+    for (n, run) in runs.iter().enumerate() {
+        if run.adapter != first.adapter || run.display_scale != first.display_scale {
+            return Verdict::Invalid(format!(
+                "the runs were not on one adapter and display: run 1 had `{}` ({}), run {} had \
+                 `{}` ({})",
+                first.adapter,
+                first.window,
+                n + 1,
+                run.adapter,
+                run.window
+            ));
+        }
+    }
+    let Some(medians) = median_frames(runs) else {
+        return Verdict::Invalid("the runs did not measure the same frames".to_owned());
+    };
+    let worst = medians
+        .iter()
+        .map(|(_, work)| *work)
+        .fold(0.0_f64, f64::max);
+    if worst <= gate_ms {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    }
+}
+
+/// Why the result of these runs is information and not the gate, if it is: ADR-023 gives the
+/// verdict on an external display at scale `1`. The scale is what can be checked.
+pub fn information_only(runs: &[RunRecord]) -> Option<String> {
+    let unit = |scale: f64| (scale - 1.0).abs() < 1.0e-3;
+    runs.iter().find_map(|run| match run.display_scale {
+        Some((min, max)) if unit(min) && unit(max) => None,
+        Some((min, max)) if min < max => Some(format!("display scale {min:.2} to {max:.2}")),
+        Some((scale, _)) => Some(format!("display scale {scale:.2}")),
+        None => Some("no display was seen".to_owned()),
+    })
+}
+
+/// Frames of the median listed with the time each run had for them.
+const MEDIAN_FRAMES_LISTED: usize = 5;
+
+/// The text that ends a `--bench`, with its verdict on the result line: every run's own worst
+/// frame, the per-frame median over the runs and whether the result is the gate. `seconds` is how
+/// long the runs took.
+pub fn summary(
+    runs: &[RunRecord],
+    frames: u64,
+    broken: Option<&str>,
+    seconds: u64,
+) -> (String, Verdict) {
+    let verdict = combined_verdict(runs, frames, broken, GATE_MS);
+    let over = |times: &[f64]| times.iter().filter(|&&ms| ms > GATE_MS).count();
+    let mut out = format!("== sandbox bench (ADR-023): median of {RUNS} runs ==\n");
+    if let Some(run) = runs.first() {
+        out.push_str(&format!("adapter: {}\n{}\n", run.adapter, run.window));
+    }
+    if !runs.is_empty() {
+        out.push_str("each run on its own (raw, not the verdict):\n");
+    }
+    for (n, run) in runs.iter().enumerate() {
+        let times = run.work_times();
+        let worst = run.worst().map_or_else(
+            || "no frame has a work time".to_owned(),
+            |(index, work)| format!("worst {work:.3} ms (frame #{index})"),
+        );
+        out.push_str(&format!(
+            "  run {}: {worst}, p99 {:.3} ms, {} of {} frame(s) over {GATE_MS} ms\n",
+            n + 1,
+            percentile(&times, 99),
+            over(&times),
+            run.frames.len()
+        ));
+    }
+    let medians = (runs.len() == RUNS)
+        .then(|| median_frames(runs))
+        .flatten()
+        .filter(|medians| !medians.is_empty());
+    let mut worst_median = None;
+    if let Some(medians) = &medians {
+        let times: Vec<f64> = medians.iter().map(|(_, work)| *work).collect();
+        worst_median = Some(percentile(&times, 100));
+        out.push_str(&format!(
+            "median of the {RUNS} runs, frame by frame (the gate): p50 {:.3} / p99 {:.3} / max \
+             {:.3} ms, {} frame(s) over {GATE_MS} ms\n",
+            percentile(&times, 50),
+            percentile(&times, 99),
+            percentile(&times, 100),
+            over(&times)
+        ));
+        let mut heaviest: Vec<(usize, &(u64, f64))> = medians.iter().enumerate().collect();
+        heaviest.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+        out.push_str("heaviest frames of the median (median | each run):\n");
+        for (at, (index, median)) in heaviest.into_iter().take(MEDIAN_FRAMES_LISTED) {
+            let each: String = runs
+                .iter()
+                .filter_map(|run| run.frames.get(at).and_then(|(_, work)| *work))
+                .map(|work| format!(" {work:.3}"))
+                .collect();
+            out.push_str(&format!("  #{index:<5} {median:.3} |{each}\n"));
+        }
+    }
+    out.push_str(&format!("time of the runs: {seconds} s\n"));
+    let information = information_only(runs);
+    match &information {
+        Some(why) => out.push_str(&format!(
+            "scope: INFORMATION ONLY ({why}). ADR-023 gives the verdict on an external display \
+             at scale 1; this result is not the gate.\n"
+        )),
+        None if !runs.is_empty() => out.push_str(
+            "scope: display scale 1.00. ADR-023 gives the verdict on an external display at scale \
+             1; the program cannot tell an external display from a built-in one.\n",
+        ),
+        None => {}
+    }
+    if let Verdict::Invalid(why) = &verdict {
+        out.push_str(&format!("invalid: {why}\n"));
+    }
+    out.push_str(&format!(
+        "RESULT: {} worst_work_ms={} gate_ms={GATE_MS}{}\n",
+        verdict.word(),
+        worst_median.map_or_else(|| "-".to_owned(), |worst| format!("{worst:.3}")),
+        if information.is_some() {
+            " scope=information-only"
+        } else {
+            ""
+        }
+    ));
+    (out, verdict)
+}
+
+/// Where run `run` of a `--bench-dump FILE` goes: `-<run>` before the extension of `FILE`.
+pub fn run_dump_path(path: &Path, run: usize) -> PathBuf {
+    let mut name = path.file_stem().map(OsString::from).unwrap_or_default();
+    name.push(format!("-{run}"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
+/// The arguments of one run: those of this process, with where the run leaves its record and its
+/// dump (a later flag wins over an earlier one).
+pub fn child_args(args: &[OsString], record: &Path, dump: Option<&Path>) -> Vec<OsString> {
+    let mut child = args.to_vec();
+    child.push("--bench-run-record".into());
+    child.push(record.into());
+    if let Some(dump) = dump {
+        child.push("--bench-dump".into());
+        child.push(dump.into());
+    }
+    child
+}
+
+/// The entry point of `--bench`. `args` are the arguments of this process, which every run gets.
+pub fn main(options: &ClientOptions, args: &[OsString]) -> ExitCode {
     debug_assert_eq!(options.mode, ClientMode::Bench);
+    match &options.bench_run_record {
+        Some(record) => measure_once(options, record),
+        None => measure_runs(options, args),
+    }
+}
+
+/// What a finished run left, or why it left nothing to judge.
+fn run_result(status: std::io::Result<ExitStatus>, record: &Path) -> Result<RunRecord, String> {
+    let status = status.map_err(|error| format!("it could not be started: {error}"))?;
+    if !status.success() {
+        return Err(format!("it ended with {status}"));
+    }
+    let text = std::fs::read_to_string(record)
+        .map_err(|_| "it ended without a result (was it quit?)".to_owned())?;
+    RunRecord::parse(&text)
+}
+
+/// Takes the runs `1` to [`RUNS`] from `run` and stops at the first that did not finish or did not
+/// measure its `frames` frames: a run cut short was most likely closed by hand, so no more
+/// windows are opened. Returns what was measured and why a run did not finish, if one did not.
+fn collect_runs(
+    frames: u64,
+    mut run: impl FnMut(usize) -> Result<RunRecord, String>,
+) -> (Vec<RunRecord>, Option<String>) {
+    let mut runs = Vec::new();
+    for n in 1..=RUNS {
+        match run(n) {
+            Ok(result) => {
+                let short = result.incomplete(frames).is_some();
+                runs.push(result);
+                if short {
+                    break;
+                }
+            }
+            Err(why) => {
+                return (
+                    runs,
+                    Some(format!("run {n} of {RUNS} did not finish: {why}")),
+                );
+            }
+        }
+    }
+    (runs, None)
+}
+
+/// Fails if a file that the runs of `--bench-dump FILE` would write is already there: their names
+/// are derived from `FILE` and are not on the command line, so nothing is overwritten.
+fn check_dumps(path: &Path) -> Result<(), String> {
+    let taken: Vec<String> = (1..=RUNS)
+        .map(|run| run_dump_path(path, run))
+        // A link that leads nowhere is there too: writing would follow it.
+        .filter(|file| file.symlink_metadata().is_ok())
+        .map(|file| file.display().to_string())
+        .collect();
+    if taken.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--bench-dump would overwrite {}; move the file(s) away or give another name",
+        taken.join(", ")
+    ))
+}
+
+/// What the runs need before the first one starts: the program to start and a new directory for
+/// their records.
+fn prepare(options: &ClientOptions) -> Result<(PathBuf, PathBuf), String> {
+    if let Some(path) = &options.bench_dump {
+        check_dumps(path)?;
+    }
+    let program = std::env::current_exe()
+        .map_err(|error| format!("the game's own program is not found: {error}"))?;
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let dir = std::env::temp_dir().join(format!("sandbox-bench-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    Ok((program, dir))
+}
+
+/// Ends a measurement with its report and the exit code of its verdict.
+fn finish(runs: &[RunRecord], frames: u64, broken: Option<&str>, seconds: u64) -> ExitCode {
+    let (text, verdict) = summary(runs, frames, broken, seconds);
+    print!("{text}");
+    match verdict {
+        Verdict::Pass => ExitCode::SUCCESS,
+        Verdict::Fail => ExitCode::from(1),
+        Verdict::Invalid(_) => ExitCode::from(2),
+    }
+}
+
+/// Starts the [`RUNS`] runs one after the other and judges them.
+fn measure_runs(options: &ClientOptions, args: &[OsString]) -> ExitCode {
+    let frames = options.frames.unwrap_or(DEFAULT_FRAMES);
+    let (program, dir) = match prepare(options) {
+        Ok(prepared) => prepared,
+        // Nothing was measured: `INVALID`, never the exit code of `FAIL`.
+        Err(why) => return finish(&[], frames, Some(&why), 0),
+    };
+    let drawn = frames
+        .saturating_add(WARMUP_FRAMES)
+        .saturating_mul(RUNS as u64);
+    println!(
+        "sandbox bench: {RUNS} runs of {frames} frames each, one after the other, each in its own \
+         window ({} to {} s of frames on a 120 to 60 Hz display, plus the start of each run). Do \
+         not use the machine until the RESULT line.",
+        drawn / 120,
+        drawn / 60
+    );
+    let started = Instant::now();
+    let (runs, broken) = collect_runs(frames, |run| {
+        println!("-- run {run} of {RUNS} --");
+        let record = dir.join(format!("run-{run}.txt"));
+        let dump = options
+            .bench_dump
+            .as_deref()
+            .map(|path| run_dump_path(path, run));
+        let status = Command::new(&program)
+            .args(child_args(args, &record, dump.as_deref()))
+            .status();
+        run_result(status, &record)
+    });
+    if let Err(error) = std::fs::remove_dir_all(&dir) {
+        eprintln!("sandbox bench: could not remove {}: {error}", dir.display());
+    }
+    finish(
+        &runs,
+        frames,
+        broken.as_deref(),
+        started.elapsed().as_secs(),
+    )
+}
+
+/// One run: measures, prints its report and writes its record to `record`.
+fn measure_once(options: &ClientOptions, record: &Path) -> ExitCode {
     let game = match new_game(options) {
         Ok(game) => game,
         Err(message) => {
@@ -1469,7 +1938,7 @@ pub fn main(options: &ClientOptions) -> ExitCode {
     let surface = script.surface();
     let switches = script.switches();
     let problem = run_problem(options, surface.as_ref(), script.notes());
-    let verdict = verdict(&samples, gpu_timed, problem.as_deref(), GATE_MS);
+    let judged = verdict(&samples, gpu_timed, problem.as_deref(), GATE_MS);
     let diagnostics = diagnostics(&samples, script.notes(), script.lod_levels(), switches);
     if let Some(path) = &options.bench_dump {
         write_dump(path, &dump_csv(&samples, script.notes()));
@@ -1482,17 +1951,39 @@ pub fn main(options: &ClientOptions) -> ExitCode {
         "{}",
         render(
             &samples,
-            &verdict,
             surface.as_ref(),
             &adapter,
             outcome.stamps.as_ref(),
             &diagnostics
         )
     );
-    match verdict {
-        Verdict::Pass => ExitCode::SUCCESS,
-        Verdict::Fail => ExitCode::from(1),
-        Verdict::Invalid(_) => ExitCode::from(2),
+    let result = RunRecord {
+        adapter,
+        window: window_line(surface.as_ref()),
+        display_scale: surface
+            .and_then(|span| span.window)
+            .map(|(min, max)| (min.scale_factor, max.scale_factor)),
+        invalid: match judged {
+            Verdict::Invalid(why) => Some(why),
+            Verdict::Pass | Verdict::Fail => None,
+        },
+        frames: samples
+            .iter()
+            .map(|sample| (sample.index, sample.work_ms()))
+            .collect(),
+    };
+    if let Some(why) = &result.invalid {
+        println!("invalid run: {why}");
+    }
+    match std::fs::write(record, result.to_text()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!(
+                "sandbox bench: could not write {}: {error}",
+                record.display()
+            );
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -1827,22 +2318,12 @@ mod tests {
     }
 
     #[test]
-    fn the_report_ends_with_a_result_line() {
+    fn the_report_of_one_run_has_no_verdict() {
         let samples = run_of(200, 2.0, Some(3.0));
         let surface = span(SURFACE_SIZE, 1.0);
-        let text = render(
-            &samples,
-            &Verdict::Pass,
-            Some(&surface),
-            "test",
-            None,
-            "-- d --\n",
-        );
-        let last = text.lines().last().expect("a line");
-        assert!(
-            last.starts_with("RESULT: PASS worst_work_ms=5.000"),
-            "{last}"
-        );
+        let text = render(&samples, Some(&surface), "test", None, "-- d --\n");
+        assert!(!text.contains("RESULT:"), "{text}");
+        assert!(text.ends_with("-- d --\n"), "{text}");
         assert!(
             text.contains(
                 "window: drew 1920x1080 px at scale 1.00 (wanted 1920x1080 px at scale 1.00); \
@@ -1850,9 +2331,221 @@ mod tests {
             ),
             "{text}"
         );
-        // The diagnostics come before the result line.
-        let at = |needle: &str| text.find(needle).expect(needle);
-        assert!(at("-- d --") < at("RESULT:"));
+    }
+
+    /// Frames of each synthetic run.
+    const RUN_FRAMES: u64 = 200;
+
+    /// A complete run at `ms` per frame on a display of `scale`.
+    fn steady_run(ms: f64, scale: f64) -> RunRecord {
+        RunRecord {
+            adapter: "test".to_owned(),
+            window: format!("window: display scale {scale:.2}"),
+            display_scale: Some((scale, scale)),
+            invalid: None,
+            frames: (WARMUP_FRAMES..WARMUP_FRAMES + RUN_FRAMES)
+                .map(|index| (index, Some(ms)))
+                .collect(),
+        }
+    }
+
+    fn set(run: &mut RunRecord, index: u64, ms: f64) {
+        let at = usize::try_from(index - WARMUP_FRAMES).expect("small");
+        run.frames[at] = (index, Some(ms));
+    }
+
+    fn five_runs() -> Vec<RunRecord> {
+        vec![steady_run(5.0, 1.0); RUNS]
+    }
+
+    #[test]
+    fn a_spike_of_one_run_drops_out_and_a_frame_heavy_in_every_run_stays() {
+        let mut runs = five_runs();
+        // Each run has a spike of its own, and two of them share one more.
+        for (n, run) in (0..).zip(&mut runs) {
+            set(run, 130 + n, 20.0 + n as f64);
+        }
+        set(&mut runs[0], 200, 15.0);
+        set(&mut runs[1], 200, 15.0);
+        assert_eq!(
+            combined_verdict(&runs, RUN_FRAMES, None, GATE_MS),
+            Verdict::Pass
+        );
+        let medians = median_frames(&runs).expect("medians");
+        assert!(medians.iter().all(|(_, work)| *work == 5.0), "{medians:?}");
+
+        for (n, run) in (0..).zip(&mut runs) {
+            set(run, 250, 9.0 + n as f64 / 10.0);
+        }
+        assert_eq!(
+            combined_verdict(&runs, RUN_FRAMES, None, GATE_MS),
+            Verdict::Fail
+        );
+        let (text, verdict) = summary(&runs, RUN_FRAMES, None, 70);
+        assert_eq!(verdict, Verdict::Fail);
+        // The frame of every run, at the middle of its five times.
+        assert!(
+            text.contains("  #250   9.200 | 9.000 9.100 9.200 9.300 9.400"),
+            "{text}"
+        );
+        // Every run's own worst frame is printed, the spike included.
+        for n in 0..RUNS {
+            let line = format!(
+                "  run {}: worst {:.3} ms (frame #{})",
+                n + 1,
+                20.0 + n as f64,
+                130 + n
+            );
+            assert!(text.contains(&line), "{line} in {text}");
+        }
+        assert_eq!(
+            text.lines().last(),
+            Some("RESULT: FAIL worst_work_ms=9.200 gate_ms=8")
+        );
+    }
+
+    #[test]
+    fn a_frame_heavy_in_three_of_the_five_runs_is_heavy() {
+        let mut runs = five_runs();
+        for run in &mut runs[..3] {
+            set(run, 150, 8.5);
+        }
+        assert_eq!(
+            combined_verdict(&runs, RUN_FRAMES, None, GATE_MS),
+            Verdict::Fail
+        );
+    }
+
+    fn invalid_why(runs: &[RunRecord], broken: Option<&str>) -> String {
+        match combined_verdict(runs, RUN_FRAMES, broken, GATE_MS) {
+            Verdict::Invalid(why) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn runs_that_cannot_be_compared_are_invalid() {
+        // A run whose window was closed half way.
+        let mut runs = five_runs();
+        runs[2].frames.truncate(50);
+        let why = invalid_why(&runs, None);
+        assert!(why.starts_with("run 3: it measured 50 frame(s)"), "{why}");
+        // Too few runs.
+        assert!(invalid_why(&five_runs()[..4], None).contains("4 of 5 runs"));
+        // A run that did not finish is named, and no median is made up.
+        let broken = "run 3 of 5 did not finish: it ended with exit status: 1";
+        assert_eq!(invalid_why(&five_runs()[..2], Some(broken)), broken);
+        let (text, _) = summary(&five_runs()[..2], RUN_FRAMES, Some(broken), 30);
+        assert!(text.contains("  run 2: worst 5.000 ms"), "{text}");
+        assert!(!text.contains("median of the 5 runs"), "{text}");
+        assert_eq!(
+            text.lines().last(),
+            Some("RESULT: INVALID worst_work_ms=- gate_ms=8")
+        );
+        // A run's own problem, and a run on another display.
+        let mut runs = five_runs();
+        runs[4].invalid = Some("no GPU time".to_owned());
+        assert_eq!(invalid_why(&runs, None), "run 5: no GPU time");
+        let mut runs = five_runs();
+        runs[1] = steady_run(5.0, 2.0);
+        assert!(invalid_why(&runs, None).contains("not on one adapter and display"));
+        let mut runs = five_runs();
+        runs[1].adapter = "other".to_owned();
+        assert!(invalid_why(&runs, None).contains("run 2 had `other`"));
+    }
+
+    #[test]
+    fn no_more_runs_start_after_one_that_broke_off() {
+        let collect = |bad: usize, outcome: Result<RunRecord, String>| {
+            let mut started = Vec::new();
+            let (runs, broken) = collect_runs(RUN_FRAMES, |n| {
+                started.push(n);
+                if n == bad {
+                    outcome.clone()
+                } else {
+                    Ok(steady_run(5.0, 1.0))
+                }
+            });
+            (started, runs.len(), broken)
+        };
+        assert_eq!(
+            collect(0, Err(String::new())),
+            (vec![1, 2, 3, 4, 5], 5, None)
+        );
+        let (started, runs, broken) = collect(2, Err("it ended without a result".to_owned()));
+        assert_eq!((started, runs), (vec![1, 2], 1));
+        assert_eq!(
+            broken.as_deref(),
+            Some("run 2 of 5 did not finish: it ended without a result")
+        );
+        // A run cut short is kept, so that its frames are shown, and judged by its count.
+        let mut short = steady_run(5.0, 1.0);
+        short.frames.truncate(10);
+        assert_eq!(collect(3, Ok(short)), (vec![1, 2, 3], 3, None));
+        // A run with a problem of its own does not stop the others: their numbers still tell.
+        let mut flawed = steady_run(5.0, 1.0);
+        flawed.invalid = Some("diagnostic run".to_owned());
+        assert_eq!(collect(1, Ok(flawed)).1, 5);
+    }
+
+    #[test]
+    fn a_scaled_display_gives_information_and_not_the_gate() {
+        assert_eq!(information_only(&five_runs()), None);
+        let (text, _) = summary(&five_runs(), RUN_FRAMES, None, 70);
+        assert_eq!(
+            text.lines().last(),
+            Some("RESULT: PASS worst_work_ms=5.000 gate_ms=8")
+        );
+        let scaled = vec![steady_run(5.0, 2.0); RUNS];
+        let (text, verdict) = summary(&scaled, RUN_FRAMES, None, 70);
+        assert_eq!(verdict, Verdict::Pass);
+        assert!(
+            text.contains("scope: INFORMATION ONLY (display scale 2.00)"),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().last(),
+            Some("RESULT: PASS worst_work_ms=5.000 gate_ms=8 scope=information-only")
+        );
+        // Nothing ran: there is no display to speak of.
+        let (text, _) = summary(&[], RUN_FRAMES, Some("run 1 of 5 did not finish"), 0);
+        assert!(!text.contains("scope"), "{text}");
+        assert!(!text.contains("each run on its own"), "{text}");
+    }
+
+    #[test]
+    fn a_run_record_reads_back_and_a_cut_off_one_is_refused() {
+        let mut record = steady_run(1.0 / 3.0, 2.0);
+        record.invalid = Some("two\nlines".to_owned());
+        record.frames[7].1 = None;
+        let text = record.to_text();
+        let back = RunRecord::parse(&text).expect("a record");
+        assert_eq!(back.invalid.as_deref(), Some("two lines"));
+        record.invalid = back.invalid.clone();
+        assert_eq!(back, record);
+        let cut = &text[..text.len() / 2];
+        assert!(RunRecord::parse(cut).is_err());
+        assert!(RunRecord::parse(text.trim_end().trim_end_matches("end")).is_err());
+        assert!(RunRecord::parse("something else").is_err());
+    }
+
+    #[test]
+    fn every_run_gets_the_same_arguments_and_its_own_files() {
+        let args: Vec<OsString> = ["--bench", "--seed", "7", "--bench-dump", "out/b.csv"]
+            .map(OsString::from)
+            .to_vec();
+        let dump = run_dump_path(Path::new("out/b.csv"), 3);
+        assert_eq!(dump, Path::new("out/b-3.csv"));
+        assert_eq!(run_dump_path(Path::new("b"), 1), Path::new("b-1"));
+        let child = child_args(&args, Path::new("run-3.txt"), Some(&dump));
+        let options = super::super::parse_args(&child).expect("valid");
+        assert_eq!(options.mode, ClientMode::Bench);
+        assert_eq!(options.seed, 7);
+        assert_eq!(options.bench_dump, Some(dump));
+        assert_eq!(options.bench_run_record, Some(PathBuf::from("run-3.txt")));
+        // Without the record flag the process is the one that starts the runs.
+        let options = super::super::parse_args(&args).expect("valid");
+        assert_eq!(options.bench_run_record, None);
     }
 
     /// 400 measured frames after a warm-up of 3: frame 50 is slow after a map mode switch, frame

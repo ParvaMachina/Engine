@@ -20,7 +20,8 @@
 //!   that selects a province, sends a tax command, reads the explanation, saves and loads, swaps
 //!   the content, follows an event chain to the player's choice and checks that the map and the
 //!   UI were drawn ([`smoke`]);
-//! - `--bench`: the frame-time measurement of ADR-023 in a window ([`mod@bench`]).
+//! - `--bench`: the frame-time measurement of ADR-023 in a window, the median of several runs
+//!   ([`mod@bench`]).
 
 #![allow(
     clippy::disallowed_types,
@@ -159,8 +160,12 @@ pub struct ClientOptions {
     /// verdict `INVALID`).
     pub bench: bench::BenchSwitches,
     /// Where a bench run writes one CSV row per measured frame (a diagnostic; it does not change
-    /// the verdict).
+    /// the verdict). Every run of a `--bench` writes its own file ([`bench::run_dump_path`]);
+    /// none of them may exist before the first run.
     pub bench_dump: Option<PathBuf>,
+    /// Internal: set on the processes `--bench` starts, one per run. Such a process measures once
+    /// and writes what it measured here ([`bench::RunRecord`]).
+    pub bench_run_record: Option<PathBuf>,
     /// Where a smoke run leaves a picture of its last frame (`PARVA_DUMP_DIR` also sets it).
     pub screenshot: Option<PathBuf>,
 }
@@ -178,6 +183,7 @@ impl Default for ClientOptions {
             devtools: true,
             bench: bench::BenchSwitches::default(),
             bench_dump: None,
+            bench_run_record: None,
             screenshot: None,
         }
     }
@@ -188,16 +194,20 @@ pub const USAGE: &str = "\
 sandbox client:
   sandbox [--play]                 play in a window
   sandbox --smoke-offscreen        draw frames without a window and check them
-  sandbox --bench                  measure the frame work time at 1920x1080 pixels (ADR-023)
+  sandbox --bench                  measure the frame work time at 1920x1080 pixels, five runs in
+                                   a row, judged by the per-frame median (ADR-023)
 options:
-  --frames N        frames of a smoke or bench run (a smoke run needs at least 180; default 240)
+  --frames N        frames of a smoke run (at least 180; default 240) or of each bench run
+                    (default 1500)
   --seed N          world seed of a new game (default 1)
   --save FILE       the file Save writes and Load reads (default sandbox.prvs)
   --content DIR     a content layer, base first; repeat for more
   --ui-layer DIR    a layer of panels and texts (DIR/ui, DIR/l10n) over the built-in one
   --locale en|tr    the language of the game (default en)
   --screenshot FILE write the last frame of a smoke run as a PNG
-  --bench-dump FILE with --bench: write one CSV row per measured frame (the verdict stands)
+  --bench-dump FILE with --bench: write one CSV row per measured frame, one file per run
+                    (FILE with -1 to -5 before its extension; no run starts if one of
+                    them exists)
 diagnostic switches of --bench (each makes the verdict INVALID):
   --bench-native-scale  draw at the display's own resolution and scale
   --bench-no-lod    draw the baked border geometry at every zoom
@@ -257,6 +267,9 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
                     })?;
             }
             "--bench-dump" => options.bench_dump = Some(PathBuf::from(value("--bench-dump")?)),
+            "--bench-run-record" => {
+                options.bench_run_record = Some(PathBuf::from(value("--bench-run-record")?));
+            }
             "--frames" => {
                 options.frames = Some(
                     value("--frames")?
@@ -497,7 +510,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
     match options.mode {
         ClientMode::Play => play(&options),
         ClientMode::SmokeOffscreen => smoke::main(&options),
-        ClientMode::Bench => bench::main(&options),
+        ClientMode::Bench => bench::main(&options, args),
     }
 }
 

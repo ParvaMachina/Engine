@@ -227,6 +227,56 @@ fn the_command_line_tells_the_client_from_the_commands() {
     assert!(parse_args(&args(&["--bench-gpu-filler", "lots"])).is_err());
 }
 
+/// Runs the real binary's `--bench` where it has to stop before its first run. No display is
+/// named and one frame is asked for, so that a run that started anyway could not linger.
+fn refused_bench(extra: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_sandbox"))
+        .args(["--bench", "--frames", "1"])
+        .args(extra)
+        .envs(envs.iter().copied())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("the sandbox binary runs")
+}
+
+fn assert_refused(output: &std::process::Output, why: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains(why), "{why} in {stdout}");
+    assert!(!stdout.contains("-- run"), "{stdout}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some("RESULT: INVALID worst_work_ms=- gate_ms=8")
+    );
+}
+
+#[test]
+fn a_bench_does_not_overwrite_a_dump_that_is_there() {
+    let dir = common::scratch("client_bench_dump");
+    // The name of the third run; the name on the command line itself is free.
+    let taken = dir.join("out-3.csv");
+    std::fs::write(&taken, "keep").expect("the old dump is written");
+    let output = refused_bench(&["--bench-dump", common::text(&dir.join("out.csv"))], &[]);
+    assert_refused(&output, "--bench-dump would overwrite");
+    assert_refused(&output, "out-3.csv");
+    assert_eq!(
+        std::fs::read_to_string(&taken).expect("still there"),
+        "keep"
+    );
+    let files = std::fs::read_dir(&dir).expect("the directory").count();
+    assert_eq!(files, 1);
+}
+
+/// `TMPDIR` names the temporary directory on Unix only.
+#[cfg(unix)]
+#[test]
+fn a_bench_that_cannot_start_is_invalid_not_failed() {
+    let missing = common::scratch("client_bench_tmp").join("missing");
+    let output = refused_bench(&[], &[("TMPDIR", common::text(&missing))]);
+    assert_refused(&output, "could not create");
+}
+
 #[test]
 fn the_inspector_reads_its_tables_through_reflection() {
     let db = base_db();
