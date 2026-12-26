@@ -46,9 +46,27 @@ Tables: `province` (one row per map province), `actor`, `army` (five per actor, 
 | `commands` | each actor sends itself one command a month, spread over the month |
 | `paths` | one route search a day from an actor's capital; water can leave no route |
 
-Writes go through one effect per row, as in the reference game. The rates (and the memory of the route cache) are in [content/base/tuning.jsonc](content/base/tuning.jsonc).
+`monthly` writes with one effect for the cohorts of each chunk of rows (`Column::update_rows`); `scatter` and `march` emit one effect per row, as the reference game does. The rates (and the memory of the route cache) are in [content/base/tuning.jsonc](content/base/tuning.jsonc).
 
 A save holds at most 1,048,576 pending events. `--queue` stops at 1,000,000, which leaves room for the commands that wait in the same queue between two ticks.
+
+## Measuring
+
+```bash
+games/stress/scripts/measure.sh                  # the main point and what explains it
+games/stress/scripts/measure.sh --matrix         # the same, then one axis changed at a time
+games/stress/scripts/measure.sh --out <dir>      # write to a new or empty directory
+```
+
+The script needs bash, Python 3.9 or later and cargo. It builds release binaries without downloading anything (the dependencies must already be in the cargo cache), generates the maps, runs the `s30k` profile several times and writes `summary.md`, `environment.json` and the JSON of every run in `raw/` to one directory (by default `<cargo target>/measure/<time>`). Close other programs first; the summary says when the machine was busy. In the development container:
+
+```bash
+tools/dev/run.sh games/stress/scripts/measure.sh
+```
+
+A container runs in a VM, so its numbers are no substitute for those of the hardware. The tick budget and what an Apple M4 Pro measured are in [docs/architecture.md](../../docs/architecture.md#tick-time-at-scale).
+
+`--threads` (on `run`, `bench` and `replay`) does not speed this world up today: nearly all of the Decide time is in one system.
 
 ## Working on it
 

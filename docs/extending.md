@@ -138,6 +138,8 @@ Rules of thumb:
 
 - `Access` must name every table the system and its effects touch, every [resource](#add-a-resource) it reads and every event kind it may cancel (`Access::events(&[KIND])`). Touching an undeclared table, resource or event kind is a runtime error, which halts the simulation.
 - `Schedule::daily()`, `monthly()`, `yearly()`; `.staggered()` spreads entities over the period (a system with 200 countries then handles a fraction of them each day).
+- A staggered system walks only its share of the rows with the table's `ids_in(ctx.slice())`; an exclusive system or effect that writes many cells of one column does it with `Column::update_rows`, which prepares each chunk once. See `march` and `monthly` in `games/stress/src/systems.rs`.
+- Keep a Decide system a pure function of its context: with `--threads` above `1` it may run beside the others, and is run again on one thread if it fails or panics there.
 - The `u64` passed to `emit` is the entity key; effects are ordered by `(system, entity, seq)`, so use a stable key (a row's `to_raw()`), never a loop counter that depends on iteration order of something unordered.
 - For randomness use `ctx.rng(entity, purpose)`: a stateless stream keyed by tick, system, entity and a purpose number. Give every kind of draw its own purpose.
 - A system that must run alone and may write directly is an *exclusive* system (`SystemSpec::exclusive`); prefer Decide systems.

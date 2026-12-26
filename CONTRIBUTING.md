@@ -65,6 +65,14 @@ cargo run --release -p sandbox -- --smoke-offscreen --frames 240
 The last command is the offscreen smoke run of the windowed client. CI runs it on Linux only, with `PARVA_REQUIRE_GPU=1` (a missing GPU adapter is then an error instead of a skip). It exits `3` and prints `SKIPPED` when there is no adapter and the variable is not set.
 
 ```bash
+cargo xtask perf-gate
+```
+
+counts the instructions of the headless sandbox under Cachegrind (Linux, needs `valgrind`; the development container has it) and only reports. The `Perf` CI job adds `--gate`: it exits `1` when the count is more than 1% above `xtask/perf-baseline.json`, and `2` when there is nothing to compare with. The baseline is of the CI runner (`x86_64-linux`), so `--gate` exits `2` on another target. The header of `.github/workflows/perf.yml` says when and how to renew the baseline.
+
+The `Lab` workflow plays a small balance laboratory run on pushes and pull requests and the full experiment and two memory soaks every night (see [docs/cli.md](docs/cli.md#soaks-and-the-memory-gate)). The `API JSON` workflow runs `cargo xtask api-json` with the nightly toolchain it pins; to run it yourself: `cargo +nightly-2026-12-15 xtask api-json`.
+
+```bash
 cargo test -p sandbox --test visual -- --nocapture
 ```
 

@@ -13,6 +13,9 @@ The simulation core: table storage, the tick, systems, commands, scheduled event
 - `SystemSpec`, `Access`, `Schedule`: systems with declared read and write sets and daily, monthly or yearly frequencies, optionally staggered by entity.
 - `Command`, `Denial`, `CommandLog`: the only way to change state from outside; validated twice and replayable.
 - `EventQueue`, `Calendar`, `Clock`, `TickObserver`, `ChunkHashes`.
+- **Threads.** `Sim::set_threads` (`1` to `MAX_THREADS`, default `1`) runs the decide systems side by side when a tick has enough rows to share; hashes, saves and errors do not depend on the number. A decide system must be a pure function of its context. No speed-up has been measured so far: see [docs/architecture.md](../../docs/architecture.md#time-and-the-tick).
+- **Staggered and bulk access.** A table's `ids_in(slice)` walks only the rows of a staggered share; `Column::update_rows` writes many cells of a column, preparing each chunk once.
+- **Memory.** `World::memory` and `Sim::memory` count bytes per table, index, queue and log; `Sim::set_command_log_limit` bounds the command log of a long run (a run that dropped records has no replay).
 - **Events.** A kind has any number of subscribers (`EventHandler`, optional filter); `ApplyCtx::publish` schedules for the current tick. A kind can declare its payload layout (`payload`), so that saves can rewrite the content and row references in it. `bus` holds the `event_history` and `pending_choice` tables and the `ChooseOption` command; `notify` is the output to the presentation and is not state.
 - **Commands from systems.** `EffectSink::command` queues a command for the next tick boundary.
 - **Resources.** `Resource`: shared, immutable game data (compiled content, a map), carried by the world and its snapshots but not part of the state. A development run can replace them at a tick boundary (`ContentSwap`).

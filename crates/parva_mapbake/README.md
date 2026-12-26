@@ -9,6 +9,7 @@ The offline map baker: turns a map source (an ID raster, definitions and overrid
 
 - `source`: the source contract and its readers (`provinces.png`, `provinces.jsonc`, `adjacency_overrides.jsonc`, optional `geography.jsonc`).
 - `bake` (`bake()`, `bake_dir`): the pipeline. `borders`: border polyline extraction. `geography`: the region tree, terrain, typed edges, features and georeference block. `validate`: source and topology checks. `report`: diagnostics and statistics.
+- `synth` (`synth_source(provinces, seed)`): a synthetic map source of `MIN_PROVINCES` (1) to `MAX_PROVINCES` (65535) provinces, with water, impassable provinces, terrain and a two level region tree, for stress and scale tests. It is integer only and goes through the same `bake`.
 - Baking is deterministic: equal sources give bit-equal artifacts. The baker writes artifact format version 2.
 
 ## Geography (`geography.jsonc`)
@@ -20,7 +21,7 @@ Optional. Everything is written by key; the baker assigns ids in key order, so t
 - Typed edges and feature edges must be links of the baked graph (borders or overrides): `MAPBAKE_EDGE_NOT_LINKED`.
 - Terrain and edge-kind attributes are integers; the engine gives no key a meaning.
 
-The baker is a tool, so it may use floats and wall-clock time; the values that reach the simulation (graph distances, border lengths) are integers and ship inside the artifact, which is distributed rather than regenerated on every machine. Diagnostics have `MAPBAKE_*` codes, listed in [docs/error-codes.md](../../docs/error-codes.md#map-baker-diagnostics). From the command line: `parva bake-map`.
+The baker is a tool, so it may use floats and wall-clock time; the values that reach the simulation (graph distances, border lengths) are integers and ship inside the artifact, which is distributed rather than regenerated on every machine. Diagnostics have `MAPBAKE_*` codes, listed in [docs/error-codes.md](../../docs/error-codes.md#map-baker-diagnostics). From the command line: `parva bake-map`, and `parva gen-map` for synthetic maps.
 
 ## Working on it
 

@@ -66,7 +66,7 @@ draws the whole frame loop offscreen on a software rasteriser and drives it with
 tools/dev/run.sh sh -c 'PARVA_REQUIRE_GPU=1 cargo run --release -p sandbox -- --smoke-offscreen --frames 240'
 ```
 
-`sandbox --bench` measures frame times in a real window, drawing 1920 by 1080 physical pixels at interface scale 1 on every display (`--bench-native-scale` draws at the display's own resolution instead, for information only); it is meant for a developer's own machine.
+`sandbox --bench` measures frame times in a real window, drawing 1920 by 1080 physical pixels at interface scale 1 on every display; it is meant for a developer's own machine. It runs its scenario five times, each in a window of its own, and judges the worst per-frame median of the work time against 8 ms; the `RESULT:` line comes once, at the end. The verdict counts on an external display at scale 1: on another scale the line says `scope=information-only`. Do not use the machine while it runs (`--bench-native-scale` draws at the display's own resolution instead, and is always `INVALID`).
 
 ## What is where
 

@@ -12,10 +12,11 @@ ParvaMachina Engine is a Rust game engine for grand strategy games and large-sca
 
 | Path | What is in it |
 |---|---|
-| `crates/` | The engine, one crate per responsibility. Each has a `README.md`. |
+| `crates/` | The engine, one crate per responsibility (among them `parva_mcp`, the Model Context Protocol server). Each has a `README.md`. |
+| `games/stress/` | A synthetic, headless stress world (1000 to 30000 provinces) used to measure the engine at scale; not a game to play. `scripts/measure.sh` takes the measurement. |
 | `games/sandbox/` | The reference game: simulation (`src/sim`), windowed client (`src/client`), content (`content/`), map (`map/`), tests (`tests/`, with scenario files and reference pictures). |
 | `fuzz/` | `cargo-fuzz` targets for the readers of untrusted bytes, a workspace of its own. |
-| `xtask/` | Workspace automation: `cargo xtask check-layers`, `check-headless`, `package`, `package-smoke`. |
+| `xtask/` | Workspace automation: `cargo xtask check-layers`, `check-headless`, `package`, `package-smoke`, `perf-gate` (instruction count of the headless sandbox under Cachegrind), `api-json` (rustdoc JSON of layers 0 to 4; needs a nightly toolchain). |
 | `tools/dev/` | The network-isolated development container (`run.sh`). |
 | `prototypes/` | Disposable experiments with their own workspaces. Not part of the build; do not change them. |
 | `docs/` | [architecture](docs/architecture.md), [command line](docs/cli.md), [error codes](docs/error-codes.md), [extending the engine](docs/extending.md). |
@@ -80,13 +81,15 @@ tools/dev/run.sh sh -c 'cargo fmt --all --check && cargo clippy --all-targets --
 - **Fuzzing** (`fuzz/`): five targets (save container, replay, baked map, content, rule expression). Each crate replays the committed corpus in `fuzz/corpus` as a normal test (`fuzz_corpus`), so `cargo test` covers it on stable; a crashing input goes into `fuzz/corpus/<target>/`. After a change of a file format or of load rules, rewrite the seeds with `cargo test -p <crate> --test fuzz_corpus -- --ignored write_seeds`. Fuzzing itself needs the pinned nightly and `cargo-fuzz` of `.github/workflows/fuzz.yml`. If you add a dependency the fuzzed crates use, run `tools/dev/run.sh fetch --manifest-path fuzz/Cargo.toml`.
 - **Scenarios** (`games/sandbox/tests/scenarios/*.json`) play orders and check results; the format is in [docs/extending.md](docs/extending.md#add-a-scenario-test).
 - **Visual references** (`games/sandbox/tests/visual/`): a change of the HUD, texts, map colours or anything they show (the world hash too) changes them. Render them again with `tools/dev/run.sh sh -c 'PARVA_UPDATE_VISUAL=1 cargo test -p sandbox --test visual'` and look at every picture.
+- **Instruction count**: `cargo xtask perf-gate` (Linux, needs `valgrind`; the development container has it) reports; `--gate` fails above the baseline in `xtask/perf-baseline.json`, which is of `x86_64-linux` (elsewhere it exits `2`).
+- **Laboratory**: `sandbox lab run games/sandbox/lab/default-balance.jsonc --out <DIR>` and then `sandbox lab report <DIR>`; see [docs/cli.md](docs/cli.md#sandbox-lab-run-experiment).
 - **Package**: `cargo xtask package -p sandbox --out <new or empty dir>` then `cargo xtask package-smoke <dir>`. It builds with the `packaged` feature, which reads the content beside the executable; do not turn it on for tests (no `--all-features`).
 
 ### The game binary
 
 `sandbox` has two faces. Know which one a flag belongs to:
 
-- **Command line** (no window, safe anywhere): `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`. This is the interface for agents; see [docs/cli.md](docs/cli.md).
+- **Command line** (no window, safe anywhere): `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab run`, `lab report`, `lab compare`, `mcp`. This is the interface for agents; see [docs/cli.md](docs/cli.md). `lab` plays many seeds and reports their distribution; `mcp` serves these commands to an agent as a Model Context Protocol server. The `parva` binary (`cargo run -p parva_cli --`) has the commands that need no game: `bake-map`, `gen-map`, `save-dump`, `schema`.
 - **Windowed client**: opens only when started with no arguments or with a mode flag (`--play`, `--bench`, `--smoke-offscreen`). Flags such as `--save`, `--seed`, `--content` and `--screenshot` do not start the client on their own; use them together with a mode flag, for example `sandbox --play --save my.prvs`. Do not start a windowed mode on a machine without a display. `--smoke-offscreen` runs the whole frame loop without a window on a software Vulkan driver and is safe to run.
 
 Build the headless binary without any presentation crate with `--no-default-features`:

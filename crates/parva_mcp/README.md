@@ -7,6 +7,8 @@ The engine's Model Context Protocol server over stdio: the protocol and the inte
 
 The server is the engine's own (no MCP SDK crate). Nothing of the engine or of a game depends on an MCP client or on a language model service.
 
+The `mcp` command of a game binary ([`parva_cli`](../parva_cli)) is built on it: its tools, the rules for paths and the known limits of those rules (a race with another local process is not closed) are in [docs/cli.md](../../docs/cli.md#sandbox-mcp).
+
 ## Using it
 
 Implement `Tool` (a definition with an argument type, and the call), add the tools to a `Server` and give `Server::serve` the two streams, normally standard input and output. The crate documentation has a complete example.
