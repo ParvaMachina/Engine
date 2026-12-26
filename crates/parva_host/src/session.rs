@@ -33,7 +33,7 @@
 //! neither published nor saved; recovery uses the last state that was
 //! published, a complete boundary, plus the commands the simulation ran after
 //! it. With [`Host::enable_recovery`] the host writes that as a crash bundle
-//! (see [`recovery`](crate::recovery)) the moment a tick fails.
+//! (see [`recovery`]) the moment a tick fails.
 //!
 //! # Pausing for the player
 //!
@@ -853,7 +853,7 @@ impl Host {
         self.context = Some(Arc::new(context));
     }
 
-    /// Switches crash bundles on (see [`recovery`](crate::recovery)): when a tick
+    /// Switches crash bundles on (see [`recovery`]): when a tick
     /// fails, the host writes the bundle of the failure into
     /// [`RecoveryConfig::directory`] and says so through
     /// [`HostView::take_crash_report`]. The host remembers the state it

@@ -38,7 +38,8 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::write_atomic;
 use crate::codec::Codec;
 use crate::container::{
-    Container, Count, SectionReader, VALUES_PER_COMMAND, VALUES_PER_HASH, encode_container,
+    Container, Count, PREFIX_LEN, SectionReader, VALUES_PER_COMMAND, VALUES_PER_HASH,
+    encode_container,
 };
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
@@ -455,13 +456,7 @@ pub(crate) fn decode_replay_with(
     } else {
         Vec::new()
     };
-    let hash_bytes = reader.bytes(
-        names::REPLAY_HASHES,
-        limits.max_records.saturating_mul(16).saturating_add(8),
-    )?;
-    reader.charge(hash_count(&hash_bytes).saturating_mul(VALUES_PER_HASH))?;
-    let tick_hashes = decode_hashes(hash_bytes, limits)?;
-    let replay = Replay {
+    let mut replay = Replay {
         identity: SaveIdentity {
             game_id: header.game_id.clone(),
             game_version: header.game_version.clone(),
@@ -477,7 +472,7 @@ pub(crate) fn decode_replay_with(
         swaps,
         contents,
         origin,
-        tick_hashes,
+        tick_hashes: TickHashes::new(),
         dropped: 0,
     };
     if header.tick != replay.start_tick {
@@ -485,7 +480,10 @@ pub(crate) fn decode_replay_with(
             "the header's start tick differs from the replay's".into(),
         ));
     }
+    // Everything else is checked before the hashes, the largest list of a long
+    // run, are read: a file refused for another reason never holds them.
     check_replay(&replay, limits)?;
+    replay.tick_hashes = read_hashes(reader, replay.start_tick, replay.end_tick, limits)?;
     Ok(replay)
 }
 
@@ -504,11 +502,82 @@ pub fn write_replay_file(
     write_atomic(path, &encode_replay(replay, options)?)
 }
 
-/// The record count a hashes section declares (`0` when it is too short to say).
-fn hash_count(bytes: &[u8]) -> u64 {
-    bytes
-        .first_chunk::<8>()
-        .map_or(0, |count| u64::from_le_bytes(*count))
+/// The hashes section, checked. A run has at most one hash a tick, so a longer
+/// list is refused on the count it declares, before the section is inflated; a
+/// dump pays for the records there too. The ticks of the records are then
+/// checked as the section streams by, and only a list that passes is held.
+fn read_hashes(
+    reader: &SectionReader<'_>,
+    start: u64,
+    end: u64,
+    limits: &Limits,
+) -> Result<TickHashes, SaveError> {
+    let head = reader.head(names::REPLAY_HASHES)?;
+    let Some(count) = head.as_ref().and_then(|head| head.first_chunk()) else {
+        // Too short to hold a record.
+        return decode_hashes(
+            reader.bytes(names::REPLAY_HASHES, PREFIX_LEN as u64)?,
+            limits,
+        );
+    };
+    let count = u64::from_le_bytes(*count);
+    let most = limits.max_records.min(end.saturating_sub(start));
+    if count > most {
+        return Err(SaveError::limit("tick hashes", most, count));
+    }
+    reader.charge(count.saturating_mul(VALUES_PER_HASH))?;
+    let len = count.saturating_mul(16).saturating_add(8);
+    check_hash_records(reader, len, start, end)?;
+    decode_hashes(reader.exact_bytes(names::REPLAY_HASHES, len)?, limits)
+}
+
+/// Holds every record of a hashes section of `len` bytes to the tick rule,
+/// without keeping the section.
+fn check_hash_records(
+    reader: &SectionReader<'_>,
+    len: u64,
+    start: u64,
+    end: u64,
+) -> Result<(), SaveError> {
+    let mut count_left = 8;
+    let mut record = [0; 16];
+    let mut filled = 0;
+    let mut previous = None;
+    reader.scan(names::REPLAY_HASHES, len, |mut piece| {
+        let skipped = piece.len().min(count_left);
+        count_left -= skipped;
+        piece = &piece[skipped..];
+        while !piece.is_empty() {
+            let taken = piece.len().min(record.len() - filled);
+            record[filled..filled + taken].copy_from_slice(&piece[..taken]);
+            filled += taken;
+            piece = &piece[taken..];
+            if filled == record.len() {
+                filled = 0;
+                if let Some(tick) = record.first_chunk() {
+                    let tick = u64::from_le_bytes(*tick);
+                    check_hash_tick(tick, previous, start, end)?;
+                    previous = Some(tick);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A tick hash belongs to a tick of the run, after the one of the hash before.
+fn check_hash_tick(
+    tick: u64,
+    previous: Option<u64>,
+    start: u64,
+    end: u64,
+) -> Result<(), SaveError> {
+    if tick < start || tick >= end || previous.is_some_and(|previous| previous >= tick) {
+        return Err(SaveError::Replay(format!(
+            "tick hash for tick {tick} is out of order or range"
+        )));
+    }
+    Ok(())
 }
 
 /// The longest encoding of a `u64` count.
@@ -665,14 +734,7 @@ fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
     }
     let mut previous_hash_tick: Option<u64> = None;
     for (tick, _) in replay.tick_hashes.iter() {
-        if tick < replay.start_tick
-            || tick >= replay.end_tick
-            || previous_hash_tick.is_some_and(|previous| previous >= tick)
-        {
-            return Err(bad(format!(
-                "tick hash for tick {tick} is out of order or range"
-            )));
-        }
+        check_hash_tick(tick, previous_hash_tick, replay.start_tick, replay.end_tick)?;
         previous_hash_tick = Some(tick);
     }
     if let ReplayStart::Save(bytes) = &replay.start {

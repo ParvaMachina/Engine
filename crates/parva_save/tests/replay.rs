@@ -439,11 +439,13 @@ fn the_dump_does_not_charge_its_budget_for_the_embedded_start_save() {
     let replay = Replay::record(&leg, identity(), ReplayStart::Save(save.clone()), 400, 100);
     let bytes = encode_replay(&replay, &SaveOptions::default()).unwrap();
 
-    // The embedded save alone would cost more than the whole budget if it were
-    // rendered; the dump prints only its length, so it must not be charged.
-    let budget = 100;
+    // The budget covers what the dump prints, two tick hashes among it, but not
+    // the embedded save on top: only its length is printed, so it must not be
+    // charged.
+    assert_eq!(replay.tick_hashes.len(), 2);
+    let budget = 200;
     assert!(
-        save.len() as u64 / 16 > budget,
+        2 * 50 + save.len() as u64 / 16 > budget,
         "the embedded save must cost more than the budget: {} bytes",
         save.len()
     );

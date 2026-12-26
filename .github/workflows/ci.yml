@@ -46,6 +46,9 @@ jobs:
       - name: Layer rules
         run: |
           cargo xtask check-layers
+      - name: Documentation
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test:
     name: test

@@ -1,5 +1,5 @@
 //! What countries think of each other: a pair relation
-//! ([`Opinion`](super::tables::Opinion)).
+//! ([`Opinion`]).
 //!
 //! Wars and conquest sour it, peaceful neighbourhood mends it:
 //!

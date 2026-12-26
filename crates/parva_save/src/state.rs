@@ -1109,13 +1109,26 @@ pub(crate) fn read_events(
     reader: &SectionReader<'_>,
     limits: &Limits,
 ) -> Result<SavedEvents, SaveError> {
-    // The count is the second word of the section.
-    if let Some(prefix) = reader.prefix(names::EVENTS)
-        && let Some(word) = prefix.last_chunk()
-    {
-        check_event_count(u64::from_le_bytes(*word), limits)?;
-    }
+    declared_events(reader, limits)?;
     decode_events(reader.bytes(names::EVENTS, limits.max_section_len)?, limits)
+}
+
+/// The number of events the section declares, held to the ceiling before the
+/// section is inflated; `None` when it is too short to say.
+pub(crate) fn declared_events(
+    reader: &SectionReader<'_>,
+    limits: &Limits,
+) -> Result<Option<u64>, SaveError> {
+    // The count is the second word of the section.
+    let Some(head) = reader.head(names::EVENTS)? else {
+        return Ok(None);
+    };
+    let Some(word) = head.last_chunk() else {
+        return Ok(None);
+    };
+    let count = u64::from_le_bytes(*word);
+    check_event_count(count, limits)?;
+    Ok(Some(count))
 }
 
 fn check_event_count(count: u64, limits: &Limits) -> Result<(), SaveError> {
@@ -1188,12 +1201,15 @@ pub(crate) fn read_sim_state(
     limits: &Limits,
 ) -> Result<Vec<(Issuer, u64)>, SaveError> {
     // An issuer mark is at most a 5-byte and a 10-byte varint.
-    let max_len = limits.max_rows.saturating_mul(15).saturating_add(16);
+    let max_len = limits
+        .max_issuer_marks
+        .saturating_mul(15)
+        .saturating_add(16);
     let payload: SimStatePayload = reader.postcard(
         names::SIM_STATE,
         max_len,
         Some(Count {
-            max: limits.max_rows,
+            max: limits.max_issuer_marks,
             dump_values_each: VALUES_PER_MARK,
         }),
     )?;
@@ -1205,10 +1221,10 @@ pub(crate) fn check_sim_state(
     payload: &SimStatePayload,
     limits: &Limits,
 ) -> Result<Vec<(Issuer, u64)>, SaveError> {
-    if payload.applied_seqs.len() as u64 > limits.max_rows {
+    if payload.applied_seqs.len() as u64 > limits.max_issuer_marks {
         return Err(SaveError::limit(
             "issuer marks",
-            limits.max_rows,
+            limits.max_issuer_marks,
             payload.applied_seqs.len() as u64,
         ));
     }

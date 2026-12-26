@@ -5,7 +5,7 @@
 //! are [`parva_det::Fx`] and every route is decided with integer arithmetic. The crate root enforces the
 //! determinism rules of ADR-010.
 //!
-//! - [`format`]: the artifact container and its reader/writer ([`BakedMap`]).
+//! - [`mod@format`]: the artifact container and its reader/writer ([`BakedMap`]).
 //! - [`graph`]: provinces and the CSR province graph ([`MapGraph`]).
 //! - [`path`]: deterministic shortest paths and travel time: plain distance paths and weighted
 //!   paths ([`find_path`]) with their shortest-path trees ([`PathTree`]).

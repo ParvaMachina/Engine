@@ -16,7 +16,9 @@ use std::fmt;
 use parva_sim::{CommandOutcome, CommandRecord, Issuer};
 use serde::{Deserialize, Serialize};
 
-use crate::container::{Count, Kind, Packed, SectionReader, VALUES_PER_COMMAND};
+use crate::container::{
+    Count, Kind, Packed, SectionReader, VALUES_PER_COMMAND, VALUES_PER_LISTED_COMMAND,
+};
 use crate::error::SaveError;
 use crate::replay::{DerivedCommand, ReplayCommand, ReplayOutcome};
 
@@ -249,7 +251,7 @@ impl CommandLane {
     ) -> Result<CommandLane, SaveError> {
         let count = Count {
             max,
-            dump_values_each: VALUES_PER_COMMAND,
+            dump_values_each: VALUES_PER_LISTED_COMMAND,
         };
         reader.packed(name, max_len, count).map(CommandLane)
     }

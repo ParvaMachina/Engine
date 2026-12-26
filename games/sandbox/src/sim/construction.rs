@@ -3,7 +3,7 @@
 //!
 //! The [`Build`](super::commands::Build) command pays for it and starts a process
 //! of [`PROCESS_BUILD`] owned by the province. Its progress grows at the speed of
-//! the owner ([`CONSTRUCTION_SPEED`](super::content::CONSTRUCTION_SPEED)), which
+//! the owner ([`CONSTRUCTION_SPEED`]), which
 //! `construction` (monthly, staggered by process) keeps up to date: a country at
 //! war or in disorder builds slower, and the completion is planned again. When it
 //! completes, the province is developed and may not be developed again before the

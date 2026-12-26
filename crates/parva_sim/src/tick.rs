@@ -865,7 +865,7 @@ impl Sim {
     /// Replaces resources at the current tick boundary: before the commands of
     /// the tick that runs next, which is what makes it replayable. The swap is
     /// written to the command log as a record of kind
-    /// [`CONTENT_SWAP_KIND`](crate::CONTENT_SWAP_KIND) from
+    /// [`CONTENT_SWAP_KIND`] from
     /// [`CommandSource::Engine`], carrying its fingerprint; its `seq` is the
     /// number of swaps before it. Commands waiting in the queue are untouched and
     /// run, at their ticks, with the new resources.

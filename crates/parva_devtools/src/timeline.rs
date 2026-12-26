@@ -14,7 +14,7 @@
 //!   re-live.
 //!
 //! The panel reaches the host through a [`TimelineControl`]. The default, [`HostTimeline`], is the
-//! client loop's [`HostHandle`](parva_app::HostHandle): it reads the timeline with a read-only look
+//! client loop's [`HostHandle`]: it reads the timeline with a read-only look
 //! at the running host and asks it to seek. The panel never waits for either: it asks, draws what
 //! it knows, and takes the answer in a later frame, so a slow tick or a long seek does not stall
 //! the window. The session must have been started with a timeline

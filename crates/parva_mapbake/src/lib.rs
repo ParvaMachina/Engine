@@ -6,7 +6,7 @@
 //! equal sources give bit-equal artifacts.
 //!
 //! - [`source`]: the source contract and its readers.
-//! - [`bake`]: the pipeline ([`bake()`], [`bake_dir`]).
+//! - [`mod@bake`]: the pipeline ([`bake()`], [`bake_dir`]).
 //! - [`borders`]: border polyline extraction.
 //! - [`geography`]: the region tree, terrain, typed edges, features and georeference block.
 //! - [`validate`]: source and topology checks.

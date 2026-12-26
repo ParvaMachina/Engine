@@ -141,7 +141,7 @@ $ sandbox replay run.replay
 run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db458b1a2fdc
 ```
 
-A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents), and a save at most `1048576` queued events; more exits `5` with `save.invalid`, whether it is being written or read.
+A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents) and one tick hash for each tick of its run, and a save at most `1048576` queued events and `65536` issuer marks (one for each issuer whose commands were applied); more exits `5` with `save.invalid`, whether it is being written or read.
 
 A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
 
@@ -581,6 +581,8 @@ $ parva save-dump run.replay
 ```
 
 A file that is corrupt, truncated, above a limit or of an unsupported version exits `5` (`save.invalid`).
+
+A dump builds at most `33554432` JSON values over everything it prints. A queued event of a save and a command of a replay count as `64` of them each, a refused command as `112` and a tick hash of a replay as `50`, so a save with about half a million queued events, a replay with about half a million commands (some three hundred thousand when they were refused), or a replay of about 650,000 ticks, or more, is refused with the same code. These share the budget, so a long run with many commands is refused earlier. `run`, `inspect`, `replay` and the other commands that load such a file are not bound by this. The budget bounds what is printed, not the memory to a small figure: the dump of a large file it accepts can take more than 1 GB.
 
 ### `parva schema`
 

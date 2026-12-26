@@ -2,7 +2,7 @@
 //!
 //! The game declares its current **save schema** (a number, `1` for the first)
 //! and, for every change of the saved shape since, a [`MigrationStep`]: a list of
-//! [`MigrationOp`]s that reshape the raw [`SaveDoc`](crate::SaveDoc). Loading an
+//! [`MigrationOp`]s that reshape the raw [`SaveDoc`]. Loading an
 //! older save runs the chain of steps from the save's schema to the current one
 //! (`SaveError::NoMigrationPath` when there is none), then loads the result the
 //! ordinary strict way: a column the steps forgot, or one the table no longer

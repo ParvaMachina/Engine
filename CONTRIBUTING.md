@@ -45,6 +45,10 @@ cargo xtask check-layers
 ```
 
 ```bash
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
+```bash
 cargo test --all-targets
 ```
 

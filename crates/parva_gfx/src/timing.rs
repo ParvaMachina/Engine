@@ -69,7 +69,7 @@ pub enum StampClass {
     /// Start and end are the same non-zero value.
     Empty,
     /// A well-formed pair that is a leftover of the slot's previous use: the pass wrote no
-    /// stamps. Never a measurement. Only [`classify_against`] returns it.
+    /// stamps. Never a measurement. Only `classify_against` returns it.
     Stale,
 }
 
