@@ -40,7 +40,7 @@ parva_watch = { path = "crates/parva_watch" }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 crc32fast = "1"
 schemars = "1"
