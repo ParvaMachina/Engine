@@ -73,7 +73,7 @@ crossbeam-channel = "0.5"
 clap = { version = "4", features = ["derive"] }
 
 # Procedural macros.
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 
