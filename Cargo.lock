@@ -2237,6 +2237,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "parva_ai"
+version = "0.0.0"
+dependencies = [
+ "parva_content",
+ "parva_det",
+ "parva_rules",
+ "parva_sim",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parva_app"
 version = "0.0.0"
 dependencies = [
