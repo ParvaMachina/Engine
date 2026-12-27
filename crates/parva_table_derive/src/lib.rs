@@ -41,6 +41,21 @@
 //! a sibling `<name>_history` column of `parva_sim::Ring<T, 120>`, sampled by the
 //! systems `parva_sim::history_systems` returns.
 //!
+//! Knowledge: `#[observed]` on a canonical column of a `kind = Static` table
+//! keeps the column's recent past for delayed news (`parva_sim::knowledge`).
+//! The derive generates, next to the table, the ordinary table `<name>_frames`
+//! (row struct `<Struct>Frame`, `<Struct>FrameId`, `<Struct>FrameTable`) with
+//! one column per observed column (a relation column as `parva_sim::RawRef`,
+//! the raw id without the relation) and a `recorded` column; and implements
+//! `parva_sim::Observed` for the table.
+//!
+//! Column keys: for every declared column the table type gets an associated
+//! constant named after it in upper case (`ProvinceTable::OWNER`), an
+//! `parva_sim::ObservedColumn` for an observed one and a `parva_sim::ColumnKey`
+//! otherwise, and for every relation column a `parva_sim::RelationKey`
+//! (`BY_OWNER`). Knowledge views read cells through them, without handing out
+//! the table.
+//!
 //! Fields of type `usize`, `isize`, `f32` or `f64` are rejected at compile time
 //! (ADR-010). The crate root enforces the determinism rules of ADR-010 on its
 //! own code too.
@@ -55,7 +70,7 @@ use syn::{DeriveInput, parse_macro_input};
 
 /// Derives a column table, its id type and its reflection metadata.
 /// See the [crate docs](crate).
-#[proc_macro_derive(Table, attributes(table, relation, save, derived, history))]
+#[proc_macro_derive(Table, attributes(table, relation, save, derived, history, observed))]
 pub fn derive_table(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match parse::parse(&input) {

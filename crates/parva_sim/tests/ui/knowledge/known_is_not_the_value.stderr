@@ -1,0 +1,30 @@
+error[E0308]: mismatched types
+  --> tests/ui/knowledge/known_is_not_the_value.rs:14:17
+   |
+14 |     let _: Fx = known;
+   |            --   ^^^^^ expected `Fx`, found `Known<Fx>`
+   |            |
+   |            expected due to this
+   |
+   = note: expected struct `Fx`
+              found struct `Known<Fx>`
+
+error[E0599]: no method named `saturating_add` found for struct `Known<T>` in the current scope
+  --> tests/ui/knowledge/known_is_not_the_value.rs:15:19
+   |
+15 |     let _ = known.saturating_add(Fx::ONE);
+   |                   ^^^^^^^^^^^^^^ method not found in `Known<parva_sim::Fx>`
+
+error[E0369]: binary operation `>` cannot be applied to type `Known<parva_sim::Fx>`
+  --> tests/ui/knowledge/known_is_not_the_value.rs:16:14
+   |
+16 |     Ok(known > Fx::ZERO)
+   |        ----- ^ -------- parva_sim::Fx
+   |        |
+   |        Known<parva_sim::Fx>
+   |
+note: `Known<parva_sim::Fx>` does not implement `PartialOrd<parva_sim::Fx>`
+  --> src/knowledge.rs
+   |
+   | pub struct Known<T> {
+   | ^^^^^^^^^^^^^^^^^^^ `Known<parva_sim::Fx>` is defined in another crate

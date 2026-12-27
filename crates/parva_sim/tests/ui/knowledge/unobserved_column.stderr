@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/knowledge/unobserved_column.rs:14:24
+   |
+14 |     let _ = view.known(NationTable::TAX, id);
+   |                  ----- ^^^^^^^^^^^^^^^^ expected `ObservedColumn<_, _>`, found `ColumnKey<NationTable, Fx>`
+   |                  |
+   |                  arguments to this method are incorrect
+   |
+   = note: expected struct `ObservedColumn<_, _>`
+              found struct `ColumnKey<NationTable, parva_sim::Fx>`
+note: method defined here
+  --> src/knowledge.rs
+   |
+   |     pub fn known<T: Observed, V: FromCellValue>(
+   |            ^^^^^

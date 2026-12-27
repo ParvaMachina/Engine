@@ -67,6 +67,8 @@ pub(crate) struct FieldInput {
     pub derived: bool,
     /// Part of the canonical state (saved and hashed).
     pub canonical: bool,
+    /// `#[observed]`: the column's recent past is kept in the frames table.
+    pub observed: bool,
     pub origin: Origin,
 }
 
@@ -239,6 +241,7 @@ pub(crate) fn parse(input: &DeriveInput) -> Result<TableInput> {
         fields.push(parse_field(ident, field)?);
     }
 
+    check_observed(kind, &fields)?;
     let pair = parse_pair(&input.ident, kind, key, symmetric, &fields)?;
     add_history_rings(&mut fields)?;
 
@@ -316,6 +319,32 @@ fn parse_pair(
     }))
 }
 
+/// The column the frames table adds beside the observed ones: whether the row
+/// existed when a frame was recorded.
+pub(crate) const RECORDED_COLUMN: &str = "recorded";
+
+/// Frames are addressed by row slot, so only a table whose slots never change
+/// owner can be observed.
+fn check_observed(kind: Kind, fields: &[FieldInput]) -> Result<()> {
+    for field in fields.iter().filter(|field| field.observed) {
+        if kind != Kind::Static {
+            return Err(Error::new(
+                field.ident.span(),
+                "`#[observed]` needs a `kind = Static` table: a frame is addressed by row slot, and a freed slot of a dynamic or pair table is given to another row",
+            ));
+        }
+        if field.ident == RECORDED_COLUMN {
+            return Err(Error::new(
+                field.ident.span(),
+                format!(
+                    "`{RECORDED_COLUMN}` is the name of a column of the frames table; rename the observed column"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Appends the `<column>_history` ring of every `#[history]` column.
 fn add_history_rings(fields: &mut Vec<FieldInput>) -> Result<()> {
     let mut rings = Vec::new();
@@ -345,6 +374,7 @@ fn add_history_rings(fields: &mut Vec<FieldInput>) -> Result<()> {
             relation: false,
             derived: false,
             canonical: true,
+            observed: false,
             origin: Origin::History {
                 source: field.ident.clone(),
                 value_ty,
@@ -377,6 +407,7 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
     let mut relation = false;
     let mut derived = false;
     let mut skip = false;
+    let mut observed = false;
     let mut history: Option<HistoryAttr> = None;
     for attr in &field.attrs {
         if attr.path().is_ident("relation") {
@@ -385,6 +416,9 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
         } else if attr.path().is_ident("derived") {
             attr.meta.require_path_only()?;
             derived = true;
+        } else if attr.path().is_ident("observed") {
+            attr.meta.require_path_only()?;
+            observed = true;
         } else if attr.path().is_ident("history") {
             if history.is_some() {
                 return Err(Error::new(attr.span(), "duplicate `#[history]`"));
@@ -413,12 +447,19 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
             "a `#[history]` column must be authoritative state: sampling a `#[derived]` or `#[save(skip)]` column would make the saved history depend on a value that is not saved",
         ));
     }
+    if observed && (derived || skip) {
+        return Err(Error::new(
+            ident.span(),
+            "an `#[observed]` column must be authoritative state: framing a `#[derived]` or `#[save(skip)]` column would make the saved frames depend on a value that is not saved",
+        ));
+    }
     Ok(FieldInput {
         ident,
         ty: field.ty.clone(),
         relation,
         derived,
         canonical: !(derived || skip),
+        observed,
         origin: Origin::Declared { history },
     })
 }

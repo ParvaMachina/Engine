@@ -21,6 +21,10 @@
 //! - [`diff()`]: the cells that differ between two worlds, found by descending the Merkle tree;
 //! - [`World::dirty_chunks`], [`AnyColumn::chunk_hash`]: the chunk hashes and dirty flags behind them.
 //!
+//! - [`knowledge`]: what an actor knows, as opposed to what is (ADR-031): frames of
+//!   the `#[observed]` columns in an ordinary table, [`Known`] values with their
+//!   age, [`ActorView`] and [`PlayerView`], which have no way to a table.
+//!
 //! On top of storage sit the tick and the ways to drive it (ADR-009, ADR-011):
 //!
 //! - [`Sim`] / [`SimBuilder`]: the deterministic tick loop (commands, scheduled
@@ -102,6 +106,7 @@ pub mod hash;
 pub mod history;
 pub mod id;
 pub mod invariant;
+pub mod knowledge;
 pub mod log;
 pub mod notify;
 pub mod observe;
@@ -166,6 +171,11 @@ pub use history::{
 };
 pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
+pub use knowledge::{
+    ActorView, ColumnKey, FRAME_COUNT, FRAME_INTERVAL, FromCellValue, KnowledgeError,
+    KnowledgePolicy, KnowledgeView, Known, Observed, ObservedColumn, Observer, PlayerView,
+    RelationKey, Source, TruthView, ensure_frames, knowledge_system,
+};
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 pub use notify::{AnyRowId, Notification, NotificationBatch};
 pub use observe::{
