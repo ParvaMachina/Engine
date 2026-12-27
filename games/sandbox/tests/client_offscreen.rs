@@ -21,23 +21,29 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use common::{SEED, base_db, chain_layer, country, new_sim};
 use parva_app::{App, AppError, FrameCx, HostHandle, OffscreenOptions};
 use parva_content::ContentDb;
 use parva_det::Fx;
-use parva_devtools::{CellEdit, EditHandler, TableSource, decode_table, format_cell};
+use parva_devtools::{
+    AiCapture, AiRequest, AiRow, AiSource, CellEdit, EditHandler, KnowledgeRow, KnowledgeSource,
+    MapLayer, MapRequest, PendingReplay, Replayed, TableSource, capture_ai, decode_table,
+    format_cell,
+};
 use parva_gfx::GfxError;
 use parva_host::{Host, HostConfig, Mode, Speed};
 use parva_l10n::{Locale, Localization};
 use parva_map::{BakedMap, ProvinceId, ProvinceKind};
-use parva_map_render::{Camera, LabelLevel, MapRenderer, MapTheme, ShownLabel, Viewport};
+use parva_map_render::{Camera, LabelLevel, MapMode, MapRenderer, MapTheme, ShownLabel, Viewport};
 use parva_platform::InputEvent;
 use parva_rules::ModifierSource;
 use parva_rules::event::EventRuntime;
-use parva_sim::{EventHistoryTable, PendingChoiceTable, Sim, Snapshot};
+use parva_sim::{
+    AiOutcome, AiRecord, EventHistoryTable, PendingChoiceTable, Sim, Snapshot, Source,
+};
 use parva_text::{FamilyChoice, TextSystem};
 use parva_ui::taffy::NodeId;
 use parva_ui::{RowSource, Ui};
@@ -45,9 +51,12 @@ use sandbox::client::bench::{BenchScript, BenchSwitches, scene_problem};
 use sandbox::client::commands::{
     CommandPort, DenialText, TaxGate, stepped_rate, submit_controller,
 };
-use sandbox::client::devtools::{SandboxEdits, SandboxTables, ToolContent};
+use sandbox::client::devtools::{
+    KEEP_EVERY, SandboxAi, SandboxEdits, SandboxKnowledge, SandboxTables, SharedStrings,
+    ToolContent,
+};
 use sandbox::client::map_labels::ClientLabels;
-use sandbox::client::map_modes::ModeKind;
+use sandbox::client::map_modes::{ModeKind, NEWS_AGE_RAMP_MAX, knowledge_values};
 use sandbox::client::notices::{NoticeKind, NoticeLog};
 use sandbox::client::panels::{Frame, Panels, texts_under};
 use sandbox::client::reload::{ContentReload, ContentReloaded};
@@ -1833,4 +1842,497 @@ fn only_the_countries_whose_territory_changed_get_new_axes() {
     assert!(changed < after.len());
     eprintln!("{changed} of {} territories after {days} days", after.len());
     assert_eq!(labelled.refresh(&sim.snapshot(), &panels), changed);
+}
+
+// --- the knowledge and AI panels --------------------------------------------------------------------
+
+/// The simulation of a new game as the client with developer tools runs it, `ticks` further on.
+fn recorded_sim(db: &ContentDb, ticks: u64) -> Sim {
+    let mut sim = new_sim(db, SEED);
+    sim.set_causality(Some(parva_sim::DEFAULT_CAUSALITY_CAPACITY));
+    sim.run(ticks).expect("the ticks run");
+    sim
+}
+
+fn tool_content(db: &ContentDb) -> Arc<ToolContent> {
+    ToolContent::new(db.clone(), base_layers())
+}
+
+/// The snapshot after `ticks` ticks of a new game with `ita` played by a player.
+fn mid_game(db: &ContentDb, ticks: u64) -> (Snapshot, CountryId) {
+    let sim = recorded_sim(db, ticks);
+    let snapshot = sim.snapshot();
+    let ita = country(&snapshot, "ita");
+    (snapshot, ita)
+}
+
+fn report(db: &ContentDb, snapshot: &Snapshot, observer: CountryId) -> Vec<KnowledgeRow> {
+    SandboxKnowledge::new(tool_content(db), SharedStrings::default())
+        .report(snapshot, observer.index())
+        .expect("a report")
+}
+
+#[test]
+fn the_knowledge_of_a_country_differs_from_the_truth_only_in_news_on_the_way() {
+    let db = base_db();
+    let (snapshot, ita) = mid_game(&db, 400);
+    let rows = report(&db, &snapshot, ita);
+    let provinces = snapshot.table::<ProvinceTable>().expect("provinces");
+    let countries = snapshot.table::<CountryTable>().expect("countries");
+    assert_eq!(rows.len(), provinces.len() * 3 + countries.len() * 3);
+
+    for row in &rows {
+        match row.source {
+            Source::Live => {
+                assert_eq!(row.known.as_deref(), Some(row.truth.as_str()), "{row:?}");
+                assert_eq!(row.age, Some(0), "{row:?}");
+                assert!(!row.differs, "{row:?}");
+            }
+            Source::Report => assert!(row.age.is_some_and(|age| age > 0), "{row:?}"),
+            Source::Unknown => {
+                assert_eq!((row.known.as_ref(), row.age), (None, None), "{row:?}");
+                assert!(!row.differs, "{row:?}");
+            }
+        }
+    }
+    // Development grows every month, so some news of it is behind.
+    assert!(rows.iter().any(|row| row.differs), "no news is on the way");
+    // Its own country is read as it is.
+    assert!(
+        rows.iter()
+            .any(|row| row.source == Source::Live && row.column == "country.treasury")
+    );
+
+    // The map paints the provinces the report says differ, and only those.
+    let paint = |layer| {
+        knowledge_values(
+            &snapshot,
+            MapRequest {
+                observer: ita.index(),
+                layer,
+            },
+        )
+        .expect("values")
+    };
+    let differs = paint(MapLayer::KnownDiffers);
+    let ages = paint(MapLayer::NewsAge);
+    assert_eq!(differs.len(), provinces.len());
+    for (index, province) in rows.chunks(3).take(provinces.len()).enumerate() {
+        let wanted = u32::from(province.iter().any(|row| row.differs));
+        assert_eq!(differs[index], wanted, "{province:?}");
+        let age = province[0]
+            .age
+            .map_or(NEWS_AGE_RAMP_MAX, |age| u32::try_from(age).expect("an age"));
+        assert_eq!(ages[index], age, "{province:?}");
+    }
+    assert!(differs.contains(&1));
+    let capital = countries.get_capital(ita).expect("a capital").index() as usize;
+    assert_eq!((differs[capital], ages[capital]), (0, 0));
+    assert!(ages.iter().any(|age| *age > 0), "{ages:?}");
+
+    assert!(
+        knowledge_values(
+            &snapshot,
+            MapRequest {
+                observer: 10_000,
+                layer: MapLayer::NewsAge,
+            }
+        )
+        .is_err()
+    );
+}
+
+/// A session over `sim` that hands its published states to `link` every [`KEEP_EVERY`] ticks.
+fn observed_session(link: &SharedStrings, db: &Arc<ContentDb>, sim: Sim, ticks: u64) -> HostHandle {
+    let host = HostHandle::spawn(sim, paused_config()).expect("a session");
+    link.observe(0, &host.latest(), db);
+    let mut tick = host.latest().tick;
+    let end = tick + ticks;
+    while tick < end {
+        let step = KEEP_EVERY.min(end - tick);
+        host.step(step).expect("a step");
+        wait_for_tick_after(&host, tick + step - 1);
+        tick += step;
+        link.observe(0, &host.latest(), db);
+    }
+    host
+}
+
+fn decisions(host: &HostHandle, country: u32) -> AiCapture {
+    host.inspect(move |host| {
+        capture_ai(
+            host.sim(),
+            &AiRequest {
+                table: "country".to_owned(),
+                row: country,
+                records: 1000,
+            },
+        )
+    })
+    .expect("a read")
+}
+
+/// Waits for a replay on its way (thirty seconds at most).
+fn wait_for_replay(pending: &mut PendingReplay) -> Result<Replayed, String> {
+    for _ in 0..15_000 {
+        if let Some(result) = pending.poll() {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("the replay never came back");
+}
+
+fn replay(
+    source: &mut SandboxAi,
+    host: &HostHandle,
+    record: &AiRecord,
+) -> Result<Replayed, String> {
+    wait_for_replay(&mut source.explain(host, record))
+}
+
+#[test]
+fn asking_for_a_replay_does_not_wait_for_a_busy_simulation_thread() {
+    let db = Arc::new(base_db());
+    let link = SharedStrings::default();
+    let mut sim = new_sim(&db, SEED);
+    sim.set_causality(Some(parva_sim::DEFAULT_CAUSALITY_CAPACITY));
+    let host = observed_session(&link, &db, sim, 64);
+    let mut source = SandboxAi::new(tool_content(&db), link.clone());
+    let ita = country(&host.latest().snapshot, "ita");
+    let row = decisions(&host, ita.index()).rows.remove(0);
+
+    // The simulation's thread is held, as by a slow tick or a long seek, until told to go on. It
+    // goes on by itself before a waiting read (`HostHandle::inspect`, five seconds) gives up, so a
+    // request that waited for it would find it gone.
+    let (release, held) = mpsc::channel::<()>();
+    let (reached, arrived) = mpsc::channel();
+    let (leaving, left) = mpsc::channel();
+    drop(
+        host.inspect_later(move |_| {
+            let _ = reached.send(());
+            let _ = held.recv_timeout(Duration::from_secs(4));
+            let _ = leaving.send(());
+        })
+        .expect("queued"),
+    );
+    arrived
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the thread takes the read");
+
+    let mut pending = source.explain(&host, &row.record);
+    assert_eq!(pending.poll(), None, "there is nothing to replay with yet");
+    assert_eq!(
+        left.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "the request waited the thread out"
+    );
+    release.send(()).expect("still held");
+
+    let replayed = wait_for_replay(&mut pending).expect("a replay");
+    assert!(replayed.matches_record, "{:?}", row.record);
+}
+
+#[test]
+fn replayed_decisions_are_the_recorded_ones_with_their_score_trees() {
+    let db = Arc::new(base_db());
+    let link = SharedStrings::default();
+    let mut sim = new_sim(&db, SEED);
+    sim.set_causality(Some(parva_sim::DEFAULT_CAUSALITY_CAPACITY));
+    let host = observed_session(&link, &db, sim, 400);
+    let mut source = SandboxAi::new(tool_content(&db), link.clone());
+    let snapshot = host.latest().snapshot.clone();
+    let actors = source.actors(&snapshot);
+    assert!(actors.len() > 10, "{actors:?}");
+
+    // Twenty decisions, spread over the countries and the two systems.
+    let mut records: Vec<AiRow> = Vec::new();
+    for (index, actor) in actors.iter().enumerate() {
+        let rows = decisions(&host, actor.row).rows;
+        records.extend(rows.into_iter().skip(index % 5).step_by(7).take(2));
+        if records.len() >= 20 {
+            break;
+        }
+    }
+    records.truncate(20);
+    assert_eq!(records.len(), 20);
+    let mut trees = 0;
+    let mut systems = BTreeSet::new();
+    for row in &records {
+        let replayed = replay(&mut source, &host, &row.record).expect("a replay");
+        assert!(replayed.matches_record, "{:?}", row.record);
+        assert!(replayed.from <= row.record.tick);
+        assert_eq!(replayed.tick, row.record.tick);
+        systems.insert(row.record.decision.system_name);
+        trees += replayed
+            .turns
+            .iter()
+            .flat_map(|turn| &turn.candidates)
+            .filter(|candidate| candidate.tree.is_some())
+            .count();
+    }
+    assert!(trees > 0, "no score tree in {records:?}");
+    assert_eq!(
+        systems.into_iter().collect::<Vec<_>>(),
+        ["ai", "ai.strategy"]
+    );
+    // Replaying changed nothing.
+    assert_eq!(host.latest().tick, 400);
+    assert_eq!(
+        host.latest().snapshot.as_world().hash(),
+        snapshot.as_world().hash()
+    );
+
+    // Goals and memory of the countries read in the vocabulary's words.
+    let states: Vec<_> = actors
+        .iter()
+        .map(|actor| source.state(&snapshot, actor.row).expect("a state"))
+        .collect();
+    assert!(
+        states
+            .iter()
+            .flat_map(|state| &state.goals)
+            .all(|goal| goal.kind == "conquer" && !goal.target.is_empty())
+    );
+    assert!(source.state(&snapshot, 10_000).is_err());
+}
+
+#[test]
+fn a_replay_feeds_the_orders_given_from_outside() {
+    let db = Arc::new(base_db());
+    let link = SharedStrings::default();
+    let mut sim = new_sim(&db, SEED);
+    sim.set_causality(Some(parva_sim::DEFAULT_CAUSALITY_CAPACITY));
+    let ita = country(&sim.snapshot(), "ita");
+    // A player takes the country over, and gives it back a season later.
+    let host = HostHandle::spawn(sim, paused_config()).expect("a session");
+    link.observe(0, &host.latest(), &db);
+    let port = CommandPort::new();
+    let played = |ai| submit_controller(host.view(), &port, ita, ai).expect("queued");
+    played(false);
+    host.step(100).expect("a step");
+    wait_for_tick_after(&host, 99);
+    played(true);
+    host.step(100).expect("a step");
+    wait_for_tick_after(&host, 199);
+
+    let mut source = SandboxAi::new(tool_content(&db), link.clone());
+    let rows = decisions(&host, ita.index()).rows;
+    let after = rows
+        .iter()
+        .find(|row| row.record.tick > 150)
+        .expect("it decides again");
+    let replayed = replay(&mut source, &host, &after.record).expect("a replay");
+    assert_eq!(replayed.from, 0);
+    // Without the orders the replayed country would have stayed with the AI all along, or the
+    // tax rate and the wars would not be what the running game saw.
+    assert!(replayed.matches_record, "{:?}", after.record);
+
+    // While the player holds it the row systems still record it, with nothing done: a replay that
+    // left the orders out would have the AI take its turn there.
+    let held: Vec<&AiRow> = rows
+        .iter()
+        .filter(|row| (1..100).contains(&row.record.tick))
+        .collect();
+    assert!(!held.is_empty(), "{rows:?}");
+    for row in held {
+        assert_eq!(row.record.decision.outcome, AiOutcome::Nothing, "{row:?}");
+        assert!(row.orders.is_empty(), "{row:?}");
+        let replayed = replay(&mut source, &host, &row.record).expect("a replay");
+        assert!(replayed.matches_record, "{:?}", row.record);
+        assert!(replayed.turns.is_empty(), "{:?}", replayed.turns);
+    }
+}
+
+#[test]
+fn a_decision_without_a_kept_state_before_it_says_why() {
+    let db = Arc::new(base_db());
+    let link = SharedStrings::default();
+    let mut sim = new_sim(&db, SEED);
+    sim.set_causality(Some(parva_sim::DEFAULT_CAUSALITY_CAPACITY));
+    let host = HostHandle::spawn(sim, paused_config()).expect("a session");
+    host.step(100).expect("a step");
+    wait_for_tick_after(&host, 99);
+    // The tools come to the game late.
+    link.observe(0, &host.latest(), &db);
+    assert_eq!(link.oldest_kept(), Some(100));
+    let mut source = SandboxAi::new(tool_content(&db), link.clone());
+    let ita = country(&host.latest().snapshot, "ita");
+    let row = decisions(&host, ita.index()).rows.remove(0);
+    let why = replay(&mut source, &host, &row.record).expect_err("too old");
+    assert!(why.contains("states are kept from tick 100"), "{why}");
+
+    // A restarted session starts the kept states over.
+    link.observe(1, &host.latest(), &db);
+    assert_eq!(link.oldest_kept(), Some(100));
+    let fresh = HostHandle::spawn(new_sim(&db, SEED), paused_config()).expect("a session");
+    link.observe(1, &fresh.latest(), &db);
+    assert_eq!(link.oldest_kept(), Some(0), "a rewind starts over");
+}
+
+/// What a frame's map showed: its mode and the value of every province.
+type Painted = (MapMode, Vec<u32>);
+
+#[test]
+fn the_map_is_painted_from_knowledge_until_the_player_picks_a_mode() {
+    let options = ClientOptions {
+        devtools: false,
+        ..ClientOptions::default()
+    };
+    let link = SharedStrings::default();
+    let content = tool_content(&base_db());
+    let painted: Rc<RefCell<Vec<Painted>>> = Rc::default();
+    let look = {
+        let painted = Rc::clone(&painted);
+        move |cx: &FrameCx<'_>| {
+            let values = graph()
+                .expect("the map")
+                .provinces()
+                .iter()
+                .map(|province| cx.map.facts(province.id).expect("facts").value)
+                .collect();
+            painted.borrow_mut().push((cx.map.mode(), values));
+        }
+    };
+    let paint = |layer: MapLayer| -> Step {
+        let (link, content) = (link.clone(), Arc::clone(&content));
+        Box::new(move |client, cx| {
+            client.share_strings(link.clone());
+            let ita = country(&cx.host.latest().snapshot, "ita");
+            SandboxKnowledge::new(Arc::clone(&content), link.clone()).paint(Some(MapRequest {
+                observer: ita.index(),
+                layer,
+            }));
+            true
+        })
+    };
+    let looking = |look: Rc<dyn Fn(&FrameCx<'_>)>| -> Step {
+        Box::new(move |_, cx| {
+            look(cx);
+            true
+        })
+    };
+    let look: Rc<dyn Fn(&FrameCx<'_>)> = Rc::new(look);
+    let steps: Vec<Step> = vec![
+        paint(MapLayer::NewsAge),
+        looking(Rc::clone(&look)),
+        paint(MapLayer::KnownDiffers),
+        looking(Rc::clone(&look)),
+        Box::new(|client, cx| {
+            client.set_mode(cx, ModeKind::Political);
+            true
+        }),
+        looking(Rc::clone(&look)),
+    ];
+    if run_steps(&options, SIZE, steps, "knowledge-map").is_none() {
+        return;
+    }
+    assert_eq!(link.map_request(), None, "the player took the map back");
+    let painted = painted.borrow();
+    let modes: Vec<MapMode> = painted.iter().map(|(mode, _)| *mode).collect();
+    assert_eq!(
+        modes,
+        [
+            MapMode::Data {
+                max: NEWS_AGE_RAMP_MAX
+            },
+            MapMode::Debug,
+            MapMode::Political
+        ]
+    );
+    // Back on the political map every province has its development again.
+    assert!(
+        painted[2].1.iter().any(|value| *value > 1),
+        "{:?}",
+        painted[2].1
+    );
+    assert!(
+        painted[1].1.iter().all(|value| *value <= 1),
+        "{:?}",
+        painted[1].1
+    );
+}
+
+#[test]
+fn a_loaded_game_keeps_the_decision_log_of_the_developer_tools() {
+    let options = ClientOptions {
+        devtools: false,
+        ..ClientOptions::default()
+    };
+    let logged: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let look = |logged: &Rc<RefCell<Vec<bool>>>| -> Step {
+        let logged = Rc::clone(logged);
+        Box::new(move |_, cx| {
+            let on = cx
+                .host
+                .inspect(|host| host.sim().causality().is_some())
+                .expect("a read");
+            logged.borrow_mut().push(on);
+            true
+        })
+    };
+    let steps: Vec<Step> = vec![
+        Box::new(|client, cx| {
+            client.save(cx).expect("saved");
+            client.load(cx).expect("loaded");
+            true
+        }),
+        look(&logged),
+        Box::new(|client, cx| {
+            client.keep_decision_log();
+            client.load(cx).expect("loaded");
+            true
+        }),
+        look(&logged),
+    ];
+    if run_steps(&options, SIZE, steps, "decision-log").is_none() {
+        return;
+    }
+    assert_eq!(*logged.borrow(), [false, true]);
+}
+
+#[test]
+fn a_save_keeps_the_states_to_replay_from_and_a_load_starts_them_over() {
+    let options = ClientOptions {
+        devtools: false,
+        ..ClientOptions::default()
+    };
+    let link = SharedStrings::default();
+    let oldest: Rc<RefCell<Vec<Option<u64>>>> = Rc::default();
+    let look = || -> Step {
+        let (link, oldest) = (link.clone(), Rc::clone(&oldest));
+        Box::new(move |_, _| {
+            oldest.borrow_mut().push(link.oldest_kept());
+            true
+        })
+    };
+    let share = link.clone();
+    let mut asked = false;
+    let steps: Vec<Step> = vec![
+        Box::new(move |client, _| {
+            client.share_strings(share.clone());
+            true
+        }),
+        Box::new(move |_, cx| {
+            if !asked {
+                asked = cx.host.step(40).is_ok();
+            }
+            cx.host.latest().tick >= 40
+        }),
+        look(),
+        Box::new(|client, cx| {
+            client.save(cx).expect("saved");
+            true
+        }),
+        look(),
+        Box::new(|client, cx| {
+            client.load(cx).expect("loaded");
+            true
+        }),
+        look(),
+    ];
+    if run_steps(&options, SIZE, steps, "kept-states").is_none() {
+        return;
+    }
+    assert_eq!(*oldest.borrow(), [Some(0), Some(0), Some(40)]);
 }

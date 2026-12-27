@@ -24,19 +24,27 @@
 //! - [`timeline`]: the keyframes of the host's timeline and the seek ([`TimelineControl`]).
 //! - [`strings`]: the messages the localisation could not find or format ([`StringsSource`]).
 //! - [`profile`] shows the host's per-system timings and the client's recent frame times.
+//! - [`knowledge`]: what an observer knows of the observed columns next to what is, with the age
+//!   and the source of every value ([`KnowledgeSource`]); it can ask for the map to be painted
+//!   from that knowledge.
+//! - [`ai`]: the goals, the memory, the recorded decisions and the refused orders of one actor,
+//!   and the score trees of a decision replayed beside the game ([`AiSource`]).
 //! - [`numbers`] turns a table column into one number per row, the feed of the map's debug mode.
 //! - [`EguiRenderer`] draws egui's meshes through `parva_gfx`: `egui-wgpu` is not used because it
 //!   builds on another wgpu major version than the engine.
 //!
-//! The crate links neither `parva_rules`, `parva_content` nor `parva_l10n`: what comes from them
-//! (rules, names, missing strings) is handed over by the game as plain data.
+//! The crate links neither `parva_rules`, `parva_content`, `parva_l10n` nor `parva_ai`: what comes
+//! from them (rules, names, missing strings, knowledge, goals and score trees) is handed over by
+//! the game as plain data.
 
+pub mod ai;
 pub mod capture;
 pub mod commands;
 pub mod console;
 mod egui_render;
 pub mod events;
 mod inspector;
+pub mod knowledge;
 pub mod names;
 pub mod numbers;
 pub mod panel;
@@ -46,9 +54,13 @@ pub mod strings;
 pub mod timeline;
 pub mod writes;
 
+pub use ai::{
+    ActorState, AiPanel, AiSource, CandidateView, GoalRow, MemoryRow, PendingReplay, ReplayReply,
+    Replayed, TurnView, replay_channel,
+};
 pub use capture::{
-    CacheCheck, CaptureRequest, CellWriter, CommandRow, SimCapture, SystemNames, WriterRow,
-    capture_sim,
+    AiCapture, AiRequest, AiRow, CacheCheck, CaptureRequest, CellWriter, CommandRow, OrderOutcome,
+    SimCapture, SystemNames, WriterRow, capture_ai, capture_sim,
 };
 pub use console::{Console, ConsoleCx, ConsoleHandler, ConsoleLine, ConsoleVerb, NoVerbs};
 pub use egui_render::EguiRenderer;
@@ -57,6 +69,9 @@ pub use inspector::{
     CellEdit, DecodedColumn, DecodedTable, DevtoolsError, EditHandler, Inspector, InspectorConfig,
     InspectorStats, ReadOnly, TableSource, decode_table, format_cell, format_series, format_value,
     series_floats,
+};
+pub use knowledge::{
+    ActorEntry, KnowledgePanel, KnowledgeRow, KnowledgeSource, MapLayer, MapRequest,
 };
 pub use names::{NameSource, NoNames};
 pub use numbers::{NumbersError, column_numbers, number_of};

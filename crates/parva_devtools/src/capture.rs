@@ -16,7 +16,8 @@
 use std::collections::BTreeMap;
 
 use parva_sim::{
-    CacheMismatch, CommandOutcome, CommandRecord, CommandSource, DecisionRecord, Shuffle, Sim,
+    AiOrder, AiRecord, CacheMismatch, CausalityLog, CommandDecision, CommandOutcome, CommandRecord,
+    CommandSource, Decision, DecisionOutcome, DecisionRecord, Denial, RawRef, RowId, Shuffle, Sim,
     SystemKey, Writer,
 };
 
@@ -243,6 +244,157 @@ pub fn capture_sim(sim: &Sim, request: &CaptureRequest) -> SimCapture {
             result: sim.verify_caches(),
         }),
     }
+}
+
+/// Which actor's decisions to copy out ([`capture_ai`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiRequest {
+    /// The table of the actor.
+    pub table: String,
+    /// The slot of its row.
+    pub row: u32,
+    /// The most records to copy, the newest ones.
+    pub records: usize,
+}
+
+/// What became of one order of a decision, at the boundary after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderOutcome {
+    /// It validated and applied.
+    Applied,
+    /// It was refused, and why.
+    Refused(Denial),
+    /// The simulation has not reached that boundary yet.
+    Pending,
+    /// The log no longer holds its command.
+    Unknown,
+}
+
+/// One recorded decision of an actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiRow {
+    /// The record.
+    pub record: AiRecord,
+    /// What became of each of its orders, in the order they were asked for.
+    pub orders: Vec<OrderOutcome>,
+}
+
+/// A copy of the recorded decisions of one actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiCapture {
+    /// The tick the simulation was at.
+    pub tick: u64,
+    /// Whether the causality log is on; without it there are no records.
+    pub causality: bool,
+    /// The actor's decisions, newest first.
+    pub rows: Vec<AiRow>,
+    /// Records the ring of the row systems pushed out.
+    pub dropped: u64,
+}
+
+/// Copies the recorded decisions of the actor `request` names out of `sim`, with what became of
+/// their orders. Reads only.
+pub fn capture_ai(sim: &Sim, request: &AiRequest) -> AiCapture {
+    let Some(log) = sim.causality() else {
+        return AiCapture {
+            tick: sim.tick(),
+            causality: false,
+            rows: Vec::new(),
+            dropped: 0,
+        };
+    };
+    AiCapture {
+        tick: sim.tick(),
+        causality: true,
+        rows: ai_rows(sim.tick(), log, request),
+        dropped: log.ai_dropped(),
+    }
+}
+
+/// The records of the actor with their order outcomes, newest first. An order of the tick `t`
+/// runs at the boundary of `t + 1`, in the lane of the system that asked for it.
+fn ai_rows(now: u64, log: &CausalityLog, request: &AiRequest) -> Vec<AiRow> {
+    let of_actor = |record: &AiRecord| {
+        record.decision.table == request.table
+            && RawRef::from_raw(record.decision.actor).index() == request.row
+    };
+    let total = log.ai_decisions().filter(|record| of_actor(record)).count();
+    let skip = total.saturating_sub(request.records);
+    let wanted: BTreeMap<u64, &AiRecord> = log
+        .ai_decisions()
+        .filter(|record| of_actor(record))
+        .skip(skip)
+        .map(|record| (record.id, record))
+        .collect();
+
+    // The commands of the boundaries the orders ran at, by system.
+    let mut commands: BTreeMap<(u64, SystemKey), Vec<&CommandDecision>> = BTreeMap::new();
+    for record in wanted.values() {
+        commands.insert(
+            (record.tick.saturating_add(1), record.decision.system),
+            Vec::new(),
+        );
+    }
+    for logged in log.iter() {
+        if let Decision::Command(command) = &logged.decision
+            && let CommandSource::Internal { system } = command.source
+            && let Some(listed) = commands.get_mut(&(logged.tick, system))
+        {
+            listed.push(command);
+        }
+    }
+
+    // The commands of one system run in row order, so identical ones asked for by earlier rows
+    // come first: count them while the records go by.
+    let mut rows = Vec::with_capacity(wanted.len());
+    let mut asked: BTreeMap<SystemKey, Vec<&AiOrder>> = BTreeMap::new();
+    let mut tick = None;
+    for record in log.ai_decisions() {
+        if tick != Some(record.tick) {
+            tick = Some(record.tick);
+            asked.clear();
+        }
+        let earlier = asked.entry(record.decision.system).or_default();
+        if !wanted.contains_key(&record.id) {
+            earlier.extend(record.decision.orders.iter());
+            continue;
+        }
+        let boundary = record.tick.saturating_add(1);
+        let listed = commands.get(&(boundary, record.decision.system));
+        let orders = record
+            .decision
+            .orders
+            .iter()
+            .map(|order| {
+                let skip = earlier.iter().filter(|other| **other == order).count();
+                earlier.push(order);
+                let found = listed.and_then(|listed| {
+                    listed
+                        .iter()
+                        .filter(|command| {
+                            command.issuer == order.issuer
+                                && command.kind == order.kind
+                                && command.payload == order.payload
+                        })
+                        .nth(skip)
+                });
+                match found.map(|command| &command.outcome) {
+                    Some(DecisionOutcome::Applied) => OrderOutcome::Applied,
+                    Some(DecisionOutcome::Rejected(denial)) => {
+                        OrderOutcome::Refused(denial.clone())
+                    }
+                    None if now <= boundary => OrderOutcome::Pending,
+                    None => OrderOutcome::Unknown,
+                }
+            })
+            .collect();
+        rows.push(AiRow {
+            record: record.clone(),
+            orders,
+        });
+    }
+    rows.reverse();
+    rows
 }
 
 /// What a scan of a table's writers found.

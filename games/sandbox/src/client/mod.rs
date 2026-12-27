@@ -57,14 +57,14 @@ use parva_app::{
 };
 use parva_cli::{DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::{ContentDb, DiskSource, Vfs};
-use parva_devtools::{Inspector, InspectorConfig, InspectorStats};
+use parva_devtools::{AiPanel, Inspector, InspectorConfig, InspectorStats, KnowledgePanel};
 use parva_host::{Hold, HostConfig, Mode, Published, Speed, Status as HostStatus, TimelineConfig};
 use parva_l10n::{Arg, MessageRef};
 use parva_map::{BakedMap, ProvinceId};
 use parva_map_render::{MapTheme, ModeColors};
 use parva_platform::{Key, WindowConfig};
 use parva_rules::event::EventRuntime;
-use parva_sim::{PendingChoiceTable, RowId, Sim, Snapshot};
+use parva_sim::{DEFAULT_CAUSALITY_CAPACITY, PendingChoiceTable, RowId, Sim, Snapshot};
 use parva_ui::{ActionId, DefEvent, SpeedRequest, SpeedState, UiEvent};
 
 use self::commands::{
@@ -470,6 +470,8 @@ pub fn developer_tools(
     let strings = devtools::SharedStrings::default();
     let content = devtools::ToolContent::new(db.clone(), layers);
     let names = devtools::SandboxNames::new(&content, countries)?;
+    let knowledge = devtools::SandboxKnowledge::new(Arc::clone(&content), strings.clone());
+    let ai = devtools::SandboxAi::new(Arc::clone(&content), strings.clone());
     let inspector = Inspector::new(
         &InspectorConfig {
             start_visible,
@@ -485,7 +487,9 @@ pub fn developer_tools(
     .with_names(Box::new(names))
     .with_console(Box::new(devtools::SandboxConsole::new(port, content)))
     .with_rules(Box::new(devtools::SandboxRules))
-    .with_strings(Box::new(strings.clone()));
+    .with_strings(Box::new(strings.clone()))
+    .with_panel(Box::new(KnowledgePanel::new(Box::new(knowledge))))
+    .with_panel(Box::new(AiPanel::new(Box::new(ai))));
     let stats = inspector.stats();
     Ok((Box::new(inspector), stats, strings))
 }
@@ -525,7 +529,7 @@ fn init_logging() {
 }
 
 fn play(options: &ClientOptions) -> ExitCode {
-    let game = match new_game(options) {
+    let mut game = match new_game(options) {
         Ok(game) => game,
         Err(message) => {
             eprintln!("sandbox: {message}");
@@ -564,9 +568,12 @@ fn play(options: &ClientOptions) -> ExitCode {
             Ok((tools, _, strings)) => {
                 client.share_strings(strings);
                 overlay = Some(tools);
-                // The timeline records keyframes, which only development builds may do.
+                // The timeline records keyframes, which only development builds may do; the
+                // decision log the AI and command panels read is theirs too.
                 if mode == Mode::Dev {
                     config.timeline = Some(TimelineConfig::default());
+                    client.keep_decision_log();
+                    game.sim.set_causality(Some(DEFAULT_CAUSALITY_CAPACITY));
                 }
             }
             Err(message) => eprintln!("sandbox: the developer tools are off: {message}"),
@@ -658,6 +665,8 @@ pub struct SandboxClient {
     seen_generation: u64,
     reload: Option<ContentReload>,
     strings: Option<devtools::SharedStrings>,
+    /// Whether a loaded game gets the decision log switched on, as the first one did.
+    keeps_decision_log: bool,
     fonts_registered: bool,
     frames: u64,
     script: Option<Script>,
@@ -699,15 +708,23 @@ impl SandboxClient {
             seen_generation: 0,
             reload: None,
             strings: None,
+            keeps_decision_log: false,
             fonts_registered: false,
             frames: 0,
             script,
         }
     }
 
-    /// Records the localisation problems for the developer tools.
+    /// Shares with the developer tools what they read of the client: the localisation problems,
+    /// the published states they replay decisions from and the map they ask to be painted.
     pub fn share_strings(&mut self, strings: devtools::SharedStrings) {
         self.strings = Some(strings);
+    }
+
+    /// Switches the decision log on again after every load, so that the developer tools keep
+    /// their records. The caller switches it on for the first simulation.
+    pub fn keep_decision_log(&mut self) {
+        self.keeps_decision_log = true;
     }
 
     /// Watches the content layers, the panels and the translations for changes, in development
@@ -935,6 +952,10 @@ impl SandboxClient {
             facts.invalidate();
         }
         self.mode = mode;
+        // The player's choice takes the map back from the developer tools.
+        if let Some(strings) = &self.strings {
+            strings.clear_map_request();
+        }
         cx.map.set_mode(mode.map_mode());
     }
 
@@ -1096,7 +1117,13 @@ impl SandboxClient {
     /// Saves the game to the save file.
     pub fn save(&mut self, cx: &mut FrameCx<'_>) -> Result<save::SaveReport, save::SaveError> {
         let own = self.own_order.map(|order| (order, self.port.as_ref()));
+        let before = cx.host.generation();
         let result = save::save_game(cx.host, &self.db, &self.save_path, own);
+        // A save restarts the session around the same simulation, so what the developer tools
+        // kept of it still holds.
+        if let Some(strings) = &self.strings {
+            strings.carry_over(before, cx.host.generation());
+        }
         match &result {
             Ok(report) => {
                 let status = Status::message("notice-saved", self.file_args(report));
@@ -1114,6 +1141,14 @@ impl SandboxClient {
     /// Loads the game from the save file.
     pub fn load(&mut self, cx: &mut FrameCx<'_>) -> Result<save::LoadOutcome, String> {
         let result = save::load_game(cx.host, &self.db, &self.port, &self.save_path);
+        if result.is_ok()
+            && self.keeps_decision_log
+            && let Err(error) = cx
+                .host
+                .swap(|sim| sim.set_causality(Some(DEFAULT_CAUSALITY_CAPACITY)))
+        {
+            tracing::error!(%error, "the decision log could not be switched on");
+        }
         match &result {
             Ok(outcome) => {
                 // The loaded world says who plays; what was pending before is gone.
@@ -1327,9 +1362,22 @@ impl SandboxClient {
             self.notices.observe(published, player, events.set());
         }
         self.watch_choices(cx, published);
+        let painted = self
+            .strings
+            .as_ref()
+            .and_then(devtools::SharedStrings::map_request);
         let Some(facts) = &mut self.facts else {
             return;
         };
+        if let Some(request) = painted {
+            if let Err(error) =
+                facts.refresh_knowledge(snapshot, cx.map, request, published.sequence)
+            {
+                tracing::error!(%error, "the knowledge map could not be applied");
+            }
+            return;
+        }
+        cx.map.set_mode(self.mode.map_mode());
         let refreshed = if self.mode == ModeKind::Debug {
             let version = snapshot.table::<ProvinceTable>().map_or(0, |provinces| {
                 use parva_sim::{AnyColumn, AnyTable};
@@ -1458,6 +1506,9 @@ impl GameModule for SandboxClient {
             }
         }
         let published = cx.host.latest();
+        if let Some(strings) = &self.strings {
+            strings.observe(generation, &published, &self.db);
+        }
         self.follow(cx, &published);
         self.show(cx, Arc::clone(&published));
         self.frames += 1;
