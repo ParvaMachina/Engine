@@ -25,7 +25,7 @@ expression: value
     "divergence": null,
     "end_tick": 100,
     "file": "<tmp>/run.prvr",
-    "final_hash": "0x4b2ac340d45f626f",
+    "final_hash": "0x2e1e1739abd69fd7",
     "game": {
       "id": "test-game",
       "version": "0.1.0"

@@ -223,8 +223,9 @@ fn configure(content: &ContentDb, seed: u64) -> Result<SimBuilder, BoxError> {
     Ok(builder)
 }
 
-/// The tables of a save and the step that brings an M1 save to them.
-fn save_tables(step: MigrationStep) -> Result<TableRegistry, SaveError> {
+/// The tables of a save and the steps that bring an older save to them; `m1` is
+/// the step from the saves of M1.
+fn save_tables(m1: MigrationStep) -> Result<TableRegistry, SaveError> {
     let mut registry = TableRegistry::new();
     registry
         .register::<tables::ProvinceTable>()?
@@ -239,7 +240,8 @@ fn save_tables(step: MigrationStep) -> Result<TableRegistry, SaveError> {
         .register::<GroupMemberTable>()?
         .register::<TemplateOriginTable>()?
         .set_save_schema(migration::SAVE_SCHEMA)?
-        .add_migration(step)?;
+        .add_migration(m1)?
+        .add_migration(migration::m2_to_m3b())?;
     Ok(registry)
 }
 

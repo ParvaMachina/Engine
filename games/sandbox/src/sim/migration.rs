@@ -1,7 +1,11 @@
 //! The save migration of the sandbox (ADR-018): a save of M1 (save schema 1)
-//! loads into M2 (save schema 2).
+//! or of M2 and M3a (save schema 2) loads into M3b (save schema 3).
 //!
-//! What the step does to the saved state:
+//! What the step from M2 does: the orders of the AI that wait in the queue name
+//! the system that asked by its key, not by its place in the list of systems
+//! ([`M3A_SYSTEMS`]).
+//!
+//! What the step from M1 does to the saved state:
 //!
 //! - drops the `setup` table, which nothing read;
 //! - gives `country` its treasury history, starting empty;
@@ -19,7 +23,8 @@
 //! An M1 save has no id tables, so [`m1_content_ids`] gives them to the
 //! registries that follow content ids.
 //!
-//! A migrated world does not go on as M1 would have: the rules changed.
+//! A migrated world does not go on as the build that saved it would have: after
+//! M1 the rules changed, and after M3a the random streams did.
 
 use parva_save::{DocTable, EventMapContext, MigrationOp, MigrationStep, SaveError, SavedEvent};
 use parva_sim::{
@@ -31,8 +36,28 @@ use super::content::KIND_EVENT;
 use super::events::M1_EVENT_IDS;
 use super::tables::OpinionTable;
 
-/// The save schema of M2.
-pub const SAVE_SCHEMA: u32 = 2;
+/// The save schema of M3b, the current one.
+pub const SAVE_SCHEMA: u32 = 3;
+
+/// The save schema of M2 and M3a.
+const M2_SAVE_SCHEMA: u32 = 2;
+
+/// The systems of M2 and M3a, in their registration order: what a waiting order
+/// of save schema 2 means by the number of its system.
+pub const M3A_SYSTEMS: [&str; 12] = [
+    "march",
+    "combat",
+    "siege",
+    "economy",
+    "construction",
+    "diplomacy",
+    "events.pulse",
+    "events.recurring",
+    "events.ai_choice",
+    "ai",
+    "history:country:monthly",
+    "engine.cooldown_sweep",
+];
 
 /// The fingerprint of the base content of M1.
 pub const M1_CONTENT_FINGERPRINT: [u8; 32] =
@@ -98,7 +123,7 @@ pub fn m1_content_ids() -> [MigrationOp; 3] {
 pub fn m1_to_m2() -> Result<MigrationStep, SaveError> {
     Ok(MigrationStep {
         from: 1,
-        to: SAVE_SCHEMA,
+        to: M2_SAVE_SCHEMA,
         ops: vec![
             MigrationOp::DropTable {
                 table: "setup".to_owned(),
@@ -126,4 +151,15 @@ pub fn m1_to_m2() -> Result<MigrationStep, SaveError> {
             },
         ],
     })
+}
+
+/// The step from the saves of M2 and M3a to those of M3b.
+pub fn m2_to_m3b() -> MigrationStep {
+    MigrationStep {
+        from: M2_SAVE_SCHEMA,
+        to: SAVE_SCHEMA,
+        ops: vec![MigrationOp::KeyQueuedCommands {
+            systems: M3A_SYSTEMS.iter().map(|name| (*name).to_owned()).collect(),
+        }],
+    }
 }

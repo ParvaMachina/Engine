@@ -4,12 +4,14 @@
 
 mod common;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use parva_sim::{
-    Access, CommandOutcome, CommandSource, DayCalendar, DecideCtx, EffectSink, EventError,
-    EventKind, Fx, Issuer, Schedule, Sim, SimBuilder, SimConfig, SimError, SystemError, SystemSpec,
-    TickError,
+    Access, ApplyCtx, ByteReader, CanonWriter, Command, CommandOutcome, CommandSource, DayCalendar,
+    DecideCtx, DecodeError, Denial, EffectSink, EventError, EventKind, Fx, InternalEnvelope,
+    Issuer, Schedule, Sim, SimBuilder, SimConfig, SimError, Snapshot, SystemError, SystemKey,
+    SystemSpec, TickError,
 };
 
 use common::{AgentId, AgentTable, Gift, Promise, RegionTable, Roll, SetGold};
@@ -149,7 +151,9 @@ fn a_command_a_system_asks_for_runs_at_the_next_boundary_in_the_internal_lane() 
     assert_eq!(record.outcome, CommandOutcome::Applied);
     assert_eq!(
         sim.command_log().source(0),
-        Some(CommandSource::Internal { system: 0 })
+        Some(CommandSource::Internal {
+            system: SystemKey::of("ask")
+        })
     );
 }
 
@@ -185,7 +189,9 @@ fn external_commands_run_before_internal_ones_at_one_boundary() {
         sources,
         [
             CommandSource::External,
-            CommandSource::Internal { system: 0 }
+            CommandSource::Internal {
+                system: SystemKey::of("ask")
+            }
         ]
     );
 }
@@ -450,4 +456,213 @@ fn an_internal_command_that_breaks_its_promise_halts_the_simulation() {
             key: "promise.broken".to_owned()
         }
     );
+}
+
+// --- the draws of an order (ADR-010) ----------------------------------------------
+
+/// Tick 0: a roll into slot 0 for issuer 1.
+fn ask_roll_first_slot(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() == 0 {
+        out.command(Issuer(1), Roll { slot: 0 });
+    }
+    Ok(())
+}
+
+/// Tick 0: rolls into slots 2 and 3 for issuer 1.
+fn ask_two_rolls(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() == 0 {
+        out.command(Issuer(1), Roll { slot: 2 });
+        out.command(Issuer(1), Roll { slot: 3 });
+    }
+    Ok(())
+}
+
+/// Tick 0: a roll for issuer 0, which runs before those of issuer 1, then the
+/// two rolls of [`ask_two_rolls`].
+fn ask_two_rolls_and_one_of_another_issuer(
+    ctx: &DecideCtx<'_>,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    if ctx.tick() == 0 {
+        out.command(Issuer(0), Roll { slot: 4 });
+    }
+    ask_two_rolls(ctx, out)
+}
+
+/// What the regions hold after the rolls of the named decide systems, registered
+/// in that order, have run.
+fn rolls_of(systems: &[(&'static str, parva_sim::DecideFn)]) -> Vec<Fx> {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder.register_command::<Roll>().unwrap();
+    for &(name, run) in systems {
+        builder
+            .add_system(SystemSpec::decide(
+                name,
+                Schedule::daily(),
+                Access::new(),
+                run,
+            ))
+            .unwrap();
+    }
+    let mut sim = builder.build(common::test_world()).unwrap();
+    sim.run(2).unwrap();
+    let regions = sim.world().table::<RegionTable>().unwrap();
+    (0..5)
+        .map(|index| regions.get_wealth(common::RegionId::new(index, 0)).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_new_system_that_orders_for_the_same_issuer_moves_no_other_systems_draws() {
+    let alone = rolls_of(&[("ask", ask_roll)]);
+    // The newcomer's order runs first at the boundary and speaks for the same issuer.
+    let joined = rolls_of(&[
+        ("idle", |_, _| Ok(())),
+        ("newcomer", ask_roll_first_slot),
+        ("ask", ask_roll),
+    ]);
+    assert_ne!(alone[1], Fx::ZERO);
+    assert_eq!(joined[1], alone[1]);
+    assert_ne!(joined[0], Fx::ZERO);
+    assert_ne!(joined[0], joined[1], "the two orders draw apart");
+}
+
+#[test]
+fn the_orders_of_one_issuer_are_counted_apart_from_those_of_others() {
+    let alone = rolls_of(&[("ask", ask_two_rolls)]);
+    assert_ne!(
+        alone[2], alone[3],
+        "the first and the second order draw apart"
+    );
+    let beside = rolls_of(&[("ask", ask_two_rolls_and_one_of_another_issuer)]);
+    assert_eq!(beside[2..4], alone[2..4]);
+    assert_ne!(beside[4], Fx::ZERO);
+}
+
+#[test]
+fn the_queue_and_the_log_name_the_asking_system_by_key() {
+    let mut builder = builder_with(ask_gift, SimConfig::default());
+    builder
+        .add_system(SystemSpec::decide(
+            "idle",
+            Schedule::daily(),
+            Access::new(),
+            |_, _| Ok(()),
+        ))
+        .unwrap();
+    let mut sim = builder.build(common::test_world()).unwrap();
+    sim.step().unwrap();
+    let envelope = sim
+        .world()
+        .events()
+        .iter()
+        .find(|event| event.kind == EventKind::INTERNAL_COMMAND)
+        .map(|event| InternalEnvelope::decode(event.payload).unwrap())
+        .expect("a queued order");
+    assert_eq!(envelope.system, SystemKey::of("ask").0);
+
+    // A build where the system stands elsewhere logs the same source.
+    let mut moved = SimBuilder::new(Arc::new(DayCalendar));
+    moved.register_command::<Gift>().unwrap();
+    for name in ["idle", "ask"] {
+        moved
+            .add_system(SystemSpec::decide(
+                name,
+                Schedule::daily(),
+                Access::new(),
+                |_, _| Ok(()),
+            ))
+            .unwrap();
+    }
+    let mut moved = moved.build(sim.world().clone()).unwrap();
+    moved.step().unwrap();
+    let asked = CommandSource::Internal {
+        system: SystemKey::of("ask"),
+    };
+    assert_eq!(moved.command_log().source(0), Some(asked));
+    let found = moved.systems().by_key(SystemKey::of("ask")).unwrap();
+    assert_eq!((found.name(), found.id()), ("ask", 1));
+
+    // And one without it runs the order all the same, under the key it came with.
+    let mut gone = SimBuilder::new(Arc::new(DayCalendar));
+    gone.register_command::<Gift>().unwrap();
+    let mut gone = gone.build(sim.world().clone()).unwrap();
+    assert_eq!(gone.step().unwrap().commands_applied, 1);
+    assert_eq!(gone.command_log().source(0), Some(asked));
+    assert!(gone.systems().by_key(SystemKey::of("ask")).is_none());
+}
+
+// --- a panic in apply (ADR-018) ---------------------------------------------------
+
+/// A command whose `apply` panics.
+struct Explode;
+
+impl Command for Explode {
+    const KIND: &'static str = "test.explode";
+
+    fn encode(&self, _out: &mut CanonWriter<Vec<u8>>) {}
+
+    fn decode(_input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Explode)
+    }
+
+    fn validate(&self, _view: &Snapshot, _issuer: Issuer) -> Result<(), Denial> {
+        Ok(())
+    }
+
+    fn apply(&self, _ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        panic!("scripted apply panic");
+    }
+}
+
+fn ask_explode(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() == 0 {
+        out.command(Issuer(2), Explode);
+    }
+    Ok(())
+}
+
+fn step_into_the_panic(sim: &mut Sim) {
+    let payload = catch_unwind(AssertUnwindSafe(|| sim.step())).expect_err("apply panics");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"scripted apply panic"),
+        "the panic is the command's own"
+    );
+}
+
+#[test]
+fn a_command_that_panics_in_apply_is_on_record_in_either_lane() {
+    let panicked = CommandOutcome::Rejected {
+        key: "engine.apply_panicked".to_owned(),
+    };
+
+    let mut builder = builder_with(|_, _| Ok(()), SimConfig::default());
+    builder.register_command::<Explode>().unwrap();
+    let mut sim = builder.build(common::test_world()).unwrap();
+    sim.submit(Issuer(1), 4, Explode).unwrap();
+    step_into_the_panic(&mut sim);
+    let (record, source) = sim.command_log().sourced().next().unwrap();
+    assert_eq!(source, CommandSource::External);
+    assert_eq!(
+        (record.tick, record.issuer, record.seq, record.kind.as_str()),
+        (0, Issuer(1), 4, "test.explode")
+    );
+    assert_eq!(record.outcome, panicked);
+
+    let mut builder = builder_with(ask_explode, SimConfig::default());
+    builder.register_command::<Explode>().unwrap();
+    let mut sim = builder.build(common::test_world()).unwrap();
+    sim.step().unwrap();
+    step_into_the_panic(&mut sim);
+    assert_eq!(sim.command_log().len(), 1);
+    let (record, source) = sim.command_log().sourced().next().unwrap();
+    assert_eq!(
+        source,
+        CommandSource::Internal {
+            system: SystemKey::of("ask")
+        }
+    );
+    assert_eq!((record.tick, record.issuer), (1, Issuer(2)));
+    assert_eq!(record.outcome, panicked);
 }

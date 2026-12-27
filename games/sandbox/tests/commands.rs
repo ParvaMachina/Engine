@@ -13,7 +13,7 @@ use parva_save::{Replay, ReplayStart, SaveIdentity, verify_replay};
 use parva_sim::{
     Access, ByteReader, CanonWriter, Command, CommandOutcome, CommandRecord, CommandSource,
     DecideCtx, EffectSink, Fx, Issuer, PayloadSchema, ProcessTable, RefMapper, Schedule, Sim,
-    SimBuilder, SubmitError, SystemError, SystemSpec, World,
+    SimBuilder, SubmitError, SystemError, SystemKey, SystemSpec, World,
 };
 use sandbox::SandboxGame;
 use sandbox::sim::BUILD_COST;
@@ -516,13 +516,13 @@ fn the_ai_orders_are_in_the_replay_command_log_and_derived_again() {
     // The AI's choices of events come from the engine's system, its other orders
     // from the sandbox's.
     let system = |name: &str| {
-        let id = sim
+        let key = sim
             .systems()
             .iter()
             .find(|system| system.name() == name)
             .unwrap_or_else(|| panic!("no system `{name}`"))
-            .id();
-        CommandSource::Internal { system: id }
+            .key();
+        CommandSource::Internal { system: key }
     };
     let (ai, chooser) = (system("ai"), system("events.ai_choice"));
     assert!(sim.command_log().sourced().all(|(record, source)| {
@@ -561,7 +561,7 @@ fn the_ai_orders_are_in_the_replay_command_log_and_derived_again() {
     assert_eq!(replay.derived.len(), sim.command_log().len());
     assert!(replay.derived.iter().all(|derived| [ai, chooser].contains(
         &CommandSource::Internal {
-            system: derived.system
+            system: SystemKey(derived.system)
         }
     )));
 
@@ -621,7 +621,7 @@ fn an_order_the_rules_refuse_is_logged_with_its_reason_and_the_sim_goes_on() {
         .iter()
         .find(|system| system.name() == "bad_orders")
         .expect("the system is registered")
-        .id();
+        .key();
     sim.step().expect("the asking tick runs");
     sim.step().expect("the boundary runs");
     assert!(!sim.is_halted());

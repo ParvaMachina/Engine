@@ -12,7 +12,7 @@ expression: value
       "end_tick": 30,
       "file": "<tmp>/early.prva",
       "game_id": "test-game",
-      "hash": "0x43c96ca24d9436f6",
+      "hash": "0x868ddcec023229d7",
       "kind": "save",
       "start_tick": 30,
       "tick": 30
@@ -22,7 +22,7 @@ expression: value
       "end_tick": 60,
       "file": "<tmp>/late.prva",
       "game_id": "test-game",
-      "hash": "0x60a6060bc7671d4d",
+      "hash": "0xbee7e97e33a17674",
       "kind": "save",
       "start_tick": 60,
       "tick": 60
@@ -36,11 +36,11 @@ expression: value
       {
         "after": {
           "kind": "fx",
-          "value": "243"
+          "value": "253"
         },
         "before": {
           "kind": "fx",
-          "value": "119"
+          "value": "124"
         },
         "column": "wealth",
         "generation": 0,
@@ -55,7 +55,7 @@ expression: value
         },
         "before": {
           "kind": "fx",
-          "value": "183"
+          "value": "187"
         },
         "column": "wealth",
         "generation": 0,

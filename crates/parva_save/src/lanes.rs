@@ -135,7 +135,8 @@ impl<'a> ReplayCommandRef<'a> {
 /// [`DerivedCommand`], in the same order: both encode alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCommandRef<'a> {
-    /// Registration index of the system that asked for the command.
+    /// The system that asked for the command, named as
+    /// [`Replay::derived_naming`](crate::Replay::derived_naming) says.
     pub system: u32,
     /// The command as logged.
     #[serde(borrow)]

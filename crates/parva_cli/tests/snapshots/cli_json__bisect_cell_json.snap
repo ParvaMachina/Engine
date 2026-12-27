@@ -7,7 +7,7 @@ expression: value
   "error": null,
   "ok": true,
   "result": {
-    "actual_hash": "0x52b3902ad58c787c",
+    "actual_hash": "0xe95ece72ac7a6ba2",
     "against": "<tmp>/tweaked.prvr",
     "changes": [
       {
@@ -31,7 +31,7 @@ expression: value
     "compared_against": "replay",
     "diverged": true,
     "exact": true,
-    "expected_hash": "0xc6b1d1bbdec59e97",
+    "expected_hash": "0x90e17af00ae6164c",
     "file": "<tmp>/default.prvr",
     "game": {
       "id": "test-game",

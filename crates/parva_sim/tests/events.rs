@@ -15,6 +15,9 @@ use parva_sim::{
     decode_chosen, open_choice, record_event,
 };
 use parva_sim::{ByteReader, CanonWriter};
+use parva_sim::{
+    Fx, ProcessSpec, ProcessTable, TableTag, TaggedRow, add_framework_tables, register_processes,
+};
 
 #[derive(Table)]
 #[table(name = "counter", id = CounterId, kind = Static)]
@@ -1064,4 +1067,394 @@ fn two_open_choices_of_one_event_note_their_own_history_rows() {
     sim.step().unwrap();
     // Fired at ticks 0 and 1; the older choice got option 0, the newer option 2.
     assert_eq!(history_options(&sim), vec![(0, 0), (1, 2)]);
+}
+
+// --- what a subscriber draws from (ADR-010) -------------------------------------------
+
+/// Adds the draw to `value`, and keeps the draws of the last two runs in
+/// `first` (the newest) and `second`.
+fn keep_draw(ctx: &mut ApplyCtx<'_>, _payload: &[u8]) -> Result<(), SystemError> {
+    let draw = ctx.rng(0, 1).next_below(1_000_000);
+    let counters = ctx.table_mut::<CounterTable>()?;
+    let before = counters.get_first(counter()).unwrap_or(0);
+    counters.set_second(counter(), before);
+    counters.set_first(counter(), draw);
+    Ok(())
+}
+
+/// Tick 1: schedules an event of another kind, due before the pings.
+fn schedule_early(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    if ctx.tick() == 1 {
+        ctx.schedule_event(2, 0, LINK_B, Vec::new())?;
+    }
+    Ok(())
+}
+
+/// Tick 1: schedules the two pings of tick 3, with the payloads in the value
+/// column (one byte each).
+fn schedule_pings(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    if ctx.tick() == 1 {
+        let payloads = ctx
+            .table::<CounterTable>()?
+            .get_value(counter())
+            .unwrap_or(0);
+        for payload in [payloads / 256, payloads % 256] {
+            ctx.schedule_event(3, 0, PING, vec![u8::try_from(payload).unwrap()])?;
+        }
+    }
+    Ok(())
+}
+
+fn idle(_ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    Ok(())
+}
+
+fn scheduler(name: &'static str, kind: EventKind, run: parva_sim::ExclusiveFn) -> SystemSpec {
+    SystemSpec::exclusive(
+        name,
+        Schedule::daily(),
+        writes_counter().schedules(&[kind]),
+        run,
+    )
+}
+
+/// What the subscriber "keeper" drew for the two pings, and their sequence
+/// numbers. `crowded` registers a system that does nothing and one that takes a
+/// number from the queue's counter before the pings are scheduled.
+fn kept(crowded: bool, payloads: [u8; 2]) -> ((u64, u64), Vec<u64>) {
+    let mut b = builder().seed(11);
+    if crowded {
+        b.add_system(SystemSpec::exclusive(
+            "idle",
+            Schedule::daily(),
+            Access::new(),
+            idle,
+        ))
+        .unwrap()
+        .add_system(scheduler("early", LINK_B, schedule_early))
+        .unwrap()
+        .add_event_handler(EventHandler::new(LINK_B, "other", Access::new(), |_, _| {
+            Ok(())
+        }))
+        .unwrap();
+    }
+    b.add_system(scheduler("pinger", PING, schedule_pings))
+        .unwrap()
+        .subscribe(EventHandler::new(
+            PING,
+            "keeper",
+            writes_counter(),
+            keep_draw,
+        ))
+        .unwrap();
+    let mut world = world();
+    world.table_mut::<CounterTable>().unwrap().set_value(
+        counter(),
+        u64::from(payloads[0]) * 256 + u64::from(payloads[1]),
+    );
+    let mut sim = b.build(world).unwrap();
+    sim.set_causality(Some(16));
+    sim.run(5).unwrap();
+    let seqs = sim
+        .causality()
+        .unwrap()
+        .iter()
+        .filter_map(|record| match &record.decision {
+            parva_sim::Decision::Event(event) if event.handler == "keeper" => Some(event.event_seq),
+            _ => None,
+        })
+        .collect();
+    let counters = sim.world().table::<CounterTable>().unwrap();
+    let draws = (
+        counters.get_second(counter()).unwrap(),
+        counters.get_first(counter()).unwrap(),
+    );
+    (draws, seqs)
+}
+
+#[test]
+fn scheduling_an_unrelated_event_moves_no_draw() {
+    let (alone, seqs) = kept(false, [1, 2]);
+    assert_ne!(alone.0, alone.1);
+    let (crowded, moved) = kept(true, [1, 2]);
+    assert_eq!(seqs, [0, 1]);
+    assert_eq!(moved, [1, 2], "the pings' numbers moved");
+    assert_eq!(crowded, alone, "and their draws did not");
+}
+
+#[test]
+fn identical_events_of_one_tick_draw_apart() {
+    let ((first, second), _) = kept(false, [1, 1]);
+    assert_ne!(first, second);
+    // The first of the two draws what a single such event draws.
+    assert_eq!(first, kept(false, [1, 2]).0.0);
+}
+
+#[test]
+fn another_subscriber_of_the_kind_moves_no_draw_and_takes_no_taken_name() {
+    let drawn = |earlier: bool| {
+        let mut b = builder().seed(11);
+        if earlier {
+            b.subscribe(EventHandler::new(
+                PING,
+                "earlier",
+                writes_counter(),
+                append_one,
+            ))
+            .unwrap();
+        }
+        b.subscribe(EventHandler::new(
+            PING,
+            "keeper",
+            writes_counter(),
+            keep_draw,
+        ))
+        .unwrap();
+        let mut world = world();
+        world.schedule_event(0, 0, PING, Vec::new());
+        let mut sim = b.build(world).unwrap();
+        sim.step().unwrap();
+        let counters = sim.world().table::<CounterTable>().unwrap();
+        counters.get_first(counter()).unwrap()
+    };
+    assert_eq!(drawn(true), drawn(false));
+
+    let mut b = builder();
+    b.subscribe(EventHandler::new(
+        PING,
+        "twin",
+        writes_counter(),
+        append_one,
+    ))
+    .unwrap();
+    let error = b
+        .subscribe(EventHandler::new(
+            PING,
+            "twin",
+            writes_counter(),
+            append_two,
+        ))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        parva_sim::SimError::Event(EventError::SubscriberCollision {
+            kind: PING,
+            name: "twin",
+            other: "twin",
+        })
+    );
+    // The same name may listen to another kind.
+    b.subscribe(EventHandler::new(LINK_B, "twin", writes_counter(), link_b))
+        .unwrap();
+}
+
+#[test]
+fn a_world_with_waiting_events_draws_the_same_after_a_copy() {
+    let build = || {
+        let mut b = builder().seed(11);
+        b.subscribe(EventHandler::new(
+            PING,
+            "keeper",
+            writes_counter(),
+            keep_draw,
+        ))
+        .unwrap();
+        b
+    };
+    let mut world = world();
+    for payload in [1, 1, 2] {
+        world.schedule_event(3, 0, PING, vec![payload]);
+    }
+    let mut whole = build().build(world.clone()).unwrap();
+    let mut before = build().build(world).unwrap();
+    before.run(2).unwrap();
+    // What a save and a load carry is the world.
+    let mut after = build().build(before.world().clone()).unwrap();
+    whole.run(5).unwrap();
+    after.run(3).unwrap();
+    assert_eq!(whole.world().hash(), after.world().hash());
+}
+
+// --- the numbers the engine's own events carry (ADR-010) ------------------------------
+
+const WORK_OWNER: u64 = 5;
+
+/// The subject, at tick 3: a choice about `SCOPE`, due at tick 7 unless answered,
+/// and a piece of work for row `WORK_OWNER`, done at tick 7.
+fn start_subject(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    if ctx.tick() == 3 {
+        let history = record_event(ctx, DEF, SCOPE, None)?;
+        open_choice(
+            ctx,
+            OpenChoice {
+                owner: OWNER,
+                def: DEF,
+                scope: SCOPE,
+                history,
+                options: 0b101,
+                deadline: 7,
+                default_option: 0,
+            },
+        )?;
+        start_work(ctx, WORK_OWNER)?;
+    }
+    Ok(())
+}
+
+/// Somebody else, before the subject: a line of history, a choice about another
+/// row and work for another owner, all due when the subject's are.
+fn start_unrelated(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    if ctx.tick() == 2 {
+        let history = record_event(ctx, DEF + 1, SCOPE + 1, None)?;
+        open_choice(
+            ctx,
+            OpenChoice {
+                owner: Issuer(8),
+                def: DEF + 1,
+                scope: SCOPE + 1,
+                history,
+                options: 0b1,
+                deadline: 7,
+                default_option: 0,
+            },
+        )?;
+        start_work(ctx, WORK_OWNER + 1)?;
+    }
+    Ok(())
+}
+
+fn start_work(ctx: &mut ApplyCtx<'_>, owner: u64) -> Result<(), SystemError> {
+    let owner = TaggedRow::new(TableTag::of("counter"), owner);
+    ctx.start_process(ProcessSpec::new(owner, 1, Fx::from_int(4), Fx::from_int(1)))?;
+    Ok(())
+}
+
+/// The subject's events as a subscriber saw them: kind, the salt of its draws,
+/// and the payload with its row numbers. With `crowded`, somebody else took
+/// numbers first; with `answered`, the subject's choice is answered at tick 4.
+fn subject_events(crowded: bool, answered: bool) -> Vec<(EventKind, u64, Vec<u8>)> {
+    let mut b = choice_builder();
+    register_processes(&mut b).unwrap();
+    let access = || {
+        choice_access()
+            .write::<ProcessTable>()
+            .schedules(&[EventKind::CHOICE_TIMEOUT, EventKind::PROCESS_DONE])
+    };
+    if crowded {
+        b.add_system(SystemSpec::exclusive(
+            "unrelated",
+            Schedule::daily(),
+            access(),
+            start_unrelated,
+        ))
+        .unwrap();
+    }
+    b.add_system(SystemSpec::exclusive(
+        "subject",
+        Schedule::daily(),
+        access(),
+        start_subject,
+    ))
+    .unwrap();
+    for kind in [
+        EventKind::CHOICE_CHOSEN,
+        EventKind::CHOICE_TIMEOUT,
+        EventKind::PROCESS_DONE,
+        EventKind::PROCESS_COMPLETED,
+    ] {
+        b.subscribe(EventHandler::new(kind, "keeper", Access::new(), |_, _| {
+            Ok(())
+        }))
+        .unwrap();
+    }
+    let mut world = world();
+    add_framework_tables(&mut world).unwrap();
+    let mut sim = b.build(world).unwrap();
+    sim.set_causality(Some(64));
+    sim.run(4).unwrap();
+    if answered {
+        let choice = sim
+            .world()
+            .table::<PendingChoiceTable>()
+            .unwrap()
+            .ids()
+            .find(|&id| {
+                sim.world()
+                    .table::<PendingChoiceTable>()
+                    .unwrap()
+                    .get_def(id)
+                    == Some(DEF)
+            })
+            .expect("the subject's choice waits");
+        sim.submit(OWNER, 1, ChooseOption { choice, option: 2 })
+            .unwrap();
+    }
+    sim.run(6).unwrap();
+
+    // Which events are the subject's: by what they are about, not by number.
+    let subject_owner = |raw: &[u8]| raw == WORK_OWNER.to_le_bytes();
+    let mut choice_rows = Vec::new();
+    let mut process_rows = Vec::new();
+    let mut seen = Vec::new();
+    for record in sim.causality().unwrap().iter() {
+        let parva_sim::Decision::Event(event) = &record.decision else {
+            continue;
+        };
+        if event.handler != "keeper" {
+            continue;
+        }
+        let ours = match event.kind {
+            EventKind::CHOICE_CHOSEN => decode_chosen(&event.payload).unwrap().def == DEF,
+            // The subject's deadline and work are the later of two.
+            EventKind::CHOICE_TIMEOUT => {
+                choice_rows.push(event.payload.clone());
+                choice_rows.len() == if crowded { 2 } else { 1 }
+            }
+            EventKind::PROCESS_DONE => {
+                process_rows.push(event.payload.clone());
+                process_rows.len() == if crowded { 2 } else { 1 }
+            }
+            EventKind::PROCESS_COMPLETED => subject_owner(&event.payload[8..16]),
+            _ => false,
+        };
+        if ours {
+            seen.push((event.kind, event.rng.salt, event.payload.clone()));
+        }
+    }
+    seen
+}
+
+#[test]
+fn the_rows_of_unrelated_choices_and_work_move_no_draw() {
+    for answered in [true, false] {
+        let alone = subject_events(false, answered);
+        let crowded = subject_events(true, answered);
+        let kinds: Vec<EventKind> = alone.iter().map(|(kind, _, _)| *kind).collect();
+        let mut expected = vec![
+            EventKind::CHOICE_TIMEOUT,
+            EventKind::PROCESS_DONE,
+            EventKind::PROCESS_COMPLETED,
+        ];
+        if answered {
+            expected.insert(0, EventKind::CHOICE_CHOSEN);
+        }
+        assert_eq!(kinds.len(), expected.len(), "{kinds:?}");
+        let mut moved = Vec::new();
+        for kind in expected {
+            let of = |events: &[(EventKind, u64, Vec<u8>)]| {
+                events
+                    .iter()
+                    .find(|(found, _, _)| *found == kind)
+                    .map(|(_, salt, payload)| (*salt, payload.clone()))
+                    .unwrap_or_else(|| panic!("no {kind:?}"))
+            };
+            let (alone, crowded) = (of(&alone), of(&crowded));
+            assert_ne!(alone.1, crowded.1, "{kind:?} carries another number");
+            if alone.0 != crowded.0 {
+                moved.push(kind);
+            }
+        }
+        assert_eq!(moved, [], "answered: {answered}");
+    }
 }

@@ -17,7 +17,7 @@ expression: value
       "target": "cell",
       "value": {
         "kind": "fx",
-        "value": "124"
+        "value": "126"
       },
       "writer": {
         "command": null,
@@ -37,7 +37,7 @@ expression: value
       "end_tick": 60,
       "file": "<tmp>/commands.prvr",
       "game_id": "test-game",
-      "hash": "0xd0215187a584b104",
+      "hash": "0x752559cd1722703b",
       "kind": "replay",
       "start_tick": 0,
       "tick": 20

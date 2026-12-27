@@ -198,7 +198,8 @@ pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
 pub use shuffle::Shuffle;
 pub use system::{
     Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, ExclusiveFn, Phase,
-    RegisteredSystem, RegistryError, SystemError, SystemRegistry, SystemSpec, TableAccessError,
+    RegisteredSystem, RegistryError, SystemError, SystemKey, SystemRegistry, SystemSpec,
+    TableAccessError,
 };
 pub use table::{AnyTable, RelationIndex, Table};
 pub use tag::{RawRef, RowRefColumn, TableTag, TagReader, TagSource, TaggedRow};

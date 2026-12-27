@@ -52,7 +52,7 @@ pub fn cell_sentence(
     if let Some((tick, writer)) = last {
         return format!(
             "Last written at tick {tick} by {}.",
-            writer_label(names, writer)
+            writer_label(names, &capture.systems, writer)
         );
     }
     if asked.is_none() {
@@ -197,7 +197,7 @@ impl Panel for WritesPanel {
             .filter(|entry| {
                 filter.is_empty()
                     || entry.column.to_lowercase().contains(&filter)
-                    || writer_label(cx.names, &entry.writer)
+                    || writer_label(cx.names, &capture.systems, &entry.writer)
                         .to_lowercase()
                         .contains(&filter)
             })
@@ -226,7 +226,7 @@ impl Panel for WritesPanel {
                             &entry.tick.to_string(),
                             &entry.row.to_string(),
                             &entry.column,
-                            &writer_label(cx.names, &entry.writer),
+                            &writer_label(cx.names, &capture.systems, &entry.writer),
                         ],
                         false,
                     );
@@ -251,6 +251,7 @@ mod tests {
             pending_commands: 0,
             commands_total: 0,
             commands: Vec::new(),
+            systems: Default::default(),
             causality: None,
             decisions: Vec::new(),
             attribution: AttributionStats {

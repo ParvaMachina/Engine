@@ -19,6 +19,11 @@
 //! exactly those again. A replay without internal commands has no `derived`
 //! section and is byte for byte what it was before the lane existed.
 //!
+//! The system is named by the key of its name
+//! ([`SystemKey`]), so a build that added or moved systems
+//! checks the same lane. Schema version 2 of `replay/derived` says so; version 1
+//! holds registration indexes and is still read ([`SystemNaming`]).
+//!
 //! In memory both lanes and the hashes are held **encoded**, one buffer each,
 //! and read front to back ([`CommandLane`], [`DerivedLane`], [`TickHashes`]).
 //!
@@ -30,8 +35,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use parva_sim::{
-    CONTENT_SWAP_KIND, CommandSource, ContentSwap, Sim, SubmitError, SwapError, TickError,
-    parse_content_swap_payload,
+    CONTENT_SWAP_KIND, CommandSource, ContentSwap, Sim, SubmitError, SwapError, SystemKey,
+    TickError, parse_content_swap_payload,
 };
 use serde::{Deserialize, Serialize};
 
@@ -92,10 +97,50 @@ pub struct ReplayCommand {
 /// system that asked for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCommand {
-    /// Registration index of the system that asked for the command.
+    /// The system that asked for the command, named as
+    /// [`Replay::derived_naming`] says.
     pub system: u32,
     /// The command as logged.
     pub command: ReplayCommand,
+}
+
+/// How the derived commands of a replay name the system that asked. It is the
+/// schema version of the `replay/derived` section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemNaming {
+    /// By its key ([`SystemKey`]): what this build
+    /// records, schema version 2.
+    #[default]
+    Key,
+    /// By its registration index: a replay recorded before the keys, schema
+    /// version 1.
+    RegistrationIndex,
+}
+
+impl SystemNaming {
+    fn section_version(self) -> u16 {
+        match self {
+            SystemNaming::Key => 2,
+            SystemNaming::RegistrationIndex => 1,
+        }
+    }
+
+    /// The naming of the derived section of `header`; a replay without the
+    /// section is one this build would write.
+    fn of(header: &Header) -> Result<SystemNaming, SaveError> {
+        match header
+            .section(REPLAY_DERIVED)
+            .map(|entry| entry.schema_version)
+        {
+            None | Some(2) => Ok(SystemNaming::Key),
+            Some(1) => Ok(SystemNaming::RegistrationIndex),
+            Some(found) => Err(SaveError::UnsupportedVersion {
+                what: format!("section `{REPLAY_DERIVED}`"),
+                found: u32::from(found),
+                supported: u32::from(SystemNaming::Key.section_version()),
+            }),
+        }
+    }
 }
 
 /// A content swap of the run: the boundary it happened at and what it switched to.
@@ -158,6 +203,8 @@ pub struct Replay {
     /// Every internal command that reached a tick boundary, in execution order:
     /// the ones the simulation derives and a replay only checks.
     pub derived: DerivedLane,
+    /// How the commands of `derived` name their system.
+    pub derived_naming: SystemNaming,
     /// Every content swap of the run, in order. Re-applied, not fed.
     pub swaps: Vec<ReplaySwap>,
     /// The content the swaps switched to, one bundle per fingerprint. A swap
@@ -199,9 +246,10 @@ impl Replay {
         for (record, source) in sim.command_log().sourced() {
             let command = ReplayCommandRef::of_record(record);
             match source {
-                CommandSource::Internal { system } => {
-                    derived.push(DerivedCommandRef { system, command })
-                }
+                CommandSource::Internal { system } => derived.push(DerivedCommandRef {
+                    system: system.0,
+                    command,
+                }),
                 CommandSource::Engine => {
                     if record.kind == CONTENT_SWAP_KIND
                         && let Some(fingerprint) = parse_content_swap_payload(&record.payload)
@@ -224,6 +272,7 @@ impl Replay {
             end_tick: sim.tick(),
             commands,
             derived,
+            derived_naming: SystemNaming::Key,
             swaps,
             contents: Vec::new(),
             origin: None,
@@ -307,11 +356,9 @@ pub fn encode_replay(replay: &Replay, options: &SaveOptions) -> Result<Vec<u8>, 
         replay.commands.to_section(),
     ));
     if !replay.derived.is_empty() {
-        sections.push(Section::new(
-            REPLAY_DERIVED,
-            options.codec,
-            replay.derived.to_section(),
-        ));
+        let mut section = Section::new(REPLAY_DERIVED, options.codec, replay.derived.to_section());
+        section.schema_version = replay.derived_naming.section_version();
+        sections.push(section);
     }
     if let Some(origin) = &replay.origin {
         let bytes = encode_payload(REPLAY_ORIGIN, origin)?;
@@ -408,6 +455,7 @@ pub(crate) fn decode_replay_with(
         limits.max_section_len,
         limits.max_records,
     )?;
+    let derived_naming = SystemNaming::of(header)?;
     let derived = if reader.has(REPLAY_DERIVED) {
         DerivedLane::from_section(
             reader,
@@ -469,6 +517,7 @@ pub(crate) fn decode_replay_with(
         end_tick: meta.end_tick,
         commands,
         derived,
+        derived_naming,
         swaps,
         contents,
         origin,
@@ -1055,8 +1104,15 @@ fn run_and_compare(
         }
         .into());
     }
+    let asked_by = |system: SystemKey, recorded: u32| match replay.derived_naming {
+        SystemNaming::Key => system.0 == recorded,
+        SystemNaming::RegistrationIndex => sim
+            .systems()
+            .by_key(system)
+            .is_some_and(|system| system.id() == recorded),
+    };
     for (index, ((system, ran), recorded)) in internal().zip(&replay.derived).enumerate() {
-        if system != recorded.system || !recorded.command.matches(ran) {
+        if !asked_by(system, recorded.system) || !recorded.command.matches(ran) {
             return Err(ReplayError::CommandMismatch {
                 index: offset + index,
             }

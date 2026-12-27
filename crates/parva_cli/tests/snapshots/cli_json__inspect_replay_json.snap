@@ -47,7 +47,7 @@ expression: value
       "end_tick": 100,
       "file": "<tmp>/run.prvr",
       "game_id": "test-game",
-      "hash": "0xa92ed333a0f497f5",
+      "hash": "0x74e90316d6c4116e",
       "kind": "replay",
       "start_tick": 0,
       "tick": 40
@@ -117,7 +117,7 @@ expression: value
             "ty": "bool"
           }
         ],
-        "hash": "0x224a6cb7b503f8e3",
+        "hash": "0xd89d3837e6d27372",
         "id_type": "RegionId",
         "kind": "static",
         "name": "region",

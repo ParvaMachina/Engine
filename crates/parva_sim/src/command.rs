@@ -506,7 +506,7 @@ pub enum SubmitError {
 pub struct InternalEnvelope {
     /// Who asked for it.
     pub issuer: Issuer,
-    /// The system that asked, by its registration index.
+    /// The system that asked, by its key ([`SystemKey`](crate::SystemKey)).
     pub system: u32,
     /// The system emitted more than its share: the command is refused, not run,
     /// and its payload was not kept.

@@ -169,9 +169,11 @@ fn writer_out(sim: &Sim, tick: u64, writer: &Writer) -> WriterOut {
             out.issuer = Some(issuer.0);
             out.seq = Some(*seq);
             out.command = Some((*kind).to_owned());
-            if let CommandSource::Internal { system } = source {
-                out.system_id = Some(*system);
-                out.system = name_of(*system);
+            if let CommandSource::Internal { system } = source
+                && let Some(system) = sim.systems().by_key(*system)
+            {
+                out.system_id = Some(system.id());
+                out.system = Some(system.name().to_owned());
             }
         }
         Writer::Effects { system } => {

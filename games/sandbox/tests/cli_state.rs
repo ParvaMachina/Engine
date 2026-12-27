@@ -184,6 +184,21 @@ fn the_state_commands_read_a_sandbox_world() {
     assert_eq!(result["explanation"]["writer"]["kind"], "effects");
     assert_eq!(result["explanation"]["writer"]["system"], "economy");
 
+    // A cell an order of the AI wrote: the system that asked is found by the key
+    // the command log names it with.
+    let result = ok(&[
+        "explain",
+        text(&replay),
+        "--cell",
+        "process:1:owner",
+        "--tick",
+        "100",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(result["explanation"]["writer"]["command"], "sandbox.build");
+    assert_eq!(result["explanation"]["writer"]["system"], "ai");
+
     let result = ok(&[
         "explain",
         text(&replay),

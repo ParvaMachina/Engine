@@ -18,14 +18,22 @@
 //! A decide system never changes the world, and it never runs a command: it
 //! asks for one ([`EffectSink::command`]), and the command is validated and
 //! applied at the next tick boundary like any other (ADR-011).
+//!
+//! A system has two identities (ADR-010). Its **registration index**
+//! ([`RegisteredSystem::id`]) orders the systems of this build: their effects and
+//! commands, and who the write attribution says wrote a cell. Its **key**
+//! ([`SystemKey`]), a hash of its name, is what outlives the build: it keys the
+//! random streams and names the system in the queue of waiting commands, in the
+//! command log and in replays. So adding, removing or moving a system changes no
+//! other system's draws, while renaming one changes its own.
 
 use std::any::Any;
 use std::sync::Arc;
 
-use parva_det::RngStream;
+use parva_det::{CanonWriter, RngStream, StableHasher};
 
 use crate::calendar::{Date, TickInfo};
-use crate::effect::{ApplyCtx, EffectSink, Probe};
+use crate::effect::{ApplyCtx, COMMAND_STREAM, EVENT_STREAM, EffectSink, Probe};
 use crate::events::{EventAccessError, EventKind};
 use crate::resource::{Resource, ResourceError};
 use crate::schedule::{Schedule, ScheduleError, Slice};
@@ -285,7 +293,7 @@ pub struct DecideCtx<'a> {
     pub(crate) access: &'a Access,
     pub(crate) info: &'a TickInfo,
     pub(crate) slice: Slice,
-    pub(crate) system: u32,
+    pub(crate) system: SystemKey,
     pub(crate) seed: u64,
     pub(crate) probe: Option<&'a Probe>,
 }
@@ -371,7 +379,35 @@ impl DecideCtx<'_> {
 
     /// Random stream for `(this tick, this system, entity, purpose)`.
     pub fn rng(&self, entity: u64, purpose: u32) -> RngStream {
-        RngStream::new(self.seed, self.info.tick, self.system, entity, purpose)
+        RngStream::new(self.seed, self.info.tick, self.system.0, entity, purpose)
+    }
+}
+
+/// The stable 32-bit name of a system: a hash of its name, the same in every
+/// build and every save, whatever the registration order.
+///
+/// It is the system's coordinate in random streams and what a command waiting in
+/// the queue says about who asked for it
+/// ([`InternalEnvelope::system`](crate::InternalEnvelope::system)). Two systems
+/// of one simulation never share a key
+/// ([`SystemRegistry::add`] refuses the second).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SystemKey(pub u32);
+
+impl SystemKey {
+    /// The key of the system called `name`.
+    pub fn of(name: &str) -> SystemKey {
+        let mut writer = CanonWriter::new(StableHasher::new());
+        writer.write_str(name);
+        let hash = writer.into_inner().finish();
+        let folded = (hash >> 32) ^ (hash & 0xFFFF_FFFF);
+        SystemKey(u32::try_from(folded).unwrap_or(u32::MAX))
+    }
+
+    /// Whether the key is a random-stream coordinate the engine keeps for
+    /// commands or event subscribers.
+    fn is_reserved(self) -> bool {
+        matches!(self.0, COMMAND_STREAM | EVENT_STREAM)
     }
 }
 
@@ -455,6 +491,17 @@ pub enum RegistryError {
     /// Another system has this name.
     #[error("a system named `{0}` is already registered")]
     DuplicateName(&'static str),
+    /// The name hashes to the [`SystemKey`] of another system.
+    #[error("system `{name}` has the same key as system `{other}`; rename one of them")]
+    KeyCollision {
+        /// The refused system.
+        name: &'static str,
+        /// The system that has the key.
+        other: &'static str,
+    },
+    /// The name hashes to a [`SystemKey`] the engine keeps for itself.
+    #[error("system `{0}` has a key the engine reserves; rename it")]
+    ReservedKey(&'static str),
     /// The access declaration is contradictory.
     #[error("system `{name}`: {source}")]
     Access {
@@ -477,6 +524,7 @@ pub enum RegistryError {
 #[derive(Clone, Debug)]
 pub struct RegisteredSystem {
     pub(crate) id: u32,
+    pub(crate) key: SystemKey,
     pub(crate) name: &'static str,
     pub(crate) schedule: Schedule,
     pub(crate) access: Access,
@@ -484,9 +532,14 @@ pub struct RegisteredSystem {
 }
 
 impl RegisteredSystem {
-    /// Registration index; also the system's coordinate in random streams.
+    /// Registration index: the system's place in this build's order.
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// The key: the system's coordinate in random streams and in the queue.
+    pub fn key(&self) -> SystemKey {
+        self.key
     }
 
     /// Name.
@@ -538,8 +591,9 @@ impl SystemRegistry {
         SystemRegistry::default()
     }
 
-    /// Registers a system. Fails on a duplicate name, a contradictory access
-    /// declaration or a malformed schedule; nothing is registered then.
+    /// Registers a system. Fails on a duplicate name, a name whose
+    /// [`SystemKey`] is taken or reserved, a contradictory access declaration or
+    /// a malformed schedule; nothing is registered then.
     pub fn add(&mut self, spec: SystemSpec) -> Result<u32, RegistryError> {
         let SystemSpec {
             name,
@@ -550,6 +604,16 @@ impl SystemRegistry {
         if self.systems.iter().any(|system| system.name == name) {
             return Err(RegistryError::DuplicateName(name));
         }
+        let key = SystemKey::of(name);
+        if let Some(other) = self.by_key(key) {
+            return Err(RegistryError::KeyCollision {
+                name,
+                other: other.name,
+            });
+        }
+        if key.is_reserved() {
+            return Err(RegistryError::ReservedKey(name));
+        }
         access
             .validate()
             .map_err(|source| RegistryError::Access { name, source })?;
@@ -559,6 +623,7 @@ impl SystemRegistry {
         let id = u32::try_from(self.systems.len()).unwrap_or(u32::MAX);
         self.systems.push(RegisteredSystem {
             id,
+            key,
             name,
             schedule,
             access,
@@ -585,6 +650,11 @@ impl SystemRegistry {
     /// The system with registration index `id`.
     pub fn get(&self, id: u32) -> Option<&RegisteredSystem> {
         self.systems.get(usize::try_from(id).ok()?)
+    }
+
+    /// The system with key `key`.
+    pub fn by_key(&self, key: SystemKey) -> Option<&RegisteredSystem> {
+        self.systems.iter().find(|system| system.key == key)
     }
 
     /// Pairs of systems whose declared accesses conflict: the access graph

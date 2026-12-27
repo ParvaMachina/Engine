@@ -58,8 +58,15 @@
 //! half-applied tick, so further ticks are refused ([`TickError::Halted`]). A
 //! command's refusal is not an error: it is a [`CommandOutcome::Rejected`] in the
 //! log and the tick goes on.
+//!
+//! A panic is not caught: it unwinds out of [`Sim::step`], and what the
+//! simulation holds then cannot be trusted. A command whose `apply` panics is
+//! still written to the command log first, as rejected with
+//! `engine.apply_panicked`, so that a replay of the run feeds it and fails at the
+//! same place (ADR-018).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use parva_det::RngStream;
@@ -78,7 +85,7 @@ use crate::command::{
 use crate::effect::{
     ApplyCtx, EffectSink, Emitted, Origin, Outputs, PendingCommand, PendingEffect, Probe,
 };
-use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
+use crate::events::{EventError, EventHandler, EventHandlers, EventKind, event_identity};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 use crate::notify::{Notes, NotificationBatch};
@@ -90,7 +97,7 @@ use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, Swap
 use crate::schedule::Slice;
 use crate::shuffle::{Shuffle, entity_order, row_allocators, shuffle_effects, shuffle_exclusive};
 use crate::system::{
-    DecideCtx, DecideFn, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn,
+    DecideCtx, DecideFn, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn, SystemKey,
     SystemRegistry, SystemSpec,
 };
 use crate::verify::{CacheMismatch, Verifiable, Verification};
@@ -103,6 +110,8 @@ const INTERNAL_QUEUE_FULL: &str = "engine.internal_queue_full";
 const UNKNOWN_COMMAND: &str = "engine.unknown_command";
 /// Log key of an internal command whose payload does not decode.
 const UNDECODABLE_COMMAND: &str = "engine.undecodable_command";
+/// Log key of a command whose `apply` panicked.
+const APPLY_PANICKED: &str = "engine.apply_panicked";
 
 /// Settings of a simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1210,6 +1219,8 @@ impl Sim {
             )?;
         }
         // Internal lane: what decide systems asked for in the previous tick.
+        // How many commands of each (system, issuer) have come up so far.
+        let mut asked: BTreeMap<(SystemKey, Issuer), u64> = BTreeMap::new();
         while let Some((handle, payload)) = self.world.pop_due_internal(info.tick) {
             let envelope = InternalEnvelope::decode(&payload).map_err(|source| {
                 TickError::InternalCommand {
@@ -1217,9 +1228,11 @@ impl Sim {
                     reason: source.to_string(),
                 }
             })?;
-            let source = CommandSource::Internal {
-                system: envelope.system,
-            };
+            let system = SystemKey(envelope.system);
+            let count = asked.entry((system, envelope.issuer)).or_default();
+            let origin = Origin::internal_command(system, envelope.issuer, *count);
+            *count += 1;
+            let source = CommandSource::Internal { system };
             let key = CommandKey {
                 tick: handle.tick,
                 issuer: envelope.issuer,
@@ -1237,7 +1250,6 @@ impl Sim {
             };
             match decoded {
                 Ok(command) => {
-                    let origin = Origin::internal_command(key.issuer, key.seq);
                     self.run_command(info, key, command.as_ref(), origin, source, report)?;
                 }
                 Err(reason) => {
@@ -1252,7 +1264,7 @@ impl Sim {
                                 source,
                                 payload: envelope.payload.clone(),
                                 outcome: DecisionOutcome::Rejected(Denial::new(reason)),
-                                rng: Origin::internal_command(key.issuer, key.seq).coord(),
+                                rng: origin.coord(),
                                 rng_calls: 0,
                             }),
                         );
@@ -1313,7 +1325,9 @@ impl Sim {
                 let backup = (!command.dyn_apply_never_refuses()).then(|| self.world.clone());
                 // A refused command takes its notifications with it.
                 let mut raised = Notes::new(self.config.max_notifications);
-                let result = {
+                // A panic is let through, but only once the command is on
+                // record: a replay has to feed it to reach the same panic.
+                let applied = catch_unwind(AssertUnwindSafe(|| {
                     let mut ctx = ApplyCtx::new(
                         &mut self.world,
                         None,
@@ -1330,7 +1344,23 @@ impl Sim {
                     let result = command.dyn_apply(&mut ctx);
                     draws = ctx.rng_calls();
                     result
-                };
+                }));
+                let result = applied.unwrap_or_else(|panic| {
+                    self.log_command(
+                        CommandRecord {
+                            tick: key.tick,
+                            issuer: key.issuer,
+                            seq: key.seq,
+                            kind: command.dyn_kind().to_owned(),
+                            payload: command.dyn_payload(),
+                            outcome: CommandOutcome::Rejected {
+                                key: APPLY_PANICKED.to_owned(),
+                            },
+                        },
+                        source,
+                    );
+                    resume_unwind(panic)
+                });
                 match result {
                     Ok(()) => {
                         self.notes.append(raised);
@@ -1416,12 +1446,19 @@ impl Sim {
 
     fn run_events(&mut self, info: &TickInfo, report: &mut TickReport) -> Result<(), TickError> {
         let limit = self.config.max_events_per_tick;
+        // How many events of each identity have run this tick.
+        let mut identical: BTreeMap<u64, u64> = BTreeMap::new();
         while let Some((handle, kind, payload)) = self.world.pop_due_event(info.tick) {
             let subscribers = self.handlers.subscribers(kind);
             if subscribers.is_empty() {
                 return Err(TickError::UnhandledEvent(kind));
             }
+            let identity = event_identity(&self.world, kind, handle.order_key, &payload);
+            let count = identical.entry(identity).or_default();
+            let nth = *count;
+            *count += 1;
             for (index, handler) in subscribers.iter().enumerate() {
+                let origin = Origin::event(handle.seq, identity, nth, handler.key);
                 // The rows of the history this subscriber adds are the ones past
                 // what was there when it started: whatever wrote before it (a
                 // command, a system, another subscriber) is not its.
@@ -1442,7 +1479,7 @@ impl Sim {
                         probe: self.probe.as_ref(),
                     },
                     self.config.seed,
-                    Origin::event(handle.seq, index),
+                    origin,
                 );
                 if let Some(filter) = handler.filter
                     && !filter(&ctx, &payload)
@@ -1484,7 +1521,7 @@ impl Sim {
                             subscriber: u32::try_from(index).unwrap_or(u32::MAX),
                             handler: handler.name(),
                             payload: payload.clone(),
-                            rng: Origin::event(handle.seq, index).coord(),
+                            rng: origin.coord(),
                             rng_calls: draws,
                             fired,
                         }),
@@ -1544,7 +1581,7 @@ impl Sim {
                         access: system.access(),
                         info,
                         slice: *slice,
-                        system: system.id(),
+                        system: system.key(),
                         seed: self.config.seed,
                         probe: self.probe.as_ref(),
                     };
@@ -1655,7 +1692,7 @@ impl Sim {
                     probe: self.probe.as_ref(),
                 },
                 self.config.seed,
-                Origin::system(system.id()),
+                Origin::system(system.key()),
             );
             self.observers.system(
                 system.id(),
@@ -1708,11 +1745,9 @@ impl Sim {
         let share = usize::try_from(self.config.internal_commands_per_system).unwrap_or(usize::MAX);
         let mut used: BTreeMap<u32, usize> = BTreeMap::new();
         for (position, command) in asked.into_iter().enumerate() {
+            let system = self.systems.get(command.system);
             if !self.commands.contains(command.kind) {
-                let name = self
-                    .systems
-                    .get(command.system)
-                    .map_or("<unknown>", RegisteredSystem::name);
+                let name = system.map_or("<unknown>", RegisteredSystem::name);
                 return Err(TickError::System {
                     name,
                     source: SystemError::Failed(format!(
@@ -1726,7 +1761,8 @@ impl Sim {
             let overflow = *count > share;
             let envelope = InternalEnvelope {
                 issuer: command.issuer,
-                system: command.system,
+                // A system emitted it, so it is registered.
+                system: system.map_or(u32::MAX, |system| system.key().0),
                 overflow,
                 kind: command.kind.to_owned(),
                 // The refused excess is only logged: do not keep what it carried.
@@ -1808,7 +1844,7 @@ fn decide_on_workers<'a>(
             access: job.system.access(),
             info,
             slice: job.slice,
-            system: job.system.id(),
+            system: job.system.key(),
             seed,
             probe: None,
         };
@@ -1882,7 +1918,7 @@ impl EffectStage<'_> {
                     probe: outputs.probe,
                 },
                 self.config.seed,
-                Origin::system(self.system.id()),
+                Origin::system(self.system.key()),
             );
             effect.effect.apply(&mut ctx)?;
         }

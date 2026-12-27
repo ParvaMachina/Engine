@@ -49,7 +49,7 @@ expression: value
       "end_tick": 100,
       "file": "<tmp>/run.prvr",
       "game_id": "test-game",
-      "hash": "0x4b2ac340d45f626f",
+      "hash": "0x2e1e1739abd69fd7",
       "kind": "replay",
       "start_tick": 0,
       "tick": 100

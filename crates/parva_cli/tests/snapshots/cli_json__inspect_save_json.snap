@@ -36,7 +36,7 @@ expression: value
       "end_tick": 100,
       "file": "<tmp>/run.prva",
       "game_id": "test-game",
-      "hash": "0x4b2ac340d45f626f",
+      "hash": "0x2e1e1739abd69fd7",
       "kind": "save",
       "start_tick": 100,
       "tick": 100
@@ -96,7 +96,7 @@ expression: value
             "ty": "bool"
           }
         ],
-        "hash": "0xebfd8908a730d4b8",
+        "hash": "0xf3cc88e5befe94c0",
         "id_type": "RegionId",
         "kind": "static",
         "name": "region",

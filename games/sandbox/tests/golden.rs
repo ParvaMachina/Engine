@@ -23,6 +23,18 @@
 //! terrain and typed edges that armies route by, the AI speaks with an issuer of
 //! its own (which keys the random draws of its commands), and the `setup` table
 //! is gone. That moved every value below, on purpose.
+//!
+//! **M3b, phase 04:** what reaches the state is keyed by a hash of a system's
+//! name instead of its registration index (`SystemKey`, ADR-010): the random
+//! streams of the systems, the system a waiting order names, and the draws of
+//! the AI's orders, which no longer depend on where an order stands among all of
+//! the boundary. Adding or moving a system now moves no other system's draws.
+//! That moved every value below, on purpose, and it is the only cause: with the
+//! key set back to the registration index and the old draws of the orders, every
+//! earlier value came out unchanged. The values until then, after a hundred
+//! years: seed 1 `0xab25_ab39_ea8d_a1b3`, seed 2 `0x6068_38b9_5ce1_5499`.
+//! The other change of the phase, what an event subscriber draws from, moves no
+//! value here: no subscriber of the sandbox draws.
 
 mod common;
 
@@ -32,26 +44,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0xab25_ab39_ea8d_a1b3;
+const GOLDEN_SEED_1: u64 = 0xdf1b_9101_25b9_2755;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0x6068_38b9_5ce1_5499;
+const GOLDEN_SEED_2: u64 = 0x6ee9_3291_9f04_c78a;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0x8160_b27e_4f4c_2e51),
-    (10, 0x499c_0807_d424_5c31),
-    (50, 0x8ad2_cc99_f6f0_53ab),
-    (100, 0xab25_ab39_ea8d_a1b3),
+    (1, 0xc43a_7d3a_4223_08ea),
+    (10, 0x7205_bc19_690d_f441),
+    (50, 0x062d_4fbb_c4bf_ab0a),
+    (100, 0xdf1b_9101_25b9_2755),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x8e1d_f648_deee_9724),
-    (10, 0xa8f1_7203_a8b9_3fa3),
-    (50, 0x3c70_7781_e23f_917e),
-    (100, 0x6068_38b9_5ce1_5499),
+    (1, 0x5f60_29d9_d013_f293),
+    (10, 0x9a06_c224_d449_7f5a),
+    (50, 0x1083_4b86_0290_17c8),
+    (100, 0x6ee9_3291_9f04_c78a),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {

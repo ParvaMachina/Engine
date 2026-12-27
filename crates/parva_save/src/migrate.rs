@@ -28,7 +28,7 @@ use std::fmt;
 
 use parva_sim::{
     CellValue, EventKind, FieldKind, InternalEnvelope, Issuer, IssuerMapFn, OPTION_COLUMNS,
-    RefMapper, RowTable,
+    RefMapper, RowTable, SystemKey,
 };
 
 use crate::codec::Codec;
@@ -362,6 +362,19 @@ pub enum MigrationOp {
         /// The rewriting.
         f: EventMapFn,
     },
+    /// For a save whose queued commands (`EventKind::INTERNAL_COMMAND`) name
+    /// the system that asked by its registration index: writes its key
+    /// (`parva_sim::SystemKey`) there instead. The index is read only here, so a
+    /// game that had such saves lists the systems of the builds that wrote them.
+    ///
+    /// The op runs with the other ops of its step, before any `MapEvents`, and
+    /// leaves the commands to follow moved rows and content as they do without
+    /// it (a `MapEvents` for their kind would take that over). An index past the
+    /// list refuses the load.
+    KeyQueuedCommands {
+        /// The names of those systems, in their registration order.
+        systems: Vec<String>,
+    },
     /// Gives the ids a content kind had when the save was made, for a save
     /// that has no id table for it (it was made before the kind was declared).
     /// Required when a step accepts a different content fingerprint and the
@@ -445,6 +458,12 @@ pub enum ManifestEntry {
         /// Relation columns that pointed at it.
         relations: Vec<(String, String)>,
     },
+    /// The queued commands name their systems by key now
+    /// ([`MigrationOp::KeyQueuedCommands`]).
+    QueuedCommandsKeyed {
+        /// How many commands.
+        count: u64,
+    },
     /// The queued events of a kind were rewritten.
     EventsMapped {
         /// The event kind.
@@ -500,6 +519,9 @@ impl fmt::Display for ManifestEntry {
                     "reordered rows of `{table}` (relations rewritten: {})",
                     relations.len()
                 )
+            }
+            ManifestEntry::QueuedCommandsKeyed { count } => {
+                write!(f, "keyed the systems of {count} queued command(s)")
             }
             ManifestEntry::EventsMapped { kind, count } => {
                 write!(f, "rewrote {count} queued event(s) of kind {kind}")
@@ -565,7 +587,7 @@ impl MigrationReport {
                 ManifestEntry::TableAdded(table) | ManifestEntry::TableDropped(table) => {
                     whole_tables.insert(table);
                 }
-                ManifestEntry::EventsMapped { .. } => {}
+                ManifestEntry::QueuedCommandsKeyed { .. } | ManifestEntry::EventsMapped { .. } => {}
                 ManifestEntry::ColumnAdded { table, column }
                 | ManifestEntry::ColumnDropped { table, column }
                 | ManifestEntry::ColumnMapped { table, column }
@@ -1001,9 +1023,52 @@ fn apply_op(
                 return Err(fail(format!("two MapEvents for event kind {kind}")));
             }
         }
+        MigrationOp::KeyQueuedCommands { systems } => key_queued_commands(doc, systems, manifest)?,
         MigrationOp::ProvideContentIds { .. }
         | MigrationOp::AcceptFingerprints { .. }
         | MigrationOp::AcceptScopeChange { .. } => {}
+    }
+    Ok(())
+}
+
+/// [`MigrationOp::KeyQueuedCommands`].
+fn key_queued_commands(
+    doc: &mut SaveDoc,
+    systems: &[String],
+    manifest: &mut Vec<ManifestEntry>,
+) -> Result<(), SaveError> {
+    let mut count = 0u64;
+    doc.events.rewrite(|event| {
+        if event.kind != EventKind::INTERNAL_COMMAND.0 {
+            return Ok(None);
+        }
+        let unreadable = |reason: String| {
+            fail(format!(
+                "queued command due at tick {}: {reason}",
+                event.tick
+            ))
+        };
+        let mut envelope = InternalEnvelope::decode(event.payload)
+            .map_err(|error| unreadable(format!("it cannot be read back: {error}")))?;
+        let name = usize::try_from(envelope.system)
+            .ok()
+            .and_then(|index| systems.get(index))
+            .ok_or_else(|| {
+                unreadable(format!(
+                    "it names system {}, and the step lists {}",
+                    envelope.system,
+                    systems.len()
+                ))
+            })?;
+        envelope.system = SystemKey::of(name).0;
+        count += 1;
+        Ok::<_, SaveError>(Some(SavedEvent {
+            payload: envelope.encode(),
+            ..event.to_event()
+        }))
+    })?;
+    if count > 0 {
+        manifest.push(ManifestEntry::QueuedCommandsKeyed { count });
     }
     Ok(())
 }

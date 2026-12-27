@@ -1,7 +1,8 @@
 //! Saves of earlier milestones load (ADR-018). The M1 save: the migration step,
 //! what it changes and what it keeps, and the M1 map's provinces the carried rows
-//! rely on. The M3a save: the orders of the AI that wait in its queue follow
-//! changed content and moved rows.
+//! rely on. The M3a save: the orders of the AI that wait in its queue name their
+//! system by key after the migration, and follow changed content and moved rows.
+//! The M3a replay no longer reproduces.
 //!
 //! The fixtures were written by their milestones and are never regenerated.
 
@@ -15,12 +16,13 @@ use parva_content::ContentDb;
 use parva_det::StableHasher;
 use parva_save::{
     Codec, Expect, Limits, LoadedSave, ManifestEntry, MigrationOp, MigrationStep, SaveIdentity,
-    SaveOptions, TableRegistry, encode_sim, load_save_file, read_save_header, write_save_file,
+    SaveOptions, SystemNaming, TableRegistry, encode_sim, load_save_file, read_save_header,
+    write_save_file,
 };
 use parva_sim::{
     Access, ApplyCtx, ByteReader, CanonWriter, Command, CommandOutcome, CommandSource,
-    EventHistoryTable, EventKind, InternalEnvelope, RowId, Schedule, Sim, SystemError, SystemSpec,
-    TickError, World,
+    EventHistoryTable, EventKind, InternalEnvelope, RowId, Schedule, Sim, SystemError, SystemKey,
+    SystemSpec, TickError, World,
 };
 use sandbox::SandboxGame;
 use sandbox::sim::assemble;
@@ -33,8 +35,9 @@ use sandbox::sim::tables::{ArmyTable, CountryId, CountryTable, ProvinceId};
 const M1_HASH: u64 = 0x81b1_d755_8a76_294d;
 /// The world hash of the M1 save brought to M2.
 const MIGRATED_HASH: u64 = 0x3afd_a9bb_6f10_799f;
-/// The world hash after two more years of the migrated save.
-const CONTINUED_HASH: u64 = 0xc98f_a750_a12c_db96;
+/// The world hash after two more years of the migrated save. It moved with the
+/// system keys of M3b (`0xc98f_a750_a12c_db96` before).
+const CONTINUED_HASH: u64 = 0xb65b_ae0b_58bf_9ab9;
 /// The stable hash of the ids and keys of the provinces of M1's map.
 const M1_PROVINCE_KEYS_HASH: u64 = 0x9280_7d17_4785_611e;
 
@@ -79,7 +82,7 @@ fn the_migration_changes_what_it_lists_and_carries_the_rest() {
 
     let loaded = load(&fixture(), &db);
     let report = loaded.migration.expect("an M1 save is migrated");
-    assert_eq!((report.from_schema, report.to_schema), (1, 2));
+    assert_eq!((report.from_schema, report.to_schema), (1, 3));
     assert_eq!(report.source_hash, M1_HASH);
     assert_eq!(report.migrated_hash, loaded.world.hash());
     assert_eq!(report.migrated_hash, MIGRATED_HASH, "the migrated world");
@@ -171,7 +174,7 @@ fn a_migrated_world_saves_and_loads() {
     let hash = run_on_from_fixture(&dir, &["--ticks", "0"], "migrated.prvs");
     assert_eq!(hash, hex(MIGRATED_HASH));
     let again = load(&dir.join("migrated.prvs"), &db);
-    assert!(again.migration.is_none(), "it is an M2 save now");
+    assert!(again.migration.is_none(), "it is a current save now");
     assert_eq!(again.world.hash(), MIGRATED_HASH);
     assert_eq!(again.header.tick, 3652);
 }
@@ -191,7 +194,7 @@ fn a_save_of_a_later_schema_is_refused() {
     let db = base_db();
     let sim = new_sim(&db, SEED);
     let mut registry = SandboxGame.table_registry().expect("the registry builds");
-    registry.set_save_schema(3).expect("a later schema");
+    registry.set_save_schema(4).expect("a later schema");
     let identity = SaveIdentity {
         game_id: "sandbox".to_owned(),
         game_version: SandboxGame.version().to_owned(),
@@ -401,11 +404,11 @@ fn registry_that_turns_the_countries(db: &ContentDb, world: &World) -> TableRegi
         .content_registry(db)
         .expect("the registry builds");
     registry
-        .set_save_schema(3)
+        .set_save_schema(4)
         .expect("a later schema")
         .add_migration(MigrationStep {
-            from: 2,
-            to: 3,
+            from: 3,
+            to: 4,
             ops: vec![MigrationOp::RemapRows {
                 table: "country".to_owned(),
                 key_column: "tag".to_owned(),
@@ -414,6 +417,66 @@ fn registry_that_turns_the_countries(db: &ContentDb, world: &World) -> TableRegi
         })
         .expect("the step is added");
     registry
+}
+
+#[test]
+fn the_pending_orders_of_m3a_name_their_system_by_key() {
+    let db = base_db();
+    let loaded = load(&m3a_fixture(), &db);
+    let orders = waiting_orders(&loaded.world);
+    assert_eq!(orders.len(), 3);
+    for (_, _, envelope) in &orders {
+        assert_eq!(envelope.system, SystemKey::of("ai").0);
+    }
+    let report = loaded.migration.expect("an M3a save is migrated");
+    assert_eq!((report.from_schema, report.to_schema), (2, 3));
+    assert_eq!(report.migrated_hash, loaded.world.hash());
+    assert!(
+        report
+            .manifest
+            .contains(&ManifestEntry::QueuedCommandsKeyed { count: 3 })
+    );
+    assert_eq!(report.unlisted_changes(), Vec::<(String, String)>::new());
+
+    let mut sim = SandboxGame
+        .build_sim(
+            &db,
+            SEED,
+            SimStart::Loaded {
+                world: loaded.world,
+            },
+        )
+        .expect("the simulation builds");
+    sim.step().expect("a day runs");
+    let asked: Vec<(&str, CommandOutcome)> = sim
+        .command_log()
+        .sourced()
+        .filter_map(|(record, source)| match source {
+            CommandSource::Internal { system } => {
+                let name = sim.systems().by_key(system).expect("a system").name();
+                Some((name, record.outcome.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, vec![("ai", CommandOutcome::Applied); 3]);
+}
+
+#[test]
+fn the_replay_of_m3a_diverges_on_this_build() {
+    let replay = manifest_dir().join("tests/fixtures/m3a/seed1.prvr");
+    let read = parva_save::read_replay_file(&replay, &Limits::default()).expect("it reads");
+    assert!(!read.derived.is_empty(), "the AI sent orders");
+    assert_eq!(
+        read.derived_naming,
+        SystemNaming::RegistrationIndex,
+        "an M3a file is not taken for one that holds keys"
+    );
+    let out = sandbox(&["replay", text(&replay), "--format", "json"]);
+    assert_eq!(out.code, parva_cli::exit::DIVERGED, "{}", out.stdout);
+    let value = document(&out);
+    assert_eq!(value["error"]["code"], "replay.diverged", "{value}");
+    assert_eq!(value["result"]["divergence"]["tick"], 1, "{value}");
 }
 
 #[test]

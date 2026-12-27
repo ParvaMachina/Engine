@@ -3,16 +3,17 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parva_sim::{
     Access, AccessError, AccessMode, ApplyCtx, Calendar, Date, DayCalendar, DecideCtx, Effect,
     EffectSink, EventError, EventHandler, EventKind, Fx, Invariant, RegistryError, RowId, Schedule,
-    ScheduleError, SimBuilder, SimError, Slice, SystemError, SystemSpec, Table, TableAccessError,
-    TickError, World,
+    ScheduleError, SimBuilder, SimError, Slice, SystemError, SystemKey, SystemSpec, Table,
+    TableAccessError, TickError, World,
 };
 
-use common::{AgentTable, LedgerTable, RegionTable, ledger_id};
+use common::{AgentTable, LedgerTable, RegionId, RegionTable, ledger_id};
 
 // --- a world of counters ------------------------------------------------------
 
@@ -1223,4 +1224,128 @@ fn a_table_walks_the_live_rows_of_a_slice() {
             "{slice:?}"
         );
     }
+}
+
+// --- system keys ------------------------------------------------------------------
+
+#[test]
+fn a_system_key_is_the_same_in_every_build() {
+    // Saves hold it: this value may not move.
+    assert_eq!(SystemKey::of("ai"), SystemKey(0x7f6f_b9a3));
+}
+
+/// Two names with one key: a birthday search, which finds them among some
+/// hundred thousand names.
+fn colliding_names() -> (&'static str, &'static str) {
+    let mut seen = BTreeMap::new();
+    for n in 0u32.. {
+        let name = format!("system-{n}");
+        if let Some(first) = seen.insert(SystemKey::of(&name), name.clone()) {
+            return (first.leak(), name.leak());
+        }
+    }
+    unreachable!("there are fewer keys than names");
+}
+
+#[test]
+fn registration_rejects_a_key_that_is_taken_or_reserved() {
+    let (first, second) = colliding_names();
+    assert_ne!(first, second);
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder
+        .add_system(exclusive(first, Schedule::daily(), Access::new()))
+        .unwrap();
+    let error = builder
+        .add_system(exclusive(second, Schedule::daily(), Access::new()))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        SimError::System(RegistryError::KeyCollision {
+            name: second,
+            other: first,
+        })
+    );
+    // A name whose key is the stream the commands draw from (found by search).
+    let error = builder
+        .add_system(exclusive("s6574487947", Schedule::daily(), Access::new()))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        SimError::System(RegistryError::ReservedKey("s6574487947"))
+    );
+    let sim = builder.build(common::test_world()).unwrap();
+    assert_eq!(sim.systems().len(), 1);
+    let system = sim.systems().by_key(SystemKey::of(first)).unwrap();
+    assert_eq!(system.name(), first);
+    assert_eq!(system.key(), SystemKey::of(first));
+    assert!(sim.systems().by_key(SystemKey::of("absent")).is_none());
+}
+
+/// Writes a draw taken while the effect applies into region 1.
+struct DrawInEffect {
+    decided: Fx,
+}
+
+impl Effect for DrawInEffect {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let applied = draw(ctx.rng(1, 2).next_u64());
+        let regions = ctx.table_mut::<RegionTable>()?;
+        regions.set_wealth(RegionId::new(0, 0), self.decided);
+        regions.set_wealth(RegionId::new(1, 0), applied);
+        Ok(())
+    }
+}
+
+fn draw(value: u64) -> Fx {
+    Fx::from_raw(i64::try_from(value >> 2).unwrap())
+}
+
+fn drawing_decide(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    let decided = draw(ctx.rng(1, 1).next_u64());
+    out.emit(0, DrawInEffect { decided });
+    Ok(())
+}
+
+fn drawing_exclusive(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    let value = draw(ctx.rng(1, 1).next_u64());
+    ctx.table_mut::<RegionTable>()?
+        .set_wealth(RegionId::new(2, 0), value);
+    Ok(())
+}
+
+/// The three draws after three ticks of the systems named in `order`; `idle` in
+/// a name makes a system that does nothing.
+fn draws_of(order: &[&'static str]) -> [Fx; 3] {
+    let write = || Access::new().write::<RegionTable>();
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar)).seed(7);
+    for &name in order {
+        let spec = match name {
+            "decide" | "decide-renamed" => {
+                SystemSpec::decide(name, Schedule::daily(), write(), drawing_decide)
+            }
+            "exclusive" => {
+                SystemSpec::exclusive(name, Schedule::daily(), write(), drawing_exclusive)
+            }
+            _ => exclusive(name, Schedule::daily(), Access::new()),
+        };
+        builder.add_system(spec).unwrap();
+    }
+    let mut sim = builder.build(common::test_world()).unwrap();
+    sim.run(3).unwrap();
+    let regions = sim.world().table::<RegionTable>().unwrap();
+    [0, 1, 2].map(|index| regions.get_wealth(RegionId::new(index, 0)).unwrap())
+}
+
+#[test]
+fn adding_or_moving_a_system_changes_no_other_systems_draws() {
+    let plain = draws_of(&["decide", "exclusive"]);
+    assert_eq!(plain, draws_of(&["idle", "decide", "idle-2", "exclusive"]));
+    assert_eq!(plain, draws_of(&["exclusive", "decide"]));
+    // The price of naming by name: a renamed system draws anew.
+    let renamed = draws_of(&["decide-renamed", "exclusive"]);
+    assert_ne!(plain[0], renamed[0]);
+    assert_ne!(plain[1], renamed[1]);
+    assert_eq!(plain[2], renamed[2]);
 }

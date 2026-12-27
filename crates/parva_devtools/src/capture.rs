@@ -13,9 +13,11 @@
 //! it does not wait for the copy: the capture arrives in a later frame. Verifying the caches
 //! hashes the whole world from scratch, so it is done only when the request asks for it.
 
+use std::collections::BTreeMap;
+
 use parva_sim::{
     CacheMismatch, CommandOutcome, CommandRecord, CommandSource, DecisionRecord, Shuffle, Sim,
-    Writer,
+    SystemKey, Writer,
 };
 
 use crate::names::{NameSource, event_kind_label, issuer_label};
@@ -64,6 +66,10 @@ pub struct CommandRow {
     /// The lane.
     pub source: CommandSource,
 }
+
+/// The systems of a simulation by their keys, which is how the command log names
+/// the one that asked for an internal command: registration index and name.
+pub type SystemNames = BTreeMap<SystemKey, (u32, &'static str)>;
 
 /// One cell and who wrote it last.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +141,8 @@ pub struct SimCapture {
     pub commands_total: usize,
     /// The newest entries of the command log, oldest first.
     pub commands: Vec<CommandRow>,
+    /// The simulation's systems, to name those the log refers to.
+    pub systems: SystemNames,
     /// The causality log's state, `None` when it is off.
     pub causality: Option<CausalityStats>,
     /// The newest causality records, oldest first (empty when the log is off).
@@ -210,6 +218,11 @@ pub fn capture_sim(sim: &Sim, request: &CaptureRequest) -> SimCapture {
         pending_commands: sim.pending_commands(),
         commands_total: log.len(),
         commands,
+        systems: sim
+            .systems()
+            .iter()
+            .map(|system| (system.key(), (system.id(), system.name())))
+            .collect(),
         causality,
         decisions,
         attribution: AttributionStats {
@@ -289,13 +302,24 @@ fn writers_of(sim: &Sim, table: &str, limit: usize) -> Listed {
     }
 }
 
-/// A command-log lane as text.
-pub fn source_label(names: &dyn NameSource, source: CommandSource) -> String {
+/// A command-log lane as text. `systems` finds the system that asked for an
+/// internal command ([`SimCapture::systems`]); a name the game gives it wins over
+/// the registered one.
+pub fn source_label(
+    names: &dyn NameSource,
+    systems: &SystemNames,
+    source: CommandSource,
+) -> String {
     match source {
         CommandSource::External => "external".to_owned(),
-        CommandSource::Internal { system } => match names.system_name(system) {
-            Some(name) => format!("internal ({name})"),
-            None => format!("internal (system {system})"),
+        CommandSource::Internal { system } => match systems.get(&system) {
+            Some((index, registered)) => format!(
+                "internal ({})",
+                names
+                    .system_name(*index)
+                    .unwrap_or_else(|| (*registered).to_owned())
+            ),
+            None => format!("internal (system key {:#010x})", system.0),
         },
         CommandSource::Engine => "engine".to_owned(),
         // `CommandSource` is non-exhaustive: a lane added later shows by its debug name.
@@ -311,8 +335,8 @@ pub fn outcome_label(outcome: &CommandOutcome) -> String {
     }
 }
 
-/// What wrote a cell, as text.
-pub fn writer_label(names: &dyn NameSource, writer: &Writer) -> String {
+/// What wrote a cell, as text. `systems` as in [`source_label`].
+pub fn writer_label(names: &dyn NameSource, systems: &SystemNames, writer: &Writer) -> String {
     match writer {
         Writer::Command {
             issuer,
@@ -322,7 +346,7 @@ pub fn writer_label(names: &dyn NameSource, writer: &Writer) -> String {
         } => format!(
             "command `{kind}` by {} #{seq} ({})",
             issuer_label(names, *issuer),
-            source_label(names, *source)
+            source_label(names, systems, *source)
         ),
         Writer::Effects { system } => format!("effects of {}", system_label(names, *system)),
         Writer::Exclusive { system } => format!("exclusive {}", system_label(names, *system)),
@@ -375,19 +399,33 @@ mod tests {
 
     #[test]
     fn engine_writes_have_no_issuer() {
-        assert_eq!(writer_label(&NoNames, &Writer::Engine), "engine");
+        let systems = SystemNames::new();
+        assert_eq!(writer_label(&NoNames, &systems, &Writer::Engine), "engine");
         assert_eq!(
-            writer_label(&NoNames, &Writer::Exclusive { system: 2 }),
+            writer_label(&NoNames, &systems, &Writer::Exclusive { system: 2 }),
             "exclusive system 2"
         );
     }
 
     #[test]
     fn lanes_and_outcomes_read_as_words() {
-        assert_eq!(source_label(&NoNames, CommandSource::External), "external");
+        let system = SystemKey::of("ai");
+        let systems = SystemNames::from([(system, (3, "ai"))]);
         assert_eq!(
-            source_label(&NoNames, CommandSource::Internal { system: 3 }),
-            "internal (system 3)"
+            source_label(&NoNames, &systems, CommandSource::External),
+            "external"
+        );
+        assert_eq!(
+            source_label(&NoNames, &systems, CommandSource::Internal { system }),
+            "internal (ai)"
+        );
+        // A system the simulation does not have shows its key.
+        let gone = CommandSource::Internal {
+            system: SystemKey(0x2a),
+        };
+        assert_eq!(
+            source_label(&NoNames, &systems, gone),
+            "internal (system key 0x0000002a)"
         );
         assert_eq!(outcome_label(&CommandOutcome::Applied), "applied");
         assert_eq!(

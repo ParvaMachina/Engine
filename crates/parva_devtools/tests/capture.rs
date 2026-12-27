@@ -54,7 +54,10 @@ fn a_capture_lists_the_log_the_reasons_and_the_writers() {
     assert_eq!(capture.commands_total, 2);
     let applied = &capture.commands[0];
     assert_eq!(outcome_label(&applied.record.outcome), "applied");
-    assert_eq!(source_label(&NoNames, applied.source), "external");
+    assert_eq!(
+        source_label(&NoNames, &capture.systems, applied.source),
+        "external"
+    );
     let refused = &capture.commands[1];
     assert_eq!(
         refused.record.outcome,
@@ -102,9 +105,9 @@ fn a_capture_lists_the_log_the_reasons_and_the_writers() {
         }
     ));
     assert!(
-        writer_label(&NoNames, &value.writer).contains("`test.bump` by 1 #1"),
+        writer_label(&NoNames, &capture.systems, &value.writer).contains("`test.bump` by 1 #1"),
         "{}",
-        writer_label(&NoNames, &value.writer)
+        writer_label(&NoNames, &capture.systems, &value.writer)
     );
     let sentence = cell_sentence(&capture, &NoNames, "counter", 0, "value");
     assert!(sentence.starts_with("Last written at tick"), "{sentence}");

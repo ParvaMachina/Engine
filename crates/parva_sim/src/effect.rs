@@ -30,28 +30,34 @@ use crate::command::{Command, DynCommand, Issuer};
 use crate::events::{EventAccessError, EventHandle, EventHandlers, EventKind};
 use crate::notify::{Notes, Notification};
 use crate::resource::{Resource, ResourceError};
-use crate::system::{Access, AccessMode, SystemError, TableAccessError};
+use crate::system::{Access, AccessMode, SystemError, SystemKey, TableAccessError};
 use crate::table::Table;
 use crate::world::World;
 
 /// Stream coordinate of random draws taken by commands.
-const COMMAND_STREAM: u32 = u32::MAX;
+pub(crate) const COMMAND_STREAM: u32 = u32::MAX;
 /// Stream coordinate of random draws taken by event handlers.
-const EVENT_STREAM: u32 = u32::MAX - 1;
+pub(crate) const EVENT_STREAM: u32 = u32::MAX - 1;
 
 const COMMAND_SALT_TAG: u64 = 0x434D_445F_5341_4C54; // "CMD_SALT"
 const INTERNAL_SALT_TAG: u64 = 0x494E_545F_5341_4C54; // "INT_SALT"
 const EVENT_SALT_TAG: u64 = 0x4556_545F_5341_4C54; // "EVT_SALT"
-const SUBSCRIBER_SALT_TAG: u64 = 0x5355_425F_5341_4C54; // "SUB_SALT"
 
 /// Salt that keeps the random draws of two commands of one tick apart.
 fn command_salt(issuer: Issuer, seq: u64) -> u64 {
     mix64(mix64(u64::from(issuer.0) ^ COMMAND_SALT_TAG) ^ seq)
 }
 
-/// Salt that keeps the random draws of two events of one tick apart.
-fn event_salt(seq: u64) -> u64 {
-    mix64(seq ^ EVENT_SALT_TAG)
+/// Salt of an internal command: which system asked, for whom, and which of the
+/// issuer's requests to that system this was.
+fn internal_command_salt(system: SystemKey, issuer: Issuer, nth: u64) -> u64 {
+    mix64(mix64(command_salt(issuer, nth) ^ u64::from(system.0)) ^ INTERNAL_SALT_TAG)
+}
+
+/// Salt of one subscriber's run of one event: what the event is, which of the
+/// identical ones of the tick it is, and who listens.
+fn event_salt(event: u64, nth: u64, subscriber: SystemKey) -> u64 {
+    mix64(mix64(mix64(event ^ EVENT_SALT_TAG) ^ nth) ^ u64::from(subscriber.0))
 }
 
 /// What a development tool hands the game code of a running simulation
@@ -81,8 +87,8 @@ pub(crate) struct Outputs<'a> {
 /// shows which draw it came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RngCoord {
-    /// The stream coordinate: a system's registration index, or the one shared
-    /// by commands, or the one shared by event subscribers.
+    /// The stream coordinate: a system's key ([`SystemKey`]),
+    /// or the one shared by commands, or the one shared by event subscribers.
     pub stream: u32,
     /// What keeps two commands or two subscribers of one tick apart (`0` for a
     /// system); folded into the entity coordinate.
@@ -114,10 +120,10 @@ impl Origin {
         }
     }
 
-    /// A system (or one of its effects); `id` is the system's registration index.
-    pub(crate) fn system(id: u32) -> Origin {
+    /// A system (or one of its effects), by its key.
+    pub(crate) fn system(key: SystemKey) -> Origin {
         Origin {
-            stream: id,
+            stream: key.0,
             salt: 0,
             issuer: None,
             event_seq: None,
@@ -134,32 +140,31 @@ impl Origin {
         }
     }
 
-    /// An internal-lane command of `issuer` at position `seq` of its boundary.
+    /// The internal-lane command that `system` asked for on behalf of `issuer`,
+    /// the `nth` (from `0`) it asked for that issuer in that tick. Where it
+    /// stands among the commands of the boundary does not matter, so another
+    /// system's requests move none of its draws (ADR-010).
     ///
     /// Keyed apart from [`Origin::command`]: an issuer's external command and its
-    /// internal one may share `(issuer, seq)` and must not replay each other's draws.
-    pub(crate) fn internal_command(issuer: Issuer, seq: u64) -> Origin {
+    /// internal one must not replay each other's draws.
+    pub(crate) fn internal_command(system: SystemKey, issuer: Issuer, nth: u64) -> Origin {
         Origin {
             stream: COMMAND_STREAM,
-            salt: mix64(command_salt(issuer, seq) ^ INTERNAL_SALT_TAG),
+            salt: internal_command_salt(system, issuer, nth),
             issuer: Some(issuer),
             event_seq: None,
         }
     }
 
-    /// The `index`-th subscriber (from `0`) running the event with sequence
-    /// number `seq`. The first one keeps the event's own draws; the others are
-    /// keyed apart so that two subscribers never replay each other's draws.
-    pub(crate) fn event(seq: u64, index: usize) -> Origin {
-        let base = event_salt(seq);
-        let salt = if index == 0 {
-            base
-        } else {
-            mix64(base ^ mix64(index as u64 ^ SUBSCRIBER_SALT_TAG))
-        };
+    /// The `subscriber` running an event: `event` says what the event is
+    /// ([`event_identity`](crate::events::event_identity)) and `nth` how many
+    /// identical ones ran before it in the tick (from `0`). Its sequence number
+    /// `seq` names it to tools and keys nothing: everybody who schedules takes
+    /// numbers from one counter.
+    pub(crate) fn event(seq: u64, event: u64, nth: u64, subscriber: SystemKey) -> Origin {
         Origin {
             stream: EVENT_STREAM,
-            salt,
+            salt: event_salt(event, nth, subscriber),
             issuer: None,
             event_seq: Some(seq),
         }
@@ -239,7 +244,10 @@ impl EffectSink {
     /// passes and logged either way, with the system as its source; a refusal is
     /// an ordinary outcome that costs the tick nothing. Its `seq` in the log is its
     /// position among the internal commands of that boundary, and it takes no part
-    /// in the issuer's idempotency (that is the external lane's).
+    /// in the issuer's idempotency (that is the external lane's). The random
+    /// draws it takes when it runs depend on this system's key, on `issuer` and
+    /// on how many commands the system asked for that issuer before it in this
+    /// tick, not on its `seq`.
     ///
     /// A system that emits more than
     /// [`SimConfig::internal_commands_per_system`](crate::SimConfig::internal_commands_per_system)
@@ -401,11 +409,12 @@ impl<'a> ApplyCtx<'a> {
 
     /// Random stream for `(this tick, the running system, entity, purpose)`.
     ///
-    /// Commands and event handlers share one stream coordinate per kind, so the
-    /// stream is additionally keyed by what is running: a command's
-    /// `(issuer, seq)`, an event's sequence number. Two commands or two events
-    /// of the same tick therefore never replay each other's draws, even for
-    /// the same `entity` and `purpose`.
+    /// All commands share one stream coordinate and all event handlers another,
+    /// so the stream is additionally keyed by what is running: a command's
+    /// `(issuer, seq)`; for a subscriber its name, what the event is and which
+    /// of the identical ones of the tick it is (see [`events`](crate::events)).
+    /// Two commands or two events of the same tick therefore never replay each
+    /// other's draws, even for the same `entity` and `purpose`.
     pub fn rng(&self, entity: u64, purpose: u32) -> RngStream {
         self.rng_calls.set(self.rng_calls.get().saturating_add(1));
         self.rng_coord()

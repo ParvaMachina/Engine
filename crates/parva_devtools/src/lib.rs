@@ -47,7 +47,8 @@ pub mod timeline;
 pub mod writes;
 
 pub use capture::{
-    CacheCheck, CaptureRequest, CellWriter, CommandRow, SimCapture, WriterRow, capture_sim,
+    CacheCheck, CaptureRequest, CellWriter, CommandRow, SimCapture, SystemNames, WriterRow,
+    capture_sim,
 };
 pub use console::{Console, ConsoleCx, ConsoleHandler, ConsoleLine, ConsoleVerb, NoVerbs};
 pub use egui_render::EguiRenderer;

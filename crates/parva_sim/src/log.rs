@@ -14,6 +14,7 @@
 use parva_det::{CanonWriter, StableHasher};
 
 use crate::command::Issuer;
+use crate::system::SystemKey;
 
 /// What happened to a command at its tick boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,8 +40,10 @@ pub enum CommandSource {
     /// Asked for by a decide system ([`EffectSink::command`](crate::EffectSink::command))
     /// in the tick before the boundary it ran at. Derived by the simulation itself.
     Internal {
-        /// Registration index of the system that asked.
-        system: u32,
+        /// The key of the system that asked.
+        /// [`SystemRegistry::by_key`](crate::SystemRegistry::by_key) finds it; a
+        /// build that no longer has the system finds none.
+        system: SystemKey,
     },
     /// Done by the engine itself at a tick boundary, before the commands of that
     /// tick: a [content swap](crate::CONTENT_SWAP_KIND). A replay does not feed
@@ -264,7 +267,7 @@ impl CommandLog {
         for (record, source) in self.sourced() {
             match source {
                 CommandSource::External => writer.write_u8(0),
-                CommandSource::Internal { system } => writer.write_u8(1).write_u32(system),
+                CommandSource::Internal { system } => writer.write_u8(1).write_u32(system.0),
                 CommandSource::Engine => writer.write_u8(2),
             };
             writer

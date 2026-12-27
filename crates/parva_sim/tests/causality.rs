@@ -10,7 +10,7 @@ use parva_sim::{
     Access, ApplyCtx, CanonWriter, Command, CommandRecord, CommandSource,
     DEFAULT_CAUSALITY_CAPACITY, DayCalendar, DecideCtx, Decision, DecisionOutcome, DenialValue,
     EffectSink, EventHandler, EventHistoryTable, EventKind, Fx, Issuer, Schedule, Sim, SimBuilder,
-    SystemError, SystemSpec, World, record_event,
+    SystemError, SystemKey, SystemSpec, World, record_event,
 };
 
 use common::*;
@@ -243,7 +243,12 @@ fn a_decide_systems_choice_is_a_command_of_the_internal_lane() {
     // Asked for in tick 0, decided at the boundary of tick 1.
     assert_eq!(record.tick, 1);
     assert_eq!(gift.issuer, Issuer(9));
-    assert_eq!(gift.source, CommandSource::Internal { system: 0 });
+    assert_eq!(
+        gift.source,
+        CommandSource::Internal {
+            system: SystemKey::of("ask")
+        }
+    );
     assert_eq!(gift.outcome, DecisionOutcome::Applied);
     assert!(matches!(record.decision, Decision::Command(_)));
 }

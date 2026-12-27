@@ -69,8 +69,8 @@ pub use migrate::{
 };
 pub use registry::TableRegistry;
 pub use replay::{
-    Replay, ReplayCommand, ReplayError, ReplayOutcome, ReplayReport, ReplayStart, decode_replay,
-    encode_replay, read_replay_file, verify_replay, write_replay_file,
+    Replay, ReplayCommand, ReplayError, ReplayOutcome, ReplayReport, ReplayStart, SystemNaming,
+    decode_replay, encode_replay, read_replay_file, verify_replay, write_replay_file,
 };
 pub use section::{Section, SectionEntry, names};
 pub use state::{

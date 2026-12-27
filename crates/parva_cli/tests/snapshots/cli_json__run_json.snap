@@ -46,7 +46,7 @@ expression: value
         "path": "<tmp>/run.json"
       }
     ],
-    "final_hash": "0xe4c5727d1ef886ba",
+    "final_hash": "0x4ad02256fcdc419d",
     "game": {
       "id": "test-game",
       "version": "0.1.0"

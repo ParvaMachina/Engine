@@ -36,7 +36,7 @@ expression: value
       "p99": 2,
       "total": 400
     },
-    "final_hash": "0x5713b5d5498ea178",
+    "final_hash": "0x015f535031d0f2a8",
     "game": {
       "id": "test-game",
       "version": "0.1.0"

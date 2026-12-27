@@ -88,7 +88,7 @@ expression: value
           },
           {
             "codec": "raw",
-            "crc32": "0x3efbd589",
+            "crc32": "0x55482287",
             "name": "table/region/col/wealth",
             "raw_len": 24,
             "schema_version": 1,
@@ -121,7 +121,7 @@ expression: value
         ],
         "seed": 7,
         "tick": 30,
-        "world_hash": "0x43c96ca24d9436f6"
+        "world_hash": "0x868ddcec023229d7"
       },
       "tables": {
         "ledger": {
@@ -209,8 +209,8 @@ expression: value
               "rows": 3,
               "ty": "Fx",
               "values": [
-                1190000,
-                1830000,
+                1240000,
+                1870000,
                 0
               ]
             },

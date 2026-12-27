@@ -2,7 +2,7 @@
 //!
 //! Delayed orders, news arriving, expiries: anything that must happen at a
 //! future tick is an event in the [`EventQueue`]. The queue is **part of the
-//! simulation state**: it lives in the [`World`](crate::World), is hashed with
+//! simulation state**: it lives in the [`World`], is hashed with
 //! it, saved with it, and shared copy-on-write by snapshots.
 //!
 //! Events are plain data (a numeric [`EventKind`] and a byte payload) so a save
@@ -19,6 +19,25 @@
 //! Every subscriber call counts against
 //! [`SimConfig::max_events_per_tick`](crate::SimConfig::max_events_per_tick).
 //!
+//! **Randomness.** The draws of a subscriber
+//! ([`ApplyCtx::rng`](crate::ApplyCtx::rng)) are keyed by the subscriber's name,
+//! by what the event is and by how many identical events ran before it in the
+//! tick. What an event is comes from its kind, order key and payload, and no
+//! number handed out from a supply that unrelated things share takes part: not
+//! the queue's sequence number, and not the row of a pending choice, of a process
+//! or of a line of the event history, which the engine's own events carry. For
+//! those, what the row holds stands in: the definition and the row a choice is
+//! about, the work and its owner for a process. So an event scheduled by someone
+//! else moves no draw of an unrelated one, and adding, removing or reordering the
+//! other subscribers of a kind moves none either. Renaming a subscriber changes
+//! its draws. A game that puts a running number of its own in an order key or a
+//! payload gives this up for that kind.
+//!
+//! One case has nothing to stand in: the deadline of a choice that was answered
+//! before it ([`EventKind::CHOICE_TIMEOUT`] whose row is gone). Such leftovers
+//! are identical to each other and are counted as they come, so among the
+//! leftovers of one tick an earlier one moves the draws of a later one.
+//!
 //! **Payload layout.** A kind may declare which bytes of its payload and order
 //! key are content or row references ([`EventHandler::with_payload`]), so a
 //! save can rewrite them when content or rows moved; see [`payload`](crate::payload).
@@ -28,9 +47,12 @@ use std::sync::OnceLock;
 
 use parva_det::{ByteSink, CanonWriter, StableHasher};
 
+use crate::bus::{PendingChoiceTable, decode_chosen, pending_choice_id};
 use crate::effect::ApplyCtx;
 use crate::payload::{LayoutError, PayloadLayout, PayloadSchema, RowColumn};
-use crate::system::{Access, AccessError, SystemError};
+use crate::process::{Completed, DonePayload, ProcessTable, process_id};
+use crate::system::{Access, AccessError, SystemError, SystemKey};
+use crate::world::World;
 
 /// What an event is. The game assigns the numbers and registers a handler per kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -80,6 +102,88 @@ pub struct ScheduledEvent<'a> {
 struct Reserved {
     next: u64,
     end: u64,
+}
+
+/// What an event is, for keying its draws; two events with one identity are
+/// identical. It is read before the first subscriber runs, on the `world` the
+/// event came due in. See the [module docs](self).
+pub(crate) fn event_identity(
+    world: &World,
+    kind: EventKind,
+    order_key: u64,
+    payload: &[u8],
+) -> u64 {
+    let mut writer = CanonWriter::new(StableHasher::new());
+    writer.write_u32(kind.0);
+    if !write_engine_identity(&mut writer, world, kind, payload) {
+        writer.write_u64(order_key).write_bytes_prefixed(payload);
+    }
+    writer.into_inner().finish()
+}
+
+/// Writes what one of the engine's own events is, without the row numbers it
+/// carries. `false`, with nothing written, for a game's event and for a payload
+/// that is not the engine's.
+fn write_engine_identity(
+    writer: &mut CanonWriter<StableHasher>,
+    world: &World,
+    kind: EventKind,
+    payload: &[u8],
+) -> bool {
+    match kind {
+        // Not the line of the history.
+        EventKind::CHOICE_CHOSEN => {
+            let Ok(chosen) = decode_chosen(payload) else {
+                return false;
+            };
+            writer
+                .write_u32(chosen.def)
+                .write_u64(chosen.scope)
+                .write_u32(chosen.option);
+        }
+        // Not the number of the choice; nothing when it was already answered.
+        EventKind::CHOICE_TIMEOUT => {
+            let Ok(raw) = <[u8; 8]>::try_from(payload) else {
+                return false;
+            };
+            let id = pending_choice_id(u64::from_le_bytes(raw));
+            if let Some(choice) = world
+                .table::<PendingChoiceTable>()
+                .and_then(|table| table.get(id))
+            {
+                writer.write_u32(choice.def).write_u64(choice.scope);
+            }
+        }
+        // Not the number of the process.
+        EventKind::PROCESS_DONE => {
+            let Ok(done) = DonePayload::decode(payload) else {
+                return false;
+            };
+            writer.write_u32(done.plan);
+            if let Some(process) = world
+                .table::<ProcessTable>()
+                .and_then(|table| table.get(process_id(done.process)))
+            {
+                writer
+                    .write_u32(process.kind)
+                    .write_u32(process.owner_table)
+                    .write_u64(process.owner)
+                    .write_u64(process.started);
+            }
+        }
+        EventKind::PROCESS_COMPLETED => {
+            let Ok(completed) = Completed::decode(payload) else {
+                return false;
+            };
+            writer
+                .write_u32(completed.kind)
+                .write_u32(completed.owner.table.0)
+                .write_u64(completed.owner.raw)
+                .write_u64(completed.started);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Time-ordered queue of future events. See the [module docs](self).
@@ -318,6 +422,8 @@ pub type FilterFn = fn(&ApplyCtx<'_>, &[u8]) -> bool;
 pub struct EventHandler {
     pub(crate) kind: EventKind,
     pub(crate) name: &'static str,
+    /// The key of `name`, which keys the handler's draws.
+    pub(crate) key: SystemKey,
     pub(crate) access: Access,
     pub(crate) filter: Option<FilterFn>,
     pub(crate) schema: PayloadSchema,
@@ -334,6 +440,7 @@ impl EventHandler {
         EventHandler {
             kind,
             name,
+            key: SystemKey::of(name),
             access,
             filter: None,
             schema: PayloadSchema::Opaque,
@@ -418,6 +525,19 @@ pub enum EventError {
         /// What is wrong with it.
         source: LayoutError,
     },
+    /// Two subscribers of a kind have names with one key, so they would draw
+    /// the same random numbers: the same name twice, or two that collide.
+    #[error(
+        "event kind {kind:?}: subscriber `{name}` has the key of `{other}`, give it another name"
+    )]
+    SubscriberCollision {
+        /// The kind.
+        kind: EventKind,
+        /// The subscriber that was refused.
+        name: &'static str,
+        /// The one registered before it.
+        other: &'static str,
+    },
     /// Two subscribers of a kind declare different payload layouts.
     #[error("event kind {0:?} is given two different payload layouts")]
     PayloadConflict(EventKind),
@@ -457,7 +577,8 @@ impl EventHandlers {
     }
 
     /// Adds a subscriber to its kind. Subscribers of one kind run in the order
-    /// they were added.
+    /// they were added, and each needs a name of its own
+    /// ([`EventError::SubscriberCollision`]).
     pub fn subscribe(&mut self, handler: EventHandler) -> Result<(), EventError> {
         handler
             .access
@@ -468,6 +589,17 @@ impl EventHandlers {
             })?;
         if handler.kind == EventKind::INTERNAL_COMMAND {
             return Err(EventError::ReservedKind(handler.kind));
+        }
+        if let Some(other) = self
+            .subscribers(handler.kind)
+            .iter()
+            .find(|other| other.key == handler.key)
+        {
+            return Err(EventError::SubscriberCollision {
+                kind: handler.kind,
+                name: handler.name,
+                other: other.name,
+            });
         }
         if let PayloadSchema::Declared(layout) = &handler.schema {
             layout.validate().map_err(|source| EventError::BadLayout {
