@@ -4,7 +4,7 @@
 //! Each kind is a Rust type deriving `Deserialize` and `JsonSchema` (ADR-016);
 //! its JSON Schema is generated from the type, so the two cannot drift apart.
 //!
-//! Four kinds exist (ADR-016, ADR-017):
+//! Five kinds exist (ADR-016, ADR-017, ADR-032):
 //!
 //! - `country`: a country and where it starts;
 //! - `modifier`: a contribution to a modifier key of every country (its tax
@@ -14,7 +14,14 @@
 //!   event, with immediate effects and optionally a choice
 //!   ([`parva_content::EventContent`]);
 //! - `recurring_action`: effects run every so many days
-//!   ([`parva_content::RecurringContent`]).
+//!   ([`parva_content::RecurringContent`]);
+//! - `ai_profile`: what the goals and actions of [`super::ai`] are worth to a
+//!   country the computer plays ([`parva_ai`]); a country definition names one.
+//!
+//! The rule schema has the scopes a profile's expressions name besides `actor`:
+//! `rival`, `site` and `sense`. Nothing binds them elsewhere, so a modifier, an
+//! event or a recurring action that names one is refused: in an expression, a
+//! trigger, an effect or as the scope it fires for.
 //!
 //! Which columns content may write is a declaration of the rule schema
 //! ([`Schema::writable`]), so a definition that writes another one is a
@@ -28,22 +35,28 @@
 //! snapshot keeps the runtime it was taken with. Which content a world was built
 //! from is told by the fingerprint in the headers of its saves and replays.
 
+use std::collections::BTreeMap;
+
+use parva_ai::{AiProfileKind, register_profiles};
 use parva_content::{
-    ConditionExpr, ContentCompiler, ContentDb, EventContent, EventKinds, KindRegistry, NumberExpr,
-    RecurringContent, SchemaError, TextKey,
+    ConditionExpr, ContentCompiler, ContentDb, EffectList, EventContent, EventKinds, KindRegistry,
+    NumberExpr, RecurringContent, Ref, TextKey, TriggerDef,
 };
 use parva_det::Fx;
 use parva_rules::event::{EventConfig, EventRuntime, RuntimeError};
 use parva_rules::{
     Layer, Modifier, ModifierKey, ModifierKeyDecl, ModifierSet, ModifierSource, ModifierTarget,
     PlannedWrite, Schema, SchemaError as RulesSchemaError, Stacking, Value, WriteOp,
+    compile_effects, compile_trigger,
 };
 use parva_sim::{ApplyCtx, Reflect, Resource, ResourceError, SystemError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::ai::{SenseTable, VOCABULARY};
 use super::events;
 use super::resources::Resources;
+use super::setup::pack_tag;
 use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::{MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE};
 
@@ -89,6 +102,8 @@ pub struct CountryDef {
     pub army_strength: u32,
     /// Whether the AI plays the country.
     pub ai: bool,
+    /// The `ai_profile` that plays it, when the AI does.
+    pub profile: Ref<AiProfileKind>,
 }
 
 /// The modifier key a modifier contributes to.
@@ -168,23 +183,169 @@ fn drop_default(schema: &mut schemars::Schema) {
 /// # Errors
 ///
 /// Fails if a schema does not compile (a bug in this file).
-pub fn kinds() -> Result<KindRegistry, SchemaError> {
-    KindRegistry::new()
+pub fn kinds() -> Result<KindRegistry, Box<dyn std::error::Error + Send + Sync>> {
+    let kinds = KindRegistry::new()
         .register::<CountryDef>(KIND_COUNTRY)?
         .register::<ModifierDef>(KIND_MODIFIER)?
         .register::<EventContent>(KIND_EVENT)?
-        .register::<RecurringContent>(KIND_RECURRING)
+        .register::<RecurringContent>(KIND_RECURRING)?;
+    Ok(register_profiles(kinds, &VOCABULARY)?)
+}
+
+/// The refusal of `pointer` of the definition `id` of `kind`.
+fn foreign_scope(
+    kind: &'static str,
+    id: &str,
+    pointer: &str,
+    reason: Option<&dyn std::fmt::Display>,
+) -> ContentSetupError {
+    ContentSetupError::ForeignScope {
+        kind,
+        id: id.to_owned(),
+        pointer: pointer.to_owned(),
+        reason: reason.map_or_else(String::new, |reason| format!(" ({reason})")),
+    }
+}
+
+/// Compiles the effect list, trigger and scope of one event or recurring action
+/// against `actor_only`, the rule schema without the scopes of the AI.
+struct ActorOnly<'a> {
+    schema: &'a Schema,
+    kind: &'static str,
+    id: &'a str,
+}
+
+impl ActorOnly<'_> {
+    fn scope(&self, scope: &str) -> Result<(), ContentSetupError> {
+        match self.schema.scope_index(scope) {
+            Some(_) => Ok(()),
+            None => Err(foreign_scope(self.kind, self.id, "/scope", None)),
+        }
+    }
+
+    fn effects(&self, list: &EffectList, pointer: &str) -> Result<(), ContentSetupError> {
+        compile_effects(&list.to_specs(), self.schema)
+            .map(drop)
+            .map_err(|error| foreign_scope(self.kind, self.id, pointer, Some(&error)))
+    }
+
+    fn trigger(
+        &self,
+        trigger: Option<&TriggerDef>,
+        pointer: &str,
+    ) -> Result<(), ContentSetupError> {
+        let Some(trigger) = trigger else {
+            return Ok(());
+        };
+        compile_trigger(&trigger.to_spec(), self.schema)
+            .map(drop)
+            .map_err(|error| foreign_scope(self.kind, self.id, pointer, Some(&error)))
+    }
+}
+
+/// Refuses whatever of a modifier, event or recurring action names another scope
+/// than `actor`: the schema knows the scopes of the AI profiles too, and an
+/// unbound one would silently read as zero and drop what is written to it.
+fn check_actor_only(db: &ContentDb) -> Result<(), ContentSetupError> {
+    let schema = actor_schema()?;
+    let actor_scope = schema.scope_index("actor");
+    // The number expressions: the compiled programs say what they read.
+    for kind in [KIND_MODIFIER, KIND_EVENT, KIND_RECURRING] {
+        let Some(definitions) = db.kind(kind) else {
+            continue;
+        };
+        for definition in definitions.iter() {
+            for pointer in definition.compiled_pointers() {
+                let foreign = definition.expr(pointer).is_some_and(|program| {
+                    program
+                        .scopes_used()
+                        .into_iter()
+                        .any(|scope| Some(scope) != actor_scope)
+                });
+                if foreign {
+                    return Err(foreign_scope(kind, definition.id(), pointer, None));
+                }
+            }
+        }
+    }
+    // Effects and triggers say nothing of their scopes once compiled: they are
+    // compiled again without the others.
+    let parse_error = |kind, id: &str| {
+        let id = id.to_owned();
+        move |source| ContentSetupError::Parse { kind, id, source }
+    };
+    if let Some(events) = db.kind(KIND_EVENT) {
+        for definition in events.iter() {
+            let id = definition.id();
+            let event: EventContent = definition.parse().map_err(parse_error(KIND_EVENT, id))?;
+            let check = ActorOnly {
+                schema: &schema,
+                kind: KIND_EVENT,
+                id,
+            };
+            check.scope(&event.scope)?;
+            check.trigger(event.trigger.as_ref(), "/trigger")?;
+            check.effects(&event.immediate, "/immediate")?;
+            for (index, option) in event.options.iter().enumerate() {
+                check.trigger(
+                    option.trigger.as_ref(),
+                    &format!("/options/{index}/trigger"),
+                )?;
+                check.effects(&option.effects, &format!("/options/{index}/effects"))?;
+            }
+        }
+    }
+    if let Some(actions) = db.kind(KIND_RECURRING) {
+        for definition in actions.iter() {
+            let id = definition.id();
+            let action: RecurringContent = definition
+                .parse()
+                .map_err(parse_error(KIND_RECURRING, id))?;
+            let check = ActorOnly {
+                schema: &schema,
+                kind: KIND_RECURRING,
+                id,
+            };
+            check.scope(&action.scope)?;
+            check.trigger(action.trigger.as_ref(), "/trigger")?;
+            check.effects(&action.effects, "/effects")?;
+        }
+    }
+    Ok(())
 }
 
 /// The tables and scopes expressions are checked against (`actor` is a
-/// country), the columns content may write and the modifier keys.
+/// country; `rival`, `site` and `sense` are for AI profiles), the columns
+/// content may write and the modifier keys.
 ///
 /// # Errors
 ///
 /// Fails if the tables do not form a valid schema (a bug in this file).
 pub fn rules_schema() -> Result<Schema, RulesSchemaError> {
-    Schema::new(&[ProvinceTable::table_meta(), CountryTable::table_meta()])?
+    opened(
+        Schema::new(&[
+            ProvinceTable::table_meta(),
+            CountryTable::table_meta(),
+            SenseTable::table_meta(),
+        ])?
         .with_scope("actor", "country")?
+        .with_scope("rival", "country")?
+        .with_scope("site", "province")?
+        .with_scope("sense", "sense")?,
+    )
+}
+
+/// The rule schema of everything but the AI profiles: `actor` alone.
+fn actor_schema() -> Result<Schema, RulesSchemaError> {
+    opened(
+        Schema::new(&[ProvinceTable::table_meta(), CountryTable::table_meta()])?
+            .with_scope("actor", "country")?,
+    )
+}
+
+/// `schema` with the columns content may write and the modifier keys.
+fn opened(schema: Schema) -> Result<Schema, RulesSchemaError> {
+    schema
         .writable::<CountryTable>(&["treasury", "tax_rate", "stability"])?
         .writable::<ProvinceTable>(&["development", "population"])?
         .modifier_key(ModifierKeyDecl {
@@ -239,6 +400,20 @@ pub enum ContentSetupError {
         /// Why.
         source: parva_rules::ModifierError,
     },
+    /// Something outside the AI profiles names a scope nothing is bound to where
+    /// it is worked out.
+    #[error("{kind} `{id}`: `{pointer}` may read `actor` only{reason}")]
+    ForeignScope {
+        /// The content kind.
+        kind: &'static str,
+        /// The definition.
+        id: String,
+        /// Where in the definition it is.
+        pointer: String,
+        /// What the rules said without the other scopes, after a separator;
+        /// empty when the pointer says it all.
+        reason: String,
+    },
     /// The content has no kind the simulation needs (the content is not the sandbox's).
     #[error("the content has no `{0}` kind")]
     MissingKind(&'static str),
@@ -255,7 +430,8 @@ impl ContentSetupError {
     pub fn definition(&self) -> Option<(&'static str, &str)> {
         match self {
             ContentSetupError::Parse { kind, id, .. }
-            | ContentSetupError::MissingProgram { kind, id, .. } => Some((kind, id)),
+            | ContentSetupError::MissingProgram { kind, id, .. }
+            | ContentSetupError::ForeignScope { kind, id, .. } => Some((kind, id)),
             ContentSetupError::Modifier { id, .. } => Some((KIND_MODIFIER, id)),
             ContentSetupError::MissingKind(_)
             | ContentSetupError::Events(_)
@@ -273,6 +449,8 @@ pub struct Runtime {
     pub schema: Schema,
     /// Index of the `actor` scope in the rule schema.
     pub actor_scope: usize,
+    /// The dense index of the AI profile of every country, by its tag.
+    profiles: BTreeMap<u32, u32>,
     /// Fingerprint of the content it was compiled from.
     fingerprint: [u8; 32],
 }
@@ -286,6 +464,11 @@ impl Resource for Runtime {
 }
 
 impl Runtime {
+    /// The dense index of the AI profile of the country tagged `tag`.
+    pub fn profile_of(&self, tag: u32) -> Option<u32> {
+        self.profiles.get(&tag).copied()
+    }
+
     /// Compiles what the systems need out of `db`.
     ///
     /// # Errors
@@ -300,6 +483,7 @@ impl Runtime {
             .kind(KIND_COUNTRY)
             .ok_or(ContentSetupError::MissingKind(KIND_COUNTRY))?;
         let country_count = u32::try_from(countries.len()).unwrap_or(u32::MAX);
+        check_actor_only(db)?;
 
         let mut modifiers = ModifierSet::new();
         if let Some(kind) = db.kind(KIND_MODIFIER) {
@@ -359,10 +543,21 @@ impl Runtime {
             }
         }
 
+        // The compiler has resolved the reference; a country whose id is no tag
+        // is reported when it is set up.
+        let profiles = countries
+            .iter()
+            .filter_map(|definition| {
+                let tag = pack_tag(definition.id())?;
+                Some((tag, definition.reference("/profile")?.index))
+            })
+            .collect();
+
         Ok(Runtime {
             modifiers,
             schema,
             actor_scope,
+            profiles,
             fingerprint: *db.fingerprint().as_bytes(),
         })
     }

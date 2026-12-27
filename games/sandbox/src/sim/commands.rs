@@ -10,6 +10,9 @@
 //!   months (see [`super::construction`]);
 //! - [`SetController`]: a country is handed to a player, or back to the AI.
 //!
+//! An applied command tells the AI so ([`parva_ai::confirm`]): an order the AI
+//! gave that nothing confirms was refused, and waits longer the next time.
+//!
 //! Every command validates twice, as the engine requires: on submission against a
 //! snapshot, and again when its tick boundary comes. Both go through one `check`
 //! function. The AI sends these very commands (a decide system asks for them with
@@ -29,9 +32,10 @@ use parva_sim::{
     ApplyCtx, ByteReader, CanonWriter, Command, CooldownTable, DecodeError, Denial, DenialValue,
     FieldKind, Issuer, PayloadLayout, PayloadSchema, PendingChoiceId, PendingChoiceTable,
     ProcessSpec, ProcessTable, RefMapper, ResourceError, RowId, RowTable, Snapshot,
-    TableAccessError,
+    TableAccessError, TaggedRow,
 };
 
+use super::ai::{BUILD, DECLARE_WAR, LOWER_TAX, MARCH, RAISE_TAX, RETURN_HOME};
 use super::construction::{province_ref, under_way, work_per_day};
 use super::content::Runtime;
 use super::diplomacy::shift_opinion;
@@ -134,6 +138,22 @@ fn resource_denial(error: ResourceError) -> Denial {
     Denial::new(RESOURCE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
 }
 
+/// Tells the AI that an order it may be waiting on went through: `actions` are
+/// the actions of the AI that send this command.
+fn confirm_order(
+    ctx: &mut ApplyCtx<'_>,
+    country: CountryId,
+    actions: &[u32],
+    target: Option<TaggedRow>,
+) -> Result<(), Denial> {
+    for action in actions {
+        parva_ai::confirm(ctx, TaggedRow::of(country), *action, target).map_err(|error| {
+            denied(TABLE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
+        })?;
+    }
+    Ok(())
+}
+
 /// A command of the sandbox: its check and its effect on the world, apart from
 /// the engine's plumbing.
 pub trait Act: Command {
@@ -186,7 +206,7 @@ impl Act for SetTaxRate {
         self.check(&*ctx, issuer)?;
         let countries = ctx.table_mut::<CountryTable>().map_err(table_denial)?;
         countries.set_tax_rate(self.country, self.rate);
-        Ok(())
+        confirm_order(ctx, self.country, &[RAISE_TAX, LOWER_TAX], None)
     }
 }
 
@@ -301,7 +321,8 @@ impl Act for MoveArmy {
         if army.next_stop.is_none() {
             start_leg(armies, self.army, hop);
         }
-        Ok(())
+        let target = Some(TaggedRow::of(self.destination));
+        confirm_order(ctx, army.owner, &[MARCH, RETURN_HOME], target)
     }
 }
 
@@ -421,7 +442,8 @@ impl Act for DeclareWar {
                     .with_param("error", DenialValue::Text(error.to_string()))
             })?;
         }
-        Ok(())
+        let target = Some(TaggedRow::of(self.target));
+        confirm_order(ctx, self.aggressor, &[DECLARE_WAR], target)
     }
 }
 
@@ -547,7 +569,8 @@ impl Act for Build {
         if let Some(gold) = countries.get_treasury(owner) {
             countries.set_treasury(owner, gold - BUILD_COST);
         }
-        Ok(())
+        let target = Some(province_ref(self.province));
+        confirm_order(ctx, owner, &[BUILD], target)
     }
 }
 

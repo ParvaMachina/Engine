@@ -3029,6 +3029,7 @@ name = "sandbox"
 version = "0.0.0"
 dependencies = [
  "insta",
+ "parva_ai",
  "parva_app",
  "parva_cli",
  "parva_content",

@@ -3,13 +3,14 @@
 // map starts without an owner.
 //
 // What countries have in common lives in templates: a realm is played by the AI
-// and taxes at twenty percent, and its class sets how many armies it starts with.
+// and taxes at twenty percent, and its class sets how many armies it starts with
+// and the `ai_profile` that plays it.
 {
   "definitions": [
     { "op": "template", "kind": "country", "id": "realm", "data": { "tax_permille": 200, "army_strength": 100, "ai": true } },
-    { "op": "template", "kind": "country", "id": "great_power", "extends": "realm", "data": { "armies": 3 } },
-    { "op": "template", "kind": "country", "id": "middle_power", "extends": "realm", "data": { "armies": 2 } },
-    { "op": "template", "kind": "country", "id": "minor_realm", "extends": "realm", "data": { "armies": 1 } },
+    { "op": "template", "kind": "country", "id": "great_power", "extends": "realm", "data": { "armies": 3, "profile": "expansionist" } },
+    { "op": "template", "kind": "country", "id": "middle_power", "extends": "realm", "data": { "armies": 2, "profile": "balanced" } },
+    { "op": "template", "kind": "country", "id": "minor_realm", "extends": "realm", "data": { "armies": 1, "profile": "builder" } },
     { "kind": "country", "id": "ita", "extends": "great_power", "data": { "name": "country.ita.name", "capital": "ita_roma", "treasury": 150 } },
     { "kind": "country", "id": "fra", "extends": "great_power", "data": { "name": "country.fra.name", "capital": "fra_paris", "treasury": 200 } },
     { "kind": "country", "id": "esp", "extends": "middle_power", "data": { "name": "country.esp.name", "capital": "esp_madrid", "treasury": 150 } },

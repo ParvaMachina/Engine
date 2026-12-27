@@ -1,5 +1,18 @@
-//! The save migration of the sandbox (ADR-018): a save of M1 (save schema 1)
-//! or of M2 and M3a (save schema 2) loads into M3b (save schema 3).
+//! The save migration of the sandbox (ADR-018): a save of M1 (save schema 1),
+//! of M2 and M3a (save schema 2) or of M3b before its AI (save schema 3) loads
+//! into the current M3b (save schema 4).
+//!
+//! What the step to the AI does:
+//!
+//! - gives `province` its garrison strength and `country` its army strength, as
+//!   zero; the game works them out from the armies when the world is loaded
+//!   ([`summarise_world`](super::systems::summarise_world));
+//! - adds the AI tables and the frames tables, empty: the frames are filled with
+//!   the state the world loads with, so its news look fresher than they are
+//!   until the last frame has been overwritten;
+//! - accepts the content fingerprint of M3a, which is also that of M3b before
+//!   its AI, and gives the ids of the AI's goal kinds and memory keys: there is
+//!   no row of them to follow.
 //!
 //! What the step from M2 does: the orders of the AI that wait in the queue name
 //! the system that asked by its key, not by its place in the list of systems
@@ -26,6 +39,8 @@
 //! A migrated world does not go on as the build that saved it would have: after
 //! M1 the rules changed, and after M3a the random streams did.
 
+use parva_ai::{AiGoalTable, AiMemoryTable, GOAL_KIND_IDS, MEMORY_KEY_IDS};
+use parva_det::Fx;
 use parva_save::{DocTable, EventMapContext, MigrationOp, MigrationStep, SaveError, SavedEvent};
 use parva_sim::{
     CellValue, CooldownTable, EventHistoryTable, EventKind, GroupMemberTable, GroupTable,
@@ -34,10 +49,13 @@ use parva_sim::{
 
 use super::content::KIND_EVENT;
 use super::events::M1_EVENT_IDS;
-use super::tables::OpinionTable;
+use super::tables::{CountryFrameTable, OpinionTable, ProvinceFrameTable};
 
 /// The save schema of M3b, the current one.
-pub const SAVE_SCHEMA: u32 = 3;
+pub const SAVE_SCHEMA: u32 = 4;
+
+/// The save schema of M3b before its AI.
+const M3B_EARLY_SAVE_SCHEMA: u32 = 3;
 
 /// The save schema of M2 and M3a.
 const M2_SAVE_SCHEMA: u32 = 2;
@@ -62,6 +80,10 @@ pub const M3A_SYSTEMS: [&str; 12] = [
 /// The fingerprint of the base content of M1.
 pub const M1_CONTENT_FINGERPRINT: [u8; 32] =
     fingerprint("cdc57798dabf0c56ef94f0a45e1a91a68cbd473f2aad95421388d61ef50e24f6");
+
+/// The fingerprint of the base content of M2, M3a and M3b before its AI.
+pub const M3A_CONTENT_FINGERPRINT: [u8; 32] =
+    fingerprint("023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5");
 
 /// The fingerprint of the map of M1.
 pub const M1_MAP_FINGERPRINT: [u8; 32] =
@@ -157,9 +179,49 @@ pub fn m1_to_m2() -> Result<MigrationStep, SaveError> {
 pub fn m2_to_m3b() -> MigrationStep {
     MigrationStep {
         from: M2_SAVE_SCHEMA,
-        to: SAVE_SCHEMA,
+        to: M3B_EARLY_SAVE_SCHEMA,
         ops: vec![MigrationOp::KeyQueuedCommands {
             systems: M3A_SYSTEMS.iter().map(|name| (*name).to_owned()).collect(),
         }],
     }
+}
+
+/// What a save of before the AI cannot say itself: the ids of the AI's goal
+/// kinds and memory keys, of which it holds none. Only a registry that declares
+/// those kinds takes these ops.
+pub fn ai_content_ids() -> [MigrationOp; 2] {
+    [GOAL_KIND_IDS, MEMORY_KEY_IDS].map(|kind| MigrationOp::ProvideContentIds {
+        kind: kind.to_owned(),
+        ids: Vec::new(),
+    })
+}
+
+/// The step from the saves of M3b before its AI to those with it.
+///
+/// # Errors
+///
+/// Fails only if an empty table cannot be written down (a bug in the engine).
+pub fn m3b_to_ai() -> Result<MigrationStep, SaveError> {
+    let zero = || CellValue::Fx(Fx::ZERO);
+    let column = |table: &str, column: &str| MigrationOp::AddColumn {
+        table: table.to_owned(),
+        column: column.to_owned(),
+        default: zero(),
+    };
+    Ok(MigrationStep {
+        from: M3B_EARLY_SAVE_SCHEMA,
+        to: SAVE_SCHEMA,
+        ops: vec![
+            column("province", "garrison_strength"),
+            column("country", "army_strength"),
+            add(&AiGoalTable::new())?,
+            add(&AiMemoryTable::new())?,
+            add(&ProvinceFrameTable::new())?,
+            add(&CountryFrameTable::new())?,
+            MigrationOp::AcceptFingerprints {
+                content: vec![M3A_CONTENT_FINGERPRINT],
+                map: Vec::new(),
+            },
+        ],
+    })
 }

@@ -56,3 +56,6 @@ event-peasant_demands-concede = Concede
 event-peasant_demands-suppress = Suppress them
 event-uprising-title = Uprising
 event-uprising-body = The suppressed peasants of { $country } rise in revolt.
+
+## Notices of the engine
+engine-row_failed = The system { $system } dropped one country's turn: { $reason }

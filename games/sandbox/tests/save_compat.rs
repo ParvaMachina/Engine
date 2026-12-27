@@ -33,11 +33,16 @@ use sandbox::sim::tables::{ArmyTable, CountryId, CountryTable, ProvinceId};
 
 /// The world hash of the M1 save, as its header records it.
 const M1_HASH: u64 = 0x81b1_d755_8a76_294d;
-/// The world hash of the M1 save brought to M2.
-const MIGRATED_HASH: u64 = 0x3afd_a9bb_6f10_799f;
+/// The world hash of the M1 save brought to the current schema. It moved with
+/// the columns and tables of M3b's AI (`0x3afd_a9bb_6f10_799f` before).
+const MIGRATED_HASH: u64 = 0x36a7_5045_42ff_b596;
+/// The same world as the game resumes it: its army summaries worked out and its
+/// frames filled, neither of which a migration step can say.
+const RESUMED_HASH: u64 = 0x5145_f7fc_4384_e3fe;
 /// The world hash after two more years of the migrated save. It moved with the
-/// system keys of M3b (`0xc98f_a750_a12c_db96` before).
-const CONTINUED_HASH: u64 = 0xb65b_ae0b_58bf_9ab9;
+/// system keys of M3b (`0xc98f_a750_a12c_db96` before) and with its AI
+/// (`0xb65b_ae0b_58bf_9ab9` before).
+const CONTINUED_HASH: u64 = 0x47ed_c10b_3e3e_ad92;
 /// The stable hash of the ids and keys of the provinces of M1's map.
 const M1_PROVINCE_KEYS_HASH: u64 = 0x9280_7d17_4785_611e;
 
@@ -82,7 +87,7 @@ fn the_migration_changes_what_it_lists_and_carries_the_rest() {
 
     let loaded = load(&fixture(), &db);
     let report = loaded.migration.expect("an M1 save is migrated");
-    assert_eq!((report.from_schema, report.to_schema), (1, 3));
+    assert_eq!((report.from_schema, report.to_schema), (1, 4));
     assert_eq!(report.source_hash, M1_HASH);
     assert_eq!(report.migrated_hash, loaded.world.hash());
     assert_eq!(report.migrated_hash, MIGRATED_HASH, "the migrated world");
@@ -96,6 +101,14 @@ fn the_migration_changes_what_it_lists_and_carries_the_rest() {
             table: "country".to_owned(),
             column: "treasury_history".to_owned(),
         },
+        ManifestEntry::ColumnAdded {
+            table: "province".to_owned(),
+            column: "garrison_strength".to_owned(),
+        },
+        ManifestEntry::ColumnAdded {
+            table: "country".to_owned(),
+            column: "army_strength".to_owned(),
+        },
     ];
     for table in [
         "opinion",
@@ -106,6 +119,10 @@ fn the_migration_changes_what_it_lists_and_carries_the_rest() {
         "group",
         "group_member",
         "template_origin",
+        "ai_goal",
+        "ai_memory",
+        "province_frames",
+        "country_frames",
     ] {
         expected.push(ManifestEntry::TableAdded(table.to_owned()));
     }
@@ -172,10 +189,10 @@ fn a_migrated_world_saves_and_loads() {
     let dir = scratch("compat_resave");
     let db = base_db();
     let hash = run_on_from_fixture(&dir, &["--ticks", "0"], "migrated.prvs");
-    assert_eq!(hash, hex(MIGRATED_HASH));
+    assert_eq!(hash, hex(RESUMED_HASH));
     let again = load(&dir.join("migrated.prvs"), &db);
     assert!(again.migration.is_none(), "it is a current save now");
-    assert_eq!(again.world.hash(), MIGRATED_HASH);
+    assert_eq!(again.world.hash(), RESUMED_HASH);
     assert_eq!(again.header.tick, 3652);
 }
 
@@ -194,7 +211,7 @@ fn a_save_of_a_later_schema_is_refused() {
     let db = base_db();
     let sim = new_sim(&db, SEED);
     let mut registry = SandboxGame.table_registry().expect("the registry builds");
-    registry.set_save_schema(4).expect("a later schema");
+    registry.set_save_schema(5).expect("a later schema");
     let identity = SaveIdentity {
         game_id: "sandbox".to_owned(),
         game_version: SandboxGame.version().to_owned(),
@@ -404,11 +421,11 @@ fn registry_that_turns_the_countries(db: &ContentDb, world: &World) -> TableRegi
         .content_registry(db)
         .expect("the registry builds");
     registry
-        .set_save_schema(4)
+        .set_save_schema(5)
         .expect("a later schema")
         .add_migration(MigrationStep {
-            from: 3,
-            to: 4,
+            from: 4,
+            to: 5,
             ops: vec![MigrationOp::RemapRows {
                 table: "country".to_owned(),
                 key_column: "tag".to_owned(),
@@ -429,7 +446,7 @@ fn the_pending_orders_of_m3a_name_their_system_by_key() {
         assert_eq!(envelope.system, SystemKey::of("ai").0);
     }
     let report = loaded.migration.expect("an M3a save is migrated");
-    assert_eq!((report.from_schema, report.to_schema), (2, 3));
+    assert_eq!((report.from_schema, report.to_schema), (2, 4));
     assert_eq!(report.migrated_hash, loaded.world.hash());
     assert!(
         report
@@ -472,11 +489,22 @@ fn the_replay_of_m3a_diverges_on_this_build() {
         SystemNaming::RegistrationIndex,
         "an M3a file is not taken for one that holds keys"
     );
+    // It was recorded with the content of M3a, which has no AI profiles.
     let out = sandbox(&["replay", text(&replay), "--format", "json"]);
+    assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
+    assert_eq!(document(&out)["error"]["code"], "save.identity_mismatch");
+    let out = sandbox(&[
+        "replay",
+        text(&replay),
+        "--ignore-identity",
+        "--format",
+        "json",
+    ]);
     assert_eq!(out.code, parva_cli::exit::DIVERGED, "{}", out.stdout);
     let value = document(&out);
     assert_eq!(value["error"]["code"], "replay.diverged", "{value}");
-    assert_eq!(value["result"]["divergence"]["tick"], 1, "{value}");
+    // Already the first day: the world has tables M3a's did not.
+    assert_eq!(value["result"]["divergence"]["tick"], 0, "{value}");
 }
 
 #[test]

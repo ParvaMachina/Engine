@@ -125,9 +125,12 @@ fn the_state_commands_read_a_sandbox_world() {
     assert_eq!(
         tables,
         [
+            "ai_goal",
+            "ai_memory",
             "army",
             "cooldown",
             "country",
+            "country_frames",
             "event_history",
             "group",
             "group_member",
@@ -135,6 +138,7 @@ fn the_state_commands_read_a_sandbox_world() {
             "pending_choice",
             "process",
             "province",
+            "province_frames",
             "template_origin"
         ]
     );
@@ -190,7 +194,7 @@ fn the_state_commands_read_a_sandbox_world() {
         "explain",
         text(&replay),
         "--cell",
-        "process:1:owner",
+        "process:0:owner",
         "--tick",
         "100",
         "--format",

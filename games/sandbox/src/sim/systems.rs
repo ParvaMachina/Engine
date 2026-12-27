@@ -8,7 +8,9 @@
 //! - `march` (daily): armies walk their routes, a leg at a time;
 //! - `combat` (daily): armies of countries at war that stand in one province fight;
 //! - `siege` (daily): an army standing in an enemy or ownerless province takes it;
-//! - `economy` (monthly, staggered by country): taxes, upkeep, stability, growth.
+//! - `economy` (monthly, staggered by country): taxes, upkeep, stability, growth;
+//! - `summaries` (daily, exclusive): the army strength of every country and the
+//!   garrison of every province, columns that news of them can carry.
 //!
 //! Construction, diplomacy, the sandbox's own scheduled events and the AI have
 //! their own modules; the content events are the engine's.
@@ -17,7 +19,9 @@ use std::collections::BTreeMap;
 
 use parva_det::Fx;
 use parva_rules::{Ctx, ModifierTarget};
-use parva_sim::{ApplyCtx, DecideCtx, Effect, EffectSink, Invariant, RowId, SystemError, World};
+use parva_sim::{
+    ApplyCtx, Column, DecideCtx, Effect, EffectSink, Invariant, RowId, SystemError, World,
+};
 
 use super::commands::start_leg;
 use super::content::{Runtime, TAX_EFFICIENCY, runtime_of};
@@ -48,6 +52,101 @@ fn standing_armies(armies: &ArmyTable) -> BTreeMap<u32, Vec<(ArmyId, CountryId)>
         }
     }
     standing
+}
+
+// --- summaries ------------------------------------------------------------------
+
+/// The strength standing in every province and the strength of every country,
+/// both by row slot, as the army table says.
+fn army_totals(armies: &ArmyTable, provinces: usize, countries: usize) -> (Vec<Fx>, Vec<Fx>) {
+    let mut garrisons = vec![Fx::ZERO; provinces];
+    let mut strengths = vec![Fx::ZERO; countries];
+    let add = |totals: &mut [Fx], row: u32, strength: Fx| {
+        if let Some(total) = usize::try_from(row)
+            .ok()
+            .and_then(|row| totals.get_mut(row))
+        {
+            *total += strength;
+        }
+    };
+    for id in armies.ids() {
+        let Some(army) = armies.get(id) else { continue };
+        if !army.owner.is_none() {
+            add(&mut strengths, army.owner.index(), army.strength);
+        }
+        if army.next_stop.is_none() && !army.location.is_none() {
+            add(&mut garrisons, army.location.index(), army.strength);
+        }
+    }
+    (garrisons, strengths)
+}
+
+/// The rows of a column that differ from `totals`, with what they should hold.
+/// Only those are written: a row left alone stays shared with the snapshots and
+/// keeps its hash. Chunks that already agree are passed over whole.
+fn changed(held: &Column<Fx>, totals: &[Fx]) -> Vec<(u32, Fx)> {
+    let mut found = Vec::new();
+    for ((chunk, wanted), first) in held
+        .chunks()
+        .zip(totals.chunks(held.chunk_rows()))
+        .zip((0u32..).step_by(held.chunk_rows()))
+    {
+        if chunk == wanted {
+            continue;
+        }
+        for ((held, total), row) in chunk.iter().zip(wanted).zip(first..) {
+            if held != total {
+                found.push((row, *total));
+            }
+        }
+    }
+    found
+}
+
+/// Provinces are never removed, so a row's slot is its id.
+fn store_garrisons(provinces: &mut ProvinceTable, garrisons: &[Fx]) {
+    for (row, total) in changed(provinces.garrison_strength_column(), garrisons) {
+        provinces.set_garrison_strength(ProvinceId::new(row, 0), total);
+    }
+}
+
+/// As [`store_garrisons`], for the countries' army strength.
+fn store_strengths(countries: &mut CountryTable, strengths: &[Fx]) {
+    for (row, total) in changed(countries.army_strength_column(), strengths) {
+        countries.set_army_strength(CountryId::new(row, 0), total);
+    }
+}
+
+/// Daily, after everything that moves, raises or loses armies: the summaries of
+/// the army table.
+pub fn summaries(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    let provinces = ctx.table::<ProvinceTable>()?.slot_count();
+    let countries = ctx.table::<CountryTable>()?.slot_count();
+    let (garrisons, strengths) = army_totals(ctx.table::<ArmyTable>()?, provinces, countries);
+    store_garrisons(ctx.table_mut::<ProvinceTable>()?, &garrisons);
+    store_strengths(ctx.table_mut::<CountryTable>()?, &strengths);
+    Ok(())
+}
+
+/// The summaries of a world outside the simulation: a new one, or one loaded
+/// from a save that did not have the columns. Nothing changes in a world whose
+/// summaries are up to date; a world without the tables is left alone.
+pub fn summarise_world(world: &mut World) {
+    let (Some(armies), Some(provinces), Some(countries)) = (
+        world.table::<ArmyTable>(),
+        world.table::<ProvinceTable>(),
+        world.table::<CountryTable>(),
+    ) else {
+        return;
+    };
+    let (garrisons, strengths) =
+        army_totals(armies, provinces.slot_count(), countries.slot_count());
+    if let Some(provinces) = world.table_mut::<ProvinceTable>() {
+        store_garrisons(provinces, &garrisons);
+    }
+    if let Some(countries) = world.table_mut::<CountryTable>() {
+        store_strengths(countries, &strengths);
+    }
 }
 
 // --- march ----------------------------------------------------------------------

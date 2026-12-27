@@ -128,6 +128,10 @@ impl<V: View + Resources + ?Sized> DataSource for WorldData<'_, V> {
                         .siege_days_column()
                         .get(row)
                         .map(|v| number(u64::from(*v))),
+                    "garrison_strength" => table
+                        .garrison_strength_column()
+                        .get(row)
+                        .map(|v| Value::Fx(*v)),
                     _ => None,
                 }
             }
@@ -143,6 +147,7 @@ impl<V: View + Resources + ?Sized> DataSource for WorldData<'_, V> {
                     "at_war" => table.at_war_column().get(row).map(|v| Value::Bool(*v)),
                     "enemy" => table.enemy_column().get(row).map(|id| row_of(*id)),
                     "truce_until" => table.truce_until_column().get(row).map(|v| number(*v)),
+                    "army_strength" => table.army_strength_column().get(row).map(|v| Value::Fx(*v)),
                     _ => None,
                 }
             }

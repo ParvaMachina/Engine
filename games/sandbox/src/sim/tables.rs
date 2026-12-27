@@ -9,6 +9,10 @@
 //! `cooldown`, `group`, `group_member`, `template_origin`; see
 //! [`parva_sim::add_framework_tables`]) and the event tables (`event_history`,
 //! `pending_choice`).
+//!
+//! The `#[observed]` columns are what an actor can learn about a row that is not
+//! its own: the derive keeps their recent past in `province_frames` and
+//! `country_frames` (ADR-031; see [`super::knowledge`]).
 
 use parva_sim::{Fx, Table};
 
@@ -18,10 +22,12 @@ use parva_sim::{Fx, Table};
 pub struct Province {
     /// The country that owns the province, or none.
     #[relation]
+    #[observed]
     pub owner: CountryId,
     /// `0` land, `1` water, `2` impassable (see [`super::KIND_LAND`]).
     pub kind: u8,
     /// How developed the province is; its monthly tax base.
+    #[observed]
     pub development: Fx,
     /// Inhabitants, in thousands.
     pub population: Fx,
@@ -30,6 +36,10 @@ pub struct Province {
     pub besieger: CountryId,
     /// Days of siege accumulated by `besieger`.
     pub siege_days: u32,
+    /// Strength of the armies standing in the province. A summary of the army
+    /// table, kept by the `summaries` system so that news can carry it.
+    #[observed]
+    pub garrison_strength: Fx,
 }
 
 /// A country.
@@ -44,6 +54,7 @@ pub struct Country {
     /// Gold in the treasury; may go negative. The last two years of monthly
     /// values are kept in `treasury_history`.
     #[history(len = 24, every = "monthly")]
+    #[observed]
     pub treasury: Fx,
     /// Share of the tax base collected each month, `0..=MAX_TAX_RATE`.
     pub tax_rate: Fx,
@@ -52,12 +63,17 @@ pub struct Country {
     /// Whether the AI plays this country.
     pub ai: bool,
     /// Whether the country is at war (then `enemy` names the other side).
+    #[observed]
     pub at_war: bool,
     /// The country at war with this one.
     #[relation]
     pub enemy: CountryId,
     /// The first tick a new war may be declared at.
     pub truce_until: u64,
+    /// Strength of all the country's armies: a summary of the army table, kept
+    /// by the `summaries` system so that news can carry it.
+    #[observed]
+    pub army_strength: Fx,
 }
 
 /// An army.

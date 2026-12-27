@@ -35,6 +35,15 @@
 //! years: seed 1 `0xab25_ab39_ea8d_a1b3`, seed 2 `0x6068_38b9_5ce1_5499`.
 //! The other change of the phase, what an event subscriber draws from, moves no
 //! value here: no subscriber of the sandbox draws.
+//!
+//! **M3b, phase 10:** the AI is `parva_ai` and knows only what its country
+//! knows (ADR-031, ADR-032). Its character is content (`ai_profile`), it keeps
+//! goals and a memory of unanswered orders, it starts on the second day, what
+//! lies beyond the borders is as old as the news of it, and the world holds two
+//! new columns (the armies of a province and of a country), their frames and the
+//! AI tables. That moved every value below, on purpose. The values until then,
+//! after a hundred years: seed 1 `0xdf1b_9101_25b9_2755`, seed 2
+//! `0x6ee9_3291_9f04_c78a`.
 
 mod common;
 
@@ -44,26 +53,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0xdf1b_9101_25b9_2755;
+const GOLDEN_SEED_1: u64 = 0xadb5_49b0_2d76_901d;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0x6ee9_3291_9f04_c78a;
+const GOLDEN_SEED_2: u64 = 0xb9eb_8f36_85da_58b4;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0xc43a_7d3a_4223_08ea),
-    (10, 0x7205_bc19_690d_f441),
-    (50, 0x062d_4fbb_c4bf_ab0a),
-    (100, 0xdf1b_9101_25b9_2755),
+    (1, 0xcd1b_fef4_62d1_54d6),
+    (10, 0x9f8a_0621_af68_f2bb),
+    (50, 0x5378_9f06_5a60_bd8a),
+    (100, 0xadb5_49b0_2d76_901d),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x5f60_29d9_d013_f293),
-    (10, 0x9a06_c224_d449_7f5a),
-    (50, 0x1083_4b86_0290_17c8),
-    (100, 0x6ee9_3291_9f04_c78a),
+    (1, 0x066d_9773_8966_61e5),
+    (10, 0x4ee1_b7c0_9be9_8633),
+    (50, 0xcb33_d8a1_7cbc_6197),
+    (100, 0xb9eb_8f36_85da_58b4),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {
@@ -215,9 +224,12 @@ fn table_hashes_are_stable_between_runs() {
     assert_eq!(
         names,
         [
+            "ai_goal",
+            "ai_memory",
             "army",
             "cooldown",
             "country",
+            "country_frames",
             "event_history",
             "group",
             "group_member",
@@ -225,6 +237,7 @@ fn table_hashes_are_stable_between_runs() {
             "pending_choice",
             "process",
             "province",
+            "province_frames",
             "template_origin"
         ]
     );

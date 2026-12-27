@@ -1,20 +1,26 @@
 //! A new world: the map's provinces, the content's countries and their armies,
-//! and the empty tables the engine's events and processes need.
+//! the summaries and first frames of what can be known of them, and the empty
+//! tables the engine's events and processes and the AI need.
 
+use parva_ai::ProfileError;
 use parva_cli::DEFAULT_SCENARIO;
 use parva_cli::game::SetupFinding;
 use parva_content::{ContentDb, Definition, KindTable};
 use parva_det::Fx;
 use parva_map::{MapGraph, ProvinceKind};
-use parva_sim::{EventHistoryTable, PendingChoiceTable, World, WorldError, add_framework_tables};
+use parva_sim::{
+    EventHistoryTable, KnowledgeError, PendingChoiceTable, World, WorldError, add_framework_tables,
+    ensure_frames,
+};
 
-use super::content::{CountryDef, KIND_COUNTRY, Runtime, event_runtime};
+use super::content::{CountryDef, KIND_COUNTRY, Runtime, event_runtime, rules_schema};
 use super::map::{MapError, graph};
+use super::systems::summarise_world;
 use super::tables::{
     Army, ArmyTable, Country, CountryId, CountryTable, OpinionTable, Province, ProvinceId,
     ProvinceTable,
 };
-use super::{KIND_IMPASSABLE, KIND_LAND, KIND_WATER, START_STABILITY};
+use super::{KIND_IMPASSABLE, KIND_LAND, KIND_WATER, START_STABILITY, ai};
 
 /// Why a world could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +69,9 @@ pub enum SetupError {
     /// The world refused a table.
     #[error(transparent)]
     World(#[from] WorldError),
+    /// The frames of an observed table could not be made.
+    #[error(transparent)]
+    Knowledge(#[from] KnowledgeError),
 }
 
 /// The tag of a country id: up to four ASCII letters packed big-endian.
@@ -146,6 +155,7 @@ pub fn check_content(content: &ContentDb) -> Vec<SetupFinding> {
             .and_then(|(kind, id)| content.kind(kind)?.by_id(id)?.origin().cloned());
         findings.push(SetupFinding::new(error.to_string()).at(at));
     }
+    findings.extend(check_profiles(content));
     let Some(countries) = content.kind(KIND_COUNTRY) else {
         findings.push(SetupFinding::new(SetupError::NoCountries.to_string()));
         return findings;
@@ -173,6 +183,26 @@ pub fn check_content(content: &ContentDb) -> Vec<SetupFinding> {
         }
     }
     findings
+}
+
+/// What keeps the AI profiles of `content` from being used: an expression that
+/// reads a scope nothing is bound to where it stands, each at its definition.
+fn check_profiles(content: &ContentDb) -> Vec<SetupFinding> {
+    let schema = match rules_schema() {
+        Ok(schema) => schema,
+        Err(error) => return vec![SetupFinding::new(error.to_string())],
+    };
+    match parva_ai::Profiles::compile(content, &ai::VOCABULARY, &schema) {
+        Ok(_) => Vec::new(),
+        Err(ProfileError::Definitions(errors)) => errors
+            .into_iter()
+            .map(|error| {
+                let message = format!("ai_profile `{}`: {}", error.id, error.message);
+                SetupFinding::new(message).at(error.location)
+            })
+            .collect(),
+        Err(error) => vec![SetupFinding::new(error.to_string())],
+    }
 }
 
 /// Builds the world of a new game of `scenario` from `content`.
@@ -212,6 +242,7 @@ pub fn build_world(content: &ContentDb, scenario: &str) -> Result<World, SetupEr
                 },
                 besieger: CountryId::NONE,
                 siege_days: 0,
+                garrison_strength: Fx::ZERO,
             })
             .ok_or(SetupError::TableFull("province"))?;
     }
@@ -234,6 +265,7 @@ pub fn build_world(content: &ContentDb, scenario: &str) -> Result<World, SetupEr
                 at_war: false,
                 enemy: CountryId::NONE,
                 truce_until: 0,
+                army_strength: Fx::ZERO,
             })
             .ok_or(SetupError::TableFull("country"))?;
 
@@ -271,5 +303,9 @@ pub fn build_world(content: &ContentDb, scenario: &str) -> Result<World, SetupEr
     world.insert(EventHistoryTable::new())?;
     world.insert(PendingChoiceTable::new())?;
     add_framework_tables(&mut world)?;
+    summarise_world(&mut world);
+    ensure_frames::<ProvinceTable>(&mut world)?;
+    ensure_frames::<CountryTable>(&mut world)?;
+    parva_ai::add_tables(&mut world)?;
     Ok(world)
 }

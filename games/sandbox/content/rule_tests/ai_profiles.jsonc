@@ -1,0 +1,57 @@
+// Rule tests of the AI profiles: `sandbox test-rules games/sandbox/content/rule_tests
+// --content games/sandbox/content/base`.
+{
+  "tests": [
+    {
+      "name": "a balanced realm raises its taxes when the treasury is thin and the people calm",
+      "world": { "country": { "0": { "treasury": 10, "stability": 55 } }, "sense": { "0": { "step": 0.02, "rate": 0.22 } } },
+      "scopes": { "actor": 0, "sense": 0 },
+      "condition": { "from": { "kind": "ai_profile", "id": "balanced", "field": "/actions/raise_tax/when" } },
+      "expect": true,
+    },
+    {
+      "name": "a balanced realm never taxes above its ceiling",
+      "world": { "country": { "0": { "treasury": 10, "stability": 55 } }, "sense": { "0": { "step": 0.02, "rate": 0.42 } } },
+      "scopes": { "actor": 0, "sense": 0 },
+      "condition": { "from": { "kind": "ai_profile", "id": "balanced", "field": "/actions/raise_tax/when" } },
+      "expect": false,
+    },
+    {
+      "name": "a stronger expansionist goes to war when the dice allow it",
+      "world": {
+        "country": { "0": { "treasury": 100, "army_strength": 300 }, "1": { "army_strength": 100 } },
+        "sense": { "0": { "roll": 20 } },
+      },
+      "scopes": { "actor": 0, "rival": 1, "sense": 0 },
+      "condition": { "from": { "kind": "ai_profile", "id": "expansionist", "field": "/actions/declare_war/when" } },
+      "expect": true,
+    },
+    {
+      "name": "a builder leaves the same war alone",
+      "world": {
+        "country": { "0": { "treasury": 100, "army_strength": 300 }, "1": { "army_strength": 100 } },
+        "sense": { "0": { "roll": 20 } },
+      },
+      "scopes": { "actor": 0, "rival": 1, "sense": 0 },
+      "condition": { "from": { "kind": "ai_profile", "id": "builder", "field": "/actions/declare_war/when" } },
+      "expect": false,
+    },
+    {
+      "name": "the war is worth the margin in strength, less what it thinks of the rival",
+      "world": {
+        "country": { "0": { "army_strength": 300 }, "1": { "army_strength": 100 } },
+        "sense": { "0": { "noise": 2, "opinion": -20 } },
+      },
+      "scopes": { "actor": 0, "rival": 1, "sense": 0 },
+      "value": { "from": { "kind": "ai_profile", "id": "balanced", "field": "/actions/declare_war/score" } },
+      "expect": 41,
+    },
+    {
+      "name": "an army is sent to a province of another country",
+      "world": { "province": { "4": { "owner": 1 } } },
+      "scopes": { "actor": 0, "site": 4 },
+      "condition": { "from": { "kind": "ai_profile", "id": "balanced", "field": "/actions/march/when" } },
+      "expect": true,
+    },
+  ],
+}
