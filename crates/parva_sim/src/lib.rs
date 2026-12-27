@@ -27,6 +27,10 @@
 //!   events, Observe -> Decide -> Apply systems, invariants, tick hash);
 //! - [`SystemSpec`], [`Access`], [`Schedule`]: systems with declared read/write
 //!   sets and daily/monthly/yearly frequencies, optionally staggered by entity;
+//!   a decide system may run row by row ([`SystemSpec::decide_each`]), each row
+//!   with its own output, [`WorkBudget`] and command limit, so that a failing
+//!   row loses only its own, and [`Sim::counters`] says what every system
+//!   decided;
 //! - [`Command`], [`Denial`], [`CommandLog`]: the only way to change state from
 //!   outside, validated twice and replayable; a decide system asks for commands
 //!   too ([`EffectSink::command`]) and they take the same road, one boundary later;
@@ -166,7 +170,8 @@ pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash
 pub use notify::{AnyRowId, Notification, NotificationBatch};
 pub use observe::{
     Boundary, ChunkHashes, ChunkIdentities, DirtyChunk, IndexMemory, LogMemory, QueueMemory,
-    SimMemory, Stage, SystemSpan, TableMemory, TickObserver, TickPhase, WorldMemory,
+    SimMemory, Stage, SystemCounters, SystemSpan, TableMemory, TickObserver, TickPhase,
+    WorldMemory,
 };
 pub use pair::{PairError, PairIndex};
 pub use parallel::{MAX_THREADS, ThreadsError};
@@ -197,9 +202,10 @@ pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
 pub use shuffle::Shuffle;
 pub use system::{
-    Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, ExclusiveFn, Phase,
-    RegisteredSystem, RegistryError, SystemError, SystemKey, SystemRegistry, SystemSpec,
-    TableAccessError,
+    Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, DecideRowFn, ExclusiveFn,
+    Phase, ROW_COMMAND_LIMIT, ROW_FAILED_NOTIFICATION, ROW_FAILED_NOTIFICATION_LIMIT,
+    RegisteredSystem, RegistryError, RowFailure, SystemError, SystemKey, SystemRegistry,
+    SystemSpec, TableAccessError, WorkBudget,
 };
 pub use table::{AnyTable, RelationIndex, Table};
 pub use tag::{RawRef, RowRefColumn, TableTag, TagReader, TagSource, TaggedRow};

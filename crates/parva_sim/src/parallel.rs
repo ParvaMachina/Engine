@@ -14,6 +14,9 @@
 //! the sequential way. The error, the panic message (and whatever a panic hook
 //! reads from the thread it runs on) and what the observer is told are therefore
 //! those of a simulation on one thread, without a second copy of that logic.
+//! The one exception is a row of a row system that panics outside strict mode:
+//! the system catches it and goes on, so the worker reports it itself
+//! ([`report_panics`]) and the phase does not run again.
 //!
 //! [`Sim::set_threads`]: crate::Sim::set_threads
 
@@ -80,6 +83,15 @@ fn silence_tries() {
             }
         }));
     });
+}
+
+/// Runs `run` with its panics reported where they are raised, on a worker too:
+/// for a call that catches its own panics and is not run again.
+pub(crate) fn report_panics<R>(run: impl FnOnce() -> R) -> R {
+    let was = TRYING.replace(false);
+    let result = run();
+    TRYING.set(was);
+    result
 }
 
 /// Runs `run`; `None` when it fails or panics.

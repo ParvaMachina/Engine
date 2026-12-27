@@ -30,7 +30,7 @@ use crate::command::{Command, DynCommand, Issuer};
 use crate::events::{EventAccessError, EventHandle, EventHandlers, EventKind};
 use crate::notify::{Notes, Notification};
 use crate::resource::{Resource, ResourceError};
-use crate::system::{Access, AccessMode, SystemError, SystemKey, TableAccessError};
+use crate::system::{Access, AccessMode, RowFailure, SystemError, SystemKey, TableAccessError};
 use crate::table::Table;
 use crate::world::World;
 
@@ -199,10 +199,31 @@ pub(crate) struct PendingCommand {
     pub(crate) payload: Vec<u8>,
 }
 
+/// A row of a row system that failed, to be told as a notification.
+pub(crate) struct FailedRow {
+    pub(crate) table: &'static str,
+    pub(crate) raw: u64,
+    pub(crate) failure: RowFailure,
+}
+
+/// What one run of a decide system adds to its counters. It travels with what
+/// the run emitted, so that a run that is thrown away counts for nothing.
+#[derive(Default)]
+pub(crate) struct Tally {
+    pub(crate) decisions: u64,
+    pub(crate) truncated: u64,
+    /// Rows that failed.
+    pub(crate) errors: u64,
+    /// The first of them, up to
+    /// [`ROW_FAILED_NOTIFICATION_LIMIT`](crate::ROW_FAILED_NOTIFICATION_LIMIT).
+    pub(crate) reported: Vec<FailedRow>,
+}
+
 /// What a decide system emitted in one run.
 pub(crate) struct Emitted {
     pub(crate) effects: Vec<PendingEffect>,
     pub(crate) commands: Vec<PendingCommand>,
+    pub(crate) tally: Tally,
 }
 
 /// Where a decide system puts its effects and the commands it asks for.
@@ -211,6 +232,12 @@ pub struct EffectSink {
     next_seq: u64,
     pending: Vec<PendingEffect>,
     commands: Vec<PendingCommand>,
+    /// The most commands this sink takes; `None` for the sink of a whole system,
+    /// whose ceiling is checked when the commands are queued.
+    command_limit: Option<u32>,
+    /// Whether a command was left out for the limit.
+    cut: bool,
+    pub(crate) tally: Tally,
 }
 
 impl EffectSink {
@@ -220,7 +247,32 @@ impl EffectSink {
             next_seq: 0,
             pending: Vec::new(),
             commands: Vec::new(),
+            command_limit: None,
+            cut: false,
+            tally: Tally::default(),
         }
+    }
+
+    /// An empty sink for one row of a row system, which takes at most
+    /// `command_limit` commands. It numbers what it takes after what `self` holds.
+    pub(crate) fn row_sink(&self, command_limit: u32) -> EffectSink {
+        EffectSink {
+            next_seq: self.next_seq,
+            command_limit: Some(command_limit),
+            ..EffectSink::new(self.system)
+        }
+    }
+
+    /// Takes over what the row sink `row` holds, after what is there.
+    pub(crate) fn append_row(&mut self, mut row: EffectSink) {
+        self.next_seq = row.next_seq;
+        self.pending.append(&mut row.pending);
+        self.commands.append(&mut row.commands);
+    }
+
+    /// Whether the command limit left a command out.
+    pub(crate) fn cut(&self) -> bool {
+        self.cut
     }
 
     /// Queues `effect` about `entity` (an entity's raw id or row index; it is
@@ -252,9 +304,19 @@ impl EffectSink {
     /// A system that emits more than
     /// [`SimConfig::internal_commands_per_system`](crate::SimConfig::internal_commands_per_system)
     /// commands in one tick has the excess refused with `engine.internal_queue_full`.
+    /// A [row system](crate::SystemSpec::decide_each) is bounded row by row
+    /// instead: what one row asks for past
+    /// [`ROW_COMMAND_LIMIT`](crate::ROW_COMMAND_LIMIT) is left out, and the row is
+    /// counted as truncated.
     /// A command type the simulation has not registered halts the tick, like any
     /// other wiring bug.
     pub fn command<C: Command>(&mut self, issuer: Issuer, command: C) {
+        if let Some(limit) = self.command_limit
+            && self.commands.len() >= usize::try_from(limit).unwrap_or(usize::MAX)
+        {
+            self.cut = true;
+            return;
+        }
         self.commands.push(PendingCommand {
             system: self.system,
             entity: u64::from(issuer.0),
@@ -266,7 +328,8 @@ impl EffectSink {
         self.next_seq += 1;
     }
 
-    /// Number of effects and commands emitted so far.
+    /// Number of effects and commands emitted so far (of this row, in a row
+    /// system).
     pub fn len(&self) -> usize {
         self.pending.len() + self.commands.len()
     }
@@ -280,6 +343,7 @@ impl EffectSink {
         Emitted {
             effects: self.pending,
             commands: self.commands,
+            tally: self.tally,
         }
     }
 }

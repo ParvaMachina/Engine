@@ -22,6 +22,9 @@
 //! chunks changed between two points in time, which is what a host reports as
 //! the per-tick dirty chunk count.
 //!
+//! [`SystemCounters`] count what each system decided and what became of it, for
+//! a report on how an AI behaves; they are observation, not state.
+//!
 //! [`WorldMemory`] and [`SimMemory`] say how many bytes each table, index,
 //! queue and log holds. They count what the data takes (cells, keys, records,
 //! payloads) from how many there are, not the room set aside for them, the
@@ -44,6 +47,32 @@ use crate::reflect::{CellValue, ColumnMeta};
 use crate::table::AnyTable;
 use crate::visit::TableVisitor;
 use crate::world::World;
+
+/// What one system did since its simulation was built or last rewound
+/// ([`Sim::counters`](crate::Sim::counters)). Counted in every mode, with or
+/// without an observer; never state: in neither the hash nor a save, and nothing
+/// in a tick reads it. The same run counts the same on any number of threads.
+/// All are `0` for an exclusive system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemCounters {
+    /// Decisions taken: the rows run by a
+    /// [row system](crate::SystemSpec::decide_each), failed ones included; the
+    /// runs of any other decide system.
+    pub decisions: u64,
+    /// Commands asked for and queued for a tick boundary, the ones over the
+    /// system's ceiling (which are refused there) included. What a row asked for
+    /// past [`ROW_COMMAND_LIMIT`](crate::ROW_COMMAND_LIMIT) is not: it was never
+    /// queued.
+    pub commands: u64,
+    /// Commands of the system refused at a tick boundary, one tick after they
+    /// were asked for. A command that was waiting in a loaded or rewound state
+    /// counts here when it is refused, though not in `commands`.
+    pub rejected: u64,
+    /// Rows cut short by their work budget or the command limit.
+    pub truncated: u64,
+    /// Rows that returned an error or panicked, whose output was dropped.
+    pub row_errors: u64,
+}
 
 /// Where in a system's work a notification is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

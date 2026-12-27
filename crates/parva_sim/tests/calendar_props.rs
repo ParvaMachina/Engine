@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use parva_sim::{
-    Calendar, CalendarError, Clock, Date, Day, DayCalendar, Era, MAX_YEAR, Schedule,
-    UniformCalendar,
+    Access, Calendar, CalendarError, Clock, Date, Day, DayCalendar, DecideCtx, EffectSink, Era,
+    MAX_YEAR, RegistryError, Schedule, ScheduleError, SimBuilder, SimError, Slice, SystemError,
+    SystemSpec, UniformCalendar, World,
 };
 use proptest::prelude::*;
 
@@ -407,4 +408,142 @@ proptest! {
             info.date.day == 1 && info.date.month == 1
         );
     }
+}
+
+// --- the start offset of a staggered schedule --------------------------------------
+
+proptest! {
+    /// With an offset, a monthly staggered key still runs exactly once a month,
+    /// never on the days the offset skips.
+    #[test]
+    fn an_offset_month_owns_each_key_once_after_the_offset(
+        year in -2_000i32..2_000,
+        month in 0u8..12,
+        offset in 0u32..28,
+        key in any::<u64>(),
+    ) {
+        let cal = DayCalendar;
+        let first = cal.day_of(Date::new(year, month + 1, 1)).unwrap();
+        let clock = Clock::new(Arc::new(DayCalendar), first);
+        let len = u64::from(cal.days_in_month(year, month + 1).unwrap());
+        let schedule = Schedule::monthly().staggered().starting_after(offset);
+        let runs = owned_ticks(&clock, schedule, key, len);
+        prop_assert_eq!(runs.len(), 1, "{:?}", runs);
+        prop_assert!(runs[0] >= u64::from(offset));
+        // The slices are one fewer for each day skipped.
+        for tick in 0..len {
+            let slice = schedule.slice_at(&clock.info_at(tick).unwrap());
+            let runs_today = tick >= u64::from(offset) && tick < 28;
+            prop_assert_eq!(slice.is_some(), runs_today);
+            if let Some(slice) = slice {
+                prop_assert_eq!(slice.count(), u64::from(28 - offset));
+                prop_assert_eq!(slice.index(), tick - u64::from(offset));
+            }
+        }
+    }
+
+    /// The same for a fixed period and for a year.
+    #[test]
+    fn an_offset_period_owns_each_key_once(
+        period in 1u64..90,
+        offset in any::<u32>(),
+        key in any::<u64>(),
+        cycle in 0u64..5,
+    ) {
+        let offset = offset % u32::try_from(period).unwrap();
+        let clock = Clock::new(Arc::new(DayCalendar), Day(0));
+        let schedule = Schedule::every(period).staggered().starting_after(offset);
+        prop_assert_eq!(schedule.validate(), Ok(()));
+        let runs: Vec<u64> = (cycle * period..(cycle + 1) * period)
+            .filter(|tick| {
+                schedule
+                    .slice_at(&clock.info_at(*tick).unwrap())
+                    .is_some_and(|slice| slice.contains(key))
+            })
+            .collect();
+        prop_assert_eq!(runs.len(), 1, "{:?}", runs);
+        prop_assert!(runs[0] % period >= u64::from(offset));
+
+        let yearly = Schedule::yearly().staggered().starting_after(offset);
+        let year_runs = owned_ticks(&clock, yearly, key, 365);
+        prop_assert_eq!(year_runs.len(), 1, "{:?}", year_runs);
+        prop_assert!(year_runs[0] >= u64::from(offset));
+    }
+}
+
+#[test]
+fn an_offset_of_zero_is_no_offset() {
+    let clock = Clock::new(Arc::new(DayCalendar), Day(0));
+    let plain = Schedule::monthly().staggered();
+    assert_eq!(plain.start_offset(), 0);
+    for tick in 0..400 {
+        let info = clock.info_at(tick).unwrap();
+        assert_eq!(
+            plain.starting_after(0).slice_at(&info),
+            plain.slice_at(&info)
+        );
+    }
+    // The 2nd of January is the first of 27 slices.
+    let second = clock.info_at(1).unwrap();
+    assert_eq!(
+        plain.starting_after(1).slice_at(&second),
+        Some(Slice::new(0, 27))
+    );
+}
+
+fn nothing(_ctx: &DecideCtx<'_>, _out: &mut EffectSink) -> Result<(), SystemError> {
+    Ok(())
+}
+
+/// What building a simulation with one system on `schedule` says.
+fn build_with(calendar: Arc<dyn Calendar>, schedule: Schedule) -> Result<(), SimError> {
+    let mut builder = SimBuilder::new(calendar);
+    builder.add_system(SystemSpec::decide("job", schedule, Access::new(), nothing))?;
+    builder.build(World::new()).map(|_| ())
+}
+
+#[test]
+fn an_offset_that_leaves_no_tick_is_refused() {
+    let refused = |source| {
+        Err(SimError::System(RegistryError::Schedule {
+            name: "job",
+            source,
+        }))
+    };
+    let gregorian = || Arc::new(DayCalendar) as Arc<dyn Calendar>;
+    let monthly = Schedule::monthly().staggered();
+    let yearly = Schedule::yearly().staggered();
+    for schedule in [
+        Schedule::daily().starting_after(1),
+        Schedule::monthly().starting_after(1),
+        Schedule::every(5).starting_after(1),
+    ] {
+        assert_eq!(
+            build_with(gregorian(), schedule),
+            refused(ScheduleError::OffsetWithoutStagger)
+        );
+    }
+    assert_eq!(
+        build_with(
+            gregorian(),
+            Schedule::every(5).staggered().starting_after(5)
+        ),
+        refused(ScheduleError::OffsetPastPeriod)
+    );
+    assert_eq!(build_with(gregorian(), monthly.starting_after(27)), Ok(()));
+    assert_eq!(
+        build_with(gregorian(), monthly.starting_after(28)),
+        refused(ScheduleError::OffsetPastPeriod)
+    );
+    assert_eq!(build_with(gregorian(), yearly.starting_after(364)), Ok(()));
+    assert_eq!(
+        build_with(gregorian(), yearly.starting_after(365)),
+        refused(ScheduleError::OffsetPastPeriod)
+    );
+    // The calendar sets the period.
+    let short = Arc::new(UniformCalendar::new(10, 9).unwrap()) as Arc<dyn Calendar>;
+    assert_eq!(
+        build_with(short, monthly.starting_after(9)),
+        refused(ScheduleError::OffsetPastPeriod)
+    );
 }

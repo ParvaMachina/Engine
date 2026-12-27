@@ -19,6 +19,30 @@
 //! asks for one ([`EffectSink::command`]), and the command is validated and
 //! applied at the next tick boundary like any other (ADR-011).
 //!
+//! # One row at a time
+//!
+//! A decide system may also run **row by row** ([`SystemSpec::decide_each`], a
+//! [`DecideRowFn`]): once for every live row of a table it names that its slice
+//! owns, in row order. It is for work where one row (an actor of an AI, say) must
+//! not be able to spoil another's:
+//!
+//! - each row has an [`EffectSink`] of its own, and what the rows emitted is
+//!   put together in row order (the tick then orders effects and commands as it
+//!   does for any system);
+//! - each row has a [`WorkBudget`] of its own, in units the game counts, and
+//!   may ask for at most [`ROW_COMMAND_LIMIT`] commands; past either, the row is
+//!   **truncated** and counted. The limit per row is the only limit on the
+//!   commands of such a system, whose ceiling is so its rows times
+//!   [`ROW_COMMAND_LIMIT`], not
+//!   [`SimConfig::internal_commands_per_system`](crate::SimConfig::internal_commands_per_system);
+//! - a row that returns an error or panics loses **its own** output of that run
+//!   and nothing else: it is counted and the tick goes on. A notification
+//!   ([`ROW_FAILED_NOTIFICATION`]) is raised for the first
+//!   [`ROW_FAILED_NOTIFICATION_LIMIT`] failing rows of a run. With
+//!   [`SimConfig::strict`](crate::SimConfig::strict) the first failing row halts
+//!   the simulation instead ([`TickError::Row`](crate::TickError::Row)). A stack
+//!   overflow cannot be caught, and a build with `panic = "abort"` catches none.
+//!
 //! A system has two identities (ADR-010). Its **registration index**
 //! ([`RegisteredSystem::id`]) orders the systems of this build: their effects and
 //! commands, and who the write attribution says wrote a cell. Its **key**
@@ -28,13 +52,15 @@
 //! other system's draws, while renaming one changes its own.
 
 use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use parva_det::{CanonWriter, RngStream, StableHasher};
 
 use crate::calendar::{Date, TickInfo};
-use crate::effect::{ApplyCtx, COMMAND_STREAM, EVENT_STREAM, EffectSink, Probe};
+use crate::effect::{ApplyCtx, COMMAND_STREAM, EVENT_STREAM, EffectSink, FailedRow, Probe};
 use crate::events::{EventAccessError, EventKind};
+use crate::parallel::report_panics;
 use crate::resource::{Resource, ResourceError};
 use crate::schedule::{Schedule, ScheduleError, Slice};
 use crate::table::Table;
@@ -426,6 +452,198 @@ impl SystemKey {
 /// its tasks may take up another decide system that wants the same lock.
 pub type DecideFn = fn(&DecideCtx<'_>, &mut EffectSink) -> Result<(), SystemError>;
 
+/// Function of a row system ([`SystemSpec::decide_each`]): one run decides for
+/// the row at slot `row` of the system's table.
+///
+/// It is bound by the contract of [`DecideFn`], row by row: what it emits and
+/// returns is a function of its context and `row` alone, so it does not depend on
+/// which rows ran before it, nor on whether one of them failed. A memo it shares
+/// with them must stay usable after a panic while it was held.
+///
+/// For an error it drops what it emitted and is counted (see the
+/// [module docs](self)). That includes a wiring bug such as an undeclared table,
+/// which fails every row alike: run tests with
+/// [`SimConfig::strict`](crate::SimConfig::strict).
+///
+/// Random numbers: give [`DecideCtx::rng`] the row (or its raw id,
+/// [`DecideCtx::row_raw`]) as the entity, or two rows draw the same. The draws of
+/// a command when it runs depend on how many commands the system asked for the
+/// same issuer before it in the tick (ADR-010), so rows that share an issuer are
+/// not independent of each other in that.
+pub type DecideRowFn = fn(
+    &DecideCtx<'_>,
+    row: u32,
+    work: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError>;
+
+/// The most commands one row of a row system may ask for in one run.
+pub const ROW_COMMAND_LIMIT: u32 = 16;
+
+/// Key of the notification raised for a row that failed. Its parameters are
+/// `system` (the name) and `reason`; its subject is the row.
+pub const ROW_FAILED_NOTIFICATION: &str = "engine.row_failed";
+
+/// The most [`ROW_FAILED_NOTIFICATION`]s one run of one row system raises, for
+/// its first failing rows in row order. One bug fails every row alike, and the
+/// notification buffer is bounded: without a limit such a run would push the
+/// game's own notifications out of it.
+/// [`SystemCounters::row_errors`](crate::SystemCounters::row_errors) counts all
+/// the failed rows.
+pub const ROW_FAILED_NOTIFICATION_LIMIT: usize = 8;
+
+/// The work one row of a row system may do in one run, in units the game
+/// defines and counts (a candidate, a visited node). The limit is declared when
+/// the system is registered ([`SystemSpec::decide_each`]).
+///
+/// It counts only what the row spends: never time, cache hits or threads, so
+/// that where the work is cut off is the same in every run. Nothing stops a row
+/// that does not ask: the row checks what [`WorkBudget::spend`] says and leaves
+/// out the rest, in a fixed order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkBudget {
+    limit: u32,
+    used: u32,
+    truncated: bool,
+}
+
+impl WorkBudget {
+    pub(crate) fn new(limit: u32) -> WorkBudget {
+        WorkBudget {
+            limit,
+            used: 0,
+            truncated: false,
+        }
+    }
+
+    /// Takes `units` of the budget. `false`, with nothing taken and the row
+    /// counted as truncated, when fewer are left.
+    pub fn spend(&mut self, units: u32) -> bool {
+        if units > self.left() {
+            self.truncated = true;
+            return false;
+        }
+        self.used += units;
+        true
+    }
+
+    /// Marks the row as truncated: for a limit of its own that the row keeps and
+    /// that cut its work short.
+    pub fn truncate(&mut self) {
+        self.truncated = true;
+    }
+
+    /// The limit.
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// Units taken so far.
+    pub fn used(&self) -> u32 {
+        self.used
+    }
+
+    /// Units left.
+    pub fn left(&self) -> u32 {
+        self.limit - self.used
+    }
+
+    /// Whether something was cut off.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+/// How a row of a row system failed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RowFailure {
+    /// It returned an error.
+    #[error("{0}")]
+    Error(SystemError),
+    /// It panicked, with this message.
+    #[error("panicked: {0}")]
+    Panic(String),
+}
+
+/// What a row system runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowSystem {
+    pub(crate) table: &'static str,
+    work: u32,
+    run: DecideRowFn,
+}
+
+/// Why the run of a row system stopped.
+pub(crate) enum RowAbort {
+    /// The rows could not be listed.
+    System(SystemError),
+    /// In strict mode, a row failed.
+    Row { row: u32, failure: RowFailure },
+}
+
+impl RowSystem {
+    /// Runs the rows the slice of `ctx` owns, in slot order, and puts what each
+    /// emitted into `out`, together with what there is to count. A row that fails
+    /// leaves nothing but the count; in `strict` mode it ends the run.
+    fn run(&self, ctx: &DecideCtx<'_>, strict: bool, out: &mut EffectSink) -> Result<(), RowAbort> {
+        let rows = ctx
+            .snapshot
+            .as_world()
+            .any_table(self.table)
+            .ok_or(RowAbort::System(SystemError::Table(
+                TableAccessError::Missing { table: self.table },
+            )))?
+            .live_slot_list();
+        for (row, generation) in rows {
+            if !ctx.slice.contains(u64::from(row)) {
+                continue;
+            }
+            let mut work = WorkBudget::new(self.work);
+            let mut sink = out.row_sink(ROW_COMMAND_LIMIT);
+            let mut call = || {
+                catch_unwind(AssertUnwindSafe(|| {
+                    (self.run)(ctx, row, &mut work, &mut sink)
+                }))
+            };
+            // In strict mode a failure ends the run, and on a worker the whole
+            // phase runs again on the caller's thread, which reports the panic.
+            // Otherwise the row is not run again: report it where it happens.
+            let ran = if strict { call() } else { report_panics(call) };
+            out.tally.decisions += 1;
+            out.tally.truncated += u64::from(work.is_truncated() || sink.cut());
+            let failure = match ran {
+                Ok(Ok(())) => {
+                    out.append_row(sink);
+                    continue;
+                }
+                Ok(Err(error)) => RowFailure::Error(error),
+                Err(payload) => RowFailure::Panic(panic_message(payload.as_ref())),
+            };
+            out.tally.errors += 1;
+            if out.tally.reported.len() < ROW_FAILED_NOTIFICATION_LIMIT {
+                out.tally.reported.push(FailedRow {
+                    table: self.table,
+                    raw: (u64::from(generation) << 32) | u64::from(row),
+                    failure: failure.clone(),
+                });
+            }
+            if strict {
+                return Err(RowAbort::Row { row, failure });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The text a panic was raised with.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned())
+}
+
 /// Function of an exclusive system.
 pub type ExclusiveFn = fn(&mut ApplyCtx<'_>) -> Result<(), SystemError>;
 
@@ -440,8 +658,33 @@ pub enum Phase {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SystemFn {
-    Decide(DecideFn),
+    Decide(DecideRun),
     Exclusive(ExclusiveFn),
+}
+
+/// The two shapes of a decide system.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DecideRun {
+    Whole(DecideFn),
+    Rows(RowSystem),
+}
+
+impl DecideRun {
+    /// Runs the system into `out`. See [`RowSystem::run`] for `strict`.
+    pub(crate) fn run(
+        &self,
+        ctx: &DecideCtx<'_>,
+        strict: bool,
+        out: &mut EffectSink,
+    ) -> Result<(), RowAbort> {
+        match self {
+            DecideRun::Whole(run) => {
+                out.tally.decisions = 1;
+                run(ctx, out).map_err(RowAbort::System)
+            }
+            DecideRun::Rows(rows) => rows.run(ctx, strict, out),
+        }
+    }
 }
 
 /// A system to register: its name, schedule, declared access and function.
@@ -465,7 +708,27 @@ impl SystemSpec {
             name,
             schedule,
             access,
-            run: SystemFn::Decide(run),
+            run: SystemFn::Decide(DecideRun::Whole(run)),
+        }
+    }
+
+    /// A decide system that runs once for every live row of the table of type `T`
+    /// that its slice owns (by slot index), each with `work` units of budget; see
+    /// the [module docs](self). `access` must declare `T`, and `access.writes()`
+    /// are the tables the effects may write.
+    pub fn decide_each<T: Table>(
+        name: &'static str,
+        schedule: Schedule,
+        access: Access,
+        work: u32,
+        run: DecideRowFn,
+    ) -> SystemSpec {
+        let table = T::table_meta().name;
+        SystemSpec {
+            name,
+            schedule,
+            access,
+            run: SystemFn::Decide(DecideRun::Rows(RowSystem { table, work, run })),
         }
     }
 
@@ -502,6 +765,14 @@ pub enum RegistryError {
     /// The name hashes to a [`SystemKey`] the engine keeps for itself.
     #[error("system `{0}` has a key the engine reserves; rename it")]
     ReservedKey(&'static str),
+    /// A row system does not declare the table whose rows it runs over.
+    #[error("system `{name}` runs over the rows of `{table}`, which it does not declare")]
+    UndeclaredRowTable {
+        /// The system.
+        name: &'static str,
+        /// The table.
+        table: &'static str,
+    },
     /// The access declaration is contradictory.
     #[error("system `{name}`: {source}")]
     Access {
@@ -617,6 +888,14 @@ impl SystemRegistry {
         access
             .validate()
             .map_err(|source| RegistryError::Access { name, source })?;
+        if let SystemFn::Decide(DecideRun::Rows(rows)) = run
+            && !access.can_read(rows.table)
+        {
+            return Err(RegistryError::UndeclaredRowTable {
+                name,
+                table: rows.table,
+            });
+        }
         schedule
             .validate()
             .map_err(|source| RegistryError::Schedule { name, source })?;
