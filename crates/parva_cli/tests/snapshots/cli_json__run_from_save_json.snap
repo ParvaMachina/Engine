@@ -57,6 +57,7 @@ expression: value
       "ticks": 40
     },
     "planned": null,
+    "row_failures": [],
     "scenario": "",
     "seed": 7,
     "start": "save",

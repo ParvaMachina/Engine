@@ -14,7 +14,11 @@
 //! - [`budget`]: work counted in candidates, visited nodes, route searches and
 //!   orders, never in time;
 //! - [`confirm`]: how a command says it went through, which is what tells a
-//!   refused order from an accepted one.
+//!   refused order from an accepted one;
+//! - [`trace`]: why an actor decided as it did. Every turn tells the causality
+//!   log what it looked at and chose, and a [`DecisionTracer`] installed as the
+//!   probe captures one actor's candidates, score trees and knowledge ages as
+//!   they are worked out.
 //!
 //! # Wiring a game
 //!
@@ -54,6 +58,7 @@ mod effects;
 pub mod profile;
 mod score;
 pub mod tables;
+pub mod trace;
 pub mod turn;
 
 pub use budget::{Budget, Limits, Usage};
@@ -67,6 +72,7 @@ pub use tables::{
     AiGoal, AiGoalId, AiGoalTable, AiMemory, AiMemoryId, AiMemoryTable, GOAL_KIND_IDS, Goal,
     MAX_GOALS, MAX_MEMORIES, MEMORY_KEY_IDS, Memory, access, add_tables, row_ref_columns,
 };
+pub use trace::{CandidateTrace, DecisionTracer, KnowledgeRead, TurnKind, TurnTrace};
 pub use turn::{
     ActionOffer, ActionOffers, Choice, GoalOffer, GoalOffers, Operator, Progress, Ranked, Stage,
     Strategist, Turn, TurnReport, Verdict, operation, strategy,

@@ -20,7 +20,8 @@ use parva_watch::{Poller, Watcher};
 
 use super::run::{
     AutosaveOut, Completed, Failed, ReloadErrorOut, SaveFailureOut, SavedFileOut, SwapOut,
-    SwappedContent, TraceRecorder, WatchOut, attach_bundle, tick_code,
+    SwappedContent, TraceRecorder, WatchOut, add_row_failures, attach_bundle, row_failures,
+    tick_code,
 };
 use super::settings::Settings;
 use super::{ContentArgs, DiagnosticOut, content_layers, hex32, path_text};
@@ -249,8 +250,10 @@ pub(super) fn execute(
     while done < run.ticks && !host.is_halted() {
         if let Some(reload) = &mut reload
             && reload.changes.try_recv().is_ok()
+            && let Err(mut error) = reload.apply(&mut host)
         {
-            reload.apply(&mut host).map_err(fail)?;
+            add_row_failures(&mut error, &row_failures(host.sim()));
+            return Err(fail(error));
         }
         let frame = host.frame(Duration::ZERO);
         if frame.ticks_run == 0 {
@@ -288,13 +291,16 @@ pub(super) fn execute(
         if let Some(bundle) = host.view().take_crash_report() {
             attach_bundle(&mut error, bundle.map_err(|problem| problem.to_string()));
         }
+        add_row_failures(&mut error, &row_failures(host.sim()));
         return Err(Box::new(Failed { error, replay }));
     }
     if done < run.ticks {
-        return Err(fail(CliError::new(
+        let mut error = CliError::new(
             codes::INTERNAL,
             format!("the host stopped after {done} of {} tick(s)", run.ticks),
-        )));
+        );
+        add_row_failures(&mut error, &row_failures(host.sim()));
+        return Err(fail(error));
     }
     let (autosave, exit_save_error) = match saves {
         Some(saves) => {

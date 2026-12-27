@@ -16,12 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
+use parva_ai::DecisionTracer;
 use parva_rules::{EventTracer, Moment, Watch};
 use parva_save::{Expect, Limits, load_save};
 use parva_sim::{Sim, World};
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::explain_actor::{ActorSpec, Watched};
 use super::playback::Player;
 use super::replay::prepare;
 use super::run::MAX_TICKS;
@@ -29,6 +31,11 @@ use super::{ContentArgs, hash, path_text, read_file, save_error};
 use crate::codes;
 use crate::game::Game;
 use crate::output::CliError;
+
+/// The records each ring of the causality log keeps while an actor is explained:
+/// enough for the decisions of two ticks of a game with many actors, so that the
+/// ones asked about are not pushed out before the replay stops.
+const ACTOR_LOG_CAPACITY: usize = 1 << 18;
 
 /// Which file a state is read from, and how far to play it.
 #[derive(Args, Clone, Debug)]
@@ -78,6 +85,10 @@ pub(crate) struct Observers {
     pub(crate) causality: bool,
     /// Trace the content events of the last tick played, and the watched one.
     pub(crate) events: Option<Option<Watch>>,
+    /// Watch the decisions of this actor. The tick asked for is then the one of
+    /// the decision, and the replay is played past it far enough to see what
+    /// became of its orders.
+    pub(crate) actor: Option<ActorSpec>,
 }
 
 /// What a state holds: the world of a save, or the simulation a replay was played in.
@@ -99,6 +110,8 @@ pub(crate) struct State {
     pub(crate) game_id: String,
     /// What followed the content events while a replay was played.
     tracer: Option<Arc<EventTracer>>,
+    /// The actor watched while a replay was played.
+    watched: Option<Watched>,
 }
 
 /// The magic of a save file.
@@ -146,6 +159,11 @@ impl State {
         self.tracer.as_deref()
     }
 
+    /// The actor the replay was played to explain, if it was asked for.
+    pub(crate) fn watched(&self) -> Option<&Watched> {
+        self.watched.as_ref()
+    }
+
     /// The tick of the state.
     pub(crate) fn tick(&self) -> u64 {
         self.world().tick()
@@ -180,7 +198,10 @@ impl State {
         let head = peek_magic(&args.file)?;
         if &head == MAGIC_SAVE {
             let bytes = read_file(&args.file, limits.max_file_len)?;
-            return State::from_save(game, &args.file, bytes, args.tick, &limits);
+            // With an actor the tick names a decision, which a save has none
+            // of: that is what to say, not that the save is at another tick.
+            let tick = args.tick.filter(|_| observers.actor.is_none());
+            return State::from_save(game, &args.file, bytes, tick, &limits);
         }
         if &head != MAGIC_REPLAY {
             return Err(CliError::new(
@@ -232,6 +253,7 @@ impl State {
             span: (at, at),
             game_id: save.header.game_id,
             tracer: None,
+            watched: None,
         })
     }
 
@@ -242,7 +264,26 @@ impl State {
     ) -> Result<State, CliError> {
         let prepared = prepare(game, &args.file, &args.content, args.ignore_identity)?;
         let (start, end) = (prepared.replay.start_tick, prepared.replay.end_tick);
-        let target = args.tick.unwrap_or(end);
+        let target = match &observers.actor {
+            // A decision of tick `t` is taken while playing it, and its orders
+            // run at the boundary of the next one.
+            Some(_) => {
+                if let Some(tick) = args.tick
+                    && (tick < start || tick >= end)
+                {
+                    return Err(tick_out_of_range(
+                        &args.file,
+                        tick,
+                        start,
+                        end.saturating_sub(1),
+                        "a decision can be explained for a tick the replay plays",
+                    ));
+                }
+                args.tick
+                    .map_or(end, |tick| tick.saturating_add(2).min(end))
+            }
+            None => args.tick.unwrap_or(end),
+        };
         if target < start || target > end {
             return Err(tick_out_of_range(
                 &args.file,
@@ -268,7 +309,47 @@ impl State {
         if let Some(tracer) = &tracer {
             player.sim.set_probe(Some(tracer.clone()));
         }
+        let mut watched = match &observers.actor {
+            Some(spec) => {
+                let table = spec.table_in(&player.sim)?;
+                let tracer = Arc::new(DecisionTracer::new(table, spec.row, args.tick));
+                player.sim.set_causality(Some(ACTOR_LOG_CAPACITY));
+                player.sim.set_probe(Some(tracer.clone()));
+                // A row that fails is something to explain, not to stop at.
+                player.sim.set_strict(false);
+                Some(Watched {
+                    table,
+                    row: spec.row,
+                    tick: args.tick,
+                    decided: Vec::new(),
+                    tracer,
+                })
+            }
+            None => None,
+        };
+        if let Some(watched) = &mut watched {
+            while player.sim.tick() < target {
+                player.step()?;
+                watched.note(&player.sim);
+            }
+        }
         player.play_to(target)?;
+        // The last decision of the actor was asked for and the ring let go of it:
+        // play again, to that tick. With a tick given this does not happen again.
+        if let Some(tick) = watched
+            .as_ref()
+            .and_then(|watched| watched.pushed_out(&player.sim))
+        {
+            let nearer = StateArgs {
+                tick: Some(tick),
+                ..args.clone()
+            };
+            let observers = Observers {
+                actor: observers.actor.clone(),
+                ..Observers::default()
+            };
+            return State::from_replay(game, &nearer, observers);
+        }
         Ok(State {
             kind: SourceKind::Replay,
             file: args.file.clone(),
@@ -276,6 +357,7 @@ impl State {
             span: (start, end),
             game_id: game.id().to_owned(),
             tracer,
+            watched,
         })
     }
 

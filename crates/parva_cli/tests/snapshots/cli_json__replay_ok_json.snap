@@ -37,6 +37,7 @@ expression: value
       "game_version": "0.1.0",
       "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909"
     },
+    "row_failures": [],
     "seed": 7,
     "start": "scenario",
     "start_tick": 0,

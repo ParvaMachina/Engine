@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use parva_cli::game::SetupFinding;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
@@ -16,8 +17,8 @@ use parva_save::TableRegistry;
 use parva_sim::{
     Access, ApplyCtx, ByteReader, CanonWriter, Command, ContentSwap, DayCalendar, DecideCtx,
     DecodeError, Denial, DenialValue, Effect, EffectSink, EventHandler, EventKind, Fx, Issuer,
-    Reflect, Resource, RowId, Schedule, Sim, Snapshot, SystemError, SystemSpec, Table, Verifiable,
-    World,
+    Reflect, Resource, RowId, Schedule, Sim, SimConfig, Snapshot, SystemError, SystemSpec, Table,
+    Verifiable, WorkBudget, World,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -26,6 +27,10 @@ use serde::Deserialize;
 pub const MAX_INCOME: i64 = 1_000;
 pub const GLITCH_TICK: u64 = 40;
 pub const PANIC_TICK: u64 = 40;
+/// The rows of [`TestGame::crowd`], each decided for every tick.
+pub const CROWD: u32 = 20_000;
+/// The panics [`TestGame::bad_row`] raised on a worker thread.
+pub static WORKER_PANICS: AtomicU32 = AtomicU32::new(0);
 /// Bytes [`TestGame::leak`] loses every tick.
 const LEAK_BYTES: usize = 2 << 10;
 /// The tick from which the broken cache of [`TestGame::broken_cache`] is wrong.
@@ -38,6 +43,13 @@ pub struct Region {
     pub income: Fx,
     pub wealth: Fx,
     pub open: bool,
+}
+
+/// Only in [`TestGame::crowd`].
+#[derive(Table)]
+#[table(name = "resident", id = ResidentId, kind = Static)]
+pub struct Resident {
+    pub age: u32,
 }
 
 #[derive(Table)]
@@ -133,6 +145,16 @@ pub struct TestGame {
     pub bounded_log: bool,
     /// A system leaks memory every day; the state does not know of it.
     pub leak: bool,
+    /// A row system panics for one region every day, and the build is not
+    /// strict: the run goes on. Its work goes to the worker threads even when
+    /// it is little.
+    pub bad_row: bool,
+    /// The build with [`bad_row`](Self::bad_row) is strict after all: the first
+    /// failed row stops the run.
+    pub strict_rows: bool,
+    /// Two row systems: one over [`CROWD`] residents every tick, and one over
+    /// the regions that runs in tick 0 and not again for a long while.
+    pub crowd: bool,
 }
 
 pub struct Gift {
@@ -244,6 +266,33 @@ fn ask(_ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     Ok(())
 }
 
+fn bad_row(
+    _ctx: &DecideCtx<'_>,
+    row: u32,
+    _work: &mut WorkBudget,
+    _out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    if row != 1 {
+        return Ok(());
+    }
+    let on_worker = std::thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with(parva_sim::WORKER_THREAD_PREFIX));
+    if on_worker {
+        WORKER_PANICS.fetch_add(1, Ordering::SeqCst);
+    }
+    panic!("the test game has a bad row");
+}
+
+fn idle_row(
+    _ctx: &DecideCtx<'_>,
+    _row: u32,
+    _work: &mut WorkBudget,
+    _out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    Ok(())
+}
+
 fn leak(_ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
     // Written, so that the pages are resident.
     std::hint::black_box(Box::leak(vec![1u8; LEAK_BYTES].into_boxed_slice()));
@@ -273,7 +322,7 @@ fn rules_schema() -> Schema {
 }
 
 impl TestGame {
-    fn world(content: &ContentDb, scenario: &str) -> Result<World, BoxError> {
+    fn world(&self, content: &ContentDb, scenario: &str) -> Result<World, BoxError> {
         let start_wealth = match scenario {
             "default" => Fx::ZERO,
             "rich" => Fx::from_int(100),
@@ -303,6 +352,15 @@ impl TestGame {
         let mut world = World::new();
         world.insert(regions)?;
         world.insert(ledgers)?;
+        if self.crowd {
+            let mut residents = ResidentTable::new();
+            for age in 0..CROWD {
+                residents
+                    .insert(Resident { age })
+                    .ok_or("the resident table is full")?;
+            }
+            world.insert(residents)?;
+        }
         Ok(world)
     }
 }
@@ -340,6 +398,9 @@ impl Game for TestGame {
             .register::<LedgerTable>()?;
         if self.tracked {
             registry.declare_content_kind("region")?;
+        }
+        if self.crowd {
+            registry.register::<ResidentTable>()?;
         }
         Ok(registry)
     }
@@ -382,10 +443,40 @@ impl Game for TestGame {
         start: SimStart<'_>,
     ) -> Result<Sim, BoxError> {
         let world = match start {
-            SimStart::New { scenario } => TestGame::world(content, scenario)?,
+            SimStart::New { scenario } => self.world(content, scenario)?,
             SimStart::Loaded { world } => world,
         };
         let mut builder = parva_sim::SimBuilder::new(Arc::new(DayCalendar)).seed(seed);
+        if self.bad_row {
+            builder = builder.config(SimConfig {
+                seed,
+                strict: self.strict_rows,
+                ..SimConfig::default()
+            });
+            builder.add_system(SystemSpec::decide_each::<RegionTable>(
+                "bad_row",
+                Schedule::daily(),
+                Access::new().read::<RegionTable>(),
+                1,
+                bad_row,
+            ))?;
+        }
+        if self.crowd {
+            builder.add_system(SystemSpec::decide_each::<ResidentTable>(
+                "census",
+                Schedule::daily(),
+                Access::new().read::<ResidentTable>(),
+                0,
+                idle_row,
+            ))?;
+            builder.add_system(SystemSpec::decide_each::<RegionTable>(
+                "council",
+                Schedule::every(1_000),
+                Access::new().read::<RegionTable>(),
+                0,
+                idle_row,
+            ))?;
+        }
         builder.resource(Arc::new(Tuning::of(content)))?;
         builder.add_system(SystemSpec::decide(
             "earn",
@@ -441,6 +532,9 @@ impl Game for TestGame {
         let mut sim = builder.build(world)?;
         if self.bounded_log {
             sim.set_command_log_limit(Some(1));
+        }
+        if self.bad_row {
+            sim.set_dispatch_threshold(0);
         }
         Ok(sim)
     }

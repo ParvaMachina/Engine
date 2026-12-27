@@ -736,7 +736,8 @@ fn every_flag_a_tool_passes_is_a_flag_of_its_command() {
             "explain",
             json!({
                 "file": file, "expr": "e", "scopes": ["region=0"], "cell": "c", "decisions": true,
-                "event": "v", "tick": 1, "content": content, "ignore_identity": true,
+                "event": "v", "actor": "a=0", "tick": 1, "content": content,
+                "ignore_identity": true,
             }),
         ),
         (

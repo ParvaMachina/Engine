@@ -273,6 +273,12 @@ pub const STATE_NEEDS_REPLAY: ErrorCode = entry(
     exit::USAGE,
     "the option needs a replay to play (a save holds one state and no history)",
 );
+/// An actor that made no decision at the tick asked about.
+pub const STATE_NO_DECISION: ErrorCode = entry(
+    "state.no_decision",
+    exit::USAGE,
+    "the actor made no decision at the tick asked for; `details.decided_ticks` lists the latest ticks before it in which it did",
+);
 /// A tick the file does not span.
 pub const STATE_TICK_RANGE: ErrorCode = entry(
     "state.tick_out_of_range",
@@ -364,6 +370,7 @@ pub const CATALOGUE: &[ErrorCode] = &[
     SIM_FAILED,
     SIM_UNDECLARED_EVENT_ACCESS,
     STATE_NEEDS_REPLAY,
+    STATE_NO_DECISION,
     STATE_TICK_RANGE,
     SWAP_BIND_FAILED,
     SWAP_BUILD_FAILED,

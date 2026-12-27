@@ -135,6 +135,7 @@ expression: value
         "runs": 200
       }
     ],
+    "row_failures": [],
     "scenario": "default",
     "seed": 7,
     "systems": [

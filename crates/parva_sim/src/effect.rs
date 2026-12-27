@@ -26,6 +26,7 @@ use parva_det::RngStream;
 use parva_det::rng::mix64;
 
 use crate::calendar::{Date, TickInfo};
+use crate::causality::{AiDecision, DecisionNote};
 use crate::command::{Command, DynCommand, Issuer};
 use crate::events::{EventAccessError, EventHandle, EventHandlers, EventKind};
 use crate::notify::{Notes, Notification};
@@ -217,6 +218,8 @@ pub(crate) struct Tally {
     /// The first of them, up to
     /// [`ROW_FAILED_NOTIFICATION_LIMIT`](crate::ROW_FAILED_NOTIFICATION_LIMIT).
     pub(crate) reported: Vec<FailedRow>,
+    /// What each row decided, for the causality log; empty when it is off.
+    pub(crate) records: Vec<AiDecision>,
 }
 
 /// What a decide system emitted in one run.
@@ -237,6 +240,10 @@ pub struct EffectSink {
     command_limit: Option<u32>,
     /// Whether a command was left out for the limit.
     cut: bool,
+    /// What the row says of its decision; `None` while nothing records it.
+    note: Option<Box<DecisionNote>>,
+    /// Whether the row asked for its note.
+    noted: bool,
     pub(crate) tally: Tally,
 }
 
@@ -249,6 +256,8 @@ impl EffectSink {
             commands: Vec::new(),
             command_limit: None,
             cut: false,
+            note: None,
+            noted: false,
             tally: Tally::default(),
         }
     }
@@ -259,6 +268,7 @@ impl EffectSink {
         EffectSink {
             next_seq: self.next_seq,
             command_limit: Some(command_limit),
+            note: self.note.as_ref().map(|_| Box::default()),
             ..EffectSink::new(self.system)
         }
     }
@@ -268,6 +278,40 @@ impl EffectSink {
         self.next_seq = row.next_seq;
         self.pending.append(&mut row.pending);
         self.commands.append(&mut row.commands);
+    }
+
+    /// Keeps what the rows say of their decisions: the causality log is on.
+    pub(crate) fn record_decisions(&mut self) {
+        self.note = Some(Box::default());
+    }
+
+    /// Whether decisions are recorded.
+    pub(crate) fn records_decisions(&self) -> bool {
+        self.note.is_some()
+    }
+
+    /// Where a row says how it decided, for the
+    /// [causality log](crate::causality); `None` when nothing records it, and the
+    /// row then need not work it out. What is written here changes nothing of the
+    /// simulation, and only a [row system](crate::SystemSpec::decide_each) is
+    /// recorded.
+    pub fn decision_note(&mut self) -> Option<&mut DecisionNote> {
+        self.noted = true;
+        self.note.as_deref_mut()
+    }
+
+    /// The note the row wrote, when it asked for one.
+    pub(crate) fn take_note(&mut self) -> Option<DecisionNote> {
+        let note = self.note.as_deref_mut().map(std::mem::take);
+        note.filter(|_| self.noted)
+    }
+
+    /// The commands asked for so far (of this row, in a row system), oldest
+    /// first: issuer, kind and canonical payload.
+    pub fn asked(&self) -> impl Iterator<Item = (Issuer, &'static str, &[u8])> + '_ {
+        self.commands
+            .iter()
+            .map(|command| (command.issuer, command.kind, command.payload.as_slice()))
     }
 
     /// Whether the command limit left a command out.

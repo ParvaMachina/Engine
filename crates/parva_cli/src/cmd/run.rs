@@ -285,6 +285,64 @@ pub struct RunResult {
     pub watch: Option<WatchOut>,
     /// The saves written; present only with `--autosave`.
     pub autosave: Option<AutosaveOut>,
+    /// The row systems with rows that failed and were left out of their tick;
+    /// empty when none did. Only a simulation that is not strict goes on after
+    /// such a row.
+    pub row_failures: Vec<RowFailuresOut>,
+}
+
+/// The failed rows of one row system.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RowFailuresOut {
+    /// The system.
+    pub system: String,
+    /// Runs of a row that failed, over the ticks the command played.
+    pub rows: u64,
+}
+
+/// The failed rows of `sim`, by system in the order they are registered.
+pub(crate) fn row_failures(sim: &Sim) -> Vec<RowFailuresOut> {
+    sim.systems()
+        .iter()
+        .filter_map(|system| {
+            let index = usize::try_from(system.id()).ok()?;
+            let rows = sim.counters().get(index)?.row_errors;
+            (rows > 0).then(|| RowFailuresOut {
+                system: system.name().to_owned(),
+                rows,
+            })
+        })
+        .collect()
+}
+
+/// Says on the error of a command that played ticks, and has no result to say it
+/// in, which rows failed until then: `details.row_failures`, an empty list when
+/// none did, and the end of the message, which is all the text form prints.
+pub(crate) fn add_row_failures(error: &mut CliError, failures: &[RowFailuresOut]) {
+    if !failures.is_empty() {
+        let listed: Vec<String> = failures
+            .iter()
+            .map(|failure| format!("{} of `{}`", failure.rows, failure.system))
+            .collect();
+        error.message.push_str(&format!(
+            "; row runs that failed until then: {}",
+            listed.join(", ")
+        ));
+    }
+    let details = error.details.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(details) = details.as_object_mut() {
+        details.insert("row_failures".to_owned(), serde_json::json!(failures));
+    }
+}
+
+/// The lines of the text form that say which rows failed.
+pub(crate) fn render_row_failures(failures: &[RowFailuresOut], text: &mut String) {
+    for failure in failures {
+        text.push_str(&format!(
+            "\nrow failures: {}: {} row run(s) failed",
+            failure.system, failure.rows
+        ));
+    }
 }
 
 /// What a `--dry-run` would do.
@@ -421,6 +479,7 @@ impl Render for RunResult {
                 system.name, system.stage, system.p50_ns, system.p99_ns, system.runs
             ));
         }
+        render_row_failures(&self.row_failures, &mut text);
         if let Some(chunks) = &self.metrics.chunks {
             text.push_str(&format!(
                 "\nchunks changed per tick: p50 {}, p99 {}, max {} of {}",
@@ -651,9 +710,16 @@ pub(crate) fn attach_bundle(error: &mut CliError, bundle: Result<CrashBundle, St
 
 /// Runs `run`.
 pub fn run(game: &dyn Game, args: &RunArgs, log_level: LogLevel) -> Done<RunResult> {
-    match prepare_and_execute(game, args, log_level) {
+    // The failed rows of a run that played its ticks, for what fails after them.
+    let mut played = None;
+    match prepare_and_execute(game, args, log_level, &mut played) {
         Ok(result) => Done::ok(result),
-        Err(error) => Done::failed(error),
+        Err(mut error) => {
+            if let Some(failures) = played {
+                add_row_failures(&mut error, &failures);
+            }
+            Done::failed(error)
+        }
     }
 }
 
@@ -662,6 +728,7 @@ fn prepare_and_execute(
     game: &dyn Game,
     args: &RunArgs,
     log_level: LogLevel,
+    played: &mut Option<Vec<RowFailuresOut>>,
 ) -> Result<RunResult, CliError> {
     let settings = settings::resolve(game, &args.settings)?;
     let requested: Vec<(&'static str, &Path)> = [
@@ -675,9 +742,9 @@ fn prepare_and_execute(
     let planned = outputs::check(&requested, args.force)?;
     if args.dry_run {
         // No log file either: a dry run writes nothing.
-        return execute(game, args, &settings, Some(planned));
+        return execute(game, args, &settings, Some(planned), played);
     }
-    settings.with_log(log_level, || execute(game, args, &settings, None))?
+    settings.with_log(log_level, || execute(game, args, &settings, None, played))?
 }
 
 /// Where a run starts and what a replay of it must start from.
@@ -840,6 +907,7 @@ fn execute_plain(
                     });
                 attach_bundle(&mut error, bundle);
             }
+            add_row_failures(&mut error, &row_failures(&sim));
             Err(Box::new(Failed {
                 error,
                 replay: args
@@ -891,6 +959,7 @@ fn execute(
     args: &RunArgs,
     settings: &Settings,
     planned: Option<Vec<PlannedFile>>,
+    played: &mut Option<Vec<RowFailuresOut>>,
 ) -> Result<RunResult, CliError> {
     // The content files are noted before they are read, so that a change made
     // while the run starts is not missed.
@@ -1000,6 +1069,7 @@ fn execute(
         }
     };
 
+    *played = Some(row_failures(&sim));
     let mut files = Vec::new();
     // A replay the run cannot give is reported once the other files are
     // written: the run itself ended well, and its state must not be lost.
@@ -1083,6 +1153,7 @@ fn execute(
         }),
         watch,
         autosave,
+        row_failures: row_failures(&sim),
     })
 }
 

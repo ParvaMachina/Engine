@@ -205,6 +205,9 @@ pub struct Knobs {
     pub ghost: bool,
     /// The game's ceilings, when not [`Limits::DEFAULT`].
     pub limits: Option<Limits>,
+    /// The row function opens the gate of bed 0 itself, after its operation
+    /// turn: an order no candidate gave.
+    pub nudge: bool,
 }
 
 impl parva_sim::Resource for Knobs {
@@ -456,7 +459,11 @@ fn operation_row(
     work: &mut WorkBudget,
     out: &mut EffectSink,
 ) -> Result<(), SystemError> {
-    turn_of(ctx, row, work, out, false)
+    turn_of(ctx, row, work, out, false)?;
+    if ctx.resource::<Knobs>()?.nudge {
+        out.command(Issuer(row), Open { bed: 0 });
+    }
+    Ok(())
 }
 
 /// Every bed dries by five each tick.
@@ -664,6 +671,7 @@ impl Garden {
                 one_can: false,
                 ghost: false,
                 limits: None,
+                nudge: false,
             },
             strategy: Schedule::every(8).staggered().starting_after(1),
             operation: Schedule::every(4).staggered().starting_after(1),
@@ -698,6 +706,11 @@ impl Garden {
     }
 
     pub fn sim(&self) -> Sim {
+        self.builder().build(self.world()).unwrap()
+    }
+
+    /// The game without its world.
+    pub fn builder(&self) -> SimBuilder {
         let mut builder = SimBuilder::new(Arc::new(DayCalendar)).config(SimConfig {
             strict: true,
             ..SimConfig::default()
@@ -751,7 +764,7 @@ impl Garden {
             .unwrap()
             .register_command::<Retire>()
             .unwrap();
-        builder.build(self.world()).unwrap()
+        builder
     }
 
     /// A simulation with a journal of its turns.

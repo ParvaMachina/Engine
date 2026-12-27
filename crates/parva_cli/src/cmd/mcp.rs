@@ -816,7 +816,10 @@ struct ExplainArguments {
     decisions: Option<bool>,
     /// Why this content event did or did not happen.
     event: Option<String>,
-    /// For a replay: the tick to play to (default its end).
+    /// What was decided for this actor, `slot` or `table=slot`.
+    actor: Option<String>,
+    /// For a replay: the tick to play to (default its end); with `actor`, the
+    /// tick of the decision (default the last one it decided in).
     tick: Option<u64>,
     /// Content layer directories a replay is built from.
     content: Option<Vec<String>>,
@@ -1063,6 +1066,7 @@ fn explain(
     call.text("--cell", arguments.cell);
     call.switch("--decisions", arguments.decisions);
     call.text("--event", arguments.event);
+    call.text("--actor", arguments.actor);
     call.number("--tick", arguments.tick);
     call.layers(&shared.area, "--content", arguments.content)?;
     call.switch("--ignore-identity", arguments.ignore_identity);
@@ -1277,8 +1281,8 @@ pub fn server(arguments: &McpArgs, launcher: Launcher) -> Result<Server, CliErro
         (
             "explain_state",
             read,
-            "Explain an expression, a cell, the decisions of a tick or an event of a save or a \
-             replay.",
+            "Explain an expression, a cell, the decisions of a tick or of an actor, or an event \
+             of a save or a replay.",
         ),
         explain,
     )?;

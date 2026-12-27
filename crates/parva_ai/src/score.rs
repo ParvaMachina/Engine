@@ -1,6 +1,8 @@
 //! What a score expression reads: what the actor knows, and the numbers the game
 //! worked out for the candidate.
 
+use std::cell::RefCell;
+
 use parva_det::Fx;
 use parva_rules::{ColumnRef, Ctx, DataSource, KnownData, Moment, Program, Value};
 
@@ -10,6 +12,8 @@ pub(crate) struct Scoring<'a> {
     pub(crate) known: KnownData<'a, 'a>,
     pub(crate) feature_table: Option<&'static str>,
     pub(crate) features: &'a [(&'static str, Fx)],
+    /// Where the cells read are written down, when the turn is watched.
+    pub(crate) reads: Option<&'a RefCell<Vec<(ColumnRef, u32)>>>,
 }
 
 impl DataSource for Scoring<'_> {
@@ -20,6 +24,9 @@ impl DataSource for Scoring<'_> {
                 .iter()
                 .find(|(name, _)| *name == column.column)
                 .map(|(_, value)| Value::Fx(*value));
+        }
+        if let Some(reads) = self.reads {
+            reads.borrow_mut().push((column, row));
         }
         self.known.read(column, row)
     }

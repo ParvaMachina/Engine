@@ -66,6 +66,7 @@ In text mode a failure prints `error[<code>]: <message>` to stderr. In JSON mode
 | `sim.failed` | `1` (failure) | a tick returned an error or panicked; the simulation halted |
 | `sim.undeclared_event_access` | `1` (failure) | with `--shuffle-order`, a system schedules, publishes or cancels events without declaring it, so its order cannot be shuffled safely |
 | `state.needs_replay` | `2` (usage) | the option needs a replay to play (a save holds one state and no history) |
+| `state.no_decision` | `2` (usage) | the actor made no decision at the tick asked for; `details.decided_ticks` lists the latest ticks before it in which it did |
 | `state.tick_out_of_range` | `2` (usage) | the requested tick is outside the range the file spans, or too many ticks away for a command to play |
 | `swap.bind_failed` | `4` (content) | the game could not make resources of the changed content |
 | `swap.build_failed` | `4` (content) | changed content did not build, so the run kept the old content |
@@ -81,7 +82,7 @@ Notes:
 - `usage.invalid_arguments` is also what a command line that does not parse becomes in JSON mode: the `command` field names the command it was aimed at, or `parse` when none could be told.
 - `bench.budget_exceeded` and `content.invalid` come with a `result` that holds what was measured or found.
 - `replay.diverged` and `replay.commands_differ` mean the replay did not reproduce. `sandbox bisect` is the tool that finds out where; bisect itself exits `0` when it finds a divergence, because that is its result.
-- `query.invalid_expression` carries `details.rule_code` (a `rules.*` code), `message`, `line` and `column` of the offending part of the expression; `query.rejected` and `state.tick_out_of_range` name what was refused.
+- `query.invalid_expression` carries `details.rule_code` (a `rules.*` code), `message`, `line` and `column` of the offending part of the expression; `query.rejected` and `state.tick_out_of_range` name what was refused. `state.no_decision` comes from `explain --actor` and carries `details.table`, `details.row`, `details.tick` (`null` when none was given) and `details.decided_ticks`.
 - `state.needs_replay` and `state.tick_out_of_range` come from the commands that read a state (`inspect`, `query`, `diff`, `explain`): a save is one state at one tick, a replay is played to the tick asked for, and never more than `4000000` ticks (the most `run --ticks` accepts; `bisect` holds the same ceiling).
 - `replay.log_incomplete` comes from `run --replay-out` of a game that bounds its command log (`SimConfig::command_log_limit`) once records have dropped out: no replay file is written, and a failed run reports it in `details.replay_error`.
 - `replay.swap_failed` is a replay of a run that swapped content (a development run) whose swap cannot be redone here: the replay was recorded without the content bundle, the bundle does not build, or the game does not bind content (`Game::bind_content`). A panic inside `bind_content` is the game's bug and is `game.panicked`, not this.

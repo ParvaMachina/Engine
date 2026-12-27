@@ -27,12 +27,15 @@
 //! the goal kind or action, then by target row (no target first, then slot), and
 //! last by the order they were offered in.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 use parva_det::{Fx, RngStream};
-use parva_rules::{DataSource, KnownData};
+use parva_rules::{ColumnRef, Ctx, DataSource, ExplainNode, KnownData};
 use parva_sim::{
-    ActorView, DecideCtx, EffectSink, RawRef, RowId, SystemError, TaggedRow, WorkBudget,
+    ActorView, AiOrder, ChosenOption, DecideCtx, EffectSink, RawRef, RowId, Source, SystemError,
+    TaggedRow, WorkBudget,
 };
 
 use crate::budget::{Budget, Limits, Usage};
@@ -40,6 +43,7 @@ use crate::effects::{Advance, Prune, Remember, SetGoals, Wanted};
 use crate::profile::{Binding, Confirm, Profile};
 use crate::score::{Rule, Scoring};
 use crate::tables::{AiGoalTable, AiMemoryTable, Goal, MAX_GOALS, Memory};
+use crate::trace::{CandidateTrace, DecisionTracer, KnowledgeRead, TurnKind, TurnTrace};
 
 /// Where the work towards a goal stands. The game says what each means for each
 /// of its goals; there is no planning beyond it.
@@ -367,6 +371,7 @@ impl<'a> Turn<'a> {
         binding: Option<Binding>,
         target: Option<TaggedRow>,
         features: &[(&'static str, Fx)],
+        detail: Option<&mut Detail>,
     ) -> Result<Option<Fx>, SystemError> {
         if !self.stands(binding, target)? {
             return Ok(None);
@@ -381,13 +386,157 @@ impl<'a> Turn<'a> {
         if let Some(scope) = layout.feature_scope {
             scopes[scope] = Some(0);
         }
+        let reads = detail.as_ref().map(|_| RefCell::default());
         let source = Scoring {
             known,
             feature_table: layout.feature_table.map(|table| table.name),
             features,
+            reads: reads.as_ref(),
         };
-        Ok(rule.evaluate(&source, &scopes))
+        let score = rule.evaluate(&source, &scopes);
+        if let Some(detail) = detail {
+            // What the evaluation read, not what explaining it reads again.
+            let read = reads.as_ref().map(RefCell::take).unwrap_or_default();
+            let source = Scoring {
+                reads: None,
+                ..source
+            };
+            let ctx = Ctx::new(&source, &scopes);
+            detail.weight = Some(rule.weight);
+            detail.condition = rule.when.as_ref().map(|when| when.explain(&ctx));
+            detail.tree = score.map(|_| rule.score.explain(&ctx));
+            for (column, row) in read {
+                let read = self.read_of(&source, column, row);
+                if !detail.reads.contains(&read) {
+                    detail.reads.push(read);
+                }
+            }
+        }
+        Ok(score)
     }
+
+    /// What a rule read at a cell, and how old that knowledge is.
+    fn read_of(&self, source: &Scoring<'_>, column: ColumnRef, row: u32) -> KnowledgeRead {
+        let ColumnRef {
+            table,
+            column: name,
+        } = column;
+        let (from, age) = if self.view.reads_live(table, name, row) {
+            (Source::Live, 0)
+        } else if let Some((_, as_of)) = self.view.known_cell(table, name, row) {
+            (Source::Report, self.now().saturating_sub(as_of))
+        } else {
+            (Source::Unknown, 0)
+        };
+        KnowledgeRead {
+            table,
+            column: name,
+            row,
+            value: source.read(column, row),
+            source: from,
+            age,
+        }
+    }
+
+    /// The tracer watching this actor at this tick, when there is one.
+    fn tracer(&self) -> Option<Arc<DecisionTracer>> {
+        let observer = self.view.observer();
+        self.ctx
+            .probe::<DecisionTracer>()
+            .filter(|tracer| tracer.watches(observer.table, observer.row, self.now()))
+    }
+
+    /// Tells the causality log, and the tracer when the turn is watched, what
+    /// the turn looked at.
+    fn report(
+        &self,
+        kind: TurnKind,
+        ranked: &[Ranked],
+        names: impl Fn(u32) -> &'static str,
+        budget: &Budget,
+        watched: Option<Watched>,
+        out: &mut EffectSink,
+    ) {
+        let used = budget.used();
+        if let Some(note) = out.decision_note() {
+            let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+            note.considered = note.considered.saturating_add(count(ranked.len()));
+            note.scored = note.scored.saturating_add(count(
+                ranked.iter().filter(|one| one.score.is_some()).count(),
+            ));
+            note.nodes = note.nodes.saturating_add(used.nodes);
+            note.routes = note.routes.saturating_add(used.routes);
+            note.truncated |= budget.is_truncated();
+            note.chosen.extend(
+                ranked
+                    .iter()
+                    .filter(|one| one.verdict == Verdict::Chosen)
+                    .filter_map(|one| {
+                        Some(ChosenOption {
+                            name: names(one.key),
+                            target: one.target,
+                            score: one.score?,
+                        })
+                    }),
+            );
+        }
+        let Some(watched) = watched else {
+            return;
+        };
+        let candidates = ranked
+            .iter()
+            .zip(watched.details)
+            .map(|(one, detail)| CandidateTrace {
+                name: names(one.key),
+                target: one.target,
+                exclusive: one.exclusive,
+                score: one.score,
+                verdict: one.verdict,
+                features: detail.features,
+                weight: detail.weight,
+                condition: detail.condition,
+                tree: detail.tree,
+                reads: detail.reads,
+                orders: detail.orders,
+            })
+            .collect();
+        watched.tracer.record(TurnTrace {
+            tick: self.now(),
+            system: self.ctx.system(),
+            kind,
+            actor: self.actor,
+            candidates,
+            used,
+            truncated: budget.is_truncated(),
+        });
+    }
+}
+
+/// What a watched turn keeps of one candidate beside its [`Ranked`] entry.
+#[derive(Default)]
+struct Detail {
+    features: Vec<(&'static str, Fx)>,
+    weight: Option<u32>,
+    condition: Option<ExplainNode>,
+    tree: Option<ExplainNode>,
+    reads: Vec<KnowledgeRead>,
+    orders: Vec<AiOrder>,
+}
+
+impl Detail {
+    /// One for a candidate offered with `features`, when the turn is watched.
+    fn watching(watched: bool, features: &[(&'static str, Fx)]) -> Option<Detail> {
+        watched.then(|| Detail {
+            features: features.to_vec(),
+            ..Detail::default()
+        })
+    }
+}
+
+/// The tracer of a watched turn, and the details in rank order.
+struct Watched {
+    tracer: Arc<DecisionTracer>,
+    details: Vec<Detail>,
 }
 
 /// Checks that an offer fits the vocabulary: a wiring bug otherwise.
@@ -632,10 +781,15 @@ pub fn strategy<S: Strategist + ?Sized>(
     game.goals(turn, &mut offers)?;
     let offers = offers.offers;
     let layout = &profile.layout;
-    let mut candidates: Vec<(u32, Option<TaggedRow>, Option<Fx>)> =
-        Vec::with_capacity(offers.len());
+    let mut watched = turn.tracer().map(|tracer| Watched {
+        tracer,
+        details: Vec::new(),
+    });
+    type Candidate = (u32, Option<TaggedRow>, Option<Fx>, Option<Detail>);
+    let mut candidates: Vec<Candidate> = Vec::with_capacity(offers.len());
     for offer in &offers {
         let kind = offer.kind as usize;
+        let mut detail = Detail::watching(watched.is_some(), &offer.features);
         let priority = match &profile.goals[kind] {
             Some(goal) => turn.evaluate(
                 known,
@@ -643,10 +797,11 @@ pub fn strategy<S: Strategist + ?Sized>(
                 layout.goal_targets[kind],
                 offer.target,
                 &offer.features,
+                detail.as_mut(),
             )?,
             None => None,
         };
-        candidates.push((offer.kind, offer.target, priority));
+        candidates.push((offer.kind, offer.target, priority, detail));
     }
     if budget.is_truncated() {
         for goal in turn.goals()? {
@@ -654,12 +809,13 @@ pub fn strategy<S: Strategist + ?Sized>(
                 .iter()
                 .any(|offer| offer.kind == goal.kind && offer.target == goal.target);
             if !offered && profile.has_goal(goal.kind) {
-                candidates.push((goal.kind, goal.target, Some(goal.priority)));
+                let detail = Detail::watching(watched.is_some(), &[]);
+                candidates.push((goal.kind, goal.target, Some(goal.priority), detail));
             }
         }
     }
     // A stable sort: equal keys stay in the order they were offered in.
-    candidates.sort_by_key(|(kind, target, priority)| {
+    candidates.sort_by_key(|(kind, target, priority, _)| {
         rank_key(
             *priority,
             layout.vocabulary.goals[*kind as usize].name,
@@ -669,7 +825,10 @@ pub fn strategy<S: Strategist + ?Sized>(
 
     let mut wanted: Vec<Wanted> = Vec::new();
     let mut ranked = Vec::with_capacity(candidates.len());
-    for (kind, target, score) in candidates {
+    for (kind, target, score, detail) in candidates {
+        if let (Some(watched), Some(detail)) = (&mut watched, detail) {
+            watched.details.push(detail);
+        }
         let verdict = match score {
             None => Verdict::Ineligible,
             Some(score) if score <= Fx::ZERO => Verdict::NotPositive,
@@ -719,6 +878,8 @@ pub fn strategy<S: Strategist + ?Sized>(
             },
         );
     }
+    let names = |kind: u32| layout.vocabulary.goals[kind as usize].name;
+    turn.report(TurnKind::Strategy, &ranked, names, &budget, watched, out);
     Ok(finish(ranked, &budget, work))
 }
 
@@ -794,9 +955,15 @@ pub fn operation<O: Operator + ?Sized>(
     };
     game.actions(turn, &open, &mut offers)?;
     let offers = offers.offers;
-    let mut candidates: Vec<(ActionOffer, Option<Fx>)> = Vec::with_capacity(offers.len());
+    let mut watched = turn.tracer().map(|tracer| Watched {
+        tracer,
+        details: Vec::new(),
+    });
+    let mut candidates: Vec<(ActionOffer, Option<Fx>, Option<Detail>)> =
+        Vec::with_capacity(offers.len());
     for offer in offers {
         let action = offer.action as usize;
+        let mut detail = Detail::watching(watched.is_some(), &offer.features);
         let score = match &profile.actions[action] {
             Some(rule) => turn.evaluate(
                 known,
@@ -804,20 +971,22 @@ pub fn operation<O: Operator + ?Sized>(
                 layout.action_targets[action],
                 offer.target,
                 &offer.features,
+                detail.as_mut(),
             )?,
             None => None,
         };
-        candidates.push((offer, score));
+        candidates.push((offer, score, detail));
     }
     // Equal up to the exclusive key; the sort is stable for what is equal in that too.
-    candidates.sort_by_key(|(offer, score)| {
+    candidates.sort_by_key(|(offer, score, _)| {
         let name = layout.vocabulary.actions[offer.action as usize].name;
         (rank_key(*score, name, offer.target), offer.exclusive)
     });
 
     let mut ordered: Vec<Choice> = Vec::new();
     let mut ranked = Vec::with_capacity(candidates.len());
-    for (offer, score) in candidates {
+    for (offer, score, mut detail) in candidates {
+        let asked_before = detail.as_ref().map(|_| out.asked().count());
         let ActionOffer {
             action,
             target,
@@ -893,6 +1062,20 @@ pub fn operation<O: Operator + ?Sized>(
                 }
             }
         };
+        if let (Some(watched), Some(mut detail)) = (&mut watched, detail.take()) {
+            if let Some(before) = asked_before {
+                detail.orders = out
+                    .asked()
+                    .skip(before)
+                    .map(|(issuer, kind, payload)| AiOrder {
+                        issuer,
+                        kind,
+                        payload: payload.to_vec(),
+                    })
+                    .collect();
+            }
+            watched.details.push(detail);
+        }
         ranked.push(Ranked {
             key: action,
             target,
@@ -901,5 +1084,7 @@ pub fn operation<O: Operator + ?Sized>(
             verdict,
         });
     }
+    let names = |action: u32| layout.vocabulary.actions[action as usize].name;
+    turn.report(TurnKind::Operation, &ranked, names, &budget, watched, out);
     Ok(finish(ranked, &budget, work))
 }

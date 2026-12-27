@@ -2282,6 +2282,7 @@ dependencies = [
  "clap",
  "insta",
  "jsonschema",
+ "parva_ai",
  "parva_content",
  "parva_det",
  "parva_host",

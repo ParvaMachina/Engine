@@ -58,6 +58,7 @@ use std::sync::Arc;
 use parva_det::{CanonWriter, RngStream, StableHasher};
 
 use crate::calendar::{Date, TickInfo};
+use crate::causality::{AiDecision, AiOrder, AiOutcome};
 use crate::effect::{ApplyCtx, COMMAND_STREAM, EVENT_STREAM, EffectSink, FailedRow, Probe};
 use crate::events::{EventAccessError, EventKind};
 use crate::parallel::report_panics;
@@ -378,6 +379,11 @@ impl DecideCtx<'_> {
         })
     }
 
+    /// The key of the system that runs.
+    pub fn system(&self) -> SystemKey {
+        self.system
+    }
+
     /// The tick being processed.
     pub fn tick(&self) -> u64 {
         self.info.tick
@@ -610,20 +616,27 @@ impl RowSystem {
             // Otherwise the row is not run again: report it where it happens.
             let ran = if strict { call() } else { report_panics(call) };
             out.tally.decisions += 1;
-            out.tally.truncated += u64::from(work.is_truncated() || sink.cut());
+            let cut = work.is_truncated() || sink.cut();
+            out.tally.truncated += u64::from(cut);
             let failure = match ran {
-                Ok(Ok(())) => {
-                    out.append_row(sink);
-                    continue;
-                }
-                Ok(Err(error)) => RowFailure::Error(error),
-                Err(payload) => RowFailure::Panic(panic_message(payload.as_ref())),
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(RowFailure::Error(error)),
+                Err(payload) => Some(RowFailure::Panic(panic_message(payload.as_ref()))),
+            };
+            let raw = (u64::from(generation) << 32) | u64::from(row);
+            if out.records_decisions() {
+                let record = self.record(ctx, raw, &work, cut, &mut sink, failure.as_ref());
+                out.tally.records.push(record);
+            }
+            let Some(failure) = failure else {
+                out.append_row(sink);
+                continue;
             };
             out.tally.errors += 1;
             if out.tally.reported.len() < ROW_FAILED_NOTIFICATION_LIMIT {
                 out.tally.reported.push(FailedRow {
                     table: self.table,
-                    raw: (u64::from(generation) << 32) | u64::from(row),
+                    raw,
                     failure: failure.clone(),
                 });
             }
@@ -632,6 +645,59 @@ impl RowSystem {
             }
         }
         Ok(())
+    }
+
+    /// What the causality log keeps of one row's run. The system's name is filled
+    /// in by the tick.
+    fn record(
+        &self,
+        ctx: &DecideCtx<'_>,
+        actor: u64,
+        work: &WorkBudget,
+        cut: bool,
+        sink: &mut EffectSink,
+        failure: Option<&RowFailure>,
+    ) -> AiDecision {
+        let noted = sink.take_note();
+        // A row that wrote a note acted when it chose something or asked for a
+        // command; what it keeps for itself (effects) is no action. One that
+        // wrote none is judged by whether it emitted anything.
+        let unnoted_output = noted.is_none() && !sink.is_empty();
+        let note = noted.unwrap_or_default();
+        let (chosen, orders) = match failure {
+            Some(_) => (Vec::new(), Vec::new()),
+            None => {
+                let orders: Vec<AiOrder> = sink
+                    .asked()
+                    .map(|(issuer, kind, payload)| AiOrder {
+                        issuer,
+                        kind,
+                        payload: payload.to_vec(),
+                    })
+                    .collect();
+                (note.chosen, orders)
+            }
+        };
+        let outcome = match failure {
+            Some(failure) => AiOutcome::Failed(failure.clone()),
+            None if !chosen.is_empty() || !orders.is_empty() || unnoted_output => AiOutcome::Acted,
+            None => AiOutcome::Nothing,
+        };
+        AiDecision {
+            system: ctx.system,
+            system_name: "",
+            table: self.table,
+            actor,
+            considered: note.considered,
+            scored: note.scored,
+            nodes: note.nodes,
+            routes: note.routes,
+            work: work.used(),
+            truncated: cut || note.truncated,
+            chosen,
+            orders,
+            outcome,
+        }
     }
 }
 
@@ -803,6 +869,15 @@ pub struct RegisteredSystem {
 }
 
 impl RegisteredSystem {
+    /// The table whose rows the system runs over, for a
+    /// [row system](SystemSpec::decide_each).
+    pub fn row_table(&self) -> Option<&'static str> {
+        match self.run {
+            SystemFn::Decide(DecideRun::Rows(rows)) => Some(rows.table),
+            _ => None,
+        }
+    }
+
     /// Registration index: the system's place in this build's order.
     pub fn id(&self) -> u32 {
         self.id

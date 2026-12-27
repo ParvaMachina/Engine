@@ -27,6 +27,11 @@ use std::sync::Once;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+/// What the name of every worker thread of a simulation begins with. A tool
+/// that must keep its error stream quiet tells the workers' panics by it: a row
+/// of a row system that panics on one is reported there, where it happens.
+pub const WORKER_THREAD_PREFIX: &str = "parva-decide-";
+
 /// The most threads [`Sim::set_threads`](crate::Sim::set_threads) takes.
 pub const MAX_THREADS: u32 = 256;
 
@@ -114,7 +119,7 @@ impl Workers {
         let pool = ThreadPoolBuilder::new()
             .num_threads(usize::try_from(threads).unwrap_or(usize::MAX))
             .stack_size(WORKER_STACK)
-            .thread_name(|index| format!("parva-decide-{index}"))
+            .thread_name(|index| format!("{WORKER_THREAD_PREFIX}{index}"))
             .build()
             .map_err(|error| ThreadsError::Spawn(error.to_string()))?;
         Ok(Workers { pool })

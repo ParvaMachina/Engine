@@ -44,7 +44,7 @@
 //! - [write attribution](crate::attribution) ([`Sim::set_attribution`]): who wrote
 //!   each cell last;
 //! - the [causality log](crate::causality) ([`Sim::set_causality`]): what every
-//!   command and event subscriber decided, and why;
+//!   command, event subscriber and row of a row system decided;
 //! - [order shuffling](crate::shuffle) ([`Sim::set_shuffle`]): effects and
 //!   exclusive systems in a random order that keeps the declared conflicts, to
 //!   find a dependence the declarations do not say;
@@ -1515,15 +1515,23 @@ impl Sim {
         }
     }
 
-    /// Adds what a run of `system` tallied to its counters, and tells the
-    /// presentation of the failed rows it reports.
+    /// Adds what a run of `system` tallied to its counters, writes what its rows
+    /// decided into the causality log, and tells the presentation of the failed
+    /// rows it reports.
     fn count_run(
         counters: &mut [SystemCounters],
         notes: &mut Notes,
+        causality: Option<&mut CausalityLog>,
         tick: u64,
         system: &RegisteredSystem,
         tally: Tally,
     ) {
+        if let Some(log) = causality {
+            for mut decision in tally.records {
+                decision.system_name = system.name();
+                log.push_ai(tick, decision);
+            }
+        }
         if let Some(counters) = counters_of(counters, system.id()) {
             counters.decisions += tally.decisions;
             counters.truncated += tally.truncated;
@@ -1654,7 +1662,10 @@ impl Sim {
                     info,
                     &self.config,
                     &due,
-                    self.dispatch_threshold,
+                    Dispatch {
+                        threshold: self.dispatch_threshold,
+                        record: self.causality.is_some(),
+                    },
                 )
                 .map_err(|failed| failed_on_workers = failed)
                 .ok(),
@@ -1669,6 +1680,7 @@ impl Sim {
                     Sim::count_run(
                         &mut self.counters,
                         &mut self.notes,
+                        self.causality.as_mut(),
                         info.tick,
                         system,
                         emitted.tally,
@@ -1692,6 +1704,9 @@ impl Sim {
                         probe: self.probe.as_ref(),
                     };
                     let mut sink = EffectSink::new(system.id());
+                    if self.causality.is_some() {
+                        sink.record_decisions();
+                    }
                     self.observers.system(
                         system.id(),
                         system.name(),
@@ -1706,6 +1721,7 @@ impl Sim {
                     Sim::count_run(
                         &mut self.counters,
                         &mut self.notes,
+                        self.causality.as_mut(),
                         info.tick,
                         system,
                         emitted.tally,
@@ -1933,6 +1949,15 @@ fn declared_rows(snapshot: &Snapshot, system: &RegisteredSystem, slice: Slice) -
     rows / slice.count().max(1)
 }
 
+/// How the decide systems of a tick are to be tried on the workers.
+#[derive(Clone, Copy)]
+struct Dispatch {
+    /// The rows from which the workers are worth it.
+    threshold: u64,
+    /// Whether the rows' decisions are recorded.
+    record: bool,
+}
+
 /// Runs the due decide systems on the workers and returns what each emitted, in
 /// registration order, after telling the observer of them in that order.
 ///
@@ -1946,13 +1971,13 @@ fn decide_on_workers<'a>(
     info: &TickInfo,
     config: &SimConfig,
     due: &[(&'a RegisteredSystem, Slice)],
-    threshold: u64,
+    dispatch: Dispatch,
 ) -> Result<Vec<Emitted>, Vec<&'a RegisteredSystem>> {
     let rows = due
         .iter()
         .filter(|(system, _)| system.phase() == Phase::Decide)
         .map(|&(system, slice)| declared_rows(snapshot, system, slice));
-    if !worth_dispatching(rows, threshold) {
+    if !worth_dispatching(rows, dispatch.threshold) {
         return Err(Vec::new());
     }
     let mut jobs: Vec<DecideJob<'a>> = due
@@ -1982,6 +2007,9 @@ fn decide_on_workers<'a>(
             probe: None,
         };
         let mut sink = EffectSink::new(job.system.id());
+        if dispatch.record {
+            sink.record_decisions();
+        }
         if let Some(span) = job.span.as_mut() {
             span.boundary(Boundary::Begin);
         }

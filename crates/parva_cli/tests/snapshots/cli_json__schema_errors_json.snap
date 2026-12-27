@@ -388,6 +388,11 @@ expression: value
           "summary": "the option needs a replay to play (a save holds one state and no history)"
         },
         {
+          "code": "state.no_decision",
+          "exit_code": 2,
+          "summary": "the actor made no decision at the tick asked for; `details.decided_ticks` lists the latest ticks before it in which it did"
+        },
+        {
           "code": "state.tick_out_of_range",
           "exit_code": 2,
           "summary": "the requested tick is outside the range the file spans, or too many ticks away for a command to play"

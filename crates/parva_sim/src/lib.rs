@@ -73,7 +73,8 @@
 //!
 //! - [`attribution`]: who wrote each cell last ([`Sim::last_writer`]);
 //! - [`causality`]: a ring of what every command and event subscriber decided,
-//!   with the whole denial of a refusal ([`CausalityLog`]);
+//!   with the whole denial of a refusal, and one of what every row of a row
+//!   system decided ([`CausalityLog`]);
 //! - [`shuffle`]: effects and exclusive systems in a random order that keeps the
 //!   declared conflicts ([`Shuffle`]), to find a dependence the declarations miss;
 //! - [`verify`]: every cache recomputed from scratch and compared ([`Verifiable`]);
@@ -144,8 +145,9 @@ pub use calendar::{
     UniformCalendar,
 };
 pub use causality::{
-    CausalityLog, CommandDecision, DEFAULT_CAUSALITY_CAPACITY, Decision, DecisionOutcome,
-    DecisionRecord, EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY,
+    AiDecision, AiOrder, AiOutcome, AiRecord, CausalityLog, ChosenOption, CommandDecision,
+    DEFAULT_CAUSALITY_CAPACITY, Decision, DecisionNote, DecisionOutcome, DecisionRecord,
+    EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY,
 };
 pub use column::{
     AnyColumn, Cell, Column, ColumnWriter, DEFAULT_CHUNK_SHIFT, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT,
@@ -184,7 +186,7 @@ pub use observe::{
     WorldMemory,
 };
 pub use pair::{PairError, PairIndex};
-pub use parallel::{MAX_THREADS, ThreadsError};
+pub use parallel::{MAX_THREADS, ThreadsError, WORKER_THREAD_PREFIX};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
 pub use payload::{

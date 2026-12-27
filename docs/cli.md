@@ -102,7 +102,19 @@ A run resumed from a save reaches the hash the uninterrupted run reaches: `run -
 
 A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content (in the sandbox, an order of the AI that had not run yet: resume with the content the save was made with, or save at another tick). `replay` and `bisect` still demand the content of the recording.
 
-The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, and `planned`, `watch` and `autosave` (each `null` unless its flag was given).
+The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, `planned`, `watch` and `autosave` (each `null` unless its flag was given), and [`row_failures`](#rows-that-failed).
+
+#### Rows that failed
+
+A row of a row system (`SystemSpec::decide_each`) that returns an error or panics stops the command in a strict simulation (a build with debug assertions) and exits with `sim.failed`. A simulation that is not strict (a release build) drops what that row emitted and goes on, exits `0`, and writes nothing to stderr, whatever `--threads` is. `run`, `replay` and `bench` say that it happened in `row_failures`: one entry for each row system that had failed rows, with `system` and `rows` (the failed row runs over the ticks the command played, warm-up included); the list is empty when none did, and the text form has a `row failures:` line for each entry.
+
+A command that fails says it too, for the rows that failed up to there (in a strict simulation the list names the row that stopped it):
+
+- `replay` always has a `result` once it has played a tick, and `result.row_failures` holds however the replay ended: a divergence, a tick that failed or panicked, a content swap that could not be redone.
+- `run` and `bench` have no `result` when they fail (`bench.budget_exceeded` is the exception and has one). Once they have played ticks, `error.details.row_failures` carries the same list, empty when no row failed, and a list that is not empty is also written at the end of `error.message` (`row runs that failed until then: ...`), which is what the text form prints.
+- An error without `row_failures` says nothing about rows: the command failed before it played a tick.
+
+`explain --actor` shows the message of one actor's failed row. `lab run` does not report failed rows.
 
 ### `sandbox validate`
 
@@ -144,6 +156,8 @@ run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db
 A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents) and one tick hash for each tick of its run, and a save at most `1048576` queued events and `65536` issuer marks (one for each issuer whose commands were applied); more exits `5` with `save.invalid`, whether it is being written or read.
 
 A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
+
+The result also has [`row_failures`](#rows-that-failed).
 
 A replay of a development run that swapped content is played with its swaps: at each recorded boundary the content bundle the replay embeds is compiled and bound by the game (`Game::bind_content`) and put under the simulation before that tick's commands. `content_swaps` in the result counts them. A swap whose content is not in the file, does not build, or that the game cannot bind exits `5` with `replay.swap_failed`, naming the swap and its tick. `bisect`, `inspect`, `query`, `diff` and `explain` play replays the same way.
 
@@ -238,12 +252,29 @@ Explains why a value is what it is, and why a content event did or did not happe
 | `--expr <EXPR>` | The value of a rule-language expression with the value of every sub-expression (the branch of an `if` that was not taken is listed as `not_taken`, with its own values). `--scope <NAME=SLOT>` binds a scope, named like its table, to a live row; repeat for more. |
 | `--cell <TABLE:ROW:COLUMN>` | The value of one cell and what wrote it last: a command, the effects of a system, an exclusive system or an event subscriber, and the tick. Needs a replay, which is played with write attribution on; a cell nothing wrote since the start has no writer (`attribution_since` says where the record begins). |
 | `--decisions` | What every command and event subscriber of the last tick played decided: the outcome of each command with the reason a refused one was refused (the key, its parameters and its causes), and the random coordinates of the draws. Needs a replay, which is played with the causality log on. `--tick T` lists the decisions of tick `T-1`. |
+| `--actor <[TABLE=]SLOT>` | What the row systems decided for one actor in one tick: what was chosen and what was not, why, and what became of the orders. Needs a replay. Here `--tick T` is the tick of the decision itself; see below. |
 
-The state is chosen as for `inspect`. `--cell` and `--decisions` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
+The state is chosen as for `inspect`. `--cell`, `--decisions` and `--actor` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
 
 | Option | Meaning |
 |---|---|
 | `--event <ID> --scope <TABLE=SLOT>` | Why the content event `ID` did or did not happen for one row of the table it is scoped to: `now`, what its trigger says in the tick asked about, with every value and the conditions that did not hold (`unmet`; of a condition written `a and b`, the operands that were false); `probability`; `last_draw`, the last pulse that weighed it for the row; `last_firing`, the last time it came due; and `starters`, every option, `immediate` list and recurring action that can start it, with the last time each ran towards the row, the option chosen and the conditions on the way (`tick` is absent for one that did not). Needs a replay; `--tick T` asks about tick `T-1`. An unknown event, another table or a slot without a row exits `2` with `query.rejected`. |
+
+#### `--actor`: why an actor did that
+
+An actor is a row of the table a row system (`SystemSpec::decide_each`) runs over. `SLOT` alone is enough when the game has one such table; with several, name it (`TABLE=SLOT`). `--tick T` asks about the decisions **taken in** tick `T`; without it, about the last tick in which the actor decided. The replay is played to just past that tick (so that the orders, which run at the next tick boundary, have an outcome); `state` in the result describes where it stopped.
+
+`explanation` has `table`, `row`, `actor` (the row's `index:generation`), `decided_tick`, `dropped` (records the ring of decisions pushed out) and `decisions`, one for each row system that ran the actor's row in that tick:
+
+- `system`, and `outcome`: `acted`, `nothing` (it chose and asked for nothing, which is a decision too) or `failed`, with `failure`;
+- `considered`, `scored`, `nodes`, `routes`, `work`, `truncated`: what was looked at, and whether a limit left something out;
+- `chosen`: `name`, `target` and `score` as they were in the run;
+- `orders`: each command with its `issuer`, the `tick` it ran at, and its `outcome`: `applied`, `rejected` (with `denial`), `pending` (the replay ends before that tick) or `unknown` (the log no longer holds it);
+- `turns`: for a system that takes `parva_ai` turns, the turn worked out again as the tick was replayed, on the same state, so its scores are the ones of the run. It has `turn` (`strategy` or `operation`), `budget` (what was used), `truncated`, the `chosen` candidates, the best five of the others in `eliminated`, and `eliminated_omitted` for the rest.
+
+A candidate has its `rank`, `name`, `target`, `score`, `verdict` (`chosen`, `ineligible`: its condition did not hold or its target is gone, `not_positive`, `backing_off` with `retry_at`, `outranked`, `declined` by the game, `over_budget`), the `features` it was offered with, the `weight` of its rule in percent, the `condition` and the score `tree` with every value (the score is the tree's value times the weight; a candidate whose rule was not worked out in the turn has none of the three, `weight` being `null`: one the profile has no rule for, one whose target is gone, and a goal kept with the score it had because the budget cut the offers short), the `orders` it asked for, and `knowledge`: the cells the rules read, each with its `value`, its `source` (`live`, `report`, `unknown`) and for a report its `age` in ticks. What the game's own code read to work out the features is not listed, only what the rules read.
+
+Exit codes: `state.needs_replay` for a save; `state.no_decision` for an actor that did not decide at that tick (`details.decided_ticks` names earlier ticks in which it did); `query.rejected` for a row that is not there, a table no system runs over, or a game without row systems; `state.tick_out_of_range` for a tick the replay does not play.
 
 With `--decisions`, the decision of the subscriber that fires content events carries `content_event`: the event's id, the row, `origin` (`pulse` or `chain`), whether it fired and why not (`dropped`: `row_gone`, `chain_budget` or `not_allowed`), the trigger and the history when it came due (`evaluation`, absent for `row_gone`), and either the `draw` that queued it or `started_by`, the event, option or recurring action that did, with its conditions.
 
@@ -328,7 +359,7 @@ Times the simulation tick by tick.
 | `--budget-p99-ns <NS>` | Fail when the 99th percentile tick time is above this many nanoseconds. |
 | `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`), as for `run`. With more than one, the time of a decide system is what it took on its thread, beside the others, so their sum can exceed the time of the `decide` phase. |
 
-The report has the tick time (p50, p99, max, mean); the same per phase of the tick (`phases`: `commands`, `events`, `decide` with the snapshot, `apply`, `exclusive`, `queue`, `invariants`, `hash`) and per system and stage (`systems`: `decide`, `effects` and `exclusive`); the effects applied per tick (`effects`); how many chunks of state changed per tick (`chunks`); and the [memory](#the-memory-section) held at the end of the run (`memory`). When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
+The report has the tick time (p50, p99, max, mean); the same per phase of the tick (`phases`: `commands`, `events`, `decide` with the snapshot, `apply`, `exclusive`, `queue`, `invariants`, `hash`) and per system and stage (`systems`: `decide`, `effects` and `exclusive`); the effects applied per tick (`effects`); how many chunks of state changed per tick (`chunks`); the [memory](#the-memory-section) held at the end of the run (`memory`); and the [rows that failed](#rows-that-failed) (`row_failures`). When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
 
 #### The `memory` section
 

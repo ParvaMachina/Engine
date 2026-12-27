@@ -35,6 +35,7 @@ pub(crate) mod cells;
 mod columns;
 pub mod diff;
 pub mod explain;
+pub mod explain_actor;
 mod explain_events;
 pub mod gen_map;
 mod hosted;
@@ -160,7 +161,7 @@ enum GameCommand {
     Query(query::QueryArgs),
     /// List what differs between two saves or replays, cell by cell.
     Diff(diff::DiffArgs),
-    /// Explain an expression, a cell or the decisions of a tick.
+    /// Explain an expression, a cell, the decisions of a tick or of an actor.
     Explain(explain::ExplainArgs),
     /// Run rule unit tests: conditions, values and effects against a small world.
     TestRules(test_rules::TestRulesArgs),
