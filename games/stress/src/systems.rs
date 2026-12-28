@@ -38,7 +38,7 @@ fn pick<T: Copy>(rng: &mut parva_det::rng::RngStream, items: &[T]) -> Option<T> 
 
 /// A value the loads write, `step` further on and back to the start past [`VALUE_LIMIT`].
 /// Both are non-negative.
-fn advanced(value: Fx, step: Fx) -> Fx {
+pub(crate) fn advanced(value: Fx, step: Fx) -> Fx {
     Fx::from_raw((value.raw() + step.raw()) % VALUE_LIMIT.raw())
 }
 

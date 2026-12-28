@@ -3330,6 +3330,7 @@ name = "stress"
 version = "0.0.0"
 dependencies = [
  "insta",
+ "parva_ai",
  "parva_cli",
  "parva_content",
  "parva_det",

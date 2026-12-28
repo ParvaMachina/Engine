@@ -1,23 +1,28 @@
 //! The stress world as a game of the engine's command line.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parva_cli::game::SetupFinding;
+use parva_ai::{AiGoalTable, AiMemoryTable, Profiles};
+use parva_cli::game::{SetupFinding, set_content_ids};
 use parva_cli::{BoxError, ContentLayer, DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_save::TableRegistry;
 use parva_sim::{
     Access, Calendar, CommandRegistry, Date, Day, DayCalendar, EventHandler, Schedule, Sim,
-    SimBuilder, SimConfig, SystemSpec,
+    SimBuilder, SimConfig, SystemSpec, World, ensure_frames, knowledge_system,
 };
 
-use crate::commands::{SetFocus, remap_issuer};
+use crate::ai::{self, VOCABULARY};
+use crate::commands::{ClaimProvince, DevelopProvince, SetFocus, remap_issuer};
 use crate::content::{self, Tuning};
 use crate::map::{Atlas, StressMap};
 use crate::options::{Load, Scenario};
 use crate::setup::build_world;
 use crate::systems::{self, EVENT_PULSE};
-use crate::tables::{ActorTable, ArmyTable, CohortTable, ProvinceTable};
+use crate::tables::{
+    ActorFrameTable, ActorTable, ArmyTable, CohortTable, ProvinceFrameTable, ProvinceTable,
+};
 
 /// The year the simulation starts in.
 const START_YEAR: i32 = 1400;
@@ -46,14 +51,21 @@ impl StressGame {
     }
 }
 
-/// Puts the loads that run into a simulation. The event handler and the command are always
+/// Puts the loads that run into a simulation. The event handler and [`SetFocus`] are always
 /// registered: a saved world may hold events of the first and replays records of the second.
+/// What the optional loads add is registered only with them, and they are part of the game
+/// id. `profiles` are those of the `ai` load.
 fn configure(
     scenario: &Scenario,
     tuning: Tuning,
+    profiles: Option<Profiles>,
     map: Arc<StressMap>,
     seed: u64,
 ) -> Result<SimBuilder, BoxError> {
+    // Built now rather than in the first turn that asks, so that no tick carries it.
+    if profiles.is_some() && scenario.runs(Load::Knowledge) && map.news().is_none() {
+        return Err("the map has too many regions for a news matrix".into());
+    }
     let values = tuning.values;
     let start_day = DayCalendar
         .day_of(Date::new(START_YEAR, 1, 1))
@@ -111,6 +123,19 @@ fn configure(
             systems::orders,
         ))?;
     }
+    if let Some(profiles) = profiles {
+        builder.resource(Arc::new(profiles))?;
+        ai::add_systems(&mut builder, scenario.runs(Load::Knowledge))?;
+        builder
+            .register_command::<DevelopProvince>()?
+            .register_command::<ClaimProvince>()?;
+    }
+    // After everything that writes the observed columns: a frame holds the end of its tick.
+    if scenario.runs(Load::Knowledge) {
+        builder
+            .add_system(knowledge_system::<ProvinceTable>())?
+            .add_system(knowledge_system::<ActorTable>())?;
+    }
     builder.add_event_handler(EventHandler::new(
         EVENT_PULSE,
         "pulse",
@@ -122,6 +147,26 @@ fn configure(
     ))?;
     builder.register_command::<SetFocus>()?;
     Ok(builder)
+}
+
+/// Gives a world what the optional loads keep in it, where it does not hold it yet.
+fn add_load_tables(scenario: &Scenario, world: &mut World) -> Result<(), BoxError> {
+    if scenario.runs(Load::Knowledge) {
+        ensure_frames::<ProvinceTable>(world)?;
+        ensure_frames::<ActorTable>(world)?;
+    }
+    if scenario.runs(Load::Ai) {
+        parva_ai::add_tables(world)?;
+    }
+    Ok(())
+}
+
+impl StressGame {
+    fn runs(&self, load: Load) -> bool {
+        self.scenario
+            .as_ref()
+            .is_some_and(|scenario| scenario.runs(load))
+    }
 }
 
 impl Game for StressGame {
@@ -155,7 +200,36 @@ impl Game for StressGame {
         registry.declare_plain_events(&[EVENT_PULSE.0]);
         let mut commands = CommandRegistry::new();
         commands.register::<SetFocus>()?;
+        if self.runs(Load::Ai) {
+            commands.register::<DevelopProvince>()?;
+            commands.register::<ClaimProvince>()?;
+            registry
+                .register::<AiGoalTable>()?
+                .register::<AiMemoryTable>()?
+                .declare_row_refs(&parva_ai::row_ref_columns())?;
+            for (table, column, kind, _) in VOCABULARY.content_columns() {
+                registry.declare_content_ref(table, column, kind)?;
+            }
+        }
+        if self.runs(Load::Knowledge) {
+            registry
+                .register::<ProvinceFrameTable>()?
+                .register::<ActorFrameTable>()?;
+        }
         registry.declare_command_payloads(&commands, remap_issuer)?;
+        Ok(registry)
+    }
+
+    fn content_registry(&self, content: &ContentDb) -> Result<TableRegistry, BoxError> {
+        let mut registry = self.table_registry()?;
+        set_content_ids(&mut registry, content)?;
+        // The goals and actions are the game's vocabulary, not content: their names are
+        // what a save maps the indices by.
+        if self.runs(Load::Ai) {
+            for (_, _, kind, ids) in VOCABULARY.content_columns() {
+                registry.set_content_ids(kind, ids, BTreeMap::new())?;
+            }
+        }
         Ok(registry)
     }
 
@@ -164,10 +238,13 @@ impl Game for StressGame {
     }
 
     fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {
-        match Tuning::read(content) {
-            Ok(_) => Vec::new(),
-            Err(error) => vec![SetupFinding::new(error.to_string())],
-        }
+        let tuning = Tuning::read(content).map(drop);
+        let profiles = content::profiles(content).map(drop);
+        [tuning, profiles]
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|error| SetupFinding::new(error.to_string()))
+            .collect()
     }
 
     fn build_sim(
@@ -185,7 +262,11 @@ impl Game for StressGame {
              (make one with `parva gen-map --provinces N -o <file.pmap>`)",
         )?;
         let tuning = Tuning::read(content)?;
-        let world = match start {
+        let profiles = scenario
+            .runs(Load::Ai)
+            .then(|| content::profiles(content))
+            .transpose()?;
+        let mut world = match start {
             SimStart::New { scenario: name } => {
                 if name != DEFAULT_SCENARIO {
                     return Err(format!(
@@ -202,6 +283,7 @@ impl Game for StressGame {
             }
             SimStart::Loaded { world } => world,
         };
-        Ok(configure(scenario, tuning, map, seed)?.build(world)?)
+        add_load_tables(scenario, &mut world)?;
+        Ok(configure(scenario, tuning, profiles, map, seed)?.build(world)?)
     }
 }

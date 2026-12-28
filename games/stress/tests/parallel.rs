@@ -14,6 +14,7 @@ use parva_cli::{BoxError, ContentLayer, Game, Io, SimStart, run_game};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_save::TableRegistry;
 use parva_sim::{Boundary, ContentSwap, Sim, SystemSpan, TickObserver};
+use stress::options::Load;
 use stress::{Profile, Scenario, StressGame};
 
 /// The ticks in which a decide system ran on a worker thread.
@@ -134,10 +135,22 @@ impl Game for Watched {
 
 #[test]
 fn forty_ticks_hash_the_same_on_one_four_and_eight_threads() {
-    let replay = text(&scratch("parallel").join("four.prvr"));
+    hashes_the_same_on_any_thread_count(Scenario::new(Profile::S30k), "parallel");
+}
+
+#[test]
+fn the_optional_loads_hash_the_same_on_one_four_and_eight_threads() {
+    let scenario = Scenario::new(Profile::S30k)
+        .with(Load::Ai)
+        .with(Load::Knowledge);
+    hashes_the_same_on_any_thread_count(scenario, "parallel-loads");
+}
+
+fn hashes_the_same_on_any_thread_count(scenario: Scenario, name: &str) {
+    let replay = text(&scratch(name).join("four.prvr"));
     let pool = Pool::default();
     let game = Watched {
-        game: StressGame::new(Some(Scenario::new(Profile::S30k)), Some(map(30_000))),
+        game: StressGame::new(Some(scenario), Some(map(30_000))),
         pool: pool.clone(),
     };
     // The result of a command, and whether ticks of it went to the threads.

@@ -1,16 +1,20 @@
 //! The map of a stress world, read once from a baked artifact, and the route search over it.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use parva_content::Fingerprint;
 use parva_map::{
-    BakedMap, FormatError, MapGraph, Mobility, NavMap, NavOverrides, NavProfile, NavQuery,
-    Passability, PathCache, ProvinceKind, Traversal,
+    BakedMap, FormatError, Geography, MapGraph, Mobility, NavMap, NavOverrides, NavProfile,
+    NavQuery, Passability, PathCache, ProvinceKind, TravelMatrix, TravelOptions, Traversal,
 };
 use parva_sim::Resource;
 
 /// The terrain attribute that scales the cost of a march, in thousandths.
 const MARCH_COST_ATTR: &str = "march_permille";
+
+/// The search cost news covers in a day: 40 map pixels, at 10,000 a pixel on neutral ground.
+const NEWS_COST_PER_DAY: NonZeroU64 = NonZeroU64::new(400_000).unwrap();
 
 /// A decoded map and what the world looks up in it.
 #[derive(Debug)]
@@ -26,6 +30,9 @@ pub struct StressMap {
     /// `neighbours[offsets[row]..offsets[row + 1]]` are the rows an army can march to.
     offsets: Vec<usize>,
     neighbours: Vec<u32>,
+    geography: Geography,
+    /// Built on first use; see [`StressMap::news`].
+    news: OnceLock<Option<TravelMatrix>>,
 }
 
 impl StressMap {
@@ -70,6 +77,8 @@ impl StressMap {
             land,
             offsets,
             neighbours,
+            geography: baked.geography().clone(),
+            news: OnceLock::new(),
         }))
     }
 
@@ -86,6 +95,20 @@ impl StressMap {
     /// Rows of the passable land provinces, ascending.
     pub fn land(&self) -> &[u32] {
         &self.land
+    }
+
+    /// The days news takes between the regions of the map, over land and water, built on
+    /// first use and kept. `None` when the map is too large to have a matrix.
+    pub fn news(&self) -> Option<&TravelMatrix> {
+        self.news
+            .get_or_init(|| {
+                let profile = NavProfile::builder().build();
+                let anywhere = Passability::new();
+                let query = NavQuery::new(&self.nav, &profile, &anywhere, &self.overrides);
+                let options = TravelOptions::new(NEWS_COST_PER_DAY);
+                TravelMatrix::build(&query, &self.geography, &options).ok()
+            })
+            .as_ref()
     }
 
     /// Rows an army standing in `row` can march to; none for water and impassable rows.

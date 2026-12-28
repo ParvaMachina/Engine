@@ -82,7 +82,9 @@ impl Shape {
     }
 }
 
-/// Something that happens in the world as time passes; each can be switched off.
+/// Something that happens in the world as time passes. The loads of [`Load::ALL`] run unless
+/// they are switched off; those of [`Load::OPTIONAL`] run only when they are switched on, so
+/// that a profile computes what it always has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Load {
     /// A few provinces, scattered over the table, are written every day.
@@ -97,10 +99,14 @@ pub enum Load {
     Commands,
     /// Routes are searched from actors' capitals.
     Paths,
+    /// Actors are played by `parva_ai`: they keep goals and give up to five orders a month.
+    Ai,
+    /// The recent past of six columns is kept, so that actors can know the world as old news.
+    Knowledge,
 }
 
 impl Load {
-    /// Every load.
+    /// The loads that run unless they are switched off.
     pub const ALL: [Load; 6] = [
         Load::Scatter,
         Load::Monthly,
@@ -109,6 +115,14 @@ impl Load {
         Load::Commands,
         Load::Paths,
     ];
+
+    /// The loads that run only when they are switched on.
+    pub const OPTIONAL: [Load; 2] = [Load::Ai, Load::Knowledge];
+
+    /// Whether the load runs only when it is switched on.
+    pub fn is_optional(self) -> bool {
+        Load::OPTIONAL.contains(&self)
+    }
 
     /// The name on the command line.
     pub const fn name(self) -> &'static str {
@@ -119,6 +133,8 @@ impl Load {
             Load::Events => "events",
             Load::Commands => "commands",
             Load::Paths => "paths",
+            Load::Ai => "ai",
+            Load::Knowledge => "knowledge",
         }
     }
 
@@ -131,6 +147,8 @@ impl Load {
             Load::Events => 'e',
             Load::Commands => 'c',
             Load::Paths => 'p',
+            Load::Ai => 'a',
+            Load::Knowledge => 'k',
         }
     }
 }
@@ -140,16 +158,20 @@ impl Load {
 pub struct Scenario {
     profile: Profile,
     shape: Shape,
+    /// Loads of [`Load::ALL`] that do not run.
     off: BTreeSet<Load>,
+    /// Loads of [`Load::OPTIONAL`] that run.
+    on: BTreeSet<Load>,
 }
 
 impl Scenario {
-    /// The profile as it is: its row counts and every load.
+    /// The profile as it is: its row counts and every load of [`Load::ALL`].
     pub fn new(profile: Profile) -> Scenario {
         Scenario {
             profile,
             shape: profile.shape(),
             off: BTreeSet::new(),
+            on: BTreeSet::new(),
         }
     }
 
@@ -174,10 +196,26 @@ impl Scenario {
         self
     }
 
+    /// The same world with `load`: switches an optional load on, and one that was switched
+    /// off back on.
+    #[must_use]
+    pub fn with(mut self, load: Load) -> Scenario {
+        if load.is_optional() {
+            self.on.insert(load);
+        } else {
+            self.off.remove(&load);
+        }
+        self
+    }
+
     /// The same world without `load`.
     #[must_use]
     pub fn without(mut self, load: Load) -> Scenario {
-        self.off.insert(load);
+        if load.is_optional() {
+            self.on.remove(&load);
+        } else {
+            self.off.insert(load);
+        }
         self
     }
 
@@ -188,7 +226,11 @@ impl Scenario {
 
     /// Whether `load` runs.
     pub fn runs(&self, load: Load) -> bool {
-        !self.off.contains(&load)
+        if load.is_optional() {
+            self.on.contains(&load)
+        } else {
+            !self.off.contains(&load)
+        }
     }
 
     /// The row counts; the queue is empty when [`Load::Events`] is off.
@@ -206,8 +248,9 @@ impl Scenario {
     ///
     /// Actors, cohorts and queue are written `a`, `c` and `q`; the loads that are off follow
     /// an `x`, one letter each (`s` scatter, `m` monthly, `w` march, `e` events, `c`
-    /// commands, `p` paths). The engine takes a game id of 64 bytes at most; the longest of
-    /// these is well below.
+    /// commands, `p` paths), and the optional loads that are on follow an `o` (`a` ai, `k`
+    /// knowledge). The engine takes a game id of 64 bytes at most; the longest of these is
+    /// well below.
     pub fn id(&self) -> String {
         let mut id = format!("stress-{}", self.profile.name());
         let (shape, base) = (self.shape(), self.profile.shape());
@@ -223,6 +266,10 @@ impl Scenario {
         if !self.off.is_empty() {
             id.push_str("-x");
             id.extend(self.off.iter().map(|load| load.code()));
+        }
+        if !self.on.is_empty() {
+            id.push_str("-o");
+            id.extend(self.on.iter().map(|load| load.code()));
         }
         id
     }
@@ -245,7 +292,9 @@ Stress world options, anywhere on the command line:
   --actors <N>       1 to 10000, instead of the profile's
   --cohorts <N>      0 to 1000000, instead of the profile's
   --queue <N>        0 to 1000000 queued events, instead of the profile's
-  --without <LOADS>  comma separated: scatter, monthly, march, events, commands, paths
+  --with <LOADS>     comma separated: ai, knowledge (off unless given)
+  --without <LOADS>  comma separated: scatter, monthly, march, events, commands, paths,
+                     ai, knowledge
 ";
 
 /// The value of one option, taken from `--name=value` or from the next argument.
@@ -275,6 +324,23 @@ fn count(name: &str, value: OsString, min: u32, max: u32) -> Result<u32, String>
         .ok_or_else(|| format!("{name} takes a number from {min} to {max}, not `{value}`"))
 }
 
+/// The loads a comma separated value of `--with` or `--without` names, among `known`.
+fn loads(value: &str, known: &[Load]) -> Result<Vec<Load>, String> {
+    value
+        .split(',')
+        .map(|part| {
+            known
+                .iter()
+                .copied()
+                .find(|load| load.name() == part)
+                .ok_or_else(|| {
+                    let names: Vec<&str> = known.iter().map(|load| load.name()).collect();
+                    format!("unknown load `{part}` ({})", names.join(", "))
+                })
+        })
+        .collect()
+}
+
 fn set<T>(slot: &mut Option<T>, name: &str, value: T) -> Result<(), String> {
     if slot.replace(value).is_some() {
         return Err(format!("{name} is given twice"));
@@ -293,7 +359,9 @@ pub fn extract(args: Vec<OsString>) -> Result<(Options, Vec<OsString>), String> 
     let mut rest: Vec<OsString> = args.next().into_iter().collect();
     let (mut map, mut profile) = (None, None);
     let (mut actors, mut cohorts, mut queue) = (None, None, None);
+    let mut on: Vec<Load> = Vec::new();
     let mut off: Vec<Load> = Vec::new();
+    let every: Vec<Load> = Load::ALL.into_iter().chain(Load::OPTIONAL).collect();
     while let Some(arg) = args.next() {
         if arg == "--" {
             rest.push(arg);
@@ -333,23 +401,22 @@ pub fn extract(args: Vec<OsString>) -> Result<(Options, Vec<OsString>), String> 
                 let value = value_of(name, inline, &mut args)?;
                 set(&mut queue, name, count(name, value, 0, MAX_QUEUE)?)?;
             }
+            "--with" => {
+                let value = text(name, value_of(name, inline, &mut args)?)?;
+                on.extend(loads(&value, &Load::OPTIONAL)?);
+            }
             "--without" => {
                 let value = text(name, value_of(name, inline, &mut args)?)?;
-                for part in value.split(',') {
-                    let load = Load::ALL
-                        .into_iter()
-                        .find(|load| load.name() == part)
-                        .ok_or_else(|| {
-                            let names = Load::ALL.map(Load::name).join(", ");
-                            format!("unknown load `{part}` ({names})")
-                        })?;
-                    off.push(load);
-                }
+                off.extend(loads(&value, &every)?);
             }
             _ => rest.push(arg),
         }
     }
-    let changed = actors.is_some() || cohorts.is_some() || queue.is_some() || !off.is_empty();
+    let changed = actors.is_some()
+        || cohorts.is_some()
+        || queue.is_some()
+        || !on.is_empty()
+        || !off.is_empty();
     let scenario = match profile {
         Some(profile) => {
             let mut scenario = Scenario::new(profile);
@@ -362,10 +429,13 @@ pub fn extract(args: Vec<OsString>) -> Result<(Options, Vec<OsString>), String> 
             if let Some(queue) = queue {
                 scenario = scenario.with_queue(queue);
             }
+            let scenario = on.into_iter().fold(scenario, Scenario::with);
             Some(off.into_iter().fold(scenario, Scenario::without))
         }
         None if changed => {
-            return Err("--actors, --cohorts, --queue and --without need --profile".to_owned());
+            return Err(
+                "--actors, --cohorts, --queue, --with and --without need --profile".to_owned(),
+            );
         }
         None => None,
     };
@@ -403,6 +473,8 @@ mod tests {
             "stress --profile s1k --actors 0",
             "stress --profile s1k --queue 1000001",
             "stress --profile s1k --without everything",
+            "stress --profile s1k --with paths",
+            "stress --with ai",
             "stress --queue 5",
         ] {
             assert!(split(line).is_err(), "{line}");
@@ -431,17 +503,44 @@ mod tests {
     }
 
     #[test]
+    fn optional_loads_run_only_when_they_are_switched_on() {
+        let plain = Scenario::new(Profile::S1k);
+        for load in Load::OPTIONAL {
+            assert!(!plain.runs(load), "{}", load.name());
+        }
+        let both = plain.clone().with(Load::Knowledge).with(Load::Ai);
+        assert!(both.runs(Load::Ai) && both.runs(Load::Knowledge));
+        assert_eq!(both.id(), "stress-s1k-oak");
+        assert_eq!(both.clone().without(Load::Ai).id(), "stress-s1k-ok");
+        assert_eq!(
+            both.without(Load::Knowledge).without(Load::March).id(),
+            "stress-s1k-xw-oa"
+        );
+        assert_eq!(plain.without(Load::Ai).id(), "stress-s1k");
+
+        let (options, _) = split("stress --profile s1k --with ai,knowledge --without ai").unwrap();
+        let scenario = options.scenario.unwrap();
+        assert!(!scenario.runs(Load::Ai) && scenario.runs(Load::Knowledge));
+    }
+
+    #[test]
     fn every_id_is_one_the_engine_takes() {
+        let every: Vec<Load> = Load::ALL.into_iter().chain(Load::OPTIONAL).collect();
         for profile in Profile::ALL {
-            for set in 0..1u32 << Load::ALL.len() {
+            for set in 0..1u32 << every.len() {
                 let scenario = Scenario::new(profile)
                     .with_actors(MAX_ACTORS)
                     .with_cohorts(MAX_COHORTS)
                     .with_queue(MAX_QUEUE);
-                let scenario = (0..)
-                    .zip(Load::ALL)
-                    .filter(|(bit, _)| set & (1 << bit) != 0)
-                    .fold(scenario, |scenario, (_, load)| scenario.without(load));
+                // A set bit switches a load away from what the profile does.
+                let scenario = (0..).zip(every.iter().copied()).fold(
+                    scenario,
+                    |scenario, (bit, load): (u32, Load)| match set & (1 << bit) != 0 {
+                        true if load.is_optional() => scenario.with(load),
+                        true => scenario.without(load),
+                        false => scenario,
+                    },
+                );
                 let id = scenario.id();
                 assert!(parva_host::is_valid_game_id(&id), "{id}");
             }

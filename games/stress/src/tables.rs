@@ -1,6 +1,9 @@
 //! The tables of the stress world: provinces, actors, armies and the wide cohort table that
 //! stands in for a population.
 //!
+//! The `#[observed]` columns, three of the provinces and three of the actors, are those
+//! whose past the `knowledge` load keeps; without it no frames table is in the world.
+//!
 //! Province rows follow the map graph's order, so the row index of a province is its position
 //! in [`MapGraph::provinces`](parva_map::MapGraph::provinces).
 
@@ -12,12 +15,15 @@ use parva_sim::{Fx, Table};
 pub struct Province {
     /// The actor that holds the province, or none.
     #[relation]
+    #[observed]
     pub owner: ActorId,
     /// `0` land, `1` water, `2` impassable (see [`super::KIND_LAND`]).
     pub kind: u8,
     /// Written by the `scatter` load.
+    #[observed]
     pub development: Fx,
     /// Events that fired here.
+    #[observed]
     pub pulses: u32,
 }
 
@@ -30,10 +36,13 @@ pub struct Actor {
     pub capital: ProvinceId,
     /// The province its last command named.
     #[relation]
+    #[observed]
     pub focus: ProvinceId,
     /// Commands it has had applied.
+    #[observed]
     pub orders: u32,
     /// Cost of the last route found for it.
+    #[observed]
     pub route_cost: u64,
     /// Route queries of it that had no route.
     pub routes_missing: u32,

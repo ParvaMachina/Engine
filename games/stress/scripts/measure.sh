@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Measures the engine on the stress world and writes the results to one directory.
+# Measures the engine on the stress world and writes the results to one directory: the main
+# point as it is and with the `ai` and `knowledge` loads, and what explains both.
 #
 #   games/stress/scripts/measure.sh                  the main point and what explains it
 #   games/stress/scripts/measure.sh --matrix         the same, then one axis changed at a time
@@ -10,6 +11,10 @@
 # repository, then run them; nothing is downloaded (the dependencies must already be in the
 # cargo cache). Only files under the output directory are written or removed, apart from the
 # build itself. Close other programs first: the summary says when the machine was busy.
+#
+# What no command reports (the sampling of a column, the full hash of the world, the turns and
+# candidates of the actors) comes from release tests run at the end; they need the dev
+# dependencies in the cargo cache, and the summary says so when one could not run.
 #
 # Needs bash, python3 (3.9 or later) and cargo. Peak memory is the `ru_maxrss` of each
 # process (what `/usr/bin/time` prints), read with wait4 so that macOS and Linux agree.
@@ -40,6 +45,9 @@ MAIN_PROVINCES = 30000
 MAIN_QUEUE = 10000
 BUDGET_P50_NS = 4_000_000
 BUDGET_P99_NS = 8_000_000
+# The `ai` system's Decide stage, per run, with both optional loads.
+BUDGET_AI_P50_NS = 800_000
+LOADED = {"with": "ai,knowledge"}
 THRESHOLD = 0.15
 # The least uncertainty of a share: between whole invocations on one machine the same
 # difference has moved by about two points of the p99 tick.
@@ -203,8 +211,9 @@ class Runner:
         for key in ("actors", "cohorts", "queue"):
             if key in world:
                 argv += ["--" + key, str(world[key])]
-        if "without" in world:
-            argv += ["--without", world["without"]]
+        for key in ("with", "without"):
+            if key in world:
+                argv += ["--" + key, world[key]]
         return self.process(label, argv + command + ["--format", "json"])
 
     def measure(self, label, kind, world, years):
@@ -300,21 +309,31 @@ def phase(case, name, key):
     return stat(case, read)
 
 
-def system(case, name, stage, key):
+def system(case, name, stage, key, required=False):
+    """A stage of a system. A run without it reads as 0, unless it is `required`: a verdict
+    must not pass on a number that is not there."""
     def read(run):
         result = run["result"]
         systems = result["systems"] if case.kind == "bench" else result["metrics"]["systems"]
         for entry in systems:
             if entry["name"] == name and entry["stage"] == stage:
                 return entry[key]
+        if required:
+            fail("no `%s` %s stage in a run of %s %s" % (name, stage, case.name, case.kind))
         return 0
     return stat(case, read)
+
+
+def ai_decide(case):
+    """The number the AI budget is stated at."""
+    return system(case, "ai", "decide", "p50_ns", required=True)
 
 
 def disagreements(cases):
     """The reference numbers whose repetitions are further apart than the limit."""
     found = []
     for name, kind, label in (("main", "bench", "main point"),
+                              ("loaded", "bench", "main point with ai and knowledge"),
                               ("main", "plain", "reference of the differences"),
                               ("main-1y", "bench", "reference of the axes")):
         case = cases.get((name, kind))
@@ -324,6 +343,11 @@ def disagreements(cases):
             spread = tick(case, key).spread()
             if spread > SPREAD_LIMIT:
                 found.append("%s %s spread %.0f %%" % (label, what, spread * 100))
+    loaded = cases.get(("loaded", "bench"))
+    if loaded is not None:
+        spread = ai_decide(loaded).spread()
+        if spread > SPREAD_LIMIT:
+            found.append("AI Decide p50 spread %.0f %%" % (spread * 100))
     return found
 
 
@@ -409,6 +433,120 @@ def main_section(cases):
     rows.append(["process peak RSS", "-", mib(rss(main).mid), "-"])
     lines += table(["item", "rows", "MiB", "index MiB"], rows)
     lines += ["Final hash: `%s` (the same in every run of this world)." % first["final_hash"], ""]
+    return lines
+
+
+def loaded_section(cases):
+    loaded = cases[("loaded", "bench")]
+    p50, p99, worst = (tick(loaded, key) for key in ("p50_ns", "p99_ns", "max_ns"))
+    ai = ai_decide(loaded)
+    strategy = system(loaded, "ai.strategy", "decide", "p50_ns", required=True)
+    lines = ["## Main point with the ai and knowledge loads, %d year(s), %d runs"
+             % (loaded.years, loaded.reps), "",
+             "`--with ai,knowledge`: every actor gives five orders a month and reads the world as",
+             "old news; six columns are sampled. Milliseconds, median of the runs",
+             "(lowest-highest). `AI Decide` is the `ai` system's Decide stage, per run. The other",
+             "system of the load, `ai.strategy` (the quarterly goals), is listed below it and is",
+             "in no verdict.", ""]
+
+    def row(label, value, budget):
+        return [label, value.ms(), "%g" % (budget / 1e6),
+                "within" if value.mid <= budget else "OVER"]
+
+    lines += table(["tick", "measured", "budget", "verdict"], [
+        row("p50", p50, BUDGET_P50_NS), row("p99", p99, BUDGET_P99_NS),
+        row("AI Decide p50", ai, BUDGET_AI_P50_NS),
+        ["ai.strategy Decide p50", strategy.ms(), "-", "-"],
+        ["max", worst.ms(), "-", "-"],
+    ])
+    first = loaded.runs[0]["result"]
+    lines += ["### Phases", ""]
+    lines += table(["phase", "p50", "p99", "max"], [
+        [entry["phase"]] + [phase(loaded, entry["phase"], key).ms()
+                            for key in ("p50_ns", "p99_ns", "max_ns")]
+        for entry in first["phases"]])
+    lines += ["### Systems (per run of the stage, not per tick)", "",
+              "A `knowledge:` system runs every day and writes a frame every fourth one.", ""]
+    lines += table(["system", "stage", "runs", "p50", "p99", "max"], [
+        [entry["name"], entry["stage"], entry["runs"]]
+        + [system(loaded, entry["name"], entry["stage"], key).ms()
+           for key in ("p50_ns", "p99_ns", "max_ns")]
+        for entry in first["systems"]])
+    memory = first["memory"]
+    lines += ["### Memory after the run", ""]
+    rows = []
+    for entry in memory["tables"]:
+        index = sum(item["bytes"] for item in entry["indexes"])
+        rows.append(["table " + entry["name"], entry["rows"], mib(entry["column_bytes"]),
+                     mib(index)])
+    rows.append(["counted total", "-", mib(memory["total_bytes"]), "-"])
+    rows.append(["process peak RSS", "-", mib(rss(loaded).mid), "-"])
+    lines += table(["item", "rows", "MiB", "index MiB"], rows)
+    lines += ["Final hash: `%s` (the same in every run of this world)." % first["final_hash"], ""]
+    return lines
+
+
+def optional_section(cases):
+    main = cases[("main", "plain")]
+    lines = ["## The ai and knowledge loads one by one", "",
+             "What each adds to a tick of the main point (`run --measure`). Milliseconds, peak RSS",
+             "in MiB. Without `knowledge` the actors read the world as it is. `held` is the run",
+             "with both loads and a held snapshot.", ""]
+    rows = []
+    for label, name, kind in (("neither", "main", "plain"), ("ai", "with-ai", "plain"),
+                              ("knowledge", "with-knowledge", "plain"),
+                              ("ai, knowledge", "loaded", "plain"),
+                              ("ai, knowledge, held", "loaded", "held")):
+        case = cases[(name, kind)]
+        rows.append([
+            label, tick(case, "p50_ns").ms(), tick(case, "p99_ns").ms(),
+            "%+.2f" % ((tick(case, "p50_ns").mid - tick(main, "p50_ns").mid) / 1e6),
+            "%+.2f" % ((tick(case, "p99_ns").mid - tick(main, "p99_ns").mid) / 1e6),
+            "%+.1f" % ((rss(case).mid - rss(main).mid) / 1048576)])
+    return lines + table(["loads on", "tick p50", "tick p99", "p50 change", "p99 change",
+                          "peak RSS change"], rows)
+
+
+def loaded_save_section(save):
+    lines = ["## Save and load with the ai and knowledge loads", "",
+             "As in `Save and load`. The load also builds the news matrix of the map, which a",
+             "process does once; the write does not.", ""]
+    return lines + table(["item", "value"], [
+        ["save size after a year (MiB)", mib(save["bytes"])],
+        ["load", "%.0f (%.0f-%.0f)" % save["load_ms"]],
+        ["encode and write", "%.0f (%.0f-%.0f)" % save["write_ms"]],
+        ["peak RSS of a load (MiB)", mib(save["load_rss"])],
+    ])
+
+
+# What the release tests print that the summary keeps.
+TEST_LINES = re.compile(r"per column|^relation:|^full hash|^turns of|^candidates ")
+RELEASE_TESTS = [
+    ("Sampling a frame of 30,000 rows (`parva_sim`, the columns on their own)",
+     ["-p", "parva_sim", "--test", "knowledge"]),
+    ("Full hash, turns and candidates of a year (`stress`)",
+     ["-p", "stress", "--test", "loaded"]),
+]
+
+
+def release_tests():
+    """What no command reports. A test that cannot run is noted, not fatal."""
+    lines = []
+    for title, which in RELEASE_TESTS:
+        command = (["cargo", "test", "--release", "--locked", "--offline"] + which
+                   + ["--", "--ignored", "--nocapture"])
+        note("running " + " ".join(command))
+        done = subprocess.run(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        found = [line for line in done.stdout.decode("utf-8", "replace").splitlines()
+                 if TEST_LINES.search(line)]
+        lines += ["## " + title, ""]
+        if done.returncode != 0 or not found:
+            note(done.stderr.decode("utf-8", "replace")[-2000:])
+            lines += ["**Not measured:** `%s` failed. If a crate is missing from the cargo cache,"
+                      % " ".join(command),
+                      "run `cargo fetch --locked` once (it uses the network) and run it again.", ""]
+        else:
+            lines += ["```"] + found + ["```", ""]
     return lines
 
 
@@ -619,7 +757,7 @@ NOT_MEASURED = [
     "- Time and bytes of one search tree: no counter; the `routes` system time (nearly every",
     "  query misses) and the RSS change without `paths` stand in.",
     "- Distance field time and memory: no command calls it.",
-    "- Path cache bytes: resources are not in the memory report.",
+    "- Path cache and news matrix bytes: resources are not in the memory report.",
     "- Keyframe memory: the command line never switches the timeline on.",
     "- The copy of the relation index by itself: only as a difference between runs.",
     "- Per tick breakdown of the slowest ticks: `bench` reports percentiles per phase.",
@@ -707,20 +845,19 @@ def output_directory(asked, target):
     return out
 
 
-def save_times(runner):
-    world = {}
-    save = runner.path("year.prvs")
-    written = runner.path("again.prvs")
+def save_times(runner, world, name):
+    save = runner.path(name + ".prvs")
+    written = runner.path(name + "-again.prvs")
     # Nothing of a run may land in the user's own data directory.
-    apart = ["--data-dir", runner.path("data-save"), "--set", "recovery.enabled=false"]
-    runner.game("save.source", world, ["run", "--years", "1", "--save-out", save] + apart)
+    apart = ["--data-dir", runner.path("data-" + name), "--set", "recovery.enabled=false"]
+    runner.game(name + ".source", world, ["run", "--years", "1", "--save-out", save] + apart)
     base = ["run", "--ticks", "0", "--from-save", save] + apart
     loads, writes, peaks = [], [], []
     for rep in range(1, SAVE_REPS + 1):
-        note("[save %d/%d]" % (rep, SAVE_REPS))
-        empty = runner.game("save.validate.%d" % rep, world, ["validate"])
-        read = runner.game("save.load.%d" % rep, world, base)
-        write = runner.game("save.write.%d" % rep, world,
+        note("[%s %d/%d]" % (name, rep, SAVE_REPS))
+        empty = runner.game("%s.validate.%d" % (name, rep), world, ["validate"])
+        read = runner.game("%s.load.%d" % (name, rep), world, base)
+        write = runner.game("%s.write.%d" % (name, rep), world,
                             base + ["--save-out", written, "--force"])
         loads.append((read["wall_s"] - empty["wall_s"]) * 1000)
         writes.append((write["wall_s"] - read["wall_s"]) * 1000)
@@ -761,6 +898,11 @@ def main():
     add("main", "plain", {}, reps=MAIN_REPS)
     for kind in ("held", "autosave"):
         add("main", kind, {})
+    add("loaded", "bench", LOADED, MAIN_YEARS, MAIN_REPS)
+    for kind in ("plain", "held"):
+        add("loaded", kind, LOADED)
+    for load in ("ai", "knowledge"):
+        add("with-" + load, "plain", {"with": load})
     queue_names = []
     for queued in (0, 1000, MAIN_QUEUE, 100000):
         name = "main" if queued == MAIN_QUEUE else "queue-%d" % queued
@@ -814,9 +956,11 @@ def main():
 
     ordered = list({id(case): case for case in cases.values()}.values())
     run_cases(runner, ordered, loads, "run")
-    save = save_times(runner)
+    save = save_times(runner, {}, "save")
+    loaded_save = save_times(runner, LOADED, "loaded-save")
     loads.append(load_sample("after the last run"))
     check_hashes(ordered)
+    tests = release_tests()
 
     env["seconds_measuring"] = round(time.perf_counter() - started)
     env["matrix"] = args.matrix
@@ -839,11 +983,15 @@ def main():
         ["measuring took", "%d s" % env["seconds_measuring"]],
     ])
     lines += main_section(cases)
+    lines += loaded_section(cases)
+    lines += optional_section(cases)
     lines += candidate_section(cases)
     lines += held_section(cases)
     lines += queue_section(cases, queue_names)
     lines += loads_section(cases, load_names)
     lines += save_section(save, cases)
+    lines += loaded_save_section(loaded_save)
+    lines += tests
     for title, label, names in axes:
         lines += axis_section(title, label, cases, names)
     lines += NOT_MEASURED
