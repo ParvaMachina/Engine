@@ -243,3 +243,28 @@ pub fn signed_percent(l10n: &Localization, share: Fx) -> String {
         text
     }
 }
+
+/// What stands for a value nothing is known of.
+pub const UNKNOWN_MARK: &str = "?";
+
+/// The argument of a message that puts a unit or a hint around its value, when nothing is known
+/// of the value: it picks the message's variant `[unknown]`.
+pub const UNKNOWN_VARIANT: &str = "unknown";
+
+/// `written`, a value already in words, with the age of the news it comes from. News of age `0`
+/// is current and says nothing about its age.
+pub fn aged(l10n: &Localization, written: String, age: u64) -> String {
+    if age == 0 {
+        return written;
+    }
+    let days = i64::try_from(age).unwrap_or(i64::MAX);
+    l10n.format(
+        "value-aged",
+        &[("value", Arg::Text(written)), ("days", Arg::Int(days))],
+    )
+}
+
+/// `value` in the locale's digits, as a message writes a number it is given.
+pub fn plain_number(l10n: &Localization, value: Fx) -> String {
+    l10n.format("value-number", &[("value", Arg::Fx(value))])
+}

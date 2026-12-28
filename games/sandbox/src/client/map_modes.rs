@@ -4,15 +4,16 @@
 //! module reads them from the snapshot, but only when the columns they come from changed (the
 //! column's Merkle root is the version), and hands the renderer only the provinces whose facts
 //! differ from what it has. The debug mode colours every province by one column of the province
-//! table, read through the simulation's reflection. The developer tools may paint the map from
-//! what one country knows instead ([`knowledge_values`]).
+//! table, read through the simulation's reflection. The "news age" mode and the developer tools
+//! paint the map from what one country knows instead ([`knowledge_values`]). Every other mode
+//! shows the world as it is (ADR-031: the map has no fog of war yet).
 
 use parva_devtools::{MapLayer, MapRequest, column_numbers};
 use parva_map::{ProvinceId, ProvinceKind};
 use parva_map_render::{MapMode, MapRenderError, MapRenderer, ProvinceFacts};
 use parva_sim::{PlayerView, Snapshot};
 
-use super::devtools::with_country_view;
+use super::view::with_country_view;
 use crate::sim::tables::ProvinceTable;
 
 /// The colour of land nothing crosses, in every mode: a dark neutral, close to the sea and the
@@ -46,6 +47,8 @@ pub enum ModeKind {
     Development,
     /// Every province coloured by one column of the province table.
     Debug,
+    /// Land coloured by the age of the player's news of it.
+    NewsAge,
 }
 
 impl ModeKind {
@@ -57,14 +60,26 @@ impl ModeKind {
                 max: DEVELOPMENT_RAMP_MAX,
             },
             ModeKind::Debug => MapMode::Debug,
+            ModeKind::NewsAge => MapMode::Data {
+                max: NEWS_AGE_RAMP_MAX,
+            },
+        }
+    }
+
+    /// The other of the two maps of the world as it is: what the bench alternates between.
+    pub fn other(self) -> ModeKind {
+        match self {
+            ModeKind::Political => ModeKind::Development,
+            ModeKind::Development | ModeKind::Debug | ModeKind::NewsAge => ModeKind::Political,
         }
     }
 
     /// The mode the key `M` switches to.
-    pub fn other(self) -> ModeKind {
+    pub fn next(self) -> ModeKind {
         match self {
             ModeKind::Political => ModeKind::Development,
-            ModeKind::Development | ModeKind::Debug => ModeKind::Political,
+            ModeKind::Development => ModeKind::NewsAge,
+            ModeKind::NewsAge | ModeKind::Debug => ModeKind::Political,
         }
     }
 }
@@ -321,7 +336,11 @@ mod tests {
             ..ModeColors::default()
         };
         let facts = |value| ProvinceFacts { owner: 0, value };
-        for mode in [ModeKind::Political, ModeKind::Development] {
+        for mode in [
+            ModeKind::Political,
+            ModeKind::Development,
+            ModeKind::NewsAge,
+        ] {
             let color = province_color(
                 mode.map_mode(),
                 ProvinceKind::Impassable,
@@ -358,6 +377,17 @@ mod tests {
         assert_eq!(ModeKind::Political.other(), ModeKind::Development);
         assert_eq!(ModeKind::Development.other(), ModeKind::Political);
         assert_eq!(ModeKind::Debug.other(), ModeKind::Political);
+        assert_eq!(ModeKind::NewsAge.other(), ModeKind::Political);
+        assert_eq!(ModeKind::Political.next(), ModeKind::Development);
+        assert_eq!(ModeKind::Development.next(), ModeKind::NewsAge);
+        assert_eq!(ModeKind::NewsAge.next(), ModeKind::Political);
+        assert_eq!(ModeKind::Debug.next(), ModeKind::Political);
+        assert_eq!(
+            ModeKind::NewsAge.map_mode(),
+            MapMode::Data {
+                max: NEWS_AGE_RAMP_MAX
+            }
+        );
         assert_eq!(ModeKind::Political.map_mode(), MapMode::Political);
         assert_eq!(ModeKind::Debug.map_mode(), MapMode::Debug);
     }

@@ -89,6 +89,9 @@ struct Shot {
     name: &'static str,
     locale: &'static str,
     size: (u32, u32),
+    /// Days the game runs, all of it played by the computer, before the client opens it: for
+    /// news to have an age.
+    days: u64,
     /// Whether the game runs into a choice of the player, which stops it, before the actions.
     event: bool,
     actions: &'static [Action],
@@ -105,6 +108,15 @@ const DEVELOPMENT: &[Action] = &[
     Action::Mode(ModeKind::Development),
 ];
 
+/// Another country's province, its refused tax button hovered.
+const FOREIGN: &[Action] = &[Action::SelectCapital("pol"), Action::Hover("tax_up")];
+const NEWS: &[Action] = &[
+    Action::SelectCapital("pol"),
+    Action::Mode(ModeKind::NewsAge),
+];
+/// Long enough for every frame of news to hold its own day.
+const DAYS_OF_NEWS: u64 = 200;
+
 const BALKANS: &[Action] = &[Action::ZoomTo("bih", 2.0)];
 const NORTH_ITALY: &[Action] = &[Action::SelectCapital("ita"), Action::ZoomTo("che", 7.0)];
 
@@ -113,6 +125,7 @@ const SHOTS: &[Shot] = &[
         name: "overview-en",
         locale: "en",
         size: SIZE,
+        days: 0,
         event: false,
         actions: ITALY,
         words: &["Tax rate", "Political"],
@@ -122,6 +135,7 @@ const SHOTS: &[Shot] = &[
         name: "tooltip-tr",
         locale: "tr",
         size: SIZE,
+        days: 0,
         event: false,
         actions: EXPLAIN,
         words: &["Vergi oranı"],
@@ -131,6 +145,7 @@ const SHOTS: &[Shot] = &[
         name: "event-en",
         locale: "en",
         size: SIZE,
+        days: 0,
         event: true,
         actions: ITALY,
         words: &[
@@ -144,6 +159,7 @@ const SHOTS: &[Shot] = &[
         name: "event-tr",
         locale: "tr",
         size: SIZE,
+        days: 0,
         event: true,
         actions: ITALY,
         words: &[
@@ -157,6 +173,7 @@ const SHOTS: &[Shot] = &[
         name: "compact-tr",
         locale: "tr",
         size: SMALLEST,
+        days: 0,
         event: false,
         actions: ITALY,
         words: &["Vergi oranı"],
@@ -166,6 +183,7 @@ const SHOTS: &[Shot] = &[
         name: "development-en",
         locale: "en",
         size: SIZE,
+        days: 0,
         event: false,
         actions: DEVELOPMENT,
         words: &["Tax rate"],
@@ -176,6 +194,7 @@ const SHOTS: &[Shot] = &[
         name: "countries-en",
         locale: "en",
         size: SIZE,
+        days: 0,
         event: false,
         actions: BALKANS,
         words: &["Political"],
@@ -186,9 +205,34 @@ const SHOTS: &[Shot] = &[
         name: "provinces-tr",
         locale: "tr",
         size: SIZE,
+        days: 0,
         event: false,
         actions: NORTH_ITALY,
         words: &["Vergi oranı"],
+        tooltip: false,
+    },
+    Shot {
+        name: "foreign-en",
+        locale: "en",
+        size: SIZE,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: FOREIGN,
+        words: &[
+            "days ago)",
+            "Tax rate ?",
+            "You can only give orders for your own country",
+        ],
+        tooltip: true,
+    },
+    Shot {
+        name: "news-tr",
+        locale: "tr",
+        size: SIZE,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: NEWS,
+        words: &["gün önce)", "Haber yaşı", "Haritada haber yaşı"],
         tooltip: false,
     },
 ];
@@ -333,6 +377,7 @@ fn draw(shot: &Shot) -> Option<Frame> {
         ..ClientOptions::default()
     };
     let mut game = new_game(&options).expect("the game");
+    game.sim.run(shot.days).expect("the days run");
     if shot.event {
         run_to_the_eve(&options, &mut game.sim);
     }

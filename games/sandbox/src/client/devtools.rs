@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use parva_ai::{AiGoalTable, AiMemoryTable, CandidateTrace, DecisionTracer, TurnKind, TurnTrace};
-use parva_app::HostHandle;
+use parva_app::{HostHandle, Overlay, OverlayCx};
 use parva_cli::{DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::ContentDb;
 use parva_det::Fx;
@@ -24,13 +24,15 @@ use parva_devtools::{
     MemoryRow, NameSource, PendingReplay, ReplayReply, Replayed, RuleEntry, RuleSource,
     StringsReport, StringsSource, TableSource, TurnView, guarded, replay_channel,
 };
+use parva_gfx::{GfxError, wgpu};
 use parva_host::{HostView, Published};
 use parva_l10n::{Localization, MessageRef};
+use parva_platform::Window;
+use parva_platform::winit::event::WindowEvent;
 use parva_rules::{Breakdown, Ctx, ExplainNode, ModifierTarget};
 use parva_sim::{
-    AiDecision, AiRecord, AnyTable, CommandRecord, CommandSource, CooldownTable, FromCellValue,
-    Issuer, Known, Observer, PlayerView, ProcessTable, RawRef, RowId, Snapshot, Source, Table,
-    TableTag, TaggedRow,
+    AiDecision, AiRecord, AnyTable, CommandRecord, CommandSource, FromCellValue, Issuer, Known,
+    PlayerView, RawRef, RowId, Snapshot, Source, TableTag, TaggedRow,
 };
 
 use super::commands::{Attempt, CommandPort, submit_controller, submit_tax};
@@ -39,12 +41,12 @@ use super::strings::{
     EventText, country_key, country_name, event_text, localization, province_name,
     translation_layers,
 };
+use super::view::with_country_view;
 use crate::SandboxGame;
 use crate::sim::ai::VOCABULARY;
 use crate::sim::commands::{controller_issuer, is_ai_issuer, issuer_of};
 use crate::sim::content::{CONSTRUCTION_SPEED, Runtime, event_runtime};
-use crate::sim::knowledge::{Books, CountryKnowledge};
-use crate::sim::map::{MapRoutes, borders, graph};
+use crate::sim::map::graph;
 use crate::sim::setup::pack_tag;
 use crate::sim::systems::tax_efficiency;
 use crate::sim::tables::{ArmyTable, CountryId, CountryTable, OpinionTable, ProvinceTable};
@@ -457,6 +459,7 @@ pub struct SharedStrings {
 
 #[derive(Debug, Default)]
 struct Link {
+    window_open: bool,
     map: Option<MapRequest>,
     history: History,
 }
@@ -476,9 +479,70 @@ struct StringsState {
     clear: bool,
 }
 
+/// The developer tools as the client attaches them: it says through `link` whether their window
+/// is open, so that what is for developers only (the debug map) is there only then. An overlay
+/// the application switches off is dropped, which closes it too.
+pub struct TrackedOverlay {
+    tools: Box<dyn Overlay>,
+    link: SharedStrings,
+    open: bool,
+}
+
+impl TrackedOverlay {
+    /// Wraps `tools`, whose window starts as `start_visible` says.
+    pub fn new(tools: Box<dyn Overlay>, link: SharedStrings, start_visible: bool) -> Self {
+        link.set_window_open(start_visible);
+        TrackedOverlay {
+            tools,
+            link,
+            open: start_visible,
+        }
+    }
+}
+
+impl Overlay for TrackedOverlay {
+    fn raw_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        self.tools.raw_event(window, event)
+    }
+
+    fn prepare(&mut self, cx: &mut OverlayCx<'_>) -> Result<bool, GfxError> {
+        self.tools.prepare(cx)
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.tools.draw(pass);
+    }
+
+    fn toggle(&mut self) {
+        self.tools.toggle();
+        self.open = !self.open;
+        self.link.set_window_open(self.open);
+    }
+
+    fn name(&self) -> &str {
+        self.tools.name()
+    }
+}
+
+impl Drop for TrackedOverlay {
+    fn drop(&mut self) {
+        self.link.set_window_open(false);
+    }
+}
+
 impl SharedStrings {
     fn link(&self) -> MutexGuard<'_, Link> {
         self.link.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the window of the tools is open.
+    pub fn window_open(&self) -> bool {
+        self.link().window_open
+    }
+
+    /// Says whether the window of the tools is open ([`TrackedOverlay`] does).
+    pub fn set_window_open(&self, open: bool) {
+        self.link().window_open = open;
     }
 
     /// The map the tools asked the client to paint.
@@ -681,43 +745,6 @@ fn player_row(snapshot: &Snapshot) -> Option<u32> {
         .ids()
         .find(|id| countries.get_ai(*id) == Some(false))
         .map(RowId::index)
-}
-
-/// Runs `read` over the knowledge view of the country at slot `observer`, the same view its AI
-/// decides on.
-///
-/// # Errors
-///
-/// There is no such country, or the world lacks a table or a resource the policy reads.
-pub(crate) fn with_country_view<R>(
-    snapshot: &Snapshot,
-    observer: u32,
-    read: impl FnOnce(&PlayerView<'_>) -> R,
-) -> Result<R, String> {
-    fn table<T: Table>(snapshot: &Snapshot) -> Result<&T, String> {
-        snapshot
-            .table::<T>()
-            .ok_or_else(|| format!("the world has no `{}` table", T::table_meta().name))
-    }
-    let books = Books {
-        countries: table::<CountryTable>(snapshot)?,
-        provinces: table::<ProvinceTable>(snapshot)?,
-        armies: table::<ArmyTable>(snapshot)?,
-        opinions: table::<OpinionTable>(snapshot)?,
-        processes: table::<ProcessTable>(snapshot)?,
-        cooldowns: table::<CooldownTable>(snapshot)?,
-    };
-    let country = CountryId::new(observer, 0);
-    if !books.countries.contains(country) {
-        return Err(format!("row {observer} is not a country"));
-    }
-    let routes = snapshot
-        .resource::<MapRoutes>()
-        .ok_or("the world has no map routes")?;
-    let adjacent = borders().ok_or("the map does not decode")?;
-    let knowledge = CountryKnowledge::new(country, adjacent, routes, books);
-    let view = PlayerView::new(snapshot, Observer::new::<CountryTable>(country), &knowledge);
-    Ok(read(&view))
 }
 
 fn knowledge_row<V: FromCellValue + Clone + Default + PartialEq>(

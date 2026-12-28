@@ -309,8 +309,17 @@ pub struct TaxGate {
     pub why_not: Option<DenialView>,
 }
 
+/// Why an order about another country is refused, as the client says it: the same words for
+/// every foreign country and every state it is in. The client does not ask the rules, whose
+/// answer would be about the world as it is (ADR-031).
+pub fn foreign_order_denial() -> DenialView {
+    DenialView::new("command.not_your_country")
+}
+
 impl TaxGate {
-    /// Pre-validates the step from `current` for `player` acting on `country`.
+    /// Pre-validates the step from `current` for `player` acting on `country`. For another
+    /// country the step is refused without asking the rules ([`foreign_order_denial`]), and
+    /// `current`, which the player does not know, is not used.
     pub fn check(
         view: &HostView,
         player: CountryId,
@@ -318,6 +327,13 @@ impl TaxGate {
         current: Fx,
         up: bool,
     ) -> TaxGate {
+        if country != player {
+            return TaxGate {
+                target: Fx::ZERO,
+                allowed: false,
+                why_not: Some(foreign_order_denial()),
+            };
+        }
         let target = stepped_rate(current, up);
         let command = SetTaxRate {
             country,

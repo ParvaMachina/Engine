@@ -4,15 +4,23 @@
 //! The UI definitions bind names to expressions of the rule language ([`rule_schema`]); the
 //! engine evaluates them against [`ClientSnapshot`]. The rule language has no strings, so
 //! [`ClientResolver`] answers the text bindings from the client's own texts, by name.
+//!
+//! The player's panels show what the player's country knows (ADR-031), not what is: they read
+//! through a [`PlayerView`] ([`with_country_view`]), and so do the expressions of the
+//! definition. A value of another country's is a report as old as news takes to arrive
+//! ([`Reported`]), or not known at all.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parva_app::{ColumnMap, ExprResolver, SourceProvider, UiSnapshot, UiState, WithUi};
-use parva_det::Fx;
+use parva_det::{Fx, StableHasher};
 use parva_host::Published;
-use parva_rules::{ColumnRef, DataSource, Moment, Schema, Value};
-use parva_sim::{AnyColumn, AnyTable, ColumnMeta, Reflect, TableKind, TableMeta};
+use parva_rules::{ColumnRef, DataSource, KnownData, Moment, Schema, Value};
+use parva_sim::{
+    AnyColumn, AnyTable, ColumnMeta, CooldownTable, Known, Observer, PlayerView, ProcessTable,
+    Reflect, Snapshot as World, Table, TableKind, TableMeta,
+};
 use parva_ui::{
     BindingId, BindingResolver, ColumnKey, ColumnVersion, EventSource, EventView,
     NotificationSource, NotificationView, ReadSpec, RowSource, Scope, Snapshot, SortKey,
@@ -20,8 +28,94 @@ use parva_ui::{
 };
 
 use super::sources::{CountryRows, EventList, NoticeList, SpeedRow};
-use crate::sim::tables::{CountryTable, ProvinceTable};
+use crate::sim::knowledge::{Books, CountryKnowledge};
+use crate::sim::map::{MapRoutes, borders};
+use crate::sim::tables::{
+    ArmyTable, CountryId, CountryTable, OpinionTable, ProvinceId, ProvinceTable,
+};
 use crate::sim::view::WorldData;
+
+/// Reads the world as the country in row `observer` knows it.
+///
+/// # Errors
+///
+/// There is no such country, or the world lacks a table or a resource the policy reads.
+pub fn with_country_view<R>(
+    snapshot: &World,
+    observer: u32,
+    read: impl FnOnce(&PlayerView<'_>) -> R,
+) -> Result<R, String> {
+    fn table<T: Table>(snapshot: &World) -> Result<&T, String> {
+        snapshot
+            .table::<T>()
+            .ok_or_else(|| format!("the world has no `{}` table", T::table_meta().name))
+    }
+    let books = Books {
+        countries: table::<CountryTable>(snapshot)?,
+        provinces: table::<ProvinceTable>(snapshot)?,
+        armies: table::<ArmyTable>(snapshot)?,
+        opinions: table::<OpinionTable>(snapshot)?,
+        processes: table::<ProcessTable>(snapshot)?,
+        cooldowns: table::<CooldownTable>(snapshot)?,
+    };
+    let country = CountryId::new(observer, 0);
+    if !books.countries.contains(country) {
+        return Err(format!("row {observer} is not a country"));
+    }
+    let routes = snapshot
+        .resource::<MapRoutes>()
+        .ok_or("the world has no map routes")?;
+    let adjacent = borders().ok_or("the map does not decode")?;
+    let knowledge = CountryKnowledge::new(country, adjacent, routes, books);
+    let view = PlayerView::new(snapshot, Observer::new::<CountryTable>(country), &knowledge);
+    Ok(read(&view))
+}
+
+/// The country `view`'s observer believes owns `province`; `None` when it knows of no owner.
+/// What the player's panel names, and so what the player's orders are about.
+pub fn known_owner(view: &PlayerView<'_>, province: ProvinceId) -> Option<CountryId> {
+    view.known(ProvinceTable::OWNER, province)
+        .ok()
+        .and_then(|known| known.value())
+        .filter(|owner| !owner.is_none())
+}
+
+/// A value as a panel shows it: what is known and how old the news of it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reported<T> {
+    /// The value; `None` when nothing is known.
+    pub value: Option<T>,
+    /// The age of the news in ticks (days); `0` for a value read as it is.
+    pub age: u64,
+}
+
+impl<T> Default for Reported<T> {
+    fn default() -> Self {
+        Reported {
+            value: None,
+            age: 0,
+        }
+    }
+}
+
+impl<T: Clone + Default> From<Known<T>> for Reported<T> {
+    fn from(known: Known<T>) -> Self {
+        Reported {
+            value: known.value(),
+            age: known.age().unwrap_or(0),
+        }
+    }
+}
+
+impl<T> Reported<T> {
+    /// The same report of the value `shown` makes of this one.
+    pub fn map<U>(self, shown: impl FnOnce(T) -> U) -> Reported<U> {
+        Reported {
+            value: self.value.map(shown),
+            age: self.age,
+        }
+    }
+}
 
 const fn column(name: &'static str, ty: &'static str) -> ColumnMeta {
     ColumnMeta {
@@ -46,6 +140,8 @@ static UI_TABLE_META: TableMeta = TableMeta {
         column("can_tax_down", "bool"),
         column("can_tax_up", "bool"),
         column("narrow", "bool"),
+        column("news_mode", "bool"),
+        column("tools_open", "bool"),
         column("tick", "Fx"),
         column("text_revision", "Fx"),
     ],
@@ -76,6 +172,9 @@ pub struct ClientSnapshot {
     published: Arc<Published>,
     /// The client's state.
     pub state: UiState,
+    /// The country whose knowledge the expressions read the world through; with none,
+    /// nothing of the world is known.
+    pub player: Option<CountryId>,
     /// The table and column behind each of the UI's column numbers.
     columns: Vec<Option<ColumnRef>>,
     clock: ColumnKey,
@@ -115,6 +214,7 @@ impl ClientSnapshot {
         ClientSnapshot {
             published,
             state: UiState::new(),
+            player: None,
             columns: by_key,
             clock: columns.clock(),
             countries: CountryRows::default(),
@@ -159,8 +259,66 @@ impl Snapshot for ClientSnapshot {
         }
         match self.columns.get(column.0 as usize).copied().flatten() {
             Some(column) if column.table == parva_app::UI_TABLE => self.state.version(),
-            Some(column) => self.world_column(column.table, column.column),
+            // What is known of a column also changes as news arrives and ages.
+            Some(column) => {
+                let mut hasher = StableHasher::new();
+                for part in [
+                    self.world_column(column.table, column.column),
+                    self.published.tick,
+                    self.player
+                        .map_or(0, |player| u64::from(player.index()) + 1),
+                ] {
+                    hasher.write(&part.to_le_bytes());
+                }
+                hasher.finish()
+            }
             None => 0,
+        }
+    }
+}
+
+/// The world as the player's country knows it: what the rules of the definition read.
+struct PlayerData<'a> {
+    world: &'a World,
+    player: Option<CountryId>,
+}
+
+impl PlayerData<'_> {
+    fn known<R>(&self, read: impl FnOnce(&KnownData<'_, '_>) -> R) -> Option<R> {
+        let truth = WorldData(self.world);
+        with_country_view(self.world, self.player?.index(), |view| {
+            KnownData::new(view, &truth).ok().map(|known| read(&known))
+        })
+        .ok()
+        .flatten()
+    }
+}
+
+impl DataSource for PlayerData<'_> {
+    fn read(&self, column: ColumnRef, row: u32) -> Option<Value> {
+        self.known(|known| known.read(column, row)).flatten()
+    }
+
+    fn moment(&self) -> Moment {
+        WorldData(self.world).moment()
+    }
+
+    fn event_age(&self, id: &str, table: &'static str, row: u32) -> Option<u64> {
+        self.known(|known| known.event_age(id, table, row))
+            .flatten()
+    }
+
+    fn rows(&self, table: &'static str, limit: usize) -> Vec<u32> {
+        self.known(|known| known.rows(table, limit))
+            .unwrap_or_default()
+    }
+}
+
+impl ClientSnapshot {
+    fn player_data(&self) -> PlayerData<'_> {
+        PlayerData {
+            world: &self.published.snapshot,
+            player: self.player,
         }
     }
 }
@@ -168,23 +326,23 @@ impl Snapshot for ClientSnapshot {
 impl DataSource for ClientSnapshot {
     fn read(&self, column: ColumnRef, row: u32) -> Option<Value> {
         WithUi {
-            base: &WorldData(&self.published.snapshot),
+            base: &self.player_data(),
             state: &self.state,
         }
         .read(column, row)
     }
 
     fn moment(&self) -> Moment {
-        WorldData(&self.published.snapshot).moment()
+        self.player_data().moment()
     }
 
     fn event_age(&self, id: &str, table: &'static str, row: u32) -> Option<u64> {
-        WorldData(&self.published.snapshot).event_age(id, table, row)
+        self.player_data().event_age(id, table, row)
     }
 
     fn rows(&self, table: &'static str, limit: usize) -> Vec<u32> {
         WithUi {
-            base: &WorldData(&self.published.snapshot),
+            base: &self.player_data(),
             state: &self.state,
         }
         .rows(table, limit)

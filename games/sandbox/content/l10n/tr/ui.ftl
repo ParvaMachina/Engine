@@ -30,6 +30,8 @@ speed-pause = Duraklat
 speed-resume = Sürdür
 mode-political = Siyasi
 mode-development = Gelişmişlik
+mode-news = Haber yaşı
+news-legend = Haritada haber yaşı: mavi güncel, sarı { $days } gün ve daha eski ya da bilinmiyor.
 mode-debug = Hata ayıklama: { $column }
 
 ## Harita hata ayıklama sütunları
@@ -48,25 +50,35 @@ province-line = { $kind ->
     [0] Kara
     [1] Su
    *[2] Geçilmez
-  } | gelişmişlik { $development } | nüfus { $population } bin
-province-besieged = Kuşatan: { $name }
+  } | gelişmişlik { $development } | nüfus { $population ->
+    [unknown] ?
+   *[other] { $population } bin
+  }
+province-besieged = { $name ->
+    [unknown] Kuşatma: ?
+   *[other] Kuşatan: { $name }
+  }
 province-owner = Sahibi: { $name }
 nobody = kimse
 country-treasury = Hazine { $value }
 country-stability = İstikrar { $value }
-country-war = Savaşta: { $atWar ->
-    [1] evet
-   *[0] hayır
+country-war = Savaşta: { $atWar }
+tax-rate = Vergi oranı { $rate ->
+    [unknown] ?
+   *[other] %{ $rate }
   }
-tax-rate = Vergi oranı %{ $rate }
 tax-down = Vergi -%2
 tax-up = Vergi +%2
-tax-efficiency = Vergi verimi { $value } (kaynaklar için üzerine gelin)
+tax-efficiency = Vergi verimi { $value ->
+    [unknown] ?
+   *[other] { $value } (kaynaklar için üzerine gelin)
+  }
 play-as = { $name } ile oyna
 
 ## Ülke tablosu
 countries-title = Ülkeler
 col-country = Ülke
+col-news = Haber
 col-treasury = Hazine
 col-tax = Vergi
 col-stability = İstikrar
@@ -74,6 +86,12 @@ col-provinces = Eyalet
 col-war = Savaş
 war-yes = evet
 war-no = hayır
+news-now = güncel
+news-days = { $days } gün
+
+## Haber: başka bir ülke hakkında gösterilen, başkente ulaşma süresi kadar eskidir
+value-number = { $value }
+value-aged = { $value } (~{ $days } gün önce)
 
 ## İpuçları
 why-not = Neden olmaz
