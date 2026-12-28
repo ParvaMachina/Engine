@@ -5,6 +5,10 @@
 //!   its provinces.
 //! - It sees the observed columns of what borders on its land and on its armies:
 //!   the provinces there and the countries that own them.
+//! - A province an army of its own stands in it reads as it reads its own: every
+//!   column as it is, the siege included. An army on the march stands nowhere.
+//!   Standing there opens no column of the owning country that is not observed
+//!   (its tax rate, its stability); the observed ones it sees as above.
 //! - Tags, capitals, truces and the kind of a province are known to everybody.
 //! - Anything else is news: it is as old as it takes to travel to the capital.
 
@@ -28,11 +32,13 @@ fn live_at<T: Table>(table: &T, row: u32) -> Option<T::Id> {
 
 /// What one country knows, on the tick's snapshot.
 ///
-/// The borders are walked once when it is made, so that asking about a cell is
-/// a lookup.
+/// The borders and the armies are walked once when it is made, so that asking
+/// about a cell is a lookup.
 pub struct CountryKnowledge<'a> {
     books: Books<'a>,
     routes: &'a MapRoutes,
+    /// Province rows an army of its own stands in.
+    occupied_provinces: BTreeSet<u32>,
     /// Province rows seen: the borders of its land and of its armies.
     seen_provinces: BTreeSet<u32>,
     /// Country rows seen: the owners of those provinces.
@@ -84,17 +90,29 @@ impl<'a> CountryKnowledge<'a> {
         };
         let mut seen_provinces = borders(books.provinces.by_owner(country));
         let neighbours = owners(&seen_provinces);
-        let stood_in: Vec<ProvinceId> = books
-            .armies
-            .by_owner(country)
-            .iter()
-            .filter_map(|army| books.armies.get_location(*army))
-            .collect();
-        seen_provinces.extend(borders(&stood_in));
-        seen_provinces.extend(stood_in.iter().map(|province| province.index()));
+        // Where its armies are, a marching one still in the province it left.
+        let mut located: Vec<ProvinceId> = Vec::new();
+        let mut occupied_provinces = BTreeSet::new();
+        for army in books.armies.by_owner(country) {
+            let Some(province) = books.armies.get_location(*army) else {
+                continue;
+            };
+            located.push(province);
+            // Standing as the battles and sieges have it: not between provinces.
+            if books
+                .armies
+                .get_next_stop(*army)
+                .is_some_and(|stop| stop.is_none())
+            {
+                occupied_provinces.insert(province.index());
+            }
+        }
+        seen_provinces.extend(borders(&located));
+        seen_provinces.extend(located.iter().map(|province| province.index()));
         CountryKnowledge {
             books,
             routes,
+            occupied_provinces,
             seen_countries: owners(&seen_provinces),
             seen_provinces,
             neighbours,
@@ -129,11 +147,18 @@ impl KnowledgePolicy for CountryKnowledge<'_> {
         // Armies, opinions, processes and cooldowns are recycled rows: the slot
         // names whichever row is in it now.
         match table {
-            "province" => self
-                .books
-                .provinces
-                .get_owner(ProvinceId::new(row, 0))
-                .is_some_and(|owner| owner.index() == observer.row),
+            // Owning is how the engine hands out a column that is not observed,
+            // the besieger among them: the province an army stands in counts as
+            // the country's own to read. Its constructions and cooldowns stay
+            // with whoever owns the land.
+            "province" => {
+                self.occupied_provinces.contains(&row)
+                    || self
+                        .books
+                        .provinces
+                        .get_owner(ProvinceId::new(row, 0))
+                        .is_some_and(|owner| owner.index() == observer.row)
+            }
             "army" => self
                 .books
                 .armies

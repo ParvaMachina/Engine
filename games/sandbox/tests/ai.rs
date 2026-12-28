@@ -13,12 +13,12 @@ use parva_ai::{AiGoalTable, AiMemoryTable};
 use parva_cli::game::SetupFinding;
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
-use parva_det::RngStream;
+use parva_det::{Fx, RngStream};
 use parva_save::{Expect, Limits, SaveIdentity, SaveOptions, TableRegistry, encode_sim, load_save};
 use parva_sim::{
     Access, AiRecord, ApplyCtx, CommandOutcome, CommandSource, ContentSwap, CooldownTable,
-    FRAME_INTERVAL, KnowledgePolicy, Observer, ProcessTable, Resource, RowId, Schedule, Sim,
-    Snapshot, SystemError, SystemSpec,
+    FRAME_INTERVAL, KnowledgePolicy, Observer, PlayerView, ProcessTable, Resource, RowId, Schedule,
+    Sim, Snapshot, SystemError, SystemSpec,
 };
 use sandbox::SandboxGame;
 use sandbox::sim::assemble;
@@ -26,8 +26,8 @@ use sandbox::sim::knowledge::{Books, CountryKnowledge};
 use sandbox::sim::map::{MapRoutes, borders};
 use sandbox::sim::setup::pack_tag;
 use sandbox::sim::tables::{
-    ArmyTable, CountryFrameTable, CountryId, CountryTable, OpinionTable, ProvinceFrameTable,
-    ProvinceId, ProvinceTable,
+    ArmyId, ArmyTable, CountryFrameTable, CountryId, CountryTable, OpinionTable,
+    ProvinceFrameTable, ProvinceId, ProvinceTable,
 };
 use serde_json::Value;
 
@@ -255,36 +255,66 @@ fn the_explanation_of_a_decision_has_the_scores_of_the_live_turn() {
 
 // --- S1: what a country knows of a province that changed hands -----------------
 
-/// A province that goes to another country in one tick.
+/// What a test does to the world, behind the back of the rules.
 #[derive(Clone, Copy)]
-struct Cession {
-    tick: u64,
-    province: ProvinceId,
-    owner: CountryId,
+enum Deed {
+    /// The province goes to the country.
+    Cede(ProvinceId, CountryId),
+    /// The army stands in the province, with nowhere to go.
+    Post(ArmyId, ProvinceId),
+    /// The army is on its way from where it is to the province.
+    SetOut(ArmyId, ProvinceId),
 }
 
-impl Resource for Cession {
-    const NAME: &'static str = "test.cession";
+/// Deeds, each done in its tick.
+#[derive(Clone)]
+struct Script(Vec<(u64, Deed)>);
+
+impl Resource for Script {
+    const NAME: &'static str = "test.script";
 
     fn fingerprint(&self) -> [u8; 32] {
         [0; 32]
     }
 }
 
-fn cede(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
-    let cession = *ctx.resource::<Cession>()?;
-    if ctx.tick() == cession.tick {
-        ctx.table_mut::<ProvinceTable>()?
-            .set_owner(cession.province, cession.owner);
+fn meddle(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+    let tick = ctx.tick();
+    let due: Vec<Deed> = ctx
+        .resource::<Script>()?
+        .0
+        .iter()
+        .filter(|(when, _)| *when == tick)
+        .map(|(_, deed)| *deed)
+        .collect();
+    for deed in due {
+        match deed {
+            Deed::Cede(province, owner) => {
+                ctx.table_mut::<ProvinceTable>()?.set_owner(province, owner);
+            }
+            Deed::Post(army, province) => {
+                let armies = ctx.table_mut::<ArmyTable>()?;
+                armies.set_location(army, province);
+                armies.set_next_stop(army, ProvinceId::NONE);
+                armies.set_destination(army, ProvinceId::NONE);
+                armies.set_leg_days(army, 0);
+            }
+            Deed::SetOut(army, province) => {
+                let armies = ctx.table_mut::<ArmyTable>()?;
+                armies.set_next_stop(army, province);
+                armies.set_destination(army, province);
+                armies.set_leg_days(army, 30);
+            }
+        }
     }
     Ok(())
 }
 
-/// The game with [`cede`] as its last system, after the day's frames: the
+/// The game with [`meddle`] as its last system, after the day's frames: the
 /// command line plays, replays and explains it like the game itself.
-struct Ceding(Cession);
+struct Meddling(Script);
 
-impl Game for Ceding {
+impl Game for Meddling {
     fn id(&self) -> &str {
         SandboxGame.id()
     }
@@ -333,12 +363,15 @@ impl Game for Ceding {
     ) -> Result<Sim, BoxError> {
         let (mut builder, world) = assemble(content, seed, start)?;
         builder
-            .resource(Arc::new(self.0))?
+            .resource(Arc::new(self.0.clone()))?
             .add_system(SystemSpec::exclusive(
-                "test.cede",
+                "test.meddle",
                 Schedule::daily(),
-                Access::new().resource::<Cession>().write::<ProvinceTable>(),
-                cede,
+                Access::new()
+                    .resource::<Script>()
+                    .write::<ProvinceTable>()
+                    .write::<ArmyTable>(),
+                meddle,
             ))?;
         Ok(builder.build(world)?)
     }
@@ -477,22 +510,19 @@ fn second_review(db: &ContentDb, country: CountryId) -> u64 {
         .tick
 }
 
-/// What `explain --actor` says the watching country read about the owner of the
-/// capital when it reviewed its goals in `tick`, in a game where the capital
-/// goes to the taker in tick `ceded`: `(value, source, age)`.
-fn read_of_capital(
+/// What `explain --actor` says `country` read at the cell (`column`, `row`) when
+/// it reviewed its goals about `rival` in `tick`, in a game that goes by
+/// `script`: `(value, source, age)`.
+fn read_at_review(
     layer: &std::path::Path,
-    watch: Watch,
+    script: Script,
+    name: &str,
+    (country, rival): (CountryId, CountryId),
+    (column, row): (&str, u32),
     tick: u64,
-    ceded: u64,
 ) -> (String, String, u64) {
-    let game = Ceding(Cession {
-        tick: ceded,
-        province: watch.capital,
-        owner: watch.taker,
-    });
-    let file =
-        scratch(&format!("ceded_{}_{tick}_{ceded}", watch.country.index())).join("game.prvr");
+    let game = Meddling(script);
+    let file = scratch(name).join("game.prvr");
     let base = base_layer();
     let content = ["--content", text(&base), "--content", text(layer)];
     let run = |first: &[&str]| {
@@ -517,11 +547,11 @@ fn read_of_capital(
         "explain",
         text(&file),
         "--actor",
-        &format!("country={}", watch.country.index()),
+        &format!("country={}", country.index()),
         "--tick",
         &tick.to_string(),
     ]);
-    let target = format!("country {}:0", watch.rival.index());
+    let target = format!("country {}:0", rival.index());
     let decisions = &explained["result"]["explanation"]["decisions"];
     let known = decisions
         .as_array()
@@ -536,12 +566,31 @@ fn read_of_capital(
         })
         .filter(|candidate| candidate["target"] == target.as_str())
         .flat_map(|candidate| candidate["knowledge"].as_array().expect("knowledge"))
-        .find(|known| known["column"] == "province.owner" && known["row"] == watch.capital.index())
-        .unwrap_or_else(|| panic!("the rival's capital was not weighed: {explained}"));
+        .find(|known| known["column"] == column && known["row"] == row)
+        .unwrap_or_else(|| panic!("`{column}` was not weighed: {explained}"));
     (
-        known["value"].as_str().expect("a value").to_owned(),
+        known["value"].as_str().unwrap_or("none").to_owned(),
         known["source"].as_str().expect("a source").to_owned(),
         known["age"].as_u64().expect("an age"),
+    )
+}
+
+/// What the watching country read about the owner of the capital when it
+/// reviewed its goals in `tick`, in a game where the capital goes to the taker
+/// in tick `ceded`: `(value, source, age)`.
+fn read_of_capital(
+    layer: &std::path::Path,
+    watch: Watch,
+    tick: u64,
+    ceded: u64,
+) -> (String, String, u64) {
+    read_at_review(
+        layer,
+        Script(vec![(ceded, Deed::Cede(watch.capital, watch.taker))]),
+        &format!("ceded_{}_{tick}_{ceded}", watch.country.index()),
+        (watch.country, watch.rival),
+        ("province.owner", watch.capital.index()),
+        tick,
     )
 }
 
@@ -630,6 +679,170 @@ fn a_country_owns_its_land_sees_its_borders_and_hears_of_the_rest() {
     assert!(!knows.owns(me, "province", near.capital.index()));
     assert!(knows.sees(me, "province", near.capital.index()));
     assert!(knows.sees(me, "country", near.rival.index()));
+}
+
+/// The first army of `country` in a new game.
+fn an_army_of(db: &ContentDb, country: CountryId) -> ArmyId {
+    new_sim(db, SEED)
+        .snapshot()
+        .table::<ArmyTable>()
+        .and_then(|armies| armies.by_owner(country).first().copied())
+        .expect("an army")
+}
+
+/// The game going by `script`, at its start.
+fn meddled_sim(db: &ContentDb, script: Script) -> Sim {
+    let start = SimStart::New {
+        scenario: parva_cli::DEFAULT_SCENARIO,
+    };
+    Meddling(script)
+        .build_sim(db, SEED, start)
+        .expect("the simulation builds")
+}
+
+/// What a country reads of the capital it watches: how old the news of its owner
+/// is, its people and its besieger where it may read them, and the tax rate of
+/// the rival where it may read that.
+struct OfCapital {
+    owner_age: Option<u64>,
+    population: Option<Fx>,
+    besieger: Option<CountryId>,
+    rival_tax_rate: Option<Fx>,
+}
+
+fn of_capital(snapshot: &Snapshot, watch: Watch, country: CountryId) -> OfCapital {
+    let routes = MapRoutes::new();
+    let knows = knowledge_of(snapshot, &routes, country);
+    let view = PlayerView::new(snapshot, observer(country), &knows);
+    let owner = view.known(ProvinceTable::OWNER, watch.capital);
+    OfCapital {
+        owner_age: owner.expect("readable").age(),
+        population: view
+            .read(ProvinceTable::POPULATION, watch.capital)
+            .expect("readable"),
+        besieger: view
+            .read(ProvinceTable::BESIEGER, watch.capital)
+            .expect("readable"),
+        rival_tax_rate: view
+            .read(CountryTable::TAX_RATE, watch.rival)
+            .expect("readable"),
+    }
+}
+
+/// The province an army of a country stands in is known to that country as it
+/// is, and to it alone; once the army has set out or gone, it is not.
+#[test]
+fn a_province_an_army_stands_in_is_known_as_it_is() {
+    const THERE: u64 = 40;
+    const OFF: u64 = 44;
+    const HOME: u64 = 48;
+    let db = base_db();
+    let (far, delay, _) = watches(&db);
+    assert!(delay > 0);
+    let army = an_army_of(&db, far.country);
+    let start = new_sim(&db, SEED).snapshot();
+    let home = start
+        .table::<CountryTable>()
+        .and_then(|countries| countries.get_capital(far.country))
+        .expect("a capital");
+    let people = start
+        .table::<ProvinceTable>()
+        .and_then(|provinces| provinces.get_population(far.capital))
+        .expect("a population");
+    let script = Script(vec![
+        (THERE, Deed::Post(army, far.capital)),
+        (OFF, Deed::SetOut(army, home)),
+        (HOME, Deed::Post(army, home)),
+    ]);
+    let mut sim = meddled_sim(&db, script);
+
+    sim.run_until(THERE + 1).expect("the run");
+    let snapshot = sim.snapshot();
+    let there = of_capital(&snapshot, far, far.country);
+    assert_eq!(there.owner_age, Some(0));
+    assert_eq!(there.population, Some(people));
+    assert_eq!(there.besieger, Some(CountryId::NONE));
+    // What is not observed of the country that owns it stays closed.
+    assert_eq!(there.rival_tax_rate, None);
+    // Nobody else learns of it from that army.
+    let other = of_capital(&snapshot, far, far.taker);
+    assert_eq!((other.population, other.besieger), (None, None));
+
+    // On the march it stands nowhere: what is not observed closes at once.
+    sim.run_until(OFF + 1).expect("the run");
+    let off = of_capital(&sim.snapshot(), far, far.country);
+    assert_eq!((off.population, off.besieger), (None, None));
+
+    // Gone, the province is news again, as old as it takes to reach the capital.
+    sim.run_until(HOME + 1).expect("the run");
+    let gone = of_capital(&sim.snapshot(), far, far.country);
+    assert!(
+        gone.owner_age.is_some_and(|age| age >= delay),
+        "{:?} of {delay}",
+        gone.owner_age
+    );
+    assert_eq!((gone.population, gone.besieger), (None, None));
+}
+
+/// A layer whose conquering profiles weigh a goal by the people of the capital of
+/// the rival, which only its owner and an army standing there can count.
+fn capital_counting_layer() -> PathBuf {
+    let dir = scratch("capital_counting");
+    let patches: Vec<String> = ["balanced", "expansionist"]
+        .iter()
+        .map(|profile| {
+            format!(
+                r#"{{ "op": "patch", "kind": "ai_profile", "id": "{profile}",
+                     "patch": {{ "goals": {{ "conquer": {{
+                         "priority": "if(rival.capital.population > 0, 100, 101)" }} }} }} }}"#
+            )
+        })
+        .collect();
+    fs::write(
+        dir.join("count.jsonc"),
+        format!("{{ \"definitions\": [ {} ] }}", patches.join(",")),
+    )
+    .expect("the layer is written");
+    dir
+}
+
+/// `explain --actor` reads a province an army stands in as the turn it explains
+/// did: live, with the value of that day.
+#[test]
+fn the_explanation_reads_a_province_an_army_stands_in_as_the_turn_did() {
+    let layer = capital_counting_layer();
+    let db = build_db(&[base_layer(), layer.clone()]);
+    let (far, _, _) = watches(&db);
+    let army = an_army_of(&db, far.country);
+    let review = second_review(&db, far.country);
+    let read = |script: Script, name: &str| {
+        read_at_review(
+            &layer,
+            script,
+            name,
+            (far.country, far.rival),
+            ("province.population", far.capital.index()),
+            review,
+        )
+    };
+
+    let (value, source, age) = read(Script(Vec::new()), "counted_from_home");
+    assert_eq!((source.as_str(), age), ("unknown", 0), "{value}");
+
+    let posted = Script(vec![(review - 1, Deed::Post(army, far.capital))]);
+    let mut sim = meddled_sim(&db, posted.clone());
+    // The state the deciding of the reviewing tick reads.
+    sim.run_until(review).expect("the run");
+    let people = sim
+        .snapshot()
+        .table::<ProvinceTable>()
+        .and_then(|provinces| provinces.get_population(far.capital))
+        .expect("a population");
+    let (value, source, age) = read(posted, "counted_on_the_spot");
+    assert_eq!(
+        (value, source.as_str(), age),
+        (people.to_string(), "live", 0)
+    );
 }
 
 /// Steps until the AI remembers an order it has not yet heard of.

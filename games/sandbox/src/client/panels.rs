@@ -250,11 +250,10 @@ pub fn province_details(query: &ProvinceQuery<'_>) -> Option<ProvinceDetails> {
         .ok()
         .flatten()
         .unwrap_or_default();
-    // Sieges are no news: only the besieger of a province of the player's own is read. Any
-    // other land province may be under siege, one without an owner too (`siege` in
-    // `sim/systems.rs`), so it reads as unknown; there are no sieges elsewhere. The knowledge
-    // policy does not hand out the besieger to an army standing in the province either: the
-    // player's own siege abroad reads as unknown, rather than be guessed from the sim's rule.
+    // Sieges are no news: the besieger is read where the player's country reads a province as
+    // it is, in its own and in those an army of its stands in (`sim/knowledge.rs`). Any other
+    // land province may be under siege, one without an owner too (`siege` in
+    // `sim/systems.rs`), so it reads as unknown; there are no sieges elsewhere.
     let besieger = match view.read(ProvinceTable::BESIEGER, province).ok().flatten() {
         Some(besieger) if besieger.is_none() => Some(String::new()),
         Some(besieger) => Some(name_of(query, besieger)),

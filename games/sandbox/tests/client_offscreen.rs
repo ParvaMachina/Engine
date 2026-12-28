@@ -2620,10 +2620,10 @@ fn land_nobody_owns_may_be_under_siege_and_water_may_not() {
     );
 }
 
-/// The known limit of the panel: the knowledge policy keeps the besieger of a province that is
-/// not the player's own from it, an army of its own standing there or not.
+/// An army of the player's standing abroad makes its province read as it is (ADR-031): the
+/// panel names who besieges it. While the army is on its way there, nobody knows.
 #[test]
-fn the_players_siege_abroad_reads_as_unknown() {
+fn the_players_siege_abroad_names_the_besieger() {
     let db = base_db();
     let mut host = Host::new(new_sim(&db, SEED), paused_config()).expect("the host starts");
     let snapshot = host.view().latest().snapshot.clone();
@@ -2670,6 +2670,22 @@ fn the_players_siege_abroad_reads_as_unknown() {
         )
         .expect("a march");
 
+    host.step(1);
+    host.frame(Duration::ZERO);
+    // On the march the army stands nowhere yet: the province is still foreign.
+    let marching = host.view().latest().snapshot.clone();
+    assert_ne!(
+        marching
+            .table::<ArmyTable>()
+            .and_then(|armies| armies.get_location(army)),
+        Some(border),
+        "the army is there already"
+    );
+    let (panels, texts, _) = panel_at(&db, &host, ita, border.index());
+    let details = panels.details().expect("a province");
+    assert_eq!((&details.besieger, details.population), (&None, None));
+    assert!(texts.contains("Siege: ?"), "{texts}");
+
     let besieger = |host: &Host| {
         host.view()
             .latest()
@@ -2686,8 +2702,15 @@ fn the_players_siege_abroad_reads_as_unknown() {
     }
     assert_eq!(besieger(&host), Some(ita), "the siege never began");
     let (panels, texts, _) = panel_at(&db, &host, ita, border.index());
-    assert_eq!(panels.details().expect("a province").besieger, None);
-    assert!(texts.contains("Siege: ?"), "{texts}");
+    let details = panels.details().expect("a province");
+    assert_eq!(details.besieger.as_deref(), Some("Italy"), "{details:?}");
+    assert!(texts.contains("Besieged by Italy"), "{texts}");
+    assert!(details.population.is_some(), "{details:?}");
+    assert_eq!(details.development.age, 0, "{details:?}");
+    // What is not observed of the country that owns it stays closed.
+    let owner = details.owner.as_ref().expect("an owner");
+    assert_eq!(owner.id, fra);
+    assert_eq!((owner.tax_percent, owner.stability), (None, None));
 }
 
 /// The panels are the player's: they read the world through what its country knows. Their code

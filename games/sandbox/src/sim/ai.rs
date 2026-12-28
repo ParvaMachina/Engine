@@ -7,8 +7,9 @@
 //! against the state of that boundary and are logged with the AI as their
 //! source, and every applied one is confirmed back (an unconfirmed order waits
 //! longer each time). What it reads is what the country knows
-//! ([`CountryKnowledge`]): its own things as they are, its borders as they are,
-//! everything else as old as the news of it.
+//! ([`CountryKnowledge`]): its own things and the provinces its armies stand in
+//! as they are, its borders as they are, everything else as old as the news of
+//! it.
 //!
 //! Two row systems over the countries:
 //!
