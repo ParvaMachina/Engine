@@ -114,7 +114,7 @@ A command that fails says it too, for the rows that failed up to there (in a str
 - `run` and `bench` have no `result` when they fail (`bench.budget_exceeded` is the exception and has one). Once they have played ticks, `error.details.row_failures` carries the same list, empty when no row failed, and a list that is not empty is also written at the end of `error.message` (`row runs that failed until then: ...`), which is what the text form prints.
 - An error without `row_failures` says nothing about rows: the command failed before it played a tick.
 
-`explain --actor` shows the message of one actor's failed row. `lab run` does not report failed rows.
+`explain --actor` shows the message of one actor's failed row. `lab run` is strict in every build: a failed row ends its seed, which is reported as a [failed seed](#sandbox-lab-run-experiment) with the system, the row and the message.
 
 ### `sandbox validate`
 
@@ -215,7 +215,7 @@ Reads the rows of a table. The state is chosen as for `inspect`.
 
 | Option | Meaning |
 |---|---|
-| `--table <NAME>` | The table to read. |
+| `--table <NAME>` | The table to read: one of the game's, or [`engine`](#the-engine-table). |
 | `--where <EXPR>` | A condition a row must satisfy, in the rule language, with the table as its scope: `--where 'country.treasury < 100 and country.capital.development > 3'`. It is compiled against the tables of the world, so a mistake is reported with its position (`query.invalid_expression`: `details.rule_code`, `line`, `column`), and evaluated by the evaluator rules run on. |
 | `--select <COLUMNS>` | The columns to return, comma separated (default: all, in declaration order). |
 | `--order-by <COLUMN[:desc]>` | Sort by a column; equal keys keep slot order. A history ring cannot be sorted. |
@@ -231,6 +231,22 @@ row	tag	treasury
 ```
 
 `matched` counts every row that satisfies the condition, `returned` the rows listed. Each cell is `{ "kind": ..., "value": ... }`: `bool`, `unsigned` and `signed` carry JSON values; `fx` is its exact decimal text; `id` is `index:generation` (or `none`); `series` is the samples of a history ring. An unknown table or column is `query.rejected`.
+
+#### The `engine` table
+
+What the engine counted while it simulated, summed over the systems into one row. It is no table of the game's world: it is in neither the hash nor a save, and a game with a table of that name keeps its own. `query` needs a replay for it (`state.needs_replay` for a save) and counts from the start of the replay up to `--tick`; `--where`, `--select` and `--order-by` work as on any table, and the [metrics of a laboratory](#the-experiment-file) read it too.
+
+| Column | Meaning |
+|---|---|
+| `decisions` | Runs of a row of a row system (`SystemSpec::decide_each`), failed ones included; in the sandbox, the turns of the countries. Runs of other systems are not counted. |
+| `commands` | Commands the systems asked for and queued; for the sandbox, the orders of the AI and the options the computer's countries choose in events (`engine.choose_option`). |
+| `rejected` | Commands of the systems that the check at a tick boundary refused, one tick after they were asked for. A command that was waiting in the loaded state a replay starts from counts here and not in `commands`, so `rejected` can exceed it early on. |
+| `truncated` | Row runs cut short, by the work budget **or** by a limit on commands or orders (the engine's ceiling per row, a game's limit of orders per turn). The two are not told apart: a value above zero does not say that the budget ran out. |
+| `row_errors` | Row runs that returned an error or panicked, whose output was dropped. |
+
+```console
+$ sandbox query run.replay --table engine
+```
 
 ### `sandbox diff <FILE_A> <FILE_B>`
 
@@ -386,7 +402,7 @@ runs in /tmp/balance
 
 #### The experiment file
 
-A JSONC file of at most 1 MiB, in UTF-8. An unknown key is an error, and every problem in the text of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. A file that is larger than 1 MiB or is not UTF-8 is not read as JSONC and gets the same code without a position: the message names the file alone and `details` is `null`. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example.
+A JSONC file of at most 1 MiB, in UTF-8. An unknown key is an error, and every problem in the text of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. A file that is larger than 1 MiB or is not UTF-8 is not read as JSONC and gets the same code without a position: the message names the file alone and `details` is `null`. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example; [`games/sandbox/lab/ai-behaviour.jsonc`](../games/sandbox/lab/ai-behaviour.jsonc) measures the AI.
 
 | Key | Meaning |
 |---|---|
@@ -394,7 +410,7 @@ A JSONC file of at most 1 MiB, in UTF-8. An unknown key is an error, and every p
 | `years` | Simulated years of every run, `1` to `10000`. Required. |
 | `seeds` | `{ "from": 1, "count": 200 }`: the seeds `from`, `from + 1`, ... `from` defaults to `1`, `count` is at most `100000`. Required. |
 | `sample_every_years` | Years between two samples (default: `years`). A series is sampled at the start (year `0`), every so many years and at the end; at most 1001 samples. |
-| `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game; `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
+| `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game or [`engine`](#the-engine-table), the counters of the run since its start (its one row is made at every sample, so the values are cumulative); `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
 | `expect` | At most 256 of `{ "metric", "at", "stat", "min", "max" }`: bounds on the distribution over the seeds. `at` is `"end"` or a sample year; `stat` is `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max` or `mean`; `min` and `max` (at least one) are whole numbers or decimals in a string (`"2.5"`). `lab run` checks that they are well formed and records them; [`lab report`](#sandbox-lab-report-dir) judges them. |
 | `memory` | `{ "warmup_years": 200, "max_bytes_per_century": 8388608 }`: the gate of a [soak](#soaks-and-the-memory-gate) on the growth of the resident set. Both keys are required; at least 3 sample years are at or after `warmup_years`. [`lab report`](#sandbox-lab-report-dir) judges it. |
 
@@ -417,6 +433,15 @@ Seeds times samples times metrics is at most 20000000.
 A directory is resumed when its `manifest.json` matches in everything but `experiment.expect` and `experiment.memory`. A change of the expectations or of the memory gate alone keeps the runs: the manifest is replaced and `report.json` and `series.csv`, which were judged by the old ones, are removed. Anything else that differs (experiment, build, content or map) is `lab.output_mismatch`, and `--force` starts over. It removes `runs.jsonl`, `timing.json`, `memory.json`, `report.json` and `series.csv` only where `manifest.json` has a `format` that starts with `parva-lab-`. A directory that has one of these files without such a manifest (none, another tool's, or one that cannot be read), or that has a link or a directory under one of the names, is refused with and without `--force` and left as it is: choose another directory.
 
 **Failed seeds:** a seed whose tick fails or panics gets a line with its `error` and the other seeds go on. The command then exits `1` with `lab.seed_failed`; `result.failures` lists the first twenty with a command that reproduces each. A failure is a result: it is not played again.
+
+**Strict runs:** the simulations of a laboratory are strict in every build, so the first [row of a row system that fails](#rows-that-failed) ends its seed; nothing is measured over dropped output. The share of failed seeds is therefore the measure of errors (`failed` of `total`). The command that reproduces such a failure is a `run`, which in a release build is not strict: it goes on, exits `0` and names the system in `row_failures`.
+
+**The AI experiment:** `ai-behaviour.jsonc` reports how the computer's countries behave: the percent of orders refused, of turns cut short (by the budget or the limit of orders, see [`engine`](#the-engine-table)) and of turns that failed, and the goals held by stage. The percent of failed turns is zero in every report, since only seeds that ran to the end are measured: errors are caught by `failed` and the failing exit of `lab run` and `lab report` (`lab.seed_failed`; a report with a broken expectation names that first), and the experiment has no expectation on that metric. The orders by kind are in `commands` of `report.json`.
+
+```console
+$ sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out /tmp/ai
+$ sandbox lab report /tmp/ai
+```
 
 The JSON `result` (`schema output lab-run`; the `command` of the document is `lab-run`, also for a usage error; a command line that names no subcommand of `lab` is `parse`) carries the game, the content summary, the experiment's name, `out`, the paths `manifest`, `runs`, `timing` and `memory` (`null` when the directory has no `memory.json`), `jobs`, `total`, `done`, `ran`, `complete`, `failed`, `failures` and `wall_ms`.
 

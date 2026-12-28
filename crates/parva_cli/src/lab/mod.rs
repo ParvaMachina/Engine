@@ -3,8 +3,9 @@
 //!
 //! An [experiment file](experiment) names the seeds, the length of the runs and
 //! the metrics; a metric is a rule-language expression folded over the rows of
-//! a table and [sampled](sample) at tick boundaries. [`run`] plays the seeds on
-//! a pool of threads and leaves them in a directory:
+//! a table and [sampled](sample) at tick boundaries. The table is one of the
+//! game's or [`engine`], the counters of the simulation. [`run`] plays the
+//! seeds, strictly, on a pool of threads and leaves them in a directory:
 //!
 //! - `manifest.json`: what the runs are of (game, build, content, map and the
 //!   experiment). A directory is resumed only when it matches; the
@@ -36,6 +37,7 @@ use crate::codes;
 use crate::output::CliError;
 
 pub(crate) mod compare;
+pub(crate) mod engine;
 pub(crate) mod experiment;
 pub(crate) mod memory;
 pub(crate) mod report;

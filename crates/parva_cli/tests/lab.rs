@@ -1688,3 +1688,208 @@ fn a_call_per_seed_gathers_the_samples_of_all() {
         assert_eq!(ok(&held)["memory"]["holds"], true);
     }
 }
+
+/// Every column of the `engine` table, and the rates made from them.
+const ENGINE: &str = r#"
+{
+  "name": "engine",
+  "years": 1,
+  "seeds": { "count": 4 },
+  "metrics": [
+    { "id": "decisions", "table": "engine", "value": "engine.decisions", "fold": "max" },
+    { "id": "commands", "table": "engine", "value": "engine.commands", "fold": "max" },
+    { "id": "rejected", "table": "engine", "value": "engine.rejected", "fold": "max" },
+    { "id": "truncated", "table": "engine", "value": "engine.truncated", "fold": "max" },
+    { "id": "row-errors", "table": "engine", "value": "engine.row_errors", "fold": "max" },
+    { "id": "rejected-rate", "table": "engine", "where": "engine.commands > 0",
+      "value": "engine.rejected * 100 / engine.commands", "fold": "max" },
+    { "id": "rows", "table": "engine", "fold": "count" },
+  ],
+}
+"#;
+
+/// A game with a row system that cuts one row short and has one command of
+/// another refused, every day, beside systems that run over no rows.
+fn busy() -> TestGame {
+    TestGame {
+        busy: true,
+        ..TestGame::default()
+    }
+}
+
+#[test]
+fn the_engine_table_holds_the_counters_of_the_simulation() {
+    let dir = scratch("engine");
+    let file = experiment(&dir, ENGINE);
+    let (one, four) = (dir.join("one"), dir.join("four"));
+    ok(&lab(&busy(), &file, &one, &["--jobs", "1"]));
+    ok(&lab(&busy(), &file, &four, &["--jobs", "4"]));
+    assert_eq!(bytes(&one), bytes(&four));
+    // Three regions for 365 days; the system that runs over no rows is not a
+    // decision. The command of the last day is not yet refused.
+    assert_eq!(
+        rows(&one)[0]["series"],
+        json!({
+            "decisions": ["0", "1095"],
+            "commands": ["0", "365"],
+            "rejected": ["0", "364"],
+            "truncated": ["0", "365"],
+            "row-errors": ["0", "0"],
+            "rejected-rate": [null, "99.726"],
+            "rows": ["1", "1"],
+        })
+    );
+
+    let bad = experiment(
+        &dir,
+        r#"{ "name": "n", "years": 1, "seeds": { "count": 1 },
+             "metrics": [ { "id": "m", "table": "engine", "value": "engine.nothing", "fold": "sum" } ] }"#,
+    );
+    let refused = lab(&busy(), &bad, &dir.join("bad"), &[]);
+    assert_eq!(refused.value["error"]["code"], "lab.invalid_experiment");
+    let unknown = experiment(
+        &dir,
+        r#"{ "name": "n", "years": 1, "seeds": { "count": 1 },
+             "metrics": [ { "id": "m", "table": "nowhere", "fold": "count" } ] }"#,
+    );
+    let refused = lab(&busy(), &unknown, &dir.join("unknown"), &[]);
+    let message = refused.value["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("ledger, region, engine"), "{message}");
+}
+
+#[test]
+fn the_lab_is_strict_whatever_the_build_is() {
+    let dir = scratch("strict");
+    let file = experiment(&dir, ENGINE);
+    let game = TestGame {
+        bad_row: true,
+        strict_rows: false,
+        ..TestGame::default()
+    };
+    let call = lab(&game, &file, &dir.join("out"), &[]);
+    assert_eq!(
+        call.value["error"]["code"], "lab.seed_failed",
+        "{}",
+        call.value
+    );
+    let result = &call.value["result"];
+    assert_eq!(result["failed"], 4);
+    assert_eq!(result["failures"][0]["tick"], 0);
+    let message = result["failures"][0]["message"].as_str().unwrap();
+    assert!(message.contains("bad_row"), "{message}");
+}
+
+#[test]
+fn query_reads_the_engine_table_of_a_replay() {
+    let dir = scratch("query-engine");
+    let (replay, save) = (dir.join("run.prvr"), dir.join("run.prvs"));
+    ok(&run(
+        &busy(),
+        &[
+            "run",
+            "--ticks",
+            "10",
+            "--replay-out",
+            p(&replay),
+            "--save-out",
+            p(&save),
+        ],
+    ));
+    let query = |file: &Path, extra: &[&str]| {
+        let mut args = vec!["query", p(file), "--table", "engine"];
+        args.extend_from_slice(extra);
+        run(&busy(), &args)
+    };
+
+    let all = query(&replay, &[]);
+    let result = ok(&all);
+    assert_eq!(
+        result["columns"],
+        json!([
+            "decisions",
+            "commands",
+            "rejected",
+            "truncated",
+            "row_errors"
+        ])
+    );
+    assert_eq!(result["matched"], 1);
+    let cells: Vec<u64> = result["rows"][0]["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cell| cell["value"].as_u64().unwrap())
+        .collect();
+    assert_eq!(cells, [30, 10, 9, 10, 0]);
+
+    // At an earlier tick the counts are those up to there, and `--where` and
+    // `--select` work as on any table.
+    let early = query(
+        &replay,
+        &[
+            "--tick",
+            "4",
+            "--select",
+            "rejected",
+            "--where",
+            "engine.truncated == 4",
+        ],
+    );
+    assert_eq!(
+        ok(&early)["rows"][0]["cells"],
+        json!([{ "kind": "unsigned", "value": 3 }])
+    );
+    assert_eq!(
+        ok(&query(&replay, &["--where", "engine.row_errors > 0"]))["matched"],
+        0
+    );
+
+    // A save holds a state and no simulation that counted anything.
+    let refused = query(&save, &[]);
+    assert_eq!(refused.value["error"]["code"], "state.needs_replay");
+}
+
+#[test]
+fn a_games_own_engine_table_is_not_replaced_by_the_counters() {
+    let dir = scratch("own-engine");
+    let game = TestGame {
+        own_engine: true,
+        ..busy()
+    };
+    let file = experiment(
+        &dir,
+        r#"{ "name": "n", "years": 1, "seeds": { "count": 1 },
+             "metrics": [ { "id": "power", "table": "engine", "value": "engine.power", "fold": "sum" } ] }"#,
+    );
+    ok(&lab(&game, &file, &dir.join("out"), &[]));
+    assert_eq!(
+        rows(&dir.join("out"))[0]["series"],
+        json!({ "power": ["7", "7"] })
+    );
+    let counter = experiment(
+        &dir,
+        r#"{ "name": "n", "years": 1, "seeds": { "count": 1 },
+             "metrics": [ { "id": "m", "table": "engine", "value": "engine.decisions", "fold": "sum" } ] }"#,
+    );
+    let refused = lab(&game, &counter, &dir.join("counter"), &[]);
+    assert_eq!(refused.value["error"]["code"], "lab.invalid_experiment");
+
+    let (replay, save) = (dir.join("run.prvr"), dir.join("run.prvs"));
+    ok(&run(
+        &game,
+        &[
+            "run",
+            "--ticks",
+            "3",
+            "--replay-out",
+            p(&replay),
+            "--save-out",
+            p(&save),
+        ],
+    ));
+    // A table of the world is in a save too.
+    for file in [&replay, &save] {
+        let call = run(&game, &["query", p(file), "--table", "engine"]);
+        assert_eq!(ok(&call)["columns"], json!(["power"]));
+    }
+}

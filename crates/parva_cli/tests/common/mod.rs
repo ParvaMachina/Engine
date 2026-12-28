@@ -52,6 +52,13 @@ pub struct Resident {
     pub age: u32,
 }
 
+/// Only in [`TestGame::own_engine`]: a table with the name of the counters.
+#[derive(Table)]
+#[table(name = "engine", id = OwnEngineId, kind = Static)]
+pub struct OwnEngine {
+    pub power: u32,
+}
+
 #[derive(Table)]
 #[table(name = "ledger", id = LedgerId, kind = Static)]
 pub struct Ledger {
@@ -155,6 +162,11 @@ pub struct TestGame {
     /// Two row systems: one over [`CROWD`] residents every tick, and one over
     /// the regions that runs in tick 0 and not again for a long while.
     pub crowd: bool,
+    /// A row system over the regions that runs every day: one row cuts its
+    /// work short, another asks for a gift that is refused.
+    pub busy: bool,
+    /// The game has a table of its own called `engine`.
+    pub own_engine: bool,
 }
 
 pub struct Gift {
@@ -284,6 +296,27 @@ fn bad_row(
     panic!("the test game has a bad row");
 }
 
+fn busy_row(
+    _ctx: &DecideCtx<'_>,
+    row: u32,
+    work: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    if row == 0 {
+        work.truncate();
+    }
+    if row == 1 {
+        out.command(
+            Issuer(4),
+            Gift {
+                region: 0,
+                amount: 0,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn idle_row(
     _ctx: &DecideCtx<'_>,
     _row: u32,
@@ -361,6 +394,13 @@ impl TestGame {
             }
             world.insert(residents)?;
         }
+        if self.own_engine {
+            let mut engines = OwnEngineTable::new();
+            engines
+                .insert(OwnEngine { power: 7 })
+                .ok_or("the engine table is full")?;
+            world.insert(engines)?;
+        }
         Ok(world)
     }
 }
@@ -401,6 +441,9 @@ impl Game for TestGame {
         }
         if self.crowd {
             registry.register::<ResidentTable>()?;
+        }
+        if self.own_engine {
+            registry.register::<OwnEngineTable>()?;
         }
         Ok(registry)
     }
@@ -475,6 +518,15 @@ impl Game for TestGame {
                 Access::new().read::<RegionTable>(),
                 0,
                 idle_row,
+            ))?;
+        }
+        if self.busy {
+            builder.add_system(SystemSpec::decide_each::<RegionTable>(
+                "busy",
+                Schedule::daily(),
+                Access::new().read::<RegionTable>(),
+                1,
+                busy_row,
             ))?;
         }
         builder.resource(Arc::new(Tuning::of(content)))?;

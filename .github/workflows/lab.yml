@@ -1,6 +1,6 @@
-# The balance laboratory (`lab run`, `lab report`; docs/cli.md). A push or pull request plays a
-# small smoke run. The nightly run plays the whole balance experiment and two soaks, of the
-# sandbox and of the 30000 province stress world, whose memory growth is gated.
+# The balance laboratory (`lab run`, `lab report`; docs/cli.md). A push or pull request plays
+# small smoke runs. The nightly run plays the whole balance and AI experiments and two soaks, of
+# the sandbox and of the 30000 province stress world, whose memory growth is gated.
 name: Lab
 
 on:
@@ -67,6 +67,23 @@ jobs:
             jq -e '.error.code == "lab.expectation_failed"' "$result"
             echo "::warning::lab smoke: $(jq -r .error.message "$result")"
           fi
+      # The AI experiment on 4 seeds of 5 years. A lab run is strict, so a failed turn of the AI
+      # fails the step. Its expectations are written for year 50 and are not judged here.
+      - name: AI smoke run
+        if: ${{ !cancelled() }}
+        run: |
+          experiment="$RUNNER_TEMP/ai-smoke.jsonc"
+          sed -e 's/"years": 50,/"years": 5,/' -e 's/"count": 200/"count": 4/' \
+            -e 's/"sample_every_years": 10/"sample_every_years": 1/' \
+            games/sandbox/lab/ai-behaviour.jsonc > "$experiment"
+          grep -q '"years": 5,' "$experiment"
+          result="$RUNNER_TEMP/ai-run.json"
+          status=0
+          target/release/sandbox lab run "$experiment" --out "$RUNNER_TEMP/ai-smoke" \
+            --format json > "$result" || status=$?
+          cat "$result"
+          [ "$status" = 0 ]
+          jq -e '.result.total == 4 and .result.complete and .result.failed == 0' "$result"
 
   nightly:
     name: lab (nightly)
@@ -89,6 +106,12 @@ jobs:
         run: |
           out="$RUNNER_TEMP/lab/balance"
           target/release/sandbox lab run games/sandbox/lab/default-balance.jsonc --out "$out"
+          target/release/sandbox lab report "$out" --csv
+      - name: AI experiment
+        if: ${{ !cancelled() }}
+        run: |
+          out="$RUNNER_TEMP/lab/ai"
+          target/release/sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out "$out"
           target/release/sandbox lab report "$out" --csv
       # One seed a call, so that every seed is measured in a process of its own: in a shared one
       # the memory an earlier seed leaves behind hides growth of a later one.

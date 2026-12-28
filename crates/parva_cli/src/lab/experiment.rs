@@ -20,8 +20,8 @@
 //! runs or is written; a file that is too large or not UTF-8 is refused as a
 //! whole, with the file alone and no `details`. `where` and `value` are
 //! rule-language expressions with the metric's table as their scope; they are
-//! compiled against the tables of the game's world
-//! ([`sample`](super::sample)).
+//! compiled against the tables of the game's world and the `engine` table of
+//! the simulation's counters ([`sample`](super::sample)).
 
 use std::collections::BTreeSet;
 use std::io::Read as _;

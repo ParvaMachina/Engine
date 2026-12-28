@@ -1,10 +1,12 @@
 //! `lab run`: the seeds of an experiment on a pool of threads, resumable.
 //!
 //! Every seed is a simulation of its own, built and stepped by one worker, so
-//! the number of workers changes nothing a row holds. A row is appended to
-//! `runs.jsonl` as soon as its seed ends; a run that is stopped, killed or out
-//! of its time budget is continued by the same command, which plays only the
-//! seeds that have no row.
+//! the number of workers changes nothing a row holds. The simulation is strict
+//! in every build: the first row of a row system that fails ends its seed, so
+//! that no failure is measured over as if nothing had happened. A row is
+//! appended to `runs.jsonl` as soon as its seed ends; a run that is stopped,
+//! killed or out of its time budget is continued by the same command, which
+//! plays only the seeds that have no row.
 //!
 //! With `--sample-memory` there is one worker, so that no two simulations share
 //! the resident set. The seeds of one call still share the process: what the
@@ -203,8 +205,8 @@ impl Recorder {
         Ok(())
     }
 
-    fn sample(&mut self, sampler: &Sampler, sim: &Sim) {
-        for sample in sampler.sample(sim) {
+    fn sample(&mut self, sampler: &Sampler, sim: &Sim) -> Result<(), CliError> {
+        for sample in sampler.sample(sim)? {
             if let Some(series) = self.row.series.get_mut(sample.id) {
                 series.push(sample.value.map(|value| value.to_string()));
             }
@@ -212,6 +214,7 @@ impl Recorder {
                 self.row.saturated.push(sample.id.to_owned());
             }
         }
+        Ok(())
     }
 }
 
@@ -231,6 +234,8 @@ impl Plan<'_> {
     /// Plays one seed into `recorder`.
     fn play(&self, recorder: &mut Recorder) -> Result<(), CliError> {
         let mut sim = self.build(recorder.row.seed)?;
+        // A release build drops the output of a failed row and goes on.
+        sim.set_strict(true);
         sim.set_command_log_limit(Some(COMMAND_LOG_LIMIT));
         for (index, &target) in self.sample_ticks.iter().enumerate() {
             catch_sim(&mut sim, |sim| {
@@ -246,7 +251,7 @@ impl Plan<'_> {
                 }
                 Ok::<(), CliError>(())
             })??;
-            recorder.sample(&self.sampler, &sim);
+            recorder.sample(&self.sampler, &sim)?;
             if let Some(&year) = self.memory_years.get(index) {
                 recorder.memory.push(MemorySample::take(year, &sim));
             }
@@ -638,7 +643,7 @@ pub(crate) fn execute(game: &dyn Game, options: &Options<'_>) -> Result<Outcome,
     let plan = Plan {
         game,
         db: &loaded.db,
-        sampler: Sampler::compile(&document, probe.world())?,
+        sampler: Sampler::compile(&document, &probe)?,
         sample_ticks: sample_ticks(&probe, &sample_years)?,
         memory_years: if options.sample_memory {
             sample_years.clone()
