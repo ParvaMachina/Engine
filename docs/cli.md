@@ -93,14 +93,14 @@ A run that fails writes a crash bundle into the data directory (`details.crash_b
 ```console
 $ sandbox run --headless --years 1
 sandbox 0.0.0: ran 365 tick(s), tick 0 -> 365 (1401-01-01)
-final hash 0x8160b27e4f4c2e51
-seed 1, scenario default, content 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
-commands: 117 applied, 0 rejected
+final hash 0xcd1bfef462d154d6
+seed 1, scenario default, content a5810f186bb69f36a0b0421c34de4c7f0b71abc0955b3b982a48cc3dea78f277
+commands: 104 applied, 0 rejected
 ```
 
 A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
 
-A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content (in the sandbox, an order of the AI that had not run yet: resume with the content the save was made with, or save at another tick). `replay` and `bisect` still demand the content of the recording.
+A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content; `save.unmappable_command` means an order waiting in the queue cannot be carried over (its command declared no payload layout, or a row it names is gone). Resume with the content the save was made with, or save at another tick. The sandbox's commands declare their layouts, so its waiting orders follow. `replay` and `bisect` still demand the content of the recording.
 
 The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, `planned`, `watch` and `autosave` (each `null` unless its flag was given), and [`row_failures`](#rows-that-failed).
 
@@ -128,7 +128,7 @@ Compiles the content and reports every problem. Content that compiles is then ch
 ```console
 $ sandbox validate
 content is valid: 0 error(s), 0 warning(s)
-layers [base], 19 country, 8 modifier, 11 event, 1 recurring_action; fingerprint 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
+layers [base], 19 country, 8 modifier, 11 event, 1 recurring_action, 3 ai_profile; fingerprint a5810f186bb69f36a0b0421c34de4c7f0b71abc0955b3b982a48cc3dea78f277
 ```
 
 Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no content file (no `.json` or `.jsonc` besides its `layer.jsonc` manifest and no translation) is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path.
@@ -150,7 +150,7 @@ Re-runs a replay and verifies every recorded hash.
 
 ```console
 $ sandbox replay run.replay
-run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db458b1a2fdc
+run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x4e9d966b6f03cd69
 ```
 
 A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents) and one tick hash for each tick of its run, and a save at most `1048576` queued events and `65536` issuer marks (one for each issuer whose commands were applied); more exits `5` with `save.invalid`, whether it is being written or read.
@@ -223,11 +223,11 @@ Reads the rows of a table. The state is chosen as for `inspect`.
 
 ```console
 $ sandbox query run.replay --tick 365 --table country --where 'country.treasury > 100 and country.ai' --select tag,treasury --order-by treasury:desc --limit 3
-run.replay: 3 of 14 row(s) of country at tick 365
+run.replay: 3 of 16 row(s) of country at tick 365
 row	tag	treasury
-1:0	6713953	681.5712
-0:0	6911073	642.2919
-2:0	6648688	486.7885
+1:0	6713953	774.4646
+0:0	6911073	728.1747
+2:0	6648688	613.0322
 ```
 
 `matched` counts every row that satisfies the condition, `returned` the rows listed. Each cell is `{ "kind": ..., "value": ... }`: `bool`, `unsigned` and `signed` carry JSON values; `fx` is its exact decimal text; `id` is `index:generation` (or `none`); `series` is the samples of a history ring. An unknown table or column is `query.rejected`.
@@ -246,6 +246,9 @@ What the engine counted while it simulated, summed over the systems into one row
 
 ```console
 $ sandbox query run.replay --table engine
+run.replay: 1 of 1 row(s) of engine at tick 730
+row	decisions	commands	rejected	truncated	row_errors
+0:0	617	204	0	0	0
 ```
 
 ### `sandbox diff <FILE_A> <FILE_B>`
@@ -289,6 +292,22 @@ An actor is a row of the table a row system (`SystemSpec::decide_each`) runs ove
 - `turns`: for a system that takes `parva_ai` turns, the turn worked out again as the tick was replayed, on the same state, so its scores are the ones of the run. It has `turn` (`strategy` or `operation`), `budget` (what was used), `truncated`, the `chosen` candidates, the best five of the others in `eliminated`, and `eliminated_omitted` for the rest.
 
 A candidate has its `rank`, `name`, `target`, `score`, `verdict` (`chosen`, `ineligible`: its condition did not hold or its target is gone, `not_positive`, `backing_off` with `retry_at`, `outranked`, `declined` by the game, `over_budget`), the `features` it was offered with, the `weight` of its rule in percent, the `condition` and the score `tree` with every value (the score is the tree's value times the weight; a candidate whose rule was not worked out in the turn has none of the three, `weight` being `null`: one the profile has no rule for, one whose target is gone, and a goal kept with the score it had because the budget cut the offers short), the `orders` it asked for, and `knowledge`: the cells the rules read, each with its `value`, its `source` (`live`, `report`, `unknown`) and for a report its `age` in ticks. What the game's own code read to work out the features is not listed, only what the rules read.
+
+```console
+$ sandbox explain run.replay --actor 0
+country 0:0 in tick 721: 1 decision(s)
+ai.strategy: acted (4 looked at, 4 scored)
+  strategy turn
+    1. conquer on country 14:0: chosen, score 146.4 (weight 100%)
+      score:
+        100 + (actor.army_strength - rival.army_strength) / 4 - sense.opinion / 5 = 146.4
+...
+      knows country.army_strength[0] = 300 (live)
+      knows country.army_strength[14] = 100 (live)
+...
+$ sandbox explain run.replay --actor country=1 --tick 400
+error[state.no_decision]: row 1 of `country` made no decision in tick 400; it decided in tick(s) 245, 272, 275, 306, 336, 362, 367, 398
+```
 
 Exit codes: `state.needs_replay` for a save; `state.no_decision` for an actor that did not decide at that tick (`details.decided_ticks` names earlier ticks in which it did); `query.rejected` for a row that is not there, a table no system runs over, or a game without row systems; `state.tick_out_of_range` for a tick the replay does not play.
 
@@ -436,7 +455,7 @@ A directory is resumed when its `manifest.json` matches in everything but `exper
 
 **Strict runs:** the simulations of a laboratory are strict in every build, so the first [row of a row system that fails](#rows-that-failed) ends its seed; nothing is measured over dropped output. The share of failed seeds is therefore the measure of errors (`failed` of `total`). The command that reproduces such a failure is a `run`, which in a release build is not strict: it goes on, exits `0` and names the system in `row_failures`.
 
-**The AI experiment:** `ai-behaviour.jsonc` reports how the computer's countries behave: the percent of orders refused, of turns cut short (by the budget or the limit of orders, see [`engine`](#the-engine-table)) and of turns that failed, and the goals held by stage. The percent of failed turns is zero in every report, since only seeds that ran to the end are measured: errors are caught by `failed` and the failing exit of `lab run` and `lab report` (`lab.seed_failed`; a report with a broken expectation names that first), and the experiment has no expectation on that metric. The orders by kind are in `commands` of `report.json`.
+**The AI experiment:** `ai-behaviour.jsonc` reports how the computer's countries behave: the percent of orders refused, of turns cut short (by the budget or the limit of orders, see [`engine`](#the-engine-table)) and of turns that failed, the goals held by stage and the orders remembered as unconfirmed. The percent of failed turns is zero in every report, since only seeds that ran to the end are measured: errors are caught by `failed` and the failing exit of `lab run` and `lab report` (`lab.seed_failed`; a report with a broken expectation names that first), and the experiment has no expectation on that metric. The orders by kind are in `commands` of `report.json`.
 
 ```console
 $ sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out /tmp/ai
@@ -650,7 +669,7 @@ A dump builds at most `33554432` JSON values over everything it prints. A queued
 
 | Flag | Meaning |
 |---|---|
-| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches between the political and the development map (from the debug map, back to political), `F12` opens and closes the developer tools (closed at the start). |
+| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` goes from the political to the development map, then to the news age map and back (from the debug map, to political), `F12` opens and closes the developer tools (closed at the start). |
 | `--smoke-offscreen [--frames N]` | `N` is at least `180` (default `240`); a smaller value is a command line error (exit `2`), because the script needs about 110 frames and its result would depend on the machine. The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, shows the debug map and the Turkish panels, swaps the content of the running game, follows an event chain to the player's choice, answers it, loads the save made before the swap and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
 | `--bench` | The frame-time measurement, five runs one after the other, each in a window of its own. The frames are drawn into 1920 by 1080 physical pixels at interface scale 1 on every display (see below). The one `RESULT:` line at the end is the verdict: `PASS` (exit `0`), `FAIL` (`1`) or `INVALID` (`2`). |
 
@@ -666,7 +685,9 @@ Save writes the game as it stands. An order that waits for its day (a tax order,
 
 A window narrower than 1000 logical pixels shows the first three columns of the country table, so that the map stays in view between the panels. The client logs warnings and errors to stderr; that is the log its notifications refer to. The command line commands are not affected: with `--format json` they write nothing to stderr.
 
-The debug map mode paints a column of the province table; choosing it again moves to the next column (development, owner, kind, population, besieger, siege days).
+**What the player knows.** The province panel and the country table show what the country the player plays knows, not what is. A value of another country is as old as the news of it takes to reach the capital and is shown with its age; what is not known is `?`. The country table has a News column, and the news age map (button or `M`) colours every province by the age of the news of it. Orders about another country's province follow the owner the panel shows. The developer tools are not filtered, and neither are the political and development maps: the **development map shows the true development** of every province and the political map the true owners.
+
+The debug map mode paints a column of the province table as it is; choosing it again moves to the next column (development, owner, kind, population, besieger, siege days). Its button is there only while the developer tools window is open (`F12`), and closing the window goes back to the political map. The tools have a Knowledge tab and an AI tab (see [`parva_devtools`](../crates/parva_devtools/README.md)); the recorded decisions of the AI tab need a debug build.
 
 In a debug build the client reloads changed content, UI definitions, translations and shaders while it runs, and records a timeline for the developer tools. A change of content that adds, removes or reorders definitions or event options is refused with a notification (`swap.needs_restart`) that names the content kinds; restart the game. Content that does not build leaves the old content running: the notification shows the first problem and how many more there are, and the log has all of them. The notification is taken back when the files load again (the same holds for UI definitions and translations). Release builds (and `--bench`) reload nothing.
 

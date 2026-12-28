@@ -42,7 +42,8 @@ Determinism rules for layers 0 to 3 and for `games/sandbox/src/sim`:
 
 - No floating point. Fractions are `Fx` (decimal fixed point, `i64`, scale 10^4). `#![deny(clippy::float_arithmetic)]` sits at the crate root.
 - `f32`, `f64`, `HashMap`, `HashSet`, `Instant` and `SystemTime` are banned by `clippy.toml`. Use the sorted collections of `parva_det`, and take time from the simulation clock.
-- Random numbers come from `parva_det::rng` (stateless: `(seed, stream, counter)`). Never use an ambient generator.
+- Random numbers come from `parva_det::rng` (stateless: `(seed, stream, counter)`). Never use an ambient generator. Streams are keyed by the name of a system or event subscriber: renaming one changes the world hash.
+- Whatever acts for an actor (the AI, player panels) reads what that actor knows, through `ActorView` or `PlayerView`, not the tables. See [docs/extending.md](docs/extending.md#add-an-observed-column).
 - Bytes for hashing or saving are written only with `CanonWriter`; hashes are computed only with `StableHasher`. Do not use `usize` in state: tables reject `usize`, `isize`, `f32` and `f64` fields at compile time.
 - `unsafe` is forbidden in the whole workspace.
 - Simulation state changes only through systems (declared reads and writes) and commands. The presentation layer never receives `&mut World`.
@@ -89,7 +90,7 @@ tools/dev/run.sh sh -c 'cargo fmt --all --check && cargo clippy --all-targets --
 
 `sandbox` has two faces. Know which one a flag belongs to:
 
-- **Command line** (no window, safe anywhere): `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab run`, `lab report`, `lab compare`, `mcp`. This is the interface for agents; see [docs/cli.md](docs/cli.md). `lab` plays many seeds and reports their distribution; `mcp` serves these commands to an agent as a Model Context Protocol server. The `parva` binary (`cargo run -p parva_cli --`) has the commands that need no game: `bake-map`, `gen-map`, `save-dump`, `schema`.
+- **Command line** (no window, safe anywhere): `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab run`, `lab report`, `lab compare`, `mcp`. This is the interface for agents; see [docs/cli.md](docs/cli.md). `explain <replay> --actor <SLOT>` says why the AI did what it did. `lab` plays many seeds and reports their distribution; `mcp` serves these commands to an agent as a Model Context Protocol server. The `parva` binary (`cargo run -p parva_cli --`) has the commands that need no game: `bake-map`, `gen-map`, `save-dump`, `schema`.
 - **Windowed client**: opens only when started with no arguments or with a mode flag (`--play`, `--bench`, `--smoke-offscreen`). Flags such as `--save`, `--seed`, `--content` and `--screenshot` do not start the client on their own; use them together with a mode flag, for example `sandbox --play --save my.prvs`. Do not start a windowed mode on a machine without a display. `--smoke-offscreen` runs the whole frame loop without a window on a software Vulkan driver and is safe to run.
 
 Build the headless binary without any presentation crate with `--no-default-features`:
@@ -115,7 +116,7 @@ cargo run -q -p sandbox --no-default-features -- schema errors --format json
 | You want to | Read |
 |---|---|
 | Understand the design | [docs/architecture.md](docs/architecture.md) |
-| Add a table, a system, a command, an event, content, a migration, UI, texts or map data | [docs/extending.md](docs/extending.md) |
+| Add a table, a system, a command, an observed column, an AI goal or profile, an event, content, a migration, UI, texts or map data | [docs/extending.md](docs/extending.md) |
 | Run or script the engine | [docs/cli.md](docs/cli.md) |
 | Handle a failure | [docs/error-codes.md](docs/error-codes.md) |
 | Understand one crate | `crates/<name>/README.md`, then `cargo doc -p <name> --open` |

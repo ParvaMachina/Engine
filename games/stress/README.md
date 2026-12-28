@@ -76,7 +76,7 @@ tools/dev/run.sh games/stress/scripts/measure.sh
 
 The summary ends with what no command reports, from two release tests: the sampling of a column (`parva_sim`), and the full hash of the world with the turns and candidates of the actors (`tests/loaded.rs`). They need the dev dependencies in the cargo cache.
 
-A container runs in a VM, so its numbers are no substitute for those of the hardware. The tick budget and what an Apple M4 Pro measured are in [docs/architecture.md](../../docs/architecture.md#tick-time-at-scale).
+A container runs in a VM, so its numbers are no substitute for those of the hardware. The tick budget (which counts the `ai` and `knowledge` loads) and what an Apple M4 Pro measured are in [docs/architecture.md](../../docs/architecture.md#tick-time-at-scale).
 
 `--threads` (on `run`, `bench` and `replay`) does not speed up a profile as it is today: nearly all of the Decide time is in one system.
 

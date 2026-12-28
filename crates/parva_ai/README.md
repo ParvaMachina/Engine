@@ -13,6 +13,7 @@ The AI framework: goals, memory, counted budgets and content-driven scoring. It 
 - A budget counted in candidates, visited nodes, route searches and orders; ties are broken by score, name and target row, so a run is the same on every machine.
 - A game reads what its actor holds and remembers with `Turn::goals` and `Turn::recall`; a target whose row is gone is never scored against the row that took its slot.
 - Back-off: an order whose command never calls `confirm` was refused and waits twice as long each time.
+- Explanations: every turn records what it chose in the causality log, and `DecisionTracer` (set with `Sim::set_probe`) captures the turns of one actor as they are taken, with every candidate and its score tree, without changing the run. The command line shows it as [`explain --actor`](../../docs/cli.md#--actor-why-an-actor-did-that).
 
 Expressions read through `parva_rules::KnownData`: an actor scores what it knows, not what is.
 
