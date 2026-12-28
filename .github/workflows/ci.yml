@@ -73,10 +73,11 @@ jobs:
         run: |
           cargo test --all-targets
 
+  # The client tests draw with a software renderer, which takes about ten minutes on Windows.
   test-os:
     name: test-os
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
