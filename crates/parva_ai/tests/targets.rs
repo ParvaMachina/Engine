@@ -36,6 +36,7 @@ pub struct Weed {
 const PULL: u32 = 0;
 const MOW: u32 = 1;
 const MULCH: u32 = 1;
+const GREET: u32 = 2;
 
 const VOCABULARY: Vocabulary = Vocabulary {
     actor_scope: "actor",
@@ -59,6 +60,12 @@ const VOCABULARY: Vocabulary = Vocabulary {
         ActionKind {
             name: "mulch",
             target: Some("weed"),
+            confirm: Confirm::Never,
+        },
+        // Aimed at another table than the rest.
+        ActionKind {
+            name: "greet",
+            target: Some("neighbour"),
             confirm: Confirm::Never,
         },
     ],
@@ -85,12 +92,23 @@ const EVEN: &str = r#"{ "definitions": [ {
   }
 } ] }"#;
 
+/// Takes actions on rows of two tables; its turns are [`Mixer`]'s.
+const MIXED: &str = r#"{ "definitions": [ {
+  "kind": "ai_profile",
+  "id": "mixer",
+  "data": {
+    "actions": { "pull": { "score": "weed.height" }, "greet": { "score": "10" } }
+  }
+} ] }"#;
+
 fn schema() -> Schema {
     Schema::new(&[IdlerTable::table_meta(), WeedTable::table_meta()])
         .unwrap()
         .with_scope("actor", "idler")
         .unwrap()
         .with_scope("weed", "weed")
+        .unwrap()
+        .with_scope("neighbour", "idler")
         .unwrap()
 }
 
@@ -189,6 +207,39 @@ impl Operator for Puller {
     }
 }
 
+/// Offers rows of two tables by turns: the idler table has one row, so a weed of a later
+/// slot is only found in its own table.
+struct Mixer;
+
+impl Operator for Mixer {
+    fn actions(
+        &mut self,
+        turn: &Turn<'_>,
+        _: &[parva_ai::Goal],
+        offers: &mut ActionOffers<'_>,
+    ) -> Result<(), SystemError> {
+        let weeds = turn.view().owned::<WeedTable>()?;
+        let neighbour = TaggedRow::of(IdlerId::new(0, 0));
+        let stale = TaggedRow::of(WeedId::new(1, 7));
+        for target in [weeds[1], weeds[2]] {
+            offers.offer(ActionOffer::new(GREET).at(neighbour))?;
+            offers.offer(ActionOffer::new(PULL).at(TaggedRow::of(target)))?;
+        }
+        offers.offer(ActionOffer::new(PULL).at(stale))?;
+        Ok(())
+    }
+
+    fn order(
+        &mut self,
+        _: &Turn<'_>,
+        _: &Choice,
+        _: &mut Budget,
+        _: &mut EffectSink,
+    ) -> Result<bool, SystemError> {
+        Ok(false)
+    }
+}
+
 /// `(strategy turn, report)` of every turn; installed as the probe.
 #[derive(Default)]
 struct Journal(Mutex<Vec<(bool, TurnReport)>>);
@@ -211,7 +262,11 @@ fn row(
     let report = if strategic {
         strategy(&turn, &mut Puller, work, out)?
     } else {
-        operation(&turn, &mut Puller, work, out)?
+        if profile.id() == "mixer" {
+            operation(&turn, &mut Mixer, work, out)?
+        } else {
+            operation(&turn, &mut Puller, work, out)?
+        }
     };
     if let Some(journal) = ctx.probe::<Journal>() {
         journal.0.lock().unwrap().push((strategic, report));
@@ -391,5 +446,35 @@ fn a_tie_goes_by_name_before_the_target_row_and_then_by_exclusive_key() {
     assert_eq!(
         ranking(false),
         [(MULCH, 2, Some(1)), (MULCH, 2, Some(2)), (PULL, 0, None)]
+    );
+}
+
+#[test]
+fn each_target_is_looked_for_in_its_own_table_however_they_alternate() {
+    let mut sim = sim(MIXED, Schedule::daily(), Schedule::daily());
+    let journal = Arc::new(Journal::default());
+    sim.set_probe(Some(journal.clone()));
+    sim.run(1).unwrap();
+    let turns = journal.0.lock().unwrap();
+    let report = &turns.iter().find(|turn| !turn.0).unwrap().1;
+    let ranking: Vec<(u32, u64, Option<Fx>)> = report
+        .ranked
+        .iter()
+        .map(|one| {
+            let slot = one.target.unwrap().raw & 0xFFFF_FFFF;
+            (one.key, slot, one.score)
+        })
+        .collect();
+    let score = |value| Some(Fx::from_int(value));
+    assert_eq!(
+        ranking,
+        [
+            (GREET, 0, score(10)),
+            (GREET, 0, score(10)),
+            (PULL, 1, score(2)),
+            (PULL, 2, score(1)),
+            // The row that slot held is gone.
+            (PULL, 1, None),
+        ]
     );
 }

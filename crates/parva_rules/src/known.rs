@@ -8,7 +8,7 @@
 
 use parva_det::Fx;
 use parva_sim::id::NONE_INDEX;
-use parva_sim::{CellValue, KnowledgeView, TableAccessError};
+use parva_sim::{CellValue, KnowledgeView, TableAccessError, ViewCell};
 
 use crate::eval::{DataSource, Value};
 use crate::schema::ColumnRef;
@@ -52,10 +52,11 @@ impl<'v, 'a> KnownData<'v, 'a> {
 
 impl DataSource for KnownData<'_, '_> {
     fn read(&self, column: ColumnRef, row: u32) -> Option<Value> {
-        if self.view.reads_live(column.table, column.column, row) {
-            return self.truth.read(column, row);
-        }
-        let (cell, _) = self.view.known_cell(column.table, column.column, row)?;
+        let cell = match self.view.cell(column.table, column.column, row) {
+            ViewCell::Live => return self.truth.read(column, row),
+            ViewCell::Report(cell, _) => cell,
+            ViewCell::Unknown => return None,
+        };
         if let CellValue::Id(target) = cell
             && !self.view.target_stands(column.table, column.column, target)
         {

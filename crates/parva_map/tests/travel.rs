@@ -337,6 +337,22 @@ fn every_entry_is_the_distance_field_between_the_representatives() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn a_row_is_found_whether_or_not_the_ids_have_gaps() {
+    // Ids that start at 3, with gaps after it, so that an id is not where it would be in a
+    // map without them.
+    let ids = [3, 4, 6, 7, 12];
+    let graph = MapGraph::from_links(land(ids), &[link(3, 4, 10), link(6, 7, 10)]).unwrap();
+    let geography = Geography::legacy(&graph);
+    let matrix = build_neutral(&graph, &geography, &TravelOptions::new(unit(1))).unwrap();
+    for (row, raw) in ids.into_iter().enumerate() {
+        assert_eq!(matrix.row_of(id(raw)), Some(row), "{raw}");
+    }
+    for unknown in [0, 2, 5, 8, 11, 13, u16::MAX] {
+        assert_eq!(matrix.row_of(id(unknown)), None, "{unknown}");
+    }
+}
+
+#[test]
 fn a_far_pair_saturates_and_an_unreachable_one_has_no_cost() {
     // 1 - 2 - 3, and 4 alone. One link is 10 pixels, 100_000 units of search cost.
     let graph = MapGraph::from_links(land(1..=4), &[link(1, 2, 10), link(2, 3, 10)]).unwrap();

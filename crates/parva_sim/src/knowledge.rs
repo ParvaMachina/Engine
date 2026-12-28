@@ -62,10 +62,10 @@ use std::ops::Deref;
 
 use parva_det::Fx;
 
-use crate::column::{Cell, Column, DEFAULT_CHUNK_SHIFT};
+use crate::column::{AnyColumn, Cell, Column, DEFAULT_CHUNK_SHIFT};
 use crate::effect::ApplyCtx;
 use crate::id::RowId;
-use crate::reflect::{CellValue, Reflect};
+use crate::reflect::{CellValue, Reflect, TableMeta};
 use crate::resource::{Resource, ResourceError};
 use crate::schedule::Schedule;
 use crate::system::{
@@ -92,6 +92,13 @@ const FRAMES: usize = FRAME_COUNT as usize;
 
 /// The table suffix of the frames the derive generates.
 const FRAMES_SUFFIX: &str = "_frames";
+
+/// The subject of `table` when it is a frames table: `<subject>_frames` with a
+/// `recorded` column.
+pub(crate) fn frames_subject(table: &dyn AnyTable) -> Option<&'static str> {
+    let subject = table.name().strip_suffix(FRAMES_SUFFIX)?;
+    table.column_by_name(RECORDED).map(|_| subject)
+}
 
 /// A static table with `#[observed]` columns. Implemented by the derive, never
 /// by hand.
@@ -589,6 +596,20 @@ impl<T: Clone + Default> Known<T> {
     }
 }
 
+/// Where [`KnowledgeView::cell`] finds a cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewCell {
+    /// The observer reads it as it is ([`KnowledgeView::reads_live`]); the view
+    /// does not hand it out by name.
+    Live,
+    /// The report about it and the tick it is of
+    /// ([`KnowledgeView::known_cell`]).
+    Report(CellValue, u64),
+    /// Neither: the column is not observed, nothing is known or the frames may
+    /// not be read.
+    Unknown,
+}
+
 /// The row of an actor table that reads: a country, a character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Observer {
@@ -663,15 +684,11 @@ impl<'a> Truth<'a> {
         }
     }
 
-    /// The table called `name`, when the reader may read it.
-    fn named(self, name: &str) -> Option<&'a dyn AnyTable> {
+    /// Whether the reader may read the table called `name`.
+    fn may_read(self, name: &str) -> bool {
         match self {
-            Truth::Decide(ctx) => ctx
-                .access
-                .can_read(name)
-                .then(|| ctx.snapshot.as_world().any_table(name))
-                .flatten(),
-            Truth::Snapshot(snapshot) => snapshot.as_world().any_table(name),
+            Truth::Decide(ctx) => ctx.access.can_read(name),
+            Truth::Snapshot(_) => true,
         }
     }
 
@@ -684,21 +701,31 @@ impl<'a> Truth<'a> {
         }
     }
 
-    /// The frames tables of the world, by name.
-    fn frames(self) -> impl Iterator<Item = (&'static str, &'a dyn AnyTable)> {
-        let world = self.world();
-        world.table_names().filter_map(move |name| {
-            let frames = world.any_table(name)?;
-            (name.ends_with(FRAMES_SUFFIX) && frames.column_by_name(RECORDED).is_some())
-                .then_some((name, frames))
-        })
-    }
-
-    /// The frames of the table called `table`, readable or not.
+    /// The frames of the table called `table`, readable or not, under their
+    /// name.
     fn frames_of(self, table: &str) -> Option<(&'static str, &'a dyn AnyTable)> {
-        self.frames()
-            .find(|(name, _)| name.strip_suffix(FRAMES_SUFFIX) == Some(table))
+        let world = self.world();
+        let (_, name) = world
+            .frames_tables()
+            .iter()
+            .find(|(subject, _)| *subject == table)?;
+        Some((*name, world.any_table(name)?))
     }
+}
+
+/// Observed tables a view keeps at hand; those beyond are looked up by name on
+/// every read.
+const FRAMES_AT_HAND: usize = 4;
+
+/// The frames of one observed table, found once for a view.
+#[derive(Clone, Copy)]
+struct FramesOf<'a> {
+    subject: &'static str,
+    /// The shape of the observed table, when the world has it.
+    meta: Option<&'static TableMeta>,
+    frames: &'a dyn AnyTable,
+    /// Whether the reader may read them.
+    readable: bool,
 }
 
 /// The world as one observer knows it. Had through an [`ActorView`] or a
@@ -712,6 +739,8 @@ pub struct KnowledgeView<'a> {
     truth: Truth<'a>,
     observer: Observer,
     policy: &'a dyn KnowledgePolicy,
+    /// Rules read cell after cell: they do not look through the world for each.
+    at_hand: [Option<FramesOf<'a>>; FRAMES_AT_HAND],
 }
 
 impl std::fmt::Debug for KnowledgeView<'_> {
@@ -724,6 +753,45 @@ impl std::fmt::Debug for KnowledgeView<'_> {
 }
 
 impl<'a> KnowledgeView<'a> {
+    fn new(
+        truth: Truth<'a>,
+        observer: Observer,
+        policy: &'a dyn KnowledgePolicy,
+    ) -> KnowledgeView<'a> {
+        let mut at_hand = [None; FRAMES_AT_HAND];
+        let world = truth.world();
+        for (slot, &(subject, name)) in at_hand.iter_mut().zip(world.frames_tables()) {
+            *slot = world.any_table(name).map(|frames| FramesOf {
+                subject,
+                meta: world.any_table(subject).map(AnyTable::meta),
+                frames,
+                readable: truth.may_read(name),
+            });
+        }
+        KnowledgeView {
+            truth,
+            observer,
+            policy,
+            at_hand,
+        }
+    }
+
+    /// The frames of the table called `table`, readable or not.
+    fn frames_of(&self, table: &str) -> Option<FramesOf<'a>> {
+        let at_hand = self.at_hand.iter().flatten();
+        if let Some(frames) = at_hand.into_iter().find(|frames| frames.subject == table) {
+            return Some(*frames);
+        }
+        let (name, frames) = self.truth.frames_of(table)?;
+        let subject = name.strip_suffix(FRAMES_SUFFIX)?;
+        Some(FramesOf {
+            subject,
+            meta: self.truth.world().any_table(subject).map(AnyTable::meta),
+            frames,
+            readable: self.truth.may_read(name),
+        })
+    }
+
     /// Who reads.
     pub fn observer(&self) -> Observer {
         self.observer
@@ -751,9 +819,14 @@ impl<'a> KnowledgeView<'a> {
             let value = live_cell(self.truth.table::<T>()?, column.name, row);
             return Ok(value.map_or_else(Known::unknown, |value| Known::live(value, self.now())));
         }
-        let frames = self.truth.table::<T::Frames>()?;
-        Ok(self
-            .report(frames, table, column.name, row.index())
+        // The frames at hand, or the lookup that says why there are none.
+        let at_hand = self.frames_of(table).filter(|found| found.readable);
+        let frames = match at_hand.and_then(|found| found.frames.as_any().downcast_ref()) {
+            Some(frames) => frames,
+            None => self.truth.table::<T::Frames>()?,
+        };
+        Ok(T::Frames::column_dyn(frames, column.name)
+            .and_then(|cells| self.report(frames, cells, table, row.index()))
             .and_then(|(cell, as_of)| {
                 V::from_cell_value(&cell).map(|value| Known::report(value, as_of, self.now()))
             })
@@ -859,9 +932,8 @@ impl<'a> KnowledgeView<'a> {
     pub fn reads_live(&self, table: &str, column: &str, row: u32) -> bool {
         let observed = column != RECORDED
             && self
-                .truth
                 .frames_of(table)
-                .is_some_and(|(_, frames)| frames.column_by_name(column).is_some());
+                .is_some_and(|found| found.frames.column_by_name(column).is_some());
         self.is_live(table, column, row, observed)
     }
 
@@ -873,13 +945,37 @@ impl<'a> KnowledgeView<'a> {
         if column == RECORDED {
             return None;
         }
-        let (name, _) = self.truth.frames_of(table)?;
-        self.report(self.truth.named(name)?, table, column, row)
+        let FramesOf {
+            frames, readable, ..
+        } = self.frames_of(table)?;
+        if !readable {
+            return None;
+        }
+        self.report(frames, frames.column_by_name(column)?, table, row)
+    }
+
+    /// [`KnowledgeView::reads_live`] and [`KnowledgeView::known_cell`] in one
+    /// look, for a data source of the rule language, which reads cell after
+    /// cell.
+    pub fn cell(&self, table: &str, column: &str, row: u32) -> ViewCell {
+        let observed = (column != RECORDED)
+            .then(|| self.frames_of(table))
+            .flatten()
+            .and_then(|found| Some((found, found.frames.column_by_name(column)?)));
+        if self.is_live(table, column, row, observed.is_some()) {
+            return ViewCell::Live;
+        }
+        observed
+            .filter(|(found, _)| found.readable)
+            .and_then(|(found, cells)| self.report(found.frames, cells, table, row))
+            .map_or(ViewCell::Unknown, |(cell, as_of)| {
+                ViewCell::Report(cell, as_of)
+            })
     }
 
     /// Whether the table called `table` has observed columns.
     pub fn is_observed(&self, table: &str) -> bool {
-        self.truth.frames_of(table).is_some()
+        self.frames_of(table).is_some()
     }
 
     /// Checks that the reader may read the frames of every observed table of the
@@ -893,10 +989,12 @@ impl<'a> KnowledgeView<'a> {
     pub fn require_reports(&self) -> Result<(), TableAccessError> {
         match self
             .truth
-            .frames()
-            .find(|(name, _)| self.truth.named(name).is_none())
+            .world()
+            .frames_tables()
+            .iter()
+            .find(|(_, name)| !self.truth.may_read(name))
         {
-            Some((table, _)) => Err(TableAccessError::Undeclared {
+            Some(&(_, table)) => Err(TableAccessError::Undeclared {
                 table,
                 mode: AccessMode::Read,
             }),
@@ -910,9 +1008,12 @@ impl<'a> KnowledgeView<'a> {
     /// column that is no relation.
     pub fn target_stands(&self, table: &str, column: &str, target: u64) -> bool {
         let world = self.truth.world();
-        let Some(related) = world
-            .any_table(table)
-            .and_then(|table| table.meta().column(column))
+        let meta = self
+            .frames_of(table)
+            .and_then(|found| found.meta)
+            .or_else(|| world.any_table(table).map(AnyTable::meta));
+        let Some(related) = meta
+            .and_then(|meta| meta.column(column))
             .and_then(|column| column.relation)
         else {
             return true;
@@ -929,11 +1030,12 @@ impl<'a> KnowledgeView<'a> {
             || (observed && self.policy.sees(self.observer, table, row))
     }
 
+    /// The report in `cells`, a column of `frames`, about row `row` of `table`.
     fn report(
         &self,
         frames: &dyn AnyTable,
+        cells: &dyn AnyColumn,
         table: &str,
-        column: &str,
         row: u32,
     ) -> Option<(CellValue, u64)> {
         let stride = stride_of(frames.live_rows())?;
@@ -944,7 +1046,7 @@ impl<'a> KnowledgeView<'a> {
         if frames.column_by_name(RECORDED)?.cell_value(at)? != CellValue::Bool(true) {
             return None;
         }
-        Some((frames.column_by_name(column)?.cell_value(at)?, as_of))
+        Some((cells.cell_value(at)?, as_of))
     }
 }
 
@@ -985,11 +1087,7 @@ impl<'a> ActorView<'a> {
         policy: &'a dyn KnowledgePolicy,
     ) -> ActorView<'a> {
         ActorView {
-            view: KnowledgeView {
-                truth: Truth::Decide(ctx),
-                observer,
-                policy,
-            },
+            view: KnowledgeView::new(Truth::Decide(ctx), observer, policy),
         }
     }
 }
@@ -1017,11 +1115,7 @@ impl<'a> PlayerView<'a> {
         policy: &'a dyn KnowledgePolicy,
     ) -> PlayerView<'a> {
         PlayerView {
-            view: KnowledgeView {
-                truth: Truth::Snapshot(snapshot),
-                observer,
-                policy,
-            },
+            view: KnowledgeView::new(Truth::Snapshot(snapshot), observer, policy),
         }
     }
 }

@@ -399,8 +399,19 @@ impl Program {
         ctx: &Ctx<'_>,
         memo: &mut M,
     ) -> Option<Value> {
-        let row = self.eval_node_in(base, ctx, memo).row()?;
+        let row = self.operand(base, ctx, memo).row()?;
         ctx.read(column, row)
+    }
+
+    /// The value of an operand. A constant and a scope, which most operands are,
+    /// are had without going down into them; neither is ever memoised.
+    #[inline]
+    fn operand<M: NodeMemo>(&self, id: NodeId, ctx: &Ctx<'_>, memo: &mut M) -> Value {
+        match self.nodes[id as usize] {
+            Node::ConstFx(value) => Value::Fx(value),
+            Node::Scope(index) => Value::Row(ctx.scope(index)),
+            _ => self.eval_node_in(id, ctx, memo),
+        }
     }
 
     pub(crate) fn eval_node(&self, id: NodeId, ctx: &Ctx<'_>) -> Value {
@@ -447,8 +458,8 @@ impl Program {
             Node::Not(inner) => Value::Bool(!self.eval_node_in(inner, ctx, memo).bool()),
             Node::Arith(op, lhs, rhs) => Value::Fx(apply_arith(
                 op,
-                self.eval_node_in(lhs, ctx, memo).fx(),
-                self.eval_node_in(rhs, ctx, memo).fx(),
+                self.operand(lhs, ctx, memo).fx(),
+                self.operand(rhs, ctx, memo).fx(),
             )),
             Node::CmpFx(op, lhs, rhs) => Value::Bool(compare(
                 op,
@@ -462,8 +473,8 @@ impl Program {
             )),
             Node::CmpRow(op, lhs, rhs) => Value::Bool(compare_rows(
                 op,
-                self.eval_node_in(lhs, ctx, memo).row(),
-                self.eval_node_in(rhs, ctx, memo).row(),
+                self.operand(lhs, ctx, memo).row(),
+                self.operand(rhs, ctx, memo).row(),
             )),
             Node::Math(function, inner) => Value::Fx(apply_math(
                 function,

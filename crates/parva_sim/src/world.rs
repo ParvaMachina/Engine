@@ -24,6 +24,7 @@ use std::sync::Arc;
 use parva_det::{CanonWriter, StableHasher};
 
 use crate::events::{EventHandle, EventKind, EventQueue};
+use crate::knowledge::frames_subject;
 use crate::observe::{
     ChunkHashes, DirtyChunk, DirtyCollector, QueueMemory, WorldMemory, table_memory,
 };
@@ -61,6 +62,10 @@ pub struct World {
     /// rewind to a copy can tell how many a bounded log misses. Bookkeeping of
     /// the simulation, not state: neither hashed nor saved.
     logged_commands: u64,
+    /// `(subject, frames table)` of every frames table of the world (ADR-031),
+    /// in the order of the frames tables' names. Derived from `tables`, so that
+    /// a knowledge read need not look through them: not state.
+    frames: Vec<(&'static str, &'static str)>,
 }
 
 impl std::fmt::Debug for World {
@@ -91,8 +96,18 @@ impl World {
             return Err(WorldError::TagCollision { table: name, other });
         }
         self.tags.insert(tag, name);
+        if let Some(subject) = frames_subject(&table) {
+            let at = self.frames.partition_point(|(_, frames)| *frames < name);
+            self.frames.insert(at, (subject, name));
+        }
         self.tables.insert(name, Arc::new(table));
         Ok(())
+    }
+
+    /// `(subject, frames table)` of the world, in the order of the frames
+    /// tables' names.
+    pub(crate) fn frames_tables(&self) -> &[(&'static str, &'static str)] {
+        &self.frames
     }
 
     /// The live rows of the table called `name`; `0` without one.

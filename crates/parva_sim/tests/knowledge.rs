@@ -7,11 +7,11 @@
 use std::sync::Arc;
 
 use parva_sim::{
-    Access, ActorView, AnyColumn, AnyTable, ApplyCtx, ColumnMeta, ColumnParts, DayCalendar,
-    DecideCtx, Effect, EffectSink, FRAME_COUNT, FRAME_INTERVAL, Fx, KnowledgePolicy, Known,
-    Observer, PlayerView, RowId, Schedule, Sim, SimBuilder, Snapshot, Source, SystemError,
-    SystemSpec, Table, TableAccessError, TableParts, TableVisitor, TruthView, World, ensure_frames,
-    knowledge_system,
+    Access, ActorView, AnyColumn, AnyTable, ApplyCtx, CellValue, ColumnMeta, ColumnParts,
+    DayCalendar, DecideCtx, Effect, EffectSink, FRAME_COUNT, FRAME_INTERVAL, Fx, KnowledgePolicy,
+    KnowledgeView, Known, Observer, PlayerView, RowId, Schedule, Sim, SimBuilder, Snapshot, Source,
+    SystemError, SystemSpec, Table, TableAccessError, TableParts, TableVisitor, TruthView,
+    ViewCell, World, ensure_frames, knowledge_system,
 };
 
 #[derive(parva_sim::Table)]
@@ -42,6 +42,27 @@ pub struct Army {
     #[relation]
     pub owner: NationId,
     pub strength: Fx,
+}
+
+#[derive(parva_sim::Table)]
+#[table(name = "depot", id = DepotId, kind = Static)]
+pub struct Depot {
+    #[observed]
+    pub level: Fx,
+}
+
+#[derive(parva_sim::Table)]
+#[table(name = "port", id = PortId, kind = Static)]
+pub struct Port {
+    #[observed]
+    pub level: Fx,
+}
+
+#[derive(parva_sim::Table)]
+#[table(name = "road", id = RoadId, kind = Static)]
+pub struct Road {
+    #[observed]
+    pub level: Fx,
 }
 
 /// What a decide system's actor knew, written down.
@@ -991,4 +1012,168 @@ mod sampling_cost {
         println!("relation:");
         report(link::table, 1, link::churn);
     }
+}
+
+/// `test_world` with three more observed tables, five in all: more than a view keeps at hand.
+/// They are added so that the order of their names is not the order they were added in.
+fn world_of_five_observed_tables() -> World {
+    let mut world = test_world(PROVINCES);
+    let mut roads = RoadTable::new();
+    let mut ports = PortTable::new();
+    let mut depots = DepotTable::new();
+    for slot in 0..2 {
+        let level = i64::from(slot);
+        roads
+            .insert(Road {
+                level: Fx::from_int(30 + level),
+            })
+            .unwrap();
+        ports
+            .insert(Port {
+                level: Fx::from_int(20 + level),
+            })
+            .unwrap();
+        depots
+            .insert(Depot {
+                level: Fx::from_int(10 + level),
+            })
+            .unwrap();
+    }
+    world.insert(roads).unwrap();
+    world.insert(ports).unwrap();
+    world.insert(depots).unwrap();
+    ensure_frames::<RoadTable>(&mut world).unwrap();
+    ensure_frames::<PortTable>(&mut world).unwrap();
+    ensure_frames::<DepotTable>(&mut world).unwrap();
+    world
+}
+
+/// `cell` says in one look what `reads_live` and `known_cell` say in two.
+fn assert_cells_agree(view: &KnowledgeView<'_>) {
+    let columns = [
+        ("province", "owner"),
+        ("province", "development"),
+        ("province", "kind"),
+        ("province", "recorded"),
+        ("province", "nothing"),
+        ("nation", "treasury"),
+        ("army", "strength"),
+        ("depot", "level"),
+        ("port", "level"),
+        ("road", "level"),
+        ("road", "owner"),
+        ("nothing", "level"),
+    ];
+    for (table, column) in columns {
+        for row in [0, 1, 2, 3, PROVINCES, u32::MAX] {
+            let expected = if view.reads_live(table, column, row) {
+                ViewCell::Live
+            } else {
+                view.known_cell(table, column, row)
+                    .map_or(ViewCell::Unknown, |(cell, as_of)| {
+                        ViewCell::Report(cell, as_of)
+                    })
+            };
+            assert_eq!(
+                view.cell(table, column, row),
+                expected,
+                "{table}.{column}[{row}]"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_view_answers_for_more_observed_tables_than_it_keeps_at_hand() {
+    let snapshot = world_of_five_observed_tables().snapshot();
+    for policy in [&Borders as &dyn KnowledgePolicy, &Delayed(Some(6))] {
+        let view = PlayerView::new(&snapshot, me(), policy);
+        assert_cells_agree(&view);
+        for table in ["depot", "nation", "port", "province", "road"] {
+            assert!(view.is_observed(table), "{table}");
+        }
+        assert!(!view.is_observed("army"));
+        view.require_reports().unwrap();
+        // The first and the last by name: one at hand, one looked up.
+        let depot = view.known(DepotTable::LEVEL, DepotId::new(1, 0)).unwrap();
+        let road = view.known(RoadTable::LEVEL, RoadId::new(1, 0)).unwrap();
+        assert_eq!(
+            (depot.source(), depot.value()),
+            (Source::Report, Some(Fx::from_int(11)))
+        );
+        assert_eq!(
+            (road.source(), road.value()),
+            (Source::Report, Some(Fx::from_int(31)))
+        );
+        let road_cell = view.cell("road", "level", 1);
+        assert_eq!(
+            road_cell,
+            ViewCell::Report(CellValue::Fx(Fx::from_int(31)), 0)
+        );
+    }
+}
+
+/// An actor that declared the frames of the provinces and of no other table.
+fn partly_declared(ctx: &DecideCtx<'_>, _: &mut EffectSink) -> Result<(), SystemError> {
+    let policy = Delayed(Some(6));
+    let view = ActorView::new(ctx, me(), &policy);
+    assert_cells_agree(&view);
+    // Row 1 of each: not the observer's own, which would be read as it is.
+    for (table, column) in [
+        ("depot", "level"),
+        ("nation", "treasury"),
+        ("port", "level"),
+        ("road", "level"),
+    ] {
+        assert!(view.is_observed(table), "{table}");
+        assert_eq!(view.cell(table, column, 1), ViewCell::Unknown, "{table}");
+    }
+    assert!(matches!(
+        view.cell("province", "owner", 3),
+        ViewCell::Report(..)
+    ));
+    // The first frames by name that may not be read, whatever order they were added in.
+    assert!(matches!(
+        view.require_reports(),
+        Err(TableAccessError::Undeclared {
+            table: "depot_frames",
+            ..
+        })
+    ));
+    for (table, known) in [
+        (
+            "depot_frames",
+            view.known(DepotTable::LEVEL, DepotId::new(0, 0)).map(drop),
+        ),
+        (
+            "road_frames",
+            view.known(RoadTable::LEVEL, RoadId::new(0, 0)).map(drop),
+        ),
+    ] {
+        assert!(
+            matches!(known, Err(TableAccessError::Undeclared { table: named, .. }) if named == table),
+            "{table}: {known:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn what_is_kept_at_hand_is_no_more_readable_than_what_is_looked_up() {
+    let mut builder = builder();
+    builder
+        .add_system(SystemSpec::decide(
+            "partly",
+            Schedule::daily(),
+            Access::new()
+                .read::<ProvinceTable>()
+                .read::<ProvinceFrameTable>(),
+            partly_declared,
+        ))
+        .unwrap();
+    builder
+        .build(world_of_five_observed_tables())
+        .unwrap()
+        .step()
+        .unwrap();
 }

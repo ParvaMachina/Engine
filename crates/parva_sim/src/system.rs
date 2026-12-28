@@ -64,7 +64,7 @@ use crate::events::{EventAccessError, EventKind};
 use crate::parallel::report_panics;
 use crate::resource::{Resource, ResourceError};
 use crate::schedule::{Schedule, ScheduleError, Slice};
-use crate::table::Table;
+use crate::table::{AnyTable, Table};
 use crate::world::Snapshot;
 
 /// Whether a table was accessed to read or to write.
@@ -362,6 +362,16 @@ impl DecideCtx<'_> {
     ///
     /// The table must be declared for reading, and must exist in the world.
     pub fn row_raw(&self, table: &'static str, slot: u32) -> Result<Option<u64>, TableAccessError> {
+        Ok(self.live_rows(table)?.raw(slot))
+    }
+
+    /// The live rows of the table called `table`, found once, for a system that
+    /// asks [`DecideCtx::row_raw`] of many rows of one table.
+    ///
+    /// # Errors
+    ///
+    /// As [`DecideCtx::row_raw`].
+    pub fn live_rows(&self, table: &'static str) -> Result<LiveRows<'_>, TableAccessError> {
         if !self.access.can_read(table) {
             return Err(TableAccessError::Undeclared {
                 table,
@@ -373,10 +383,7 @@ impl DecideCtx<'_> {
             .as_world()
             .any_table(table)
             .ok_or(TableAccessError::Missing { table })?;
-        Ok(match any.slot_info(slot) {
-            Some((generation, true)) => Some((u64::from(generation) << 32) | u64::from(slot)),
-            _ => None,
-        })
+        Ok(LiveRows { table: any })
     }
 
     /// The key of the system that runs.
@@ -412,6 +419,29 @@ impl DecideCtx<'_> {
     /// Random stream for `(this tick, this system, entity, purpose)`.
     pub fn rng(&self, entity: u64, purpose: u32) -> RngStream {
         RngStream::new(self.seed, self.info.tick, self.system.0, entity, purpose)
+    }
+}
+
+/// Which rows of one table are live as of the start of the tick:
+/// [`DecideCtx::live_rows`].
+#[derive(Clone, Copy)]
+pub struct LiveRows<'a> {
+    table: &'a dyn AnyTable,
+}
+
+impl std::fmt::Debug for LiveRows<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LiveRows").field(&self.table.name()).finish()
+    }
+}
+
+impl LiveRows<'_> {
+    /// The raw id of the live row at `slot`; `None` when the slot holds no row.
+    pub fn raw(&self, slot: u32) -> Option<u64> {
+        match self.table.slot_info(slot) {
+            Some((generation, true)) => Some((u64::from(generation) << 32) | u64::from(slot)),
+            _ => None,
+        }
     }
 }
 

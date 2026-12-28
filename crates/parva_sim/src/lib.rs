@@ -176,7 +176,7 @@ pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolatio
 pub use knowledge::{
     ActorView, ColumnKey, FRAME_COUNT, FRAME_INTERVAL, FromCellValue, KnowledgeError,
     KnowledgePolicy, KnowledgeView, Known, Observed, ObservedColumn, Observer, PlayerView,
-    RelationKey, Source, TruthView, ensure_frames, knowledge_system,
+    RelationKey, Source, TruthView, ViewCell, ensure_frames, knowledge_system,
 };
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 pub use notify::{AnyRowId, Notification, NotificationBatch};
@@ -215,7 +215,7 @@ pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
 pub use shuffle::Shuffle;
 pub use system::{
     Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, DecideRowFn, ExclusiveFn,
-    Phase, ROW_COMMAND_LIMIT, ROW_FAILED_NOTIFICATION, ROW_FAILED_NOTIFICATION_LIMIT,
+    LiveRows, Phase, ROW_COMMAND_LIMIT, ROW_FAILED_NOTIFICATION, ROW_FAILED_NOTIFICATION_LIMIT,
     RegisteredSystem, RegistryError, RowFailure, SystemError, SystemKey, SystemRegistry,
     SystemSpec, TableAccessError, WorkBudget,
 };

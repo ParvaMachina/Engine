@@ -34,8 +34,8 @@ use std::sync::Arc;
 use parva_det::{Fx, RngStream};
 use parva_rules::{ColumnRef, Ctx, DataSource, ExplainNode, KnownData};
 use parva_sim::{
-    ActorView, AiOrder, ChosenOption, DecideCtx, EffectSink, RawRef, RowId, Source, SystemError,
-    TaggedRow, WorkBudget,
+    ActorView, AiOrder, ChosenOption, DecideCtx, EffectSink, LiveRows, RawRef, RowId, Source,
+    SystemError, TaggedRow, WorkBudget,
 };
 
 use crate::budget::{Budget, Limits, Usage};
@@ -364,6 +364,7 @@ impl<'a> Turn<'a> {
 
     /// The weighted score of `rule` for a candidate; `None` when its condition
     /// does not hold or its target is gone.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate(
         &self,
         known: KnownData<'a, 'a>,
@@ -371,14 +372,17 @@ impl<'a> Turn<'a> {
         binding: Option<Binding>,
         target: Option<TaggedRow>,
         features: &[(&'static str, Fx)],
+        scratch: &mut Scratch<'a>,
         detail: Option<&mut Detail>,
     ) -> Result<Option<Fx>, SystemError> {
-        if !self.stands(binding, target)? {
+        if !scratch.stands(self.ctx, binding, target)? {
             return Ok(None);
         }
         let layout = &self.profile.layout;
         let slot = |raw: u64| u32::try_from(raw & u64::from(u32::MAX)).ok();
-        let mut scopes = vec![None; layout.scopes];
+        let scopes = &mut scratch.scopes;
+        scopes.clear();
+        scopes.resize(layout.scopes, None);
         scopes[layout.actor_scope] = slot(self.actor.raw);
         if let Some(binding) = binding {
             scopes[binding.scope] = target.and_then(|target| slot(target.raw));
@@ -393,7 +397,7 @@ impl<'a> Turn<'a> {
             features,
             reads: reads.as_ref(),
         };
-        let score = rule.evaluate(&source, &scopes);
+        let score = rule.evaluate(&source, scopes);
         if let Some(detail) = detail {
             // What the evaluation read, not what explaining it reads again.
             let read = reads.as_ref().map(RefCell::take).unwrap_or_default();
@@ -401,7 +405,7 @@ impl<'a> Turn<'a> {
                 reads: None,
                 ..source
             };
-            let ctx = Ctx::new(&source, &scopes);
+            let ctx = Ctx::new(&source, scopes);
             detail.weight = Some(rule.weight);
             detail.condition = rule.when.as_ref().map(|when| when.explain(&ctx));
             detail.tree = score.map(|_| rule.score.explain(&ctx));
@@ -512,7 +516,42 @@ impl<'a> Turn<'a> {
     }
 }
 
-/// What a watched turn keeps of one candidate beside its [`Ranked`] entry.
+/// What the candidates of one turn share while they are scored.
+#[derive(Default)]
+struct Scratch<'a> {
+    /// Room for the rows bound to the scopes of a rule.
+    scopes: Vec<Option<u32>>,
+    /// The table of the last target looked at, found once.
+    targets: Option<(&'static str, LiveRows<'a>)>,
+}
+
+impl<'a> Scratch<'a> {
+    /// [`Turn::stands`] with the table of the last target at hand: the targets
+    /// of a turn are mostly rows of one table.
+    fn stands(
+        &mut self,
+        ctx: &'a DecideCtx<'a>,
+        binding: Option<Binding>,
+        target: Option<TaggedRow>,
+    ) -> Result<bool, SystemError> {
+        let (Some(binding), Some(target)) = (binding, target) else {
+            return Ok(true);
+        };
+        let rows = match self.targets {
+            Some((name, rows)) if name == binding.name => rows,
+            _ => {
+                let rows = ctx.live_rows(binding.name)?;
+                self.targets = Some((binding.name, rows));
+                rows
+            }
+        };
+        let slot = RawRef::from_raw(target.raw).index();
+        Ok(rows.raw(slot) == Some(target.raw))
+    }
+}
+
+/// What a watched turn keeps of one candidate beside its [`Ranked`] entry. It is
+/// boxed, so that a candidate stays small to move while it is ranked.
 #[derive(Default)]
 struct Detail {
     features: Vec<(&'static str, Fx)>,
@@ -525,10 +564,12 @@ struct Detail {
 
 impl Detail {
     /// One for a candidate offered with `features`, when the turn is watched.
-    fn watching(watched: bool, features: &[(&'static str, Fx)]) -> Option<Detail> {
-        watched.then(|| Detail {
-            features: features.to_vec(),
-            ..Detail::default()
+    fn watching(watched: bool, features: &[(&'static str, Fx)]) -> Option<Box<Detail>> {
+        watched.then(|| {
+            Box::new(Detail {
+                features: features.to_vec(),
+                ..Detail::default()
+            })
         })
     }
 }
@@ -729,13 +770,20 @@ pub trait Operator {
     ) -> Result<bool, SystemError>;
 }
 
-/// Where a candidate stands: score highest first, then name, then target row by
-/// slot, generation and table.
-type RankKey = (Reverse<Option<Fx>>, &'static str, Option<(u64, u64, u32)>);
+/// Where a candidate stands among those of the same score: by name, then target
+/// row by slot, generation and table.
+type RankTie = (&'static str, Option<(u64, u64, u32)>);
+
+fn rank_tie(name: &'static str, target: Option<TaggedRow>) -> RankTie {
+    let target = target.map(|row| (row.raw & u64::from(u32::MAX), row.raw >> 32, row.table.0));
+    (name, target)
+}
+
+/// Where a candidate stands: score highest first, then [`rank_tie`].
+type RankKey = (Reverse<Option<Fx>>, RankTie);
 
 fn rank_key(score: Option<Fx>, name: &'static str, target: Option<TaggedRow>) -> RankKey {
-    let target = target.map(|row| (row.raw & u64::from(u32::MAX), row.raw >> 32, row.table.0));
-    (Reverse(score), name, target)
+    (Reverse(score), rank_tie(name, target))
 }
 
 fn finish(ranked: Vec<Ranked>, budget: &Budget, work: &mut WorkBudget) -> TurnReport {
@@ -785,8 +833,9 @@ pub fn strategy<S: Strategist + ?Sized>(
         tracer,
         details: Vec::new(),
     });
-    type Candidate = (u32, Option<TaggedRow>, Option<Fx>, Option<Detail>);
+    type Candidate = (u32, Option<TaggedRow>, Option<Fx>, Option<Box<Detail>>);
     let mut candidates: Vec<Candidate> = Vec::with_capacity(offers.len());
+    let mut scratch = Scratch::default();
     for offer in &offers {
         let kind = offer.kind as usize;
         let mut detail = Detail::watching(watched.is_some(), &offer.features);
@@ -797,7 +846,8 @@ pub fn strategy<S: Strategist + ?Sized>(
                 layout.goal_targets[kind],
                 offer.target,
                 &offer.features,
-                detail.as_mut(),
+                &mut scratch,
+                detail.as_deref_mut(),
             )?,
             None => None,
         };
@@ -827,7 +877,7 @@ pub fn strategy<S: Strategist + ?Sized>(
     let mut ranked = Vec::with_capacity(candidates.len());
     for (kind, target, score, detail) in candidates {
         if let (Some(watched), Some(detail)) = (&mut watched, detail) {
-            watched.details.push(detail);
+            watched.details.push(*detail);
         }
         let verdict = match score {
             None => Verdict::Ineligible,
@@ -959,8 +1009,9 @@ pub fn operation<O: Operator + ?Sized>(
         tracer,
         details: Vec::new(),
     });
-    let mut candidates: Vec<(ActionOffer, Option<Fx>, Option<Detail>)> =
+    let mut candidates: Vec<(ActionOffer, Option<Fx>, Option<Box<Detail>>)> =
         Vec::with_capacity(offers.len());
+    let mut scratch = Scratch::default();
     for offer in offers {
         let action = offer.action as usize;
         let mut detail = Detail::watching(watched.is_some(), &offer.features);
@@ -971,16 +1022,21 @@ pub fn operation<O: Operator + ?Sized>(
                 layout.action_targets[action],
                 offer.target,
                 &offer.features,
-                detail.as_mut(),
+                &mut scratch,
+                detail.as_deref_mut(),
             )?,
             None => None,
         };
         candidates.push((offer, score, detail));
     }
     // Equal up to the exclusive key; the sort is stable for what is equal in that too.
-    candidates.sort_by_key(|(offer, score, _)| {
+    let tie = |offer: &ActionOffer| {
         let name = layout.vocabulary.actions[offer.action as usize].name;
-        (rank_key(*score, name, offer.target), offer.exclusive)
+        (rank_tie(name, offer.target), offer.exclusive)
+    };
+    // The score settles most pairs, so the rest of the key is put together only for equal ones.
+    candidates.sort_by(|(a, a_score, _), (b, b_score, _)| {
+        b_score.cmp(a_score).then_with(|| tie(a).cmp(&tie(b)))
     });
 
     let mut ordered: Vec<Choice> = Vec::new();
@@ -1074,7 +1130,7 @@ pub fn operation<O: Operator + ?Sized>(
                     })
                     .collect();
             }
-            watched.details.push(detail);
+            watched.details.push(*detail);
         }
         ranked.push(Ranked {
             key: action,

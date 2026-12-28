@@ -148,7 +148,18 @@ impl TravelMatrix {
 
     /// The row of the region a province is in; `None` for an unknown province.
     pub fn row_of(&self, province: ProvinceId) -> Option<usize> {
-        let index = self.ids.binary_search(&province).ok()?;
+        // In a map whose ids have no gaps an id stands as far from the first one as it is
+        // larger: look there before searching.
+        let guess = self
+            .ids
+            .first()
+            .and_then(|first| province.0.checked_sub(first.0))
+            .map(usize::from)
+            .filter(|at| self.ids.get(*at) == Some(&province));
+        let index = match guess {
+            Some(index) => index,
+            None => self.ids.binary_search(&province).ok()?,
+        };
         Some(usize::from(self.rows[index]))
     }
 

@@ -10,7 +10,7 @@ use parva_sim::{
     DecodeError, Denial, DenialValue, Effect, EffectSink, Issuer, Notification, ROW_COMMAND_LIMIT,
     ROW_FAILED_NOTIFICATION, ROW_FAILED_NOTIFICATION_LIMIT, RegistryError, RowFailure, RowId,
     Schedule, Sim, SimBuilder, SimConfig, SimError, Snapshot, SystemCounters, SystemError,
-    SystemSpan, SystemSpec, TickError, TickObserver, WorkBudget, World,
+    SystemSpan, SystemSpec, TableAccessError, TickError, TickObserver, WorkBudget, World,
 };
 
 /// One decider. The plan columns say what its run does.
@@ -713,4 +713,38 @@ fn a_row_system_must_declare_the_table_it_runs_over() {
             table: "actor",
         })
     );
+}
+
+/// `live_rows` answers for every slot what `row_raw` answers, and only for a declared table.
+fn look(ctx: &DecideCtx<'_>, _: &mut EffectSink) -> Result<(), SystemError> {
+    let rows = ctx.live_rows("actor")?;
+    let second = actor_id(rows.raw(1).expect("slot 1 holds a row"));
+    assert_eq!(second, ActorId::new(1, 0));
+    for slot in [0, 1, 2, u32::MAX] {
+        assert_eq!(rows.raw(slot), ctx.row_raw("actor", slot)?, "{slot}");
+    }
+    assert_eq!(rows.raw(2), None, "past the last row");
+    assert!(matches!(
+        ctx.live_rows("purse"),
+        Err(TableAccessError::Undeclared { table: "purse", .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn the_live_rows_of_a_table_are_found_once_for_many_slots() {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar)).config(strict());
+    builder
+        .add_system(SystemSpec::decide(
+            "look",
+            Schedule::daily(),
+            Access::new().read::<ActorTable>(),
+            look,
+        ))
+        .unwrap();
+    builder
+        .build(world(&[PLAIN, PLAIN]))
+        .unwrap()
+        .step()
+        .unwrap();
 }
