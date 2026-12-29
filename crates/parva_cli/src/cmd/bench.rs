@@ -23,8 +23,8 @@ use serde::Serialize;
 
 use super::memory::MemoryOut;
 use super::run::{
-    ChunksOut, MAX_TICKS, MAX_YEARS, SystemTimeOut, TickTimeOut, chunks_out, length, sim_error,
-    systems_out,
+    ChunksOut, MAX_TICKS, MAX_YEARS, RowFailuresOut, SystemTimeOut, TickTimeOut, add_row_failures,
+    chunks_out, length, render_row_failures, row_failures, sim_error, systems_out,
 };
 use super::{ContentArgs, ContentInfo, GameInfo, ThreadsArgs, hash, load_content};
 use crate::codes;
@@ -100,6 +100,9 @@ pub struct BenchResult {
     pub final_hash: String,
     /// The budget and whether it held; absent without `--budget-p99-ns`.
     pub budget: Option<BudgetOut>,
+    /// The row systems with rows that failed and were left out of their tick
+    /// (warm-up included); empty when none did.
+    pub row_failures: Vec<RowFailuresOut>,
 }
 
 /// Time statistics of one phase of the tick.
@@ -186,6 +189,7 @@ impl Render for BenchResult {
                 if budget.exceeded { "EXCEEDED" } else { "held" }
             ));
         }
+        render_row_failures(&self.row_failures, &mut text);
         text
     }
 }
@@ -356,14 +360,21 @@ fn execute(game: &dyn Game, args: &BenchArgs) -> Result<(BenchResult, Option<Cli
     let ticks = length(&sim, args.years, args.ticks)?;
     args.threads.apply_to(&mut sim)?;
 
+    // A benchmark that fails has no result: its error says which rows failed.
+    let failed = |sim: &Sim, mut error: CliError| {
+        add_row_failures(&mut error, &row_failures(sim));
+        error
+    };
     if args.warmup_ticks > 0 {
-        run_headless(
-            &mut sim,
-            &HeadlessOptions::new(Until::Ticks(args.warmup_ticks)),
-        )
-        .map_err(|error| sim_error(&error))?;
+        let options = HeadlessOptions::new(Until::Ticks(args.warmup_ticks));
+        if let Err(error) = run_headless(&mut sim, &options) {
+            return Err(failed(&sim, sim_error(&error)));
+        }
     }
-    let measured = measure(&mut sim, ticks)?;
+    let measured = match measure(&mut sim, ticks) {
+        Ok(measured) => measured,
+        Err(error) => return Err(failed(&sim, error)),
+    };
     let total_ns = measured.total_ns;
     let time = measured.metrics.tick_time;
     let ticks_per_second = if total_ns == 0 {
@@ -408,6 +419,7 @@ fn execute(game: &dyn Game, args: &BenchArgs) -> Result<(BenchResult, Option<Cli
             memory: MemoryOut::of_sim(&sim.memory()),
             final_hash: hash(measured.final_hash),
             budget,
+            row_failures: row_failures(&sim),
         },
         error,
     ))

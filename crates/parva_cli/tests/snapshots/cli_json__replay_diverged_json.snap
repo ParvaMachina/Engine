@@ -8,7 +8,7 @@ expression: value
     "code": "replay.diverged",
     "details": null,
     "exit_code": 6,
-    "message": "<tmp>/run.prvr: diverged at tick 40: recorded hash 0xce933ae3e9a4f51f, got 0x05a4a329f60ec950"
+    "message": "<tmp>/run.prvr: diverged at tick 40: recorded hash 0x6d56d3d69ba67a1a, got 0xfb928b4d180c81f5"
   },
   "ok": false,
   "result": {
@@ -28,8 +28,8 @@ expression: value
     },
     "content_swaps": 0,
     "divergence": {
-      "actual_hash": "0x05a4a329f60ec950",
-      "expected_hash": "0xce933ae3e9a4f51f",
+      "actual_hash": "0xfb928b4d180c81f5",
+      "expected_hash": "0x6d56d3d69ba67a1a",
       "tick": 40
     },
     "end_tick": 100,
@@ -46,6 +46,7 @@ expression: value
       "game_version": "0.1.0",
       "map_fingerprint": "0909090909090909090909090909090909090909090909090909090909090909"
     },
+    "row_failures": [],
     "seed": 7,
     "start": "scenario",
     "start_tick": 0,

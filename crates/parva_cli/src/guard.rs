@@ -16,17 +16,23 @@
 //!   callback; anything else that panics is a bug in this tool and becomes
 //!   `internal.error`.
 //!
-//! While a command runs, the default panic message is silenced on this thread:
-//! it is in the error's message already, and stderr stays empty in JSON mode.
+//! While a command runs, the default panic message is silenced on this thread
+//! and on the worker threads of its simulation, and stderr stays empty in JSON
+//! mode whatever `--threads` is. A panic that stops a command is in the error's
+//! message. A row of a row system that a simulation which is not strict leaves
+//! out is counted in `row_failures` of `run`, `replay` and `bench` (in the
+//! result, or in the error's details when there is none), and `explain --actor`
+//! shows its message; `lab run` reports neither.
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
 
 use parva_content::{ContentCompiler, ContentDb};
 use parva_host::ContentBinder;
 use parva_save::TableRegistry;
-use parva_sim::{ContentSwap, Sim};
+use parva_sim::{ContentSwap, Sim, WORKER_THREAD_PREFIX};
 
 use crate::codes;
 use crate::game::{BoxError, ContentLayer, Game, SetupFinding, SimStart};
@@ -38,8 +44,20 @@ thread_local! {
 
 static HOOK: Once = Once::new();
 
-/// Silences the default panic message on this thread until dropped. Panics on
-/// other threads, and on this one outside the guard, still print.
+/// The guards alive in the process: while there is one, the workers of a
+/// simulation are quiet too.
+static GUARDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the thread this runs on is a worker of a simulation.
+fn on_worker() -> bool {
+    std::thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with(WORKER_THREAD_PREFIX))
+}
+
+/// Silences the default panic message on this thread, and on the workers of a
+/// simulation, until dropped. Panics on other threads, and on this one outside
+/// the guard, still print.
 struct Quiet {
     was: bool,
 }
@@ -49,11 +67,14 @@ impl Quiet {
         HOOK.call_once(|| {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                if !QUIET.with(Cell::get) {
+                let silenced =
+                    QUIET.with(Cell::get) || (GUARDS.load(Ordering::SeqCst) > 0 && on_worker());
+                if !silenced {
                     previous(info);
                 }
             }));
         });
+        GUARDS.fetch_add(1, Ordering::SeqCst);
         Quiet {
             was: QUIET.with(|quiet| quiet.replace(true)),
         }
@@ -63,6 +84,7 @@ impl Quiet {
 impl Drop for Quiet {
     fn drop(&mut self) {
         QUIET.with(|quiet| quiet.set(self.was));
+        GUARDS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

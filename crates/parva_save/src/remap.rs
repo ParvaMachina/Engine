@@ -60,11 +60,18 @@
 //! `MigrationOp::MapEvents` (which can ask [`EventMapContext`](crate::EventMapContext)
 //! for the new index of a content id) is a refused load, not a silent
 //! mis-aimed event.
+//!
+//! **Queued commands** (`EventKind::INTERNAL_COMMAND`) follow the same moves
+//! through the layout their type declared
+//! ([`TableRegistry::declare_command_payloads`]) and the game's issuer mapping.
+//! One that declared none refuses the load
+//! ([`SaveError::UnmappableCommand`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use parva_sim::{
-    EVENT_NONE_OPTION, MAX_CHOICE_OPTIONS, OPTION_COLUMNS, OptionColumn, OptionEncoding, RefMapper,
+    EVENT_NONE_OPTION, EventKind, InternalEnvelope, MAX_CHOICE_OPTIONS, OPTION_COLUMNS,
+    OptionColumn, OptionEncoding, RefMapper,
 };
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error, SeqAccess, Visitor};
 
@@ -442,8 +449,8 @@ fn out_of_range(
     }
 }
 
-/// Every content index and option a queued event of a declared layout holds
-/// must be one the ids given to the registry have: the rule of a table cell, for
+/// Every content index and option a queued event or command of a declared
+/// layout holds must be one the ids given to the registry have: the rule of a table cell, for
 /// the write and the load alike. Only those references are judged: rows are not,
 /// events of other kinds are opaque, and a payload is read as far as it follows
 /// its layout (one that does not is refused by the load that has to rewrite it).
@@ -457,7 +464,24 @@ pub(crate) fn check_event_references(
         return Ok(());
     }
     for (position, event) in events.iter().enumerate() {
-        let Some(layout) = registry.typed_event(event.kind) else {
+        // A command that cannot be read back is left to the tick that runs it.
+        let command = (event.kind == EventKind::INTERNAL_COMMAND.0)
+            .then(|| InternalEnvelope::decode(event.payload).ok())
+            .flatten();
+        let (layout, order_key, payload) = match &command {
+            Some(command) if !command.overflow => (
+                registry.command_layout(&command.kind),
+                0,
+                command.payload.as_slice(),
+            ),
+            Some(_) => continue,
+            None => (
+                registry.typed_event(event.kind),
+                event.order_key,
+                event.payload,
+            ),
+        };
+        let Some(layout) = layout else {
             continue;
         };
         let mut check = RangeCheck {
@@ -466,7 +490,7 @@ pub(crate) fn check_event_references(
             position,
             refused: None,
         };
-        let read = layout.remap(event.order_key, event.payload, &mut check);
+        let read = layout.remap(order_key, payload, &mut check);
         if let (Err(_), Some(refused)) = (read, check.refused) {
             return Err(refused);
         }

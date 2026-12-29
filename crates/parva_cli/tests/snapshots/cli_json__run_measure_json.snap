@@ -30,7 +30,7 @@ expression: value
     "end_date": "0001-02-20",
     "end_tick": 50,
     "files": [],
-    "final_hash": "0x18517fd9d37a05d2",
+    "final_hash": "0xbded3115daa143b6",
     "game": {
       "id": "test-game",
       "version": "0.1.0"
@@ -79,6 +79,7 @@ expression: value
       "ticks": 50
     },
     "planned": null,
+    "row_failures": [],
     "scenario": "default",
     "seed": 1,
     "start": "scenario",

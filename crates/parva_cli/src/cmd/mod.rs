@@ -35,6 +35,7 @@ pub(crate) mod cells;
 mod columns;
 pub mod diff;
 pub mod explain;
+pub mod explain_actor;
 mod explain_events;
 pub mod gen_map;
 mod hosted;
@@ -160,7 +161,7 @@ enum GameCommand {
     Query(query::QueryArgs),
     /// List what differs between two saves or replays, cell by cell.
     Diff(diff::DiffArgs),
-    /// Explain an expression, a cell or the decisions of a tick.
+    /// Explain an expression, a cell, the decisions of a tick or of an actor.
     Explain(explain::ExplainArgs),
     /// Run rule unit tests: conditions, values and effects against a small world.
     TestRules(test_rules::TestRulesArgs),
@@ -609,6 +610,7 @@ pub(crate) fn save_error(path: &Path, error: SaveError) -> CliError {
         }
         SaveError::NoMigrationPath { .. } => codes::SAVE_NO_MIGRATION,
         SaveError::MissingContentId { .. } => codes::SAVE_MISSING_CONTENT,
+        SaveError::UnmappableCommand { .. } => codes::SAVE_UNMAPPABLE_COMMAND,
         SaveError::MigrationFailed { .. } | SaveError::ScopeTableChanged { .. } => {
             codes::SAVE_MIGRATION_FAILED
         }
@@ -695,6 +697,14 @@ mod tests {
                 current: "province".to_owned()
             }),
             "save.migration_failed"
+        );
+        assert_eq!(
+            code_of(SaveError::UnmappableCommand {
+                tick: 1,
+                command: "gift".to_owned(),
+                reason: "no layout".to_owned()
+            }),
+            "save.unmappable_command"
         );
         assert_eq!(
             code_of(SaveError::ContentMismatch),

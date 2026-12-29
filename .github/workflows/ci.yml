@@ -46,6 +46,9 @@ jobs:
       - name: Layer rules
         run: |
           cargo xtask check-layers
+      - name: Documentation
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test:
     name: test
@@ -70,10 +73,11 @@ jobs:
         run: |
           cargo test --all-targets
 
+  # The client tests draw with a software renderer, which takes about ten minutes on Windows.
   test-os:
     name: test-os
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

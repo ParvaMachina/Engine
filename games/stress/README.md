@@ -20,9 +20,10 @@ After its own options the binary takes the engine's commands (`run`, `bench`, `r
 | `--map <FILE>` | the baked map |
 | `--profile <NAME>` | `s1k`, `s5k`, `s10k` or `s30k` |
 | `--actors <N>`, `--cohorts <N>`, `--queue <N>` | change one row count of the profile |
+| `--with <LOADS>` | switch the optional loads `ai` and `knowledge` on, comma separated |
 | `--without <LOADS>` | switch loads off, comma separated |
 
-Everything here changes what a run computes, so it is all part of the game id (for example `stress-s30k-q100000-xw`: a queue of 100,000 and no march): a save or a replay opens only with the options it was made with.
+Everything here changes what a run computes, so it is all part of the game id (for example `stress-s30k-q100000-xw`: a queue of 100,000 and no march; `stress-s30k-oak`: with `ai` and `knowledge`): a save or a replay opens only with the options it was made with.
 
 ## Profiles
 
@@ -46,6 +47,15 @@ Tables: `province` (one row per map province), `actor`, `army` (five per actor, 
 | `commands` | each actor sends itself one command a month, spread over the month |
 | `paths` | one route search a day from an actor's capital; water can leave no route |
 
+Two more loads run only with `--with`, so that a profile computes what it always has without them:
+
+| Load | What happens |
+|---|---|
+| `ai` | every actor is played by `parva_ai`: each quarter it takes the actors that hold land next to its own as goals, and each month it gives up to five orders (develop a province it holds, claim one next to them), scored by its `ai_profile` ([content/base/ai.jsonc](content/base/ai.jsonc)). The turns are spread over the month from its second day |
+| `knowledge` | the past of six columns is sampled (`owner`, `development` and `pulses` of the provinces; `focus`, `orders` and `route_cost` of the actors), and an actor of the `ai` load reads what it does not hold as news, as old as the way to its capital |
+
+A claim never takes one of the last five provinces of a holder, so every actor always has something to give orders about. Without `knowledge` the actors of `ai` read the world as it is.
+
 `monthly` writes with one effect for the cohorts of each chunk of rows (`Column::update_rows`); `scatter` and `march` emit one effect per row, as the reference game does. The rates (and the memory of the route cache) are in [content/base/tuning.jsonc](content/base/tuning.jsonc).
 
 A save holds at most 1,048,576 pending events. `--queue` stops at 1,000,000, which leaves room for the commands that wait in the same queue between two ticks.
@@ -58,15 +68,17 @@ games/stress/scripts/measure.sh --matrix         # the same, then one axis chang
 games/stress/scripts/measure.sh --out <dir>      # write to a new or empty directory
 ```
 
-The script needs bash, Python 3.9 or later and cargo. It builds release binaries without downloading anything (the dependencies must already be in the cargo cache), generates the maps, runs the `s30k` profile several times and writes `summary.md`, `environment.json` and the JSON of every run in `raw/` to one directory (by default `<cargo target>/measure/<time>`). Close other programs first; the summary says when the machine was busy. In the development container:
+The script needs bash, Python 3.9 or later and cargo. It builds release binaries without downloading anything (the dependencies must already be in the cargo cache), generates the maps, runs the `s30k` profile several times, as it is and with `--with ai,knowledge`, and writes `summary.md`, `environment.json` and the JSON of every run in `raw/` to one directory (by default `<cargo target>/measure/<time>`). Close other programs first; the summary says when the machine was busy. In the development container:
 
 ```bash
 tools/dev/run.sh games/stress/scripts/measure.sh
 ```
 
-A container runs in a VM, so its numbers are no substitute for those of the hardware. The tick budget and what an Apple M4 Pro measured are in [docs/architecture.md](../../docs/architecture.md#tick-time-at-scale).
+The summary ends with what no command reports, from two release tests: the sampling of a column (`parva_sim`), and the full hash of the world with the turns and candidates of the actors (`tests/loaded.rs`). They need the dev dependencies in the cargo cache.
 
-`--threads` (on `run`, `bench` and `replay`) does not speed this world up today: nearly all of the Decide time is in one system.
+A container runs in a VM, so its numbers are no substitute for those of the hardware. The tick budget (which counts the `ai` and `knowledge` loads) and what an Apple M4 Pro measured are in [docs/architecture.md](../../docs/architecture.md#tick-time-at-scale).
+
+`--threads` (on `run`, `bench` and `replay`) does not speed up a profile as it is today: nearly all of the Decide time is in one system.
 
 ## Working on it
 
@@ -75,4 +87,4 @@ cargo test -p stress             # small profile
 cargo test -p stress --release   # also a year of s30k and the longest queue
 ```
 
-`tests/scale.rs` prints what `bench` measured with `-- --nocapture`. Run the checks of [CONTRIBUTING.md](../../CONTRIBUTING.md) before opening a pull request.
+`tests/scale.rs` prints what `bench` measured with `-- --nocapture`; `tests/loads.rs` covers the optional loads. Run the checks of [CONTRIBUTING.md](../../CONTRIBUTING.md) before opening a pull request.

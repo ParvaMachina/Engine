@@ -60,6 +60,7 @@ const RANGES: &[(&str, &str, u64, u64)] = &[
 /// exclude the other: the first needs an argument that does.
 const EXCLUDED_BY_NEED: &[(&str, &str, &str)] = &[
     // `--scope` needs `--expr` or `--event`.
+    ("explain", "scopes", "actor"),
     ("explain", "scopes", "cell"),
     ("explain", "scopes", "decisions"),
 ];

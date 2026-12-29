@@ -30,6 +30,7 @@ client = [
 ]
 
 [dependencies]
+parva_ai.workspace = true
 parva_det.workspace = true
 parva_table_derive.workspace = true
 parva_sim.workspace = true

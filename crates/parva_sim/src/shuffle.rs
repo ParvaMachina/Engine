@@ -26,8 +26,9 @@
 //!   about them (say, several effects that each remove a row and read a counter
 //!   the others write). A dependence between one of them and an entity that
 //!   takes no row still shows;
-//! - the random streams of a system are keyed by its registration index, not by
-//!   its position, so the order does not change what any system draws;
+//! - the random streams of a system are keyed by its name
+//!   ([`SystemKey`](crate::SystemKey)), not by its position, so the order does
+//!   not change what any system draws;
 //! - an event is the exception to "declared accesses say it all": the queue hands
 //!   out every event's sequence number from one counter, and the number is state.
 //!   Systems that **declare** event access ([`Access::events`](crate::Access::events)

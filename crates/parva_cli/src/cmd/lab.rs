@@ -410,6 +410,9 @@ impl Render for LabReportResult {
         if let Some(memory) = &self.memory {
             text.push('\n');
             text.push_str(&memory_text(memory));
+            if let Some(hint) = &memory.hint {
+                text.push_str(&format!("; {hint}"));
+            }
         }
         text.push_str(&format!("\nreport in {}", self.report));
         text
@@ -621,10 +624,12 @@ fn verdict(result: &LabReportResult) -> Option<CliError> {
         .as_ref()
         .filter(|memory| memory.holds == Some(false))
     {
-        return Some(
-            CliError::new(codes::LAB_MEMORY_GATE_FAILED, memory_text(memory))
-                .with_details(serde_json::json!({ "memory": memory })),
-        );
+        let error = CliError::new(codes::LAB_MEMORY_GATE_FAILED, memory_text(memory))
+            .with_details(serde_json::json!({ "memory": memory }));
+        return Some(match &memory.hint {
+            Some(hint) => error.with_hint(hint),
+            None => error,
+        });
     }
     let first = result.failures.first()?;
     Some(CliError::new(

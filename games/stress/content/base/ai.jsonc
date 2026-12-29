@@ -1,0 +1,43 @@
+// The characters of the `ai` load (`--with ai`); actors take them by turns. Expressions read
+// what the actor knows: `actor` is itself, `rival` the other actor of a goal, `site` the
+// province of an action, and `sense` the numbers the game works out for the candidate (see
+// `src/ai.rs`). Scores stay positive so that an actor always has five orders to give.
+{
+  "definitions": [
+    {
+      "kind": "ai_profile",
+      "id": "steady",
+      "data": {
+        "budget": { "orders": 5 },
+        "goals": {
+          "contest": { "priority": "10 + rival.orders / 4 + sense.noise / 10" },
+        },
+        "actions": {
+          "develop": { "score": "20 + sense.noise / 10 - site.development / 100" },
+          "claim": {
+            "when": "site.owner != actor",
+            "score": "20 + sense.noise / 10 + sense.contested * 5 - site.development / 100",
+          },
+        },
+      },
+    },
+    {
+      "kind": "ai_profile",
+      "id": "restless",
+      "data": {
+        "budget": { "orders": 5 },
+        "goals": {
+          "contest": { "priority": "20 + rival.orders / 2 + sense.noise / 10" },
+        },
+        "actions": {
+          "develop": { "score": "20 + sense.noise / 10 - site.development / 100" },
+          "claim": {
+            "when": "site.owner != actor",
+            "score": "20 + sense.noise / 10 + sense.contested * 5 - site.development / 100",
+            "weight": 130,
+          },
+        },
+      },
+    },
+  ],
+}

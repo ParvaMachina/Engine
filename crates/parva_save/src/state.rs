@@ -63,7 +63,8 @@ use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::limits::Limits;
 use crate::migrate::{
-    Fingerprints, MigrationReport, accepted_fingerprints, migrate_container, provided_content_ids,
+    Fingerprints, MigrationOp, MigrationReport, MigrationStep, accepted_fingerprints,
+    migrate_container, provided_content_ids,
 };
 use crate::registry::{
     FREE_HEAD_SCALAR, GENERATIONS_COLUMN, LINKS_COLUMN, LIVE_SCALAR, TableEntry, TableRegistry,
@@ -257,6 +258,7 @@ pub fn encode_snapshot(
         // a save that could not be loaded must never replace one that can.
         let table = DocTable::collect(entry.meta, |visitor| (entry.visit)(snapshot, visitor))?;
         check_references(&table, registry)?;
+        registry.check_row_count(name, table.slots())?;
         sections.extend(table.sections(codec, &options.limits)?);
     }
 
@@ -399,6 +401,10 @@ pub fn load_container(
     check_versions(container, registry)?;
     let plan = registry.migration_plan(header.save_schema)?;
     let fingerprints = resolve_fingerprints(container, registry, expect, &plan)?;
+    // After the fingerprints, so that a save of another map says that rather
+    // than how many rows it has, and before the migrating route reads every
+    // column of the file.
+    check_row_counts(container, registry, &plan)?;
     let provided = provided_content_ids(&plan)?;
     let remap = ContentRemap::build(
         container,
@@ -427,6 +433,41 @@ pub fn load_container(
     }
     let migrated = migrate_container(container, registry, &plan, &remap, &fingerprints)?;
     restore_container(&migrated.container, registry, Some(migrated.report))
+}
+
+/// Holds the tables with a rule for their rows ([`TableRegistry::set_row_count`],
+/// [`TableRegistry::set_max_row_count`]) to it, by their column declarations
+/// alone: nothing their rows would take is allocated
+/// for a file that is refused. A table a step of `plan` adds is not the file's to
+/// answer for, and one the file lacks is reported where tables are matched.
+fn check_row_counts(
+    container: &Container,
+    registry: &TableRegistry,
+    plan: &[&MigrationStep],
+) -> Result<(), SaveError> {
+    let reader = container.reader();
+    let limits = container.limits();
+    for table in registry.sized_tables() {
+        let added = plan.iter().flat_map(|step| &step.ops).any(
+            |op| matches!(op, MigrationOp::AddTable { table: added } if added.name() == table),
+        );
+        let meta = names::table_meta(table);
+        if added || !container.has_section(&meta) {
+            continue;
+        }
+        let payload: TableMetaPayload = reader.postcard(
+            &meta,
+            limits.max_meta_len,
+            Some(Count {
+                max: u64::from(limits.max_sections),
+                dump_values_each: VALUES_PER_COLUMN,
+            }),
+        )?;
+        for column in &payload.columns {
+            registry.check_row_count(table, column.rows)?;
+        }
+    }
+    Ok(())
 }
 
 /// Section schema versions and the game's save schema must be ones this build
@@ -467,6 +508,10 @@ fn restore_container(
     let header = container.header();
     let limits = container.limits();
     let reader = container.reader();
+
+    // Again on the container being restored, which a migration may have written,
+    // and before the first column of any table is read.
+    check_row_counts(container, registry, &[])?;
 
     // The tables the file holds must be exactly the registered ones.
     let in_file: BTreeSet<&str> = header
@@ -606,7 +651,7 @@ fn resolve_fingerprints(
     container: &Container,
     registry: &TableRegistry,
     expect: &Expect,
-    plan: &[&crate::migrate::MigrationStep],
+    plan: &[&MigrationStep],
 ) -> Result<Fingerprints, SaveError> {
     let header = container.header();
     let (accepted_content, accepted_map) = accepted_fingerprints(plan);
@@ -1109,13 +1154,26 @@ pub(crate) fn read_events(
     reader: &SectionReader<'_>,
     limits: &Limits,
 ) -> Result<SavedEvents, SaveError> {
-    // The count is the second word of the section.
-    if let Some(prefix) = reader.prefix(names::EVENTS)
-        && let Some(word) = prefix.last_chunk()
-    {
-        check_event_count(u64::from_le_bytes(*word), limits)?;
-    }
+    declared_events(reader, limits)?;
     decode_events(reader.bytes(names::EVENTS, limits.max_section_len)?, limits)
+}
+
+/// The number of events the section declares, held to the ceiling before the
+/// section is inflated; `None` when it is too short to say.
+pub(crate) fn declared_events(
+    reader: &SectionReader<'_>,
+    limits: &Limits,
+) -> Result<Option<u64>, SaveError> {
+    // The count is the second word of the section.
+    let Some(head) = reader.head(names::EVENTS)? else {
+        return Ok(None);
+    };
+    let Some(word) = head.last_chunk() else {
+        return Ok(None);
+    };
+    let count = u64::from_le_bytes(*word);
+    check_event_count(count, limits)?;
+    Ok(Some(count))
 }
 
 fn check_event_count(count: u64, limits: &Limits) -> Result<(), SaveError> {
@@ -1188,12 +1246,15 @@ pub(crate) fn read_sim_state(
     limits: &Limits,
 ) -> Result<Vec<(Issuer, u64)>, SaveError> {
     // An issuer mark is at most a 5-byte and a 10-byte varint.
-    let max_len = limits.max_rows.saturating_mul(15).saturating_add(16);
+    let max_len = limits
+        .max_issuer_marks
+        .saturating_mul(15)
+        .saturating_add(16);
     let payload: SimStatePayload = reader.postcard(
         names::SIM_STATE,
         max_len,
         Some(Count {
-            max: limits.max_rows,
+            max: limits.max_issuer_marks,
             dump_values_each: VALUES_PER_MARK,
         }),
     )?;
@@ -1205,10 +1266,10 @@ pub(crate) fn check_sim_state(
     payload: &SimStatePayload,
     limits: &Limits,
 ) -> Result<Vec<(Issuer, u64)>, SaveError> {
-    if payload.applied_seqs.len() as u64 > limits.max_rows {
+    if payload.applied_seqs.len() as u64 > limits.max_issuer_marks {
         return Err(SaveError::limit(
             "issuer marks",
-            limits.max_rows,
+            limits.max_issuer_marks,
             payload.applied_seqs.len() as u64,
         ));
     }

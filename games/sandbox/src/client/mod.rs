@@ -2,12 +2,15 @@
 //!
 //! `parva_app` owns the window, the GPU, the map renderer, the UI and the simulation session;
 //! this module is the game on top of it ([`SandboxClient`], a `GameModule`): political,
-//! development and debug map modes, the data-driven panels of `content/ui` ([`panels`]) with the
+//! development, news age and debug map modes, the data-driven panels of `content/ui` ([`panels`]) with the
 //! province panel and the owner's tax commands, a country table, the explanation of the tax
 //! efficiency as nested tooltips, the events that wait for a choice and the notifications, the
 //! speed control, English and Turkish, save and load, the world hash on screen, and in
 //! development builds hot reload of the content, the UI definition, the translations and the
 //! shaders ([`reload`]).
+//!
+//! The panels show what the player's country knows of the world, not the world as it is
+//! (ADR-031, [`view`]); the map itself shows the world, and has no fog of war yet.
 //!
 //! The client never writes the world. It reads published snapshots and sends commands
 //! (`HostView::submit`), which the host validates against the newest snapshot and the simulation
@@ -57,14 +60,16 @@ use parva_app::{
 };
 use parva_cli::{DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::{ContentDb, DiskSource, Vfs};
-use parva_devtools::{Inspector, InspectorConfig, InspectorStats};
+use parva_devtools::{
+    AiPanel, Inspector, InspectorConfig, InspectorStats, KnowledgePanel, MapLayer, MapRequest,
+};
 use parva_host::{Hold, HostConfig, Mode, Published, Speed, Status as HostStatus, TimelineConfig};
 use parva_l10n::{Arg, MessageRef};
 use parva_map::{BakedMap, ProvinceId};
 use parva_map_render::{MapTheme, ModeColors};
 use parva_platform::{Key, WindowConfig};
 use parva_rules::event::EventRuntime;
-use parva_sim::{PendingChoiceTable, RowId, Sim, Snapshot};
+use parva_sim::{DEFAULT_CAUSALITY_CAPACITY, PendingChoiceTable, RowId, Sim, Snapshot};
 use parva_ui::{ActionId, DefEvent, SpeedRequest, SpeedState, UiEvent};
 
 use self::commands::{
@@ -82,6 +87,7 @@ use self::reload::{ContentReload, ContentReloaded};
 use self::save::OwnOrder;
 use self::sources::SpeedRow;
 use self::strings::event_title_arg;
+use self::view::{known_owner, with_country_view};
 use self::widgets::{ACTION_SPEED, SPEED_LEVELS};
 use crate::SandboxGame;
 use crate::sim::commands::issuer_of;
@@ -470,6 +476,8 @@ pub fn developer_tools(
     let strings = devtools::SharedStrings::default();
     let content = devtools::ToolContent::new(db.clone(), layers);
     let names = devtools::SandboxNames::new(&content, countries)?;
+    let knowledge = devtools::SandboxKnowledge::new(Arc::clone(&content), strings.clone());
+    let ai = devtools::SandboxAi::new(Arc::clone(&content), strings.clone());
     let inspector = Inspector::new(
         &InspectorConfig {
             start_visible,
@@ -485,9 +493,12 @@ pub fn developer_tools(
     .with_names(Box::new(names))
     .with_console(Box::new(devtools::SandboxConsole::new(port, content)))
     .with_rules(Box::new(devtools::SandboxRules))
-    .with_strings(Box::new(strings.clone()));
+    .with_strings(Box::new(strings.clone()))
+    .with_panel(Box::new(KnowledgePanel::new(Box::new(knowledge))))
+    .with_panel(Box::new(AiPanel::new(Box::new(ai))));
     let stats = inspector.stats();
-    Ok((Box::new(inspector), stats, strings))
+    let tools = devtools::TrackedOverlay::new(Box::new(inspector), strings.clone(), start_visible);
+    Ok((Box::new(tools), stats, strings))
 }
 
 /// The entry point of the `sandbox` binary when it runs the client.
@@ -525,7 +536,7 @@ fn init_logging() {
 }
 
 fn play(options: &ClientOptions) -> ExitCode {
-    let game = match new_game(options) {
+    let mut game = match new_game(options) {
         Ok(game) => game,
         Err(message) => {
             eprintln!("sandbox: {message}");
@@ -564,9 +575,12 @@ fn play(options: &ClientOptions) -> ExitCode {
             Ok((tools, _, strings)) => {
                 client.share_strings(strings);
                 overlay = Some(tools);
-                // The timeline records keyframes, which only development builds may do.
+                // The timeline records keyframes, which only development builds may do; the
+                // decision log the AI and command panels read is theirs too.
                 if mode == Mode::Dev {
                     config.timeline = Some(TimelineConfig::default());
+                    client.keep_decision_log();
+                    game.sim.set_causality(Some(DEFAULT_CAUSALITY_CAPACITY));
                 }
             }
             Err(message) => eprintln!("sandbox: the developer tools are off: {message}"),
@@ -658,6 +672,8 @@ pub struct SandboxClient {
     seen_generation: u64,
     reload: Option<ContentReload>,
     strings: Option<devtools::SharedStrings>,
+    /// Whether a loaded game gets the decision log switched on, as the first one did.
+    keeps_decision_log: bool,
     fonts_registered: bool,
     frames: u64,
     script: Option<Script>,
@@ -699,15 +715,23 @@ impl SandboxClient {
             seen_generation: 0,
             reload: None,
             strings: None,
+            keeps_decision_log: false,
             fonts_registered: false,
             frames: 0,
             script,
         }
     }
 
-    /// Records the localisation problems for the developer tools.
+    /// Shares with the developer tools what they read of the client: the localisation problems,
+    /// the published states they replay decisions from and the map they ask to be painted.
     pub fn share_strings(&mut self, strings: devtools::SharedStrings) {
         self.strings = Some(strings);
+    }
+
+    /// Switches the decision log on again after every load, so that the developer tools keep
+    /// their records. The caller switches it on for the first simulation.
+    pub fn keep_decision_log(&mut self) {
+        self.keeps_decision_log = true;
     }
 
     /// Watches the content layers, the panels and the translations for changes, in development
@@ -873,23 +897,18 @@ impl SandboxClient {
             .or_else(|| countries.ids().next())
     }
 
-    /// The owner of the selected province and its tax rate, from the newest snapshot.
-    fn selected_owner(&self, cx: &FrameCx<'_>) -> Option<(CountryId, parva_det::Fx)> {
+    /// The owner of the selected province as the player's country knows it: the one the panel
+    /// names, so the one the player's orders are about.
+    fn selected_owner(&self, cx: &FrameCx<'_>) -> Option<CountryId> {
         let selected = self.selected?;
         let row = cx.map.map().graph().index_of(selected)?;
+        let row = ProvinceRow::new(u32::try_from(row).ok()?, 0);
         let published = cx.host.latest();
-        let owner = published
-            .snapshot
-            .table::<ProvinceTable>()?
-            .get_owner(ProvinceRow::new(u32::try_from(row).ok()?, 0))?;
-        if owner.is_none() {
-            return None;
-        }
-        let rate = published
-            .snapshot
-            .table::<CountryTable>()?
-            .get_tax_rate(owner)?;
-        Some((owner, rate))
+        with_country_view(&published.snapshot, self.player?.index(), |view| {
+            known_owner(view, row)
+        })
+        .ok()
+        .flatten()
     }
 
     /// Sends the command that moves the tax of the selected province's owner one step.
@@ -903,9 +922,21 @@ impl SandboxClient {
         let Some(player) = self.player else {
             return Attempt::Refused(Status::plain("status-no-player"));
         };
-        let Some((owner, rate)) = self.selected_owner(cx) else {
+        let Some(owner) = self.selected_owner(cx) else {
             return Attempt::Refused(Status::plain("status-select-owner"));
         };
+        // Only the player's own rate is read: an order about another country is refused
+        // without looking at it.
+        let rate = (owner == player)
+            .then(|| {
+                cx.host
+                    .latest()
+                    .snapshot
+                    .table::<CountryTable>()?
+                    .get_tax_rate(player)
+            })
+            .flatten()
+            .unwrap_or_default();
         let gate = commands::TaxGate::check(cx.host.view(), player, owner, rate, up);
         if !gate.allowed {
             return Attempt::Refused(
@@ -924,8 +955,20 @@ impl SandboxClient {
         submit_tax(cx.host.view(), &self.port, player, owner, gate.target, name)
     }
 
-    /// Shows the map in `mode`; choosing the debug mode again moves to the next column.
+    /// Whether the window of the developer tools is open. What is for developers only, the debug
+    /// map, is there only while it is.
+    pub fn tools_open(&self) -> bool {
+        self.strings
+            .as_ref()
+            .is_some_and(devtools::SharedStrings::window_open)
+    }
+
+    /// Shows the map in `mode`; choosing the debug mode again moves to the next column. The debug
+    /// mode paints the world as it is, so it is refused while the developer tools are closed.
     pub fn set_mode(&mut self, cx: &mut FrameCx<'_>, mode: ModeKind) {
+        if mode == ModeKind::Debug && !self.tools_open() {
+            return;
+        }
         if mode == ModeKind::Debug && self.mode == ModeKind::Debug {
             self.debug_column = (self.debug_column + 1) % DEBUG_COLUMNS.len();
         }
@@ -935,6 +978,10 @@ impl SandboxClient {
             facts.invalidate();
         }
         self.mode = mode;
+        // The player's choice takes the map back from the developer tools.
+        if let Some(strings) = &self.strings {
+            strings.clear_map_request();
+        }
         cx.map.set_mode(mode.map_mode());
     }
 
@@ -1096,7 +1143,13 @@ impl SandboxClient {
     /// Saves the game to the save file.
     pub fn save(&mut self, cx: &mut FrameCx<'_>) -> Result<save::SaveReport, save::SaveError> {
         let own = self.own_order.map(|order| (order, self.port.as_ref()));
+        let before = cx.host.generation();
         let result = save::save_game(cx.host, &self.db, &self.save_path, own);
+        // A save restarts the session around the same simulation, so what the developer tools
+        // kept of it still holds.
+        if let Some(strings) = &self.strings {
+            strings.carry_over(before, cx.host.generation());
+        }
         match &result {
             Ok(report) => {
                 let status = Status::message("notice-saved", self.file_args(report));
@@ -1114,6 +1167,14 @@ impl SandboxClient {
     /// Loads the game from the save file.
     pub fn load(&mut self, cx: &mut FrameCx<'_>) -> Result<save::LoadOutcome, String> {
         let result = save::load_game(cx.host, &self.db, &self.port, &self.save_path);
+        if result.is_ok()
+            && self.keeps_decision_log
+            && let Err(error) = cx
+                .host
+                .swap(|sim| sim.set_causality(Some(DEFAULT_CAUSALITY_CAPACITY)))
+        {
+            tracing::error!(%error, "the decision log could not be switched on");
+        }
         match &result {
             Ok(outcome) => {
                 // The loaded world says who plays; what was pending before is gone.
@@ -1210,6 +1271,7 @@ impl SandboxClient {
                         let mode = match arg("mode") {
                             1 => ModeKind::Development,
                             2 => ModeKind::Debug,
+                            3 => ModeKind::NewsAge,
                             _ => ModeKind::Political,
                         };
                         self.set_mode(cx, mode);
@@ -1218,7 +1280,7 @@ impl SandboxClient {
                         let _ = self.issue_tax(cx, arg("up") != 0);
                     }
                     ACTION_PLAY_AS => {
-                        if let Some((owner, _)) = self.selected_owner(cx) {
+                        if let Some(owner) = self.selected_owner(cx) {
                             self.set_player(cx, owner);
                         }
                     }
@@ -1313,6 +1375,15 @@ impl SandboxClient {
         }
     }
 
+    /// What the map is painted from in the "news age" mode: the player's knowledge.
+    fn news_map(&self) -> Option<MapRequest> {
+        let player = self.player.filter(|_| self.mode == ModeKind::NewsAge)?;
+        Some(MapRequest {
+            observer: player.index(),
+            layer: MapLayer::NewsAge,
+        })
+    }
+
     /// Brings the player, the notifications and the map facts up to date with `published`.
     fn follow(&mut self, cx: &mut FrameCx<'_>, published: &Published) {
         let snapshot = &published.snapshot;
@@ -1327,9 +1398,43 @@ impl SandboxClient {
             self.notices.observe(published, player, events.set());
         }
         self.watch_choices(cx, published);
+        // Closing the developer tools takes their maps off the screen: what their panels asked to
+        // be painted (the truth against what is known among it) and the debug mode. Neither
+        // comes back when they are opened again.
+        if !self.tools_open() {
+            if let Some(strings) = &self.strings {
+                strings.clear_map_request();
+            }
+            if self.mode == ModeKind::Debug {
+                self.mode = ModeKind::Political;
+                if let Some(facts) = &mut self.facts {
+                    facts.invalidate();
+                }
+            }
+        }
+        // The developer tools' request first, until the player picks a mode; else the player's
+        // own "news age" map.
+        let painted = self
+            .strings
+            .as_ref()
+            .and_then(devtools::SharedStrings::map_request)
+            .or_else(|| self.news_map());
         let Some(facts) = &mut self.facts else {
             return;
         };
+        if let Some(request) = painted {
+            if let Err(error) =
+                facts.refresh_knowledge(snapshot, cx.map, request, published.sequence)
+            {
+                tracing::error!(%error, "the knowledge map could not be applied");
+            }
+            return;
+        }
+        cx.map.set_mode(self.mode.map_mode());
+        // With no country played there is no news to show the age of.
+        if self.mode == ModeKind::NewsAge {
+            return;
+        }
         let refreshed = if self.mode == ModeKind::Debug {
             let version = snapshot.table::<ProvinceTable>().map_or(0, |provinces| {
                 use parva_sim::{AnyColumn, AnyTable};
@@ -1365,6 +1470,7 @@ impl SandboxClient {
             selected: self.selected,
             mode: self.mode,
             debug_column: self.debug_column,
+            tools_open: self.tools_open(),
             speed: SpeedRow {
                 paused: speed.paused,
                 level: speed.level,
@@ -1458,6 +1564,9 @@ impl GameModule for SandboxClient {
             }
         }
         let published = cx.host.latest();
+        if let Some(strings) = &self.strings {
+            strings.observe(generation, &published, &self.db);
+        }
         self.follow(cx, &published);
         self.show(cx, Arc::clone(&published));
         self.frames += 1;
@@ -1513,7 +1622,7 @@ impl GameModule for SandboxClient {
         match text.as_str() {
             " " => self.apply_speed(cx, SpeedRequest::TogglePause),
             "m" | "M" => {
-                let mode = self.mode.other();
+                let mode = self.mode.next();
                 self.set_mode(cx, mode);
             }
             digit => {

@@ -12,15 +12,16 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
-use parva_app::{FrameProfile, Overlay, OverlayCx};
+use parva_app::{FrameProfile, HostHandle, Overlay, OverlayCx};
 use parva_devtools::{
-    Action, CaptureRequest, DevtoolsError, Inspector, InspectorConfig, Panel, PanelCx, ReadOnly,
-    SimCapture, TableSource,
+    Action, ActorEntry, ActorState, AiPanel, AiSource, CaptureRequest, DevtoolsError, Inspector,
+    InspectorConfig, KnowledgePanel, KnowledgeRow, KnowledgeSource, MapRequest, Panel, PanelCx,
+    PendingReplay, ReadOnly, SimCapture, TableSource, replay_channel,
 };
 use parva_gfx::wgpu;
 use parva_gfx::{Color, Gpu, GpuConfig, OffscreenTarget, PassList, PassTarget, Resources};
 use parva_host::{Status, TimelineConfig};
-use parva_sim::{AnyTable, Issuer, Snapshot};
+use parva_sim::{AiRecord, AnyTable, Issuer, Snapshot, TaggedRow};
 
 use common::{
     Bump, Busy, CounterTable, FAILS_AT, env_is_one, host, paused, run_ticks, sim, sim_failing,
@@ -525,4 +526,93 @@ fn a_refresh_keeps_what_the_last_cache_verification_found() {
         |capture| matches!(capture, Some(Ok(capture)) if capture.tick == 1),
     );
     assert_eq!(checked_at(inspector.capture()), None);
+}
+
+/// An AI source with one actor and nothing to say; `breaks` panics while its state is read.
+struct OneActor {
+    breaks: bool,
+}
+
+impl AiSource for OneActor {
+    fn table(&self) -> &str {
+        "counter"
+    }
+
+    fn actors(&self, _snapshot: &Snapshot) -> Vec<ActorEntry> {
+        vec![ActorEntry {
+            row: 0,
+            name: "a counter".to_owned(),
+        }]
+    }
+
+    fn state(&self, _snapshot: &Snapshot, _row: u32) -> Result<ActorState, String> {
+        assert!(!self.breaks, "the AI source broke");
+        Ok(ActorState::default())
+    }
+
+    fn row_name(&self, _snapshot: &Snapshot, _row: TaggedRow) -> String {
+        String::new()
+    }
+
+    fn explain(&mut self, _host: &HostHandle, _record: &AiRecord) -> PendingReplay {
+        replay_channel().1
+    }
+}
+
+struct NothingKnown;
+
+impl KnowledgeSource for NothingKnown {
+    fn observers(&self, _snapshot: &Snapshot) -> Vec<ActorEntry> {
+        vec![ActorEntry {
+            row: 0,
+            name: "a counter".to_owned(),
+        }]
+    }
+
+    fn report(&self, _snapshot: &Snapshot, _observer: u32) -> Result<Vec<KnowledgeRow>, String> {
+        Ok(Vec::new())
+    }
+
+    fn paint(&mut self, _request: Option<MapRequest>) {}
+
+    fn painted(&self) -> Option<MapRequest> {
+        None
+    }
+}
+
+#[test]
+fn a_failing_knowledge_or_ai_panel_leaves_the_others_drawing() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let Some(inspector) = inspector() else {
+        return;
+    };
+    let mut inspector = inspector
+        .with_panel(Box::new(KnowledgePanel::new(Box::new(NothingKnown))))
+        .with_panel(Box::new(AiPanel::new(Box::new(OneActor { breaks: true }))));
+    assert_eq!(
+        inspector.panel_titles()[6..],
+        ["Knowledge", "AI", "System profile"]
+    );
+    let mut host = host(sim());
+    let mut frames = Frames::new(gpu);
+    for title in ["AI", "Knowledge", "Tables"] {
+        assert!(inspector.select_panel(title));
+        for _ in 0..3 {
+            frames.run(&mut inspector, &mut host);
+        }
+    }
+    assert!(frames.run(&mut inspector, &mut host));
+    assert_eq!(
+        inspector.panel_failures(),
+        [("AI".to_owned(), "the AI source broke".to_owned())]
+    );
+    frames.gpu.poll(true);
+    assert_eq!(
+        frames.gpu.uncaptured_error_count(),
+        0,
+        "{:?}",
+        frames.gpu.last_uncaptured_error()
+    );
 }

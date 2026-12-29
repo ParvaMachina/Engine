@@ -12,8 +12,8 @@ use parva_save::{
     encode_container, encode_snapshot, load_save,
 };
 use parva_sim::{
-    Access, ApplyCtx, CellValue, DayCalendar, EventKind, Fx, Schedule, Sim, SimBuilder,
-    SystemError, SystemSpec, World,
+    Access, ApplyCtx, CellValue, DayCalendar, EventKind, Fx, InternalEnvelope, Issuer, Schedule,
+    Sim, SimBuilder, SystemError, SystemKey, SystemSpec, World,
 };
 
 use common::*;
@@ -1435,4 +1435,66 @@ fn a_table_the_game_does_not_have_is_an_error_for_event_mappings() {
             .iter()
             .all(|event| event.handle.order_key == 3 + u64::from(u32::MAX))
     );
+}
+
+// --- queued commands that name their system by index (MigrationOp::KeyQueuedCommands) ---
+
+fn order(system: u32) -> InternalEnvelope {
+    InternalEnvelope {
+        issuer: Issuer(3),
+        system,
+        overflow: false,
+        kind: "test.order".to_owned(),
+        payload: vec![1, 2, 3],
+    }
+}
+
+/// A save of schema 1 with `queued` as the payload of a waiting command, and the
+/// registry whose step keys it.
+fn save_with_a_queued_command(queued: Vec<u8>) -> (Vec<u8>, TableRegistry) {
+    let mut world = world_v1_with(false);
+    world.schedule_event(401, 0, EventKind::INTERNAL_COMMAND, queued);
+    let mut step = step_1_to_2();
+    step.ops.push(MigrationOp::KeyQueuedCommands {
+        systems: vec!["first".to_owned(), "second".to_owned()],
+    });
+    (save(&world, &registry_v1()), registry_v2_with(step))
+}
+
+#[test]
+fn a_queued_command_names_its_system_by_key_after_the_step() {
+    let (bytes, registry) = save_with_a_queued_command(order(1).encode());
+    let loaded = load_with(bytes, &registry, &Expect::default()).unwrap();
+    let queued: Vec<InternalEnvelope> = loaded
+        .world
+        .events()
+        .iter()
+        .filter(|event| event.kind == EventKind::INTERNAL_COMMAND)
+        .map(|event| InternalEnvelope::decode(event.payload).unwrap())
+        .collect();
+    assert_eq!(queued, [order(SystemKey::of("second").0)]);
+    let report = report(&loaded);
+    assert!(
+        report
+            .manifest
+            .contains(&ManifestEntry::QueuedCommandsKeyed { count: 1 })
+    );
+    assert_eq!(report.unlisted_changes(), Vec::<(String, String)>::new());
+}
+
+#[test]
+fn a_queued_command_the_step_cannot_key_refuses_the_load() {
+    for (queued, needle) in [
+        (order(2).encode(), "names system 2, and the step lists 2"),
+        (vec![9, 9], "cannot be read back"),
+    ] {
+        let (bytes, registry) = save_with_a_queued_command(queued);
+        match load_with(bytes, &registry, &Expect::default()) {
+            Err(SaveError::MigrationFailed { step, reason }) => {
+                assert_eq!(step, "1 -> 2");
+                assert!(reason.contains(needle), "{reason}");
+            }
+            other => panic!("expected a migration failure, got {other:?}"),
+        }
+    }
 }

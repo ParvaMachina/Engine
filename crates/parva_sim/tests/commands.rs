@@ -6,15 +6,17 @@ mod common;
 use std::sync::Arc;
 
 use parva_sim::{
-    Access, ByteReader, CONTENT_SWAP_KIND, CanonWriter, Command, CommandOutcome,
-    CommandRegistryError, CommandSource, ContentSwap, DayCalendar, DecideCtx, DecodeError, Denial,
-    DenialValue, EffectSink, Fx, Issuer, Resource, RewindError, Schedule, Sim, SimBuilder,
-    SimConfig, SubmitError, SwapError, SystemError, SystemSpec, World, parse_content_swap_payload,
+    Access, ByteReader, CONTENT_SWAP_KIND, CanonWriter, ChooseOption, Command, CommandOutcome,
+    CommandRegistry, CommandRegistryError, CommandSource, ContentSwap, DayCalendar, DecideCtx,
+    DecisionOutcome, DecodeError, Denial, DenialValue, EffectSink, FieldKind, Fx, Issuer,
+    LayoutError, PayloadLayout, PayloadSchema, RefMapper, Resource, RewindError, RowId, RowTable,
+    Schedule, Sim, SimBuilder, SimConfig, SubmitError, SwapError, SystemError, SystemSpec,
+    TickError, World, parse_content_swap_payload,
 };
 
 use common::{
-    AddWealth, AgentId, AgentTable, Fragile, Gift, LedgerTable, RegionId, RegionTable, Roll,
-    SetGold, Settle, ledger_id,
+    AddWealth, AgentId, AgentTable, Fragile, Gift, LedgerTable, Promise, RegionId, RegionTable,
+    Roll, SetGold, Settle, ledger_id,
 };
 
 fn sim(seed: u64) -> Sim {
@@ -848,4 +850,186 @@ fn a_rewind_keeps_the_swaps_made_at_the_boundary_of_its_state_and_nothing_after(
         .map(|(record, source)| (record.tick, source))
         .collect();
     assert_eq!(kept, [(2, CommandSource::Engine)]);
+}
+
+fn promise_sim() -> Sim {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder.register_command::<Promise>().unwrap();
+    builder.build(common::test_world()).unwrap()
+}
+
+#[test]
+fn a_command_that_never_refuses_applies_and_is_logged_like_any_other() {
+    let mut sim = promise_sim();
+    let kept = Promise {
+        agent: agent(2),
+        broken: false,
+    };
+    sim.submit(Issuer(1), 1, kept).unwrap();
+    let report = sim.step().unwrap();
+    assert_eq!((report.commands_applied, report.commands_rejected), (1, 0));
+    assert_eq!(gold_of(&sim, agent(2)), Some(Fx::from_int(999)));
+    assert_eq!(
+        sim.command_log().records()[0].outcome,
+        CommandOutcome::Applied
+    );
+}
+
+#[test]
+fn a_command_that_refuses_although_it_said_it_never_does_halts_the_simulation() {
+    let mut sim = promise_sim();
+    let broken = Promise {
+        agent: agent(2),
+        broken: true,
+    };
+    sim.set_causality(Some(8));
+    sim.submit(Issuer(4), 7, broken).unwrap();
+    assert_eq!(
+        sim.step().unwrap_err(),
+        TickError::CommandApplyRefused {
+            tick: 0,
+            issuer: Issuer(4),
+            seq: 7,
+            kind: "test.promise",
+            key: "promise.broken".to_owned(),
+        }
+    );
+    assert!(sim.is_halted());
+    // The command that halted the run is on record: without it a replay of the
+    // log would run through.
+    let record = &sim.command_log().records()[0];
+    assert_eq!(
+        (record.issuer, record.seq, record.kind.as_str()),
+        (Issuer(4), 7, Promise::KIND)
+    );
+    assert_eq!(
+        record.outcome,
+        CommandOutcome::Rejected {
+            key: "promise.broken".to_owned()
+        }
+    );
+    let (_, decision) = sim.causality().unwrap().commands().next().unwrap();
+    assert_eq!(
+        decision.outcome,
+        DecisionOutcome::Rejected(Denial::new("promise.broken"))
+    );
+    // No copy of the state was kept: what the command wrote is still there.
+    assert_eq!(gold_of(&sim, agent(2)), Some(Fx::from_int(999)));
+    assert_eq!(sim.step().unwrap_err(), TickError::Halted);
+    let kept = Promise {
+        agent: agent(2),
+        broken: false,
+    };
+    assert_eq!(
+        sim.submit(Issuer(4), 8, kept).unwrap_err(),
+        SubmitError::Halted
+    );
+}
+
+/// A command whose layout is `$layout`.
+macro_rules! laid_out {
+    ($name:ident, $layout:expr) => {
+        struct $name;
+
+        impl Command for $name {
+            const KIND: &'static str = stringify!($name);
+            const PAYLOAD: PayloadSchema = PayloadSchema::Declared($layout);
+
+            fn encode(&self, _: &mut CanonWriter<Vec<u8>>) {}
+
+            fn decode(_: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+                Ok($name)
+            }
+
+            fn validate(&self, _: &parva_sim::Snapshot, _: Issuer) -> Result<(), Denial> {
+                Ok(())
+            }
+
+            fn apply(&self, _: &mut parva_sim::ApplyCtx<'_>) -> Result<(), Denial> {
+                Ok(())
+            }
+        }
+    };
+}
+
+laid_out!(
+    OptionOfNothing,
+    PayloadLayout::from_static(&[FieldKind::U64, FieldKind::RowOption { row_field: 0 }])
+);
+laid_out!(
+    OptionBeforeItsRow,
+    PayloadLayout::from_static(&[
+        FieldKind::RowOption { row_field: 1 },
+        FieldKind::RowRaw(RowTable::Fixed("agent")),
+    ])
+);
+
+#[test]
+fn a_command_layout_is_checked_when_the_command_is_registered() {
+    let mut registry = CommandRegistry::new();
+    for error in [
+        registry.register::<OptionOfNothing>().unwrap_err(),
+        registry.register::<OptionBeforeItsRow>().unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error,
+                CommandRegistryError::Layout {
+                    source: LayoutError::BadRowField { .. },
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(registry.kinds().count(), 0);
+    registry.register::<Gift>().unwrap();
+    registry.register::<ChooseOption>().unwrap();
+    // `Gift` declared nothing; the engine's own command did.
+    let declared: Vec<&str> = registry.payload_layouts().map(|(kind, _)| kind).collect();
+    assert_eq!(declared, [ChooseOption::KIND]);
+}
+
+/// Moves every row by ten and every option named by a row by one.
+struct Shift {
+    asked: Vec<(String, u64, u16)>,
+}
+
+impl RefMapper for Shift {
+    fn content(&mut self, _: &str, index: u32) -> Result<u32, String> {
+        Ok(index)
+    }
+
+    fn row(&mut self, _: &str, index: u32) -> Result<u32, String> {
+        Ok(index + 10)
+    }
+
+    fn row_option(&mut self, table: &str, row: u64, option: u16) -> Result<u16, String> {
+        self.asked.push((table.to_owned(), row, option));
+        Ok(option + 1)
+    }
+}
+
+#[test]
+fn the_layout_of_a_choice_reads_what_the_command_writes() {
+    let command = ChooseOption {
+        choice: parva_sim::pending_choice_id((3 << 32) | 4),
+        option: 2,
+    };
+    let mut payload = CanonWriter::new_vec();
+    command.encode(&mut payload);
+    let PayloadSchema::Declared(layout) = ChooseOption::PAYLOAD else {
+        panic!("the choice declares its layout");
+    };
+    let mut shift = Shift { asked: Vec::new() };
+    let (key, moved) = layout.remap(0, &payload.into_inner(), &mut shift).unwrap();
+    assert_eq!(key, 0);
+    // The option is asked for by the row as it was written.
+    assert_eq!(
+        shift.asked,
+        [("pending_choice".to_owned(), (3 << 32) | 4, 2)]
+    );
+    let moved = ChooseOption::decode(&mut ByteReader::new(&moved)).unwrap();
+    assert_eq!(moved.choice.to_raw(), (3 << 32) | 14);
+    assert_eq!(moved.option, 3);
 }

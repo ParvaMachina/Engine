@@ -44,7 +44,7 @@
 //! - [write attribution](crate::attribution) ([`Sim::set_attribution`]): who wrote
 //!   each cell last;
 //! - the [causality log](crate::causality) ([`Sim::set_causality`]): what every
-//!   command and event subscriber decided, and why;
+//!   command, event subscriber and row of a row system decided;
 //! - [order shuffling](crate::shuffle) ([`Sim::set_shuffle`]): effects and
 //!   exclusive systems in a random order that keeps the declared conflicts, to
 //!   find a dependence the declarations do not say;
@@ -58,8 +58,19 @@
 //! half-applied tick, so further ticks are refused ([`TickError::Halted`]). A
 //! command's refusal is not an error: it is a [`CommandOutcome::Rejected`] in the
 //! log and the tick goes on.
+//!
+//! The rows of a [row system](crate::SystemSpec::decide_each) are the one place
+//! a failure is contained: a row that returns an error or panics drops its own
+//! output, unless [`SimConfig::strict`] is set.
+//!
+//! Any other panic is not caught: it unwinds out of [`Sim::step`], and what the
+//! simulation holds then cannot be trusted. A command whose `apply` panics is
+//! still written to the command log first, as rejected with
+//! `engine.apply_panicked`, so that a replay of the run feeds it and fails at the
+//! same place (ADR-018).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use parva_det::RngStream;
@@ -72,26 +83,27 @@ use crate::causality::{
 };
 use crate::command::{
     CONTENT_SWAP_KIND, Command, CommandKey, CommandQueue, CommandRegistry, CommandRegistryError,
-    CommandTicket, Denial, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer, SubmitError,
-    content_swap_payload,
+    CommandTicket, Denial, DenialValue, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer,
+    SubmitError, content_swap_payload,
 };
 use crate::effect::{
-    ApplyCtx, EffectSink, Emitted, Origin, Outputs, PendingCommand, PendingEffect, Probe,
+    ApplyCtx, EffectSink, Emitted, Origin, Outputs, PendingCommand, PendingEffect, Probe, Tally,
 };
-use crate::events::{EventError, EventHandler, EventHandlers, EventKind};
+use crate::events::{EventError, EventHandler, EventHandlers, EventKind, event_identity};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
-use crate::notify::{Notes, NotificationBatch};
+use crate::notify::{Notes, Notification, NotificationBatch};
 use crate::observe::{
-    Boundary, LogMemory, Observers, SimMemory, Stage, SystemSpan, TickObserver, TickPhase,
+    Boundary, LogMemory, Observers, SimMemory, Stage, SystemCounters, SystemSpan, TickObserver,
+    TickPhase,
 };
 use crate::parallel::{MAX_THREADS, MIN_SIDE_ROWS, ThreadsError, Workers, worth_dispatching};
 use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, SwapError};
 use crate::schedule::Slice;
 use crate::shuffle::{Shuffle, entity_order, row_allocators, shuffle_effects, shuffle_exclusive};
 use crate::system::{
-    DecideCtx, DecideFn, Phase, RegisteredSystem, RegistryError, SystemError, SystemFn,
-    SystemRegistry, SystemSpec,
+    DecideCtx, DecideRun, Phase, ROW_FAILED_NOTIFICATION, RegisteredSystem, RegistryError,
+    RowAbort, RowFailure, SystemError, SystemFn, SystemKey, SystemRegistry, SystemSpec,
 };
 use crate::verify::{CacheMismatch, Verifiable, Verification};
 use crate::world::{Snapshot, World};
@@ -103,6 +115,8 @@ const INTERNAL_QUEUE_FULL: &str = "engine.internal_queue_full";
 const UNKNOWN_COMMAND: &str = "engine.unknown_command";
 /// Log key of an internal command whose payload does not decode.
 const UNDECODABLE_COMMAND: &str = "engine.undecodable_command";
+/// Log key of a command whose `apply` panicked.
+const APPLY_PANICKED: &str = "engine.apply_panicked";
 
 /// Settings of a simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,8 +134,16 @@ pub struct SimConfig {
     /// Most commands one decide system may ask for in one tick
     /// ([`EffectSink::command`]); the excess is refused. Apart from
     /// `command_queue_capacity` on purpose: that one depends on how fast the host
-    /// hands commands over, this one only on the simulation.
+    /// hands commands over, this one only on the simulation. It does not apply to
+    /// a [row system](crate::SystemSpec::decide_each), whose ceiling is its rows
+    /// times [`ROW_COMMAND_LIMIT`](crate::ROW_COMMAND_LIMIT).
     pub internal_commands_per_system: u32,
+    /// Whether the first row of a [row system](crate::SystemSpec::decide_each)
+    /// that fails halts the simulation ([`TickError::Row`]) instead of dropping
+    /// that row's output and going on. For tests, CI and laboratory runs, where a
+    /// failure must not pass unnoticed: on in a build with debug assertions, off
+    /// in a release build. It changes nothing while no row fails.
+    pub strict: bool,
     /// Whether to keep the tick hash log.
     pub record_hashes: bool,
     /// Most notifications kept between two drains
@@ -147,6 +169,7 @@ impl Default for SimConfig {
             max_events_per_tick: 100_000,
             command_queue_capacity: 4096,
             internal_commands_per_system: 1024,
+            strict: cfg!(debug_assertions),
             record_hashes: true,
             max_notifications: 1024,
             event_history_capacity: 4096,
@@ -229,6 +252,16 @@ pub enum TickError {
         /// What went wrong.
         source: SystemError,
     },
+    /// A row of a row system failed, in strict mode ([`SimConfig::strict`]).
+    #[error("system `{name}` failed on row {row}: {failure}")]
+    Row {
+        /// The system.
+        name: &'static str,
+        /// The slot of the row.
+        row: u32,
+        /// What went wrong.
+        failure: RowFailure,
+    },
     /// An event handler failed.
     #[error("handler `{name}` failed on event kind {kind:?}: {source}")]
     Event {
@@ -238,6 +271,25 @@ pub enum TickError {
         kind: EventKind,
         /// What went wrong.
         source: SystemError,
+    },
+    /// A command that declared [`Command::APPLY_NEVER_REFUSES`] refused in
+    /// `apply` all the same. Nothing was kept to restore, so what it had written
+    /// stays. The command is in the command log, as rejected, like any command
+    /// that reached a boundary: a replay of the run fails the same way.
+    #[error(
+        "tick {tick}: command `{kind}` (issuer {issuer}, seq {seq}) refused in apply with `{key}` although it declares that it never does", issuer = .issuer.0
+    )]
+    CommandApplyRefused {
+        /// The tick.
+        tick: u64,
+        /// Who issued the command.
+        issuer: Issuer,
+        /// Its sequence number.
+        seq: u64,
+        /// [`Command::KIND`].
+        kind: &'static str,
+        /// The localisation key of the refusal.
+        key: String,
     },
     /// An event has no handler.
     #[error("event kind {0:?} has no handler")]
@@ -402,6 +454,12 @@ impl SimBuilder {
         &self.handlers
     }
 
+    /// The command types registered so far, with what each declared about its
+    /// payload, for the save side.
+    pub fn command_registry(&self) -> &CommandRegistry {
+        &self.commands
+    }
+
     /// Registers command type `C`.
     pub fn register_command<C: Command>(&mut self) -> Result<&mut SimBuilder, SimError> {
         self.commands.register::<C>()?;
@@ -469,6 +527,15 @@ impl SimBuilder {
             return Err(SimError::UnhandledQueuedEvent(event.kind));
         }
         let clock = Clock::new(self.calendar, self.config.start_day);
+        for system in self.systems.iter() {
+            system
+                .schedule()
+                .validate_in(clock.calendar())
+                .map_err(|source| RegistryError::Schedule {
+                    name: system.name(),
+                    source,
+                })?;
+        }
         clock.info_at(world.tick())?;
         world.bind_resources(self.resources);
         // The simulation's history starts here, whatever the world was copied from.
@@ -476,7 +543,9 @@ impl SimBuilder {
         let notes = Notes::new(self.config.max_notifications);
         let mut command_log = CommandLog::new();
         command_log.set_limit(self.config.command_log_limit);
+        let counters = vec![SystemCounters::default(); self.systems.len()];
         Ok(Sim {
+            counters,
             world,
             notes,
             config: self.config,
@@ -521,6 +590,8 @@ pub struct Sim {
     shuffle: Option<Shuffle>,
     probe: Option<Probe>,
     verification: Verification,
+    /// By registration index. Not state.
+    counters: Vec<SystemCounters>,
     /// The worker threads of the decide phase; `None` on one thread.
     workers: Option<Workers>,
     /// See [`Sim::set_dispatch_threshold`]. Not state.
@@ -583,6 +654,19 @@ impl Sim {
     /// references of queued events.
     pub fn event_handlers(&self) -> &EventHandlers {
         &self.handlers
+    }
+
+    /// What each system decided and what became of it (see [`SystemCounters`]),
+    /// in registration order: the entry at [`RegisteredSystem::id`] is that
+    /// system's. They start at zero and are set back to zero by
+    /// [`Sim::rewind_to`].
+    pub fn counters(&self) -> &[SystemCounters] {
+        &self.counters
+    }
+
+    /// Changes [`SimConfig::strict`] of this simulation, from the next tick on.
+    pub fn set_strict(&mut self, strict: bool) {
+        self.config.strict = strict;
     }
 
     /// Takes the notifications raised since the last drain, oldest first, and
@@ -786,8 +870,9 @@ impl Sim {
     ///
     /// Everything that belongs to the ticks after it is dropped: the commands
     /// still waiting for a boundary, the notifications waiting for a drain, the
-    /// causality records of those ticks, and the attribution (which restarts at
-    /// `world`'s tick, [`Sim::attribution_since`]). A simulation that halted is running again.
+    /// causality records of those ticks, the [counters](Sim::counters), and the
+    /// attribution (which restarts at `world`'s tick,
+    /// [`Sim::attribution_since`]). A simulation that halted is running again.
     /// The observer, the settings and the development tools stay as they are.
     ///
     /// A replay from here, the external commands of the log fed back before the
@@ -841,6 +926,7 @@ impl Sim {
         self.hash_log = log;
         self.notes = Notes::new(self.config.max_notifications);
         self.halted = false;
+        self.counters.fill(SystemCounters::default());
         self.attribution.rebase(&self.world);
         if let Some(log) = self.causality.as_mut() {
             log.truncate_from(tick);
@@ -865,7 +951,7 @@ impl Sim {
     /// Replaces resources at the current tick boundary: before the commands of
     /// the tick that runs next, which is what makes it replayable. The swap is
     /// written to the command log as a record of kind
-    /// [`CONTENT_SWAP_KIND`](crate::CONTENT_SWAP_KIND) from
+    /// [`CONTENT_SWAP_KIND`] from
     /// [`CommandSource::Engine`], carrying its fingerprint; its `seq` is the
     /// number of swaps before it. Commands waiting in the queue are untouched and
     /// run, at their ticks, with the new resources.
@@ -1182,9 +1268,11 @@ impl Sim {
                 origin,
                 CommandSource::External,
                 report,
-            );
+            )?;
         }
         // Internal lane: what decide systems asked for in the previous tick.
+        // How many commands of each (system, issuer) have come up so far.
+        let mut asked: BTreeMap<(SystemKey, Issuer), u64> = BTreeMap::new();
         while let Some((handle, payload)) = self.world.pop_due_internal(info.tick) {
             let envelope = InternalEnvelope::decode(&payload).map_err(|source| {
                 TickError::InternalCommand {
@@ -1192,9 +1280,11 @@ impl Sim {
                     reason: source.to_string(),
                 }
             })?;
-            let source = CommandSource::Internal {
-                system: envelope.system,
-            };
+            let system = SystemKey(envelope.system);
+            let count = asked.entry((system, envelope.issuer)).or_default();
+            let origin = Origin::internal_command(system, envelope.issuer, *count);
+            *count += 1;
+            let source = CommandSource::Internal { system };
             let key = CommandKey {
                 tick: handle.tick,
                 issuer: envelope.issuer,
@@ -1212,11 +1302,11 @@ impl Sim {
             };
             match decoded {
                 Ok(command) => {
-                    let origin = Origin::internal_command(key.issuer, key.seq);
-                    self.run_command(info, key, command.as_ref(), origin, source, report);
+                    self.run_command(info, key, command.as_ref(), origin, source, report)?;
                 }
                 Err(reason) => {
                     report.commands_rejected += 1;
+                    self.count_rejected(source);
                     if let Some(log) = self.causality.as_mut() {
                         log.push(
                             info.tick,
@@ -1227,7 +1317,7 @@ impl Sim {
                                 source,
                                 payload: envelope.payload.clone(),
                                 outcome: DecisionOutcome::Rejected(Denial::new(reason)),
-                                rng: Origin::internal_command(key.issuer, key.seq).coord(),
+                                rng: origin.coord(),
                                 rng_calls: 0,
                             }),
                         );
@@ -1260,7 +1350,7 @@ impl Sim {
         origin: Origin,
         source: CommandSource,
         report: &mut TickReport,
-    ) {
+    ) -> Result<(), TickError> {
         let snapshot = self.world.snapshot();
         let checked = command.dyn_validate(&snapshot, key.issuer);
         // Release the snapshot first: while it lives, every write copies a chunk.
@@ -1269,6 +1359,8 @@ impl Sim {
         // What the causality log keeps: the whole refusal, and the draws taken.
         let mut refusal: Option<Denial> = None;
         let mut draws = 0u32;
+        // Set when a command refused although it declared it never does.
+        let mut broken_promise: Option<TickError> = None;
         let outcome = match checked {
             Err(denial) if keep => {
                 let outcome = CommandOutcome::Rejected {
@@ -1280,11 +1372,15 @@ impl Sim {
             Err(denial) => CommandOutcome::Rejected { key: denial.key },
             Ok(()) => {
                 // A failed `apply` may have written before it refused; keep the
-                // pre-command state (a pointer copy) to restore.
-                let backup = self.world.clone();
+                // pre-command state (a pointer copy) to restore. While it lives
+                // every write copies a chunk, so a command that does not refuse
+                // here goes without it.
+                let backup = (!command.dyn_apply_never_refuses()).then(|| self.world.clone());
                 // A refused command takes its notifications with it.
                 let mut raised = Notes::new(self.config.max_notifications);
-                let result = {
+                // A panic is let through, but only once the command is on
+                // record: a replay has to feed it to reach the same panic.
+                let applied = catch_unwind(AssertUnwindSafe(|| {
                     let mut ctx = ApplyCtx::new(
                         &mut self.world,
                         None,
@@ -1301,14 +1397,44 @@ impl Sim {
                     let result = command.dyn_apply(&mut ctx);
                     draws = ctx.rng_calls();
                     result
-                };
+                }));
+                let result = applied.unwrap_or_else(|panic| {
+                    self.log_command(
+                        CommandRecord {
+                            tick: key.tick,
+                            issuer: key.issuer,
+                            seq: key.seq,
+                            kind: command.dyn_kind().to_owned(),
+                            payload: command.dyn_payload(),
+                            outcome: CommandOutcome::Rejected {
+                                key: APPLY_PANICKED.to_owned(),
+                            },
+                        },
+                        source,
+                    );
+                    resume_unwind(panic)
+                });
                 match result {
                     Ok(()) => {
                         self.notes.append(raised);
                         CommandOutcome::Applied
                     }
                     Err(denial) => {
-                        self.world = backup;
+                        match backup {
+                            Some(backup) => self.world = backup,
+                            // What it wrote stays and the tick fails, once the
+                            // command is on record: a replay of the run has to
+                            // feed it to reach the same refusal.
+                            None => {
+                                broken_promise = Some(TickError::CommandApplyRefused {
+                                    tick: info.tick,
+                                    issuer: key.issuer,
+                                    seq: key.seq,
+                                    kind: command.dyn_kind(),
+                                    key: denial.key.clone(),
+                                });
+                            }
+                        }
                         if keep {
                             let outcome = CommandOutcome::Rejected {
                                 key: denial.key.clone(),
@@ -1336,7 +1462,10 @@ impl Sim {
                     },
                 );
             }
-            CommandOutcome::Rejected { .. } => report.commands_rejected += 1,
+            CommandOutcome::Rejected { .. } => {
+                report.commands_rejected += 1;
+                self.count_rejected(source);
+            }
         }
         let payload = command.dyn_payload();
         if let Some(log) = self.causality.as_mut() {
@@ -1368,16 +1497,71 @@ impl Sim {
             },
             source,
         );
+        broken_promise.map_or(Ok(()), Err)
+    }
+
+    /// Counts a refused command against the system that asked for it, when one of
+    /// this simulation did.
+    fn count_rejected(&mut self, source: CommandSource) {
+        let CommandSource::Internal { system } = source else {
+            return;
+        };
+        let counted = self
+            .systems
+            .by_key(system)
+            .and_then(|system| counters_of(&mut self.counters, system.id()));
+        if let Some(counters) = counted {
+            counters.rejected += 1;
+        }
+    }
+
+    /// Adds what a run of `system` tallied to its counters, writes what its rows
+    /// decided into the causality log, and tells the presentation of the failed
+    /// rows it reports.
+    fn count_run(
+        counters: &mut [SystemCounters],
+        notes: &mut Notes,
+        causality: Option<&mut CausalityLog>,
+        tick: u64,
+        system: &RegisteredSystem,
+        tally: Tally,
+    ) {
+        if let Some(log) = causality {
+            for mut decision in tally.records {
+                decision.system_name = system.name();
+                log.push_ai(tick, decision);
+            }
+        }
+        if let Some(counters) = counters_of(counters, system.id()) {
+            counters.decisions += tally.decisions;
+            counters.truncated += tally.truncated;
+            counters.row_errors += tally.errors;
+        }
+        for row in tally.reported {
+            let mut note = Notification::new(ROW_FAILED_NOTIFICATION)
+                .param("system", DenialValue::Text(system.name().to_owned()))
+                .param("reason", DenialValue::Text(row.failure.to_string()))
+                .subject_raw(row.table, row.raw);
+            note.tick = tick;
+            notes.push(note);
+        }
     }
 
     fn run_events(&mut self, info: &TickInfo, report: &mut TickReport) -> Result<(), TickError> {
         let limit = self.config.max_events_per_tick;
+        // How many events of each identity have run this tick.
+        let mut identical: BTreeMap<u64, u64> = BTreeMap::new();
         while let Some((handle, kind, payload)) = self.world.pop_due_event(info.tick) {
             let subscribers = self.handlers.subscribers(kind);
             if subscribers.is_empty() {
                 return Err(TickError::UnhandledEvent(kind));
             }
+            let identity = event_identity(&self.world, kind, handle.order_key, &payload);
+            let count = identical.entry(identity).or_default();
+            let nth = *count;
+            *count += 1;
             for (index, handler) in subscribers.iter().enumerate() {
+                let origin = Origin::event(handle.seq, identity, nth, handler.key);
                 // The rows of the history this subscriber adds are the ones past
                 // what was there when it started: whatever wrote before it (a
                 // command, a system, another subscriber) is not its.
@@ -1398,7 +1582,7 @@ impl Sim {
                         probe: self.probe.as_ref(),
                     },
                     self.config.seed,
-                    Origin::event(handle.seq, index),
+                    origin,
                 );
                 if let Some(filter) = handler.filter
                     && !filter(&ctx, &payload)
@@ -1440,7 +1624,7 @@ impl Sim {
                             subscriber: u32::try_from(index).unwrap_or(u32::MAX),
                             handler: handler.name(),
                             payload: payload.clone(),
-                            rng: Origin::event(handle.seq, index).coord(),
+                            rng: origin.coord(),
                             rng_calls: draws,
                             fired,
                         }),
@@ -1476,16 +1660,31 @@ impl Sim {
                     &mut self.observers,
                     &snapshot,
                     info,
-                    self.config.seed,
+                    &self.config,
                     &due,
-                    self.dispatch_threshold,
+                    Dispatch {
+                        threshold: self.dispatch_threshold,
+                        record: self.causality.is_some(),
+                    },
                 )
                 .map_err(|failed| failed_on_workers = failed)
                 .ok(),
                 _ => None,
             };
             if let Some(tried) = tried {
-                for emitted in tried {
+                // One result for each due decide system, in the order of `due`.
+                let deciding = due
+                    .iter()
+                    .filter(|(system, _)| system.phase() == Phase::Decide);
+                for (&(system, _), emitted) in deciding.zip(tried) {
+                    Sim::count_run(
+                        &mut self.counters,
+                        &mut self.notes,
+                        self.causality.as_mut(),
+                        info.tick,
+                        system,
+                        emitted.tally,
+                    );
                     pending.extend(emitted.effects);
                     asked.extend(emitted.commands);
                     report.decide_systems_run += 1;
@@ -1500,25 +1699,44 @@ impl Sim {
                         access: system.access(),
                         info,
                         slice: *slice,
-                        system: system.id(),
+                        system: system.key(),
                         seed: self.config.seed,
                         probe: self.probe.as_ref(),
                     };
                     let mut sink = EffectSink::new(system.id());
+                    if self.causality.is_some() {
+                        sink.record_decisions();
+                    }
                     self.observers.system(
                         system.id(),
                         system.name(),
                         Stage::Decide,
                         Boundary::Begin,
                     );
-                    let ran = run(&ctx, &mut sink);
+                    let ran = run.run(&ctx, self.config.strict, &mut sink);
                     self.observers
                         .system(system.id(), system.name(), Stage::Decide, Boundary::End);
-                    ran.map_err(|source| TickError::System {
-                        name: system.name(),
-                        source,
-                    })?;
                     let emitted = sink.into_emitted();
+                    // Before the run can end the tick: a failing row counts too.
+                    Sim::count_run(
+                        &mut self.counters,
+                        &mut self.notes,
+                        self.causality.as_mut(),
+                        info.tick,
+                        system,
+                        emitted.tally,
+                    );
+                    ran.map_err(|abort| match abort {
+                        RowAbort::System(source) => TickError::System {
+                            name: system.name(),
+                            source,
+                        },
+                        RowAbort::Row { row, failure } => TickError::Row {
+                            name: system.name(),
+                            row,
+                            failure,
+                        },
+                    })?;
                     pending.extend(emitted.effects);
                     asked.extend(emitted.commands);
                     report.decide_systems_run += 1;
@@ -1611,7 +1829,7 @@ impl Sim {
                     probe: self.probe.as_ref(),
                 },
                 self.config.seed,
-                Origin::system(system.id()),
+                Origin::system(system.key()),
             );
             self.observers.system(
                 system.id(),
@@ -1664,11 +1882,9 @@ impl Sim {
         let share = usize::try_from(self.config.internal_commands_per_system).unwrap_or(usize::MAX);
         let mut used: BTreeMap<u32, usize> = BTreeMap::new();
         for (position, command) in asked.into_iter().enumerate() {
+            let system = self.systems.get(command.system);
             if !self.commands.contains(command.kind) {
-                let name = self
-                    .systems
-                    .get(command.system)
-                    .map_or("<unknown>", RegisteredSystem::name);
+                let name = system.map_or("<unknown>", RegisteredSystem::name);
                 return Err(TickError::System {
                     name,
                     source: SystemError::Failed(format!(
@@ -1679,10 +1895,17 @@ impl Sim {
             }
             let count = used.entry(command.system).or_default();
             *count += 1;
-            let overflow = *count > share;
+            // A row system was bounded row by row, at its sink.
+            let by_row = system
+                .is_some_and(|system| matches!(system.run, SystemFn::Decide(DecideRun::Rows(_))));
+            let overflow = !by_row && *count > share;
+            if let Some(counters) = counters_of(&mut self.counters, command.system) {
+                counters.commands += 1;
+            }
             let envelope = InternalEnvelope {
                 issuer: command.issuer,
-                system: command.system,
+                // A system emitted it, so it is registered.
+                system: system.map_or(u32::MAX, |system| system.key().0),
                 overflow,
                 kind: command.kind.to_owned(),
                 // The refused excess is only logged: do not keep what it carried.
@@ -1706,9 +1929,14 @@ impl Sim {
 /// One due decide system, to be run on a worker.
 struct DecideJob<'a> {
     system: &'a RegisteredSystem,
-    run: DecideFn,
+    run: DecideRun,
     slice: Slice,
     span: Option<Box<dyn SystemSpan>>,
+}
+
+/// The counters of the system with registration index `id`.
+fn counters_of(counters: &mut [SystemCounters], id: u32) -> Option<&mut SystemCounters> {
+    counters.get_mut(usize::try_from(id).ok()?)
 }
 
 /// The rows of the tables `system` declares, its share of them when staggered.
@@ -1719,6 +1947,15 @@ fn declared_rows(snapshot: &Snapshot, system: &RegisteredSystem, slice: Slice) -
         .map(|table| snapshot.as_world().live_rows(table))
         .sum();
     rows / slice.count().max(1)
+}
+
+/// How the decide systems of a tick are to be tried on the workers.
+#[derive(Clone, Copy)]
+struct Dispatch {
+    /// The rows from which the workers are worth it.
+    threshold: u64,
+    /// Whether the rows' decisions are recorded.
+    record: bool,
 }
 
 /// Runs the due decide systems on the workers and returns what each emitted, in
@@ -1732,15 +1969,15 @@ fn decide_on_workers<'a>(
     observers: &mut Observers,
     snapshot: &Snapshot,
     info: &TickInfo,
-    seed: u64,
+    config: &SimConfig,
     due: &[(&'a RegisteredSystem, Slice)],
-    threshold: u64,
+    dispatch: Dispatch,
 ) -> Result<Vec<Emitted>, Vec<&'a RegisteredSystem>> {
     let rows = due
         .iter()
         .filter(|(system, _)| system.phase() == Phase::Decide)
         .map(|&(system, slice)| declared_rows(snapshot, system, slice));
-    if !worth_dispatching(rows, threshold) {
+    if !worth_dispatching(rows, dispatch.threshold) {
         return Err(Vec::new());
     }
     let mut jobs: Vec<DecideJob<'a>> = due
@@ -1758,21 +1995,25 @@ fn decide_on_workers<'a>(
     for job in &mut jobs {
         job.span = observers.decide_span(job.system.id(), job.system.name());
     }
+    let (seed, strict) = (config.seed, config.strict);
     let tried = workers.try_all(&mut jobs, |job| {
         let ctx = DecideCtx {
             snapshot,
             access: job.system.access(),
             info,
             slice: job.slice,
-            system: job.system.id(),
+            system: job.system.key(),
             seed,
             probe: None,
         };
         let mut sink = EffectSink::new(job.system.id());
+        if dispatch.record {
+            sink.record_decisions();
+        }
         if let Some(span) = job.span.as_mut() {
             span.boundary(Boundary::Begin);
         }
-        let ran = (job.run)(&ctx, &mut sink);
+        let ran = job.run.run(&ctx, strict, &mut sink);
         if let Some(span) = job.span.as_mut() {
             span.boundary(Boundary::End);
         }
@@ -1838,7 +2079,7 @@ impl EffectStage<'_> {
                     probe: outputs.probe,
                 },
                 self.config.seed,
-                Origin::system(self.system.id()),
+                Origin::system(self.system.key()),
             );
             effect.effect.apply(&mut ctx)?;
         }

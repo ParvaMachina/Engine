@@ -11,7 +11,13 @@
 //! Either check refuses with a [`Denial`], which carries a localisation key,
 //! parameters and a tree of causes. A refused command leaves the state
 //! untouched: if `apply` fails after it wrote something, the tick restores the
-//! pre-command state.
+//! pre-command state. Keeping that state costs a copy of every chunk the command
+//! writes, so a command that does all its refusing in `validate` says so
+//! ([`Command::APPLY_NEVER_REFUSES`]) and runs without it.
+//!
+//! A command that waits in the queue of a save also says which bytes of its
+//! payload are references ([`Command::PAYLOAD`]), so that the save can be loaded
+//! into changed content or moved rows.
 //!
 //! Commands due at a tick boundary run ordered by `(tick, issuer, seq)`. For
 //! commands that reach the engine **before** their boundary, the order of
@@ -40,12 +46,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use parva_det::{CanonWriter, Fx};
 
 use crate::effect::ApplyCtx;
+use crate::payload::{KeyHalf, LayoutError, PayloadLayout, PayloadSchema, RefMapper};
 use crate::world::Snapshot;
 
 /// Who issues a command. The engine only orders by it; games assign meaning
 /// (player, AI country, scripted event).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Issuer(pub u32);
+
+/// The game's answer to "which row does this issuer speak for, and who speaks
+/// for that row now": it returns the issuer to use after the rows have moved,
+/// asking `mapper` for the new slot ([`RefMapper::row`]). An issuer that stands
+/// for no row is returned as it is. A load that moved rows calls it for every
+/// issuer number the save holds: those of queued commands
+/// ([`InternalEnvelope`]), of open choices and of the applied `seq` marks.
+///
+/// An `Err` says why the issuer cannot be mapped. It refuses the load for a
+/// queued command and for an open choice; an applied `seq` mark keeps its number.
+pub type IssuerMapFn = fn(Issuer, &mut dyn RefMapper) -> Result<Issuer, String>;
 
 /// The issuer written on the records the engine makes itself
 /// ([`CommandSource::Engine`](crate::CommandSource::Engine)). It is never used for
@@ -242,6 +260,21 @@ pub trait Command: Send + Sync + Sized + 'static {
     /// Stable name of the command type, as written in the command log.
     const KIND: &'static str;
 
+    /// Which bytes of the payload [`Command::encode`] writes are references to
+    /// content or rows, in the form events declare theirs. A save loaded into
+    /// changed content or moved rows rewrites a queued command through it;
+    /// without one ([`PayloadSchema::Opaque`]) such a load is refused. The layout
+    /// declares no order key: a command has none.
+    const PAYLOAD: PayloadSchema = PayloadSchema::Opaque;
+
+    /// `true` promises that [`Command::apply`] does not refuse a command that
+    /// [`Command::validate`] accepted against the same state: every condition to
+    /// refuse on is in `validate`. The engine then keeps no copy of the state to
+    /// restore. If `apply` returns an error all the same, the state may be half
+    /// written and the simulation halts
+    /// ([`TickError::CommandApplyRefused`](crate::TickError)).
+    const APPLY_NEVER_REFUSES: bool = false;
+
     /// Writes the canonical payload.
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>);
 
@@ -252,7 +285,8 @@ pub trait Command: Send + Sync + Sized + 'static {
     fn validate(&self, view: &Snapshot, issuer: Issuer) -> Result<(), Denial>;
 
     /// Applies the command to the current state. May re-check and refuse;
-    /// then the state is restored to what it was before the call.
+    /// then the state is restored to what it was before the call, unless the
+    /// command says it never does ([`Command::APPLY_NEVER_REFUSES`]).
     fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial>;
 }
 
@@ -267,6 +301,8 @@ pub trait DynCommand: Send + Sync {
     fn dyn_validate(&self, view: &Snapshot, issuer: Issuer) -> Result<(), Denial>;
     /// [`Command::apply`].
     fn dyn_apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial>;
+    /// [`Command::APPLY_NEVER_REFUSES`].
+    fn dyn_apply_never_refuses(&self) -> bool;
 }
 
 impl<C: Command> DynCommand for C {
@@ -287,6 +323,10 @@ impl<C: Command> DynCommand for C {
     fn dyn_apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
         self.apply(ctx)
     }
+
+    fn dyn_apply_never_refuses(&self) -> bool {
+        C::APPLY_NEVER_REFUSES
+    }
 }
 
 type DecodeFn = fn(&[u8]) -> Result<Box<dyn DynCommand>, DecodeError>;
@@ -306,6 +346,20 @@ pub enum CommandRegistryError {
     /// Two command types share a kind.
     #[error("command kind `{0}` is already registered")]
     DuplicateKind(&'static str),
+    /// The declared payload layout is not well formed.
+    #[error("command `{kind}`: {source}")]
+    Layout {
+        /// The kind.
+        kind: &'static str,
+        /// What is wrong.
+        source: LayoutError,
+    },
+    /// The declared payload layout puts a reference in the order key, which a
+    /// command does not have.
+    #[error(
+        "command `{0}`: its payload layout declares an order key, which a command does not have"
+    )]
+    OrderKey(&'static str),
     /// No command type has this kind.
     #[error("command kind `{0}` is not registered")]
     UnknownKind(String),
@@ -323,7 +377,14 @@ pub enum CommandRegistryError {
 /// command.
 #[derive(Clone, Debug, Default)]
 pub struct CommandRegistry {
-    decoders: BTreeMap<&'static str, DecodeFn>,
+    commands: BTreeMap<&'static str, Registered>,
+}
+
+/// What the registry keeps of a command type.
+#[derive(Clone, Debug)]
+struct Registered {
+    decode: DecodeFn,
+    payload: PayloadSchema,
 }
 
 impl CommandRegistry {
@@ -333,22 +394,48 @@ impl CommandRegistry {
     }
 
     /// Registers command type `C`.
+    ///
+    /// # Errors
+    ///
+    /// A kind registered already, or a payload layout ([`Command::PAYLOAD`])
+    /// that is not well formed or declares an order key.
     pub fn register<C: Command>(&mut self) -> Result<(), CommandRegistryError> {
-        if self.decoders.contains_key(C::KIND) {
+        if self.commands.contains_key(C::KIND) {
             return Err(CommandRegistryError::DuplicateKind(C::KIND));
         }
-        self.decoders.insert(C::KIND, decode_command::<C>);
+        let payload = C::PAYLOAD;
+        if let Some(layout) = payload.layout() {
+            layout
+                .validate()
+                .map_err(|source| CommandRegistryError::Layout {
+                    kind: C::KIND,
+                    source,
+                })?;
+            if *layout.key_high() != KeyHalf::Plain || *layout.key_low() != KeyHalf::Plain {
+                return Err(CommandRegistryError::OrderKey(C::KIND));
+            }
+        }
+        let decode: DecodeFn = decode_command::<C>;
+        self.commands
+            .insert(C::KIND, Registered { decode, payload });
         Ok(())
     }
 
     /// Whether `kind` is registered.
     pub fn contains(&self, kind: &str) -> bool {
-        self.decoders.contains_key(kind)
+        self.commands.contains_key(kind)
     }
 
     /// Registered kinds in ascending order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.decoders.keys().copied()
+        self.commands.keys().copied()
+    }
+
+    /// The layout of every kind that declared one, in ascending order of kind.
+    pub fn payload_layouts(&self) -> impl Iterator<Item = (&'static str, &PayloadLayout)> + '_ {
+        self.commands
+            .iter()
+            .filter_map(|(kind, registered)| Some((*kind, registered.payload.layout()?)))
     }
 
     /// Rebuilds a command from its kind and payload.
@@ -357,11 +444,11 @@ impl CommandRegistry {
         kind: &str,
         payload: &[u8],
     ) -> Result<Box<dyn DynCommand>, CommandRegistryError> {
-        let decoder = self
-            .decoders
+        let registered = self
+            .commands
             .get(kind)
             .ok_or_else(|| CommandRegistryError::UnknownKind(kind.to_owned()))?;
-        decoder(payload).map_err(|source| CommandRegistryError::Decode {
+        (registered.decode)(payload).map_err(|source| CommandRegistryError::Decode {
             kind: kind.to_owned(),
             source,
         })
@@ -412,19 +499,27 @@ pub enum SubmitError {
 
 /// A command of the internal lane while it waits for its boundary. It is kept in
 /// the world's event queue under [`EventKind::INTERNAL_COMMAND`](crate::EventKind::INTERNAL_COMMAND), so a save
-/// carries it and the world hash covers it.
+/// carries it and the world hash covers it: this is the payload of that event.
+/// It is public for the save side, which rewrites the references of a queued
+/// command when content or rows move.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InternalEnvelope {
-    pub(crate) issuer: Issuer,
-    pub(crate) system: u32,
-    /// The system emitted more than its share: the command is refused, not run.
-    pub(crate) overflow: bool,
-    pub(crate) kind: String,
-    pub(crate) payload: Vec<u8>,
+pub struct InternalEnvelope {
+    /// Who asked for it.
+    pub issuer: Issuer,
+    /// The system that asked, by its key ([`SystemKey`](crate::SystemKey)).
+    pub system: u32,
+    /// The system emitted more than its share: the command is refused, not run,
+    /// and its payload was not kept.
+    pub overflow: bool,
+    /// [`Command::KIND`] of the command.
+    pub kind: String,
+    /// The canonical payload ([`Command::encode`]).
+    pub payload: Vec<u8>,
 }
 
 impl InternalEnvelope {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    /// The bytes the event queue holds.
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = CanonWriter::new_vec();
         out.write_u32(self.issuer.0)
             .write_u32(self.system)
@@ -434,7 +529,12 @@ impl InternalEnvelope {
         out.into_inner()
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<InternalEnvelope, DecodeError> {
+    /// Reads what [`InternalEnvelope::encode`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] for bytes it could not have written.
+    pub fn decode(bytes: &[u8]) -> Result<InternalEnvelope, DecodeError> {
         let mut input = ByteReader::new(bytes);
         let envelope = InternalEnvelope {
             issuer: Issuer(input.read_u32()?),

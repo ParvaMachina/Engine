@@ -120,7 +120,7 @@ pub enum LabelLevel {
     Province,
 }
 
-/// The names of a map and the shapes they follow. See the [module documentation](self).
+/// The names of a map and the shapes they follow. See the module documentation.
 #[derive(Clone, Debug)]
 pub struct MapLabels {
     style: MapLabelStyle,

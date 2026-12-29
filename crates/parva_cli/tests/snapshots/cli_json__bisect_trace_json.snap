@@ -7,7 +7,7 @@ expression: value
   "error": null,
   "ok": true,
   "result": {
-    "actual_hash": "0x05a4a329f60ec950",
+    "actual_hash": "0xfb928b4d180c81f5",
     "against": null,
     "changes": null,
     "changes_truncated": null,
@@ -32,7 +32,7 @@ expression: value
     "compared_against": "trace",
     "diverged": true,
     "exact": true,
-    "expected_hash": "0xce933ae3e9a4f51f",
+    "expected_hash": "0x6d56d3d69ba67a1a",
     "file": "<tmp>/run.prvr",
     "game": {
       "id": "test-game",

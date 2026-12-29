@@ -18,6 +18,10 @@ The simulation core: table storage, the tick, systems, commands, scheduled event
 - **Memory.** `World::memory` and `Sim::memory` count bytes per table, index, queue and log; `Sim::set_command_log_limit` bounds the command log of a long run (a run that dropped records has no replay).
 - **Events.** A kind has any number of subscribers (`EventHandler`, optional filter); `ApplyCtx::publish` schedules for the current tick. A kind can declare its payload layout (`payload`), so that saves can rewrite the content and row references in it. `bus` holds the `event_history` and `pending_choice` tables and the `ChooseOption` command; `notify` is the output to the presentation and is not state.
 - **Commands from systems.** `EffectSink::command` queues a command for the next tick boundary.
+- **Row systems.** `SystemSpec::decide_each` runs a decide system once per row of its slice, with 16 commands and a work budget per row. A failing or panicking row drops only its own output, unless `SimConfig::strict` halts the run on it. `Sim::counters` reports decisions, commands, refusals, truncations and row errors per system.
+- **Knowledge.** `knowledge` keeps the past of `#[observed]` columns in frames tables (`knowledge_system`, `ensure_frames`); `ActorView` and `PlayerView` answer `Known<T>` (value, age, source) under the game's `KnowledgePolicy`.
+- **Stable names.** A system's random streams and waiting orders are keyed by `SystemKey`, a hash of its name; event subscribers are keyed by their names.
+- **Queued orders.** `Command::PAYLOAD` says which bytes of a payload are rows or content, and `Command::APPLY_NEVER_REFUSES` spares the copy of the world.
 - **Resources.** `Resource`: shared, immutable game data (compiled content, a map), carried by the world and its snapshots but not part of the state. A development run can replace them at a tick boundary (`ContentSwap`).
 
 ## Storage and framework
@@ -29,7 +33,7 @@ The simulation core: table storage, the tick, systems, commands, scheduled event
 
 ## Development observers
 
-Write attribution (`Sim::last_writer`), the causality log, order shuffling, cache verification and `Sim::rewind_to` sit around the simulation: the world, its hash and its saves are the same with each of them on or off.
+Write attribution (`Sim::last_writer`), the causality log (with one record per row of a row system, `ai_decisions`), order shuffling, cache verification and `Sim::rewind_to` sit around the simulation: the world, its hash and its saves are the same with each of them on or off.
 
 The tick order and the command rules are described in [docs/architecture.md](../../docs/architecture.md#time-and-the-tick). The crate root denies float arithmetic and `clippy.toml` bans `f32`, `f64`, `HashMap`, `HashSet`, `Instant` and `SystemTime`.
 

@@ -2,20 +2,26 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
+use syn::{Type, parse_quote};
 
-use crate::parse::{Every, FieldInput, Kind, Origin, PairInput, TableInput};
+use crate::parse::{Every, FieldInput, Kind, Origin, PairInput, RECORDED_COLUMN, TableInput};
 
 pub(crate) fn expand(input: &TableInput) -> TokenStream {
     let id_items = expand_id(input);
     let table_items = expand_table(input);
     let trait_impls = expand_trait_impls(input);
     let history_impl = expand_history_impl(input);
+    let keys = expand_keys(input);
+    let observed = expand_observed(input);
     quote! {
         #id_items
         #table_items
         #trait_impls
         #history_impl
+        #keys
+        #observed
     }
 }
 
@@ -767,6 +773,11 @@ fn expand_trait_impls(input: &TableInput) -> TokenStream {
         let index = index_ident(&f.ident);
         quote! { #index: ::std::sync::Arc::new(::parva_sim::RelationIndex::new()) }
     });
+    let related_arms = fields.iter().filter(|f| f.relation).map(|f| {
+        let index = index_ident(&f.ident);
+        let column_name = f.ident.to_string();
+        quote! { #column_name => self.#index.get(__target), }
+    });
 
     quote! {
         impl ::parva_sim::Reflect for #table {
@@ -817,6 +828,16 @@ fn expand_trait_impls(input: &TableInput) -> TokenStream {
                 #rebuild_pairs
             }
 
+            fn related_rows(&self, column: &str, __target: u64) -> &[#id] {
+                match column {
+                    #(#related_arms)*
+                    _ => {
+                        let _ = __target;
+                        &[]
+                    }
+                }
+            }
+
             fn column_dyn(&self, name: &str) -> ::core::option::Option<&dyn ::parva_sim::AnyColumn> {
                 match name {
                     #(#column_arms)*
@@ -835,6 +856,183 @@ fn expand_trait_impls(input: &TableInput) -> TokenStream {
             fn clear_dirty(&mut self) {
                 self.__arena.clear_dirty();
                 #(#clear_dirty)*
+            }
+        }
+    }
+}
+
+/// The column keys of the table: associated constants that name a column and
+/// carry its type, for code that may read cells but not the table.
+fn expand_keys(input: &TableInput) -> TokenStream {
+    let TableInput { table, fields, .. } = input;
+    let keys = fields.iter().filter(|f| f.is_declared()).map(|f| {
+        let ty = &f.ty;
+        let column = f.ident.to_string();
+        let upper = f.ident.unraw().to_string().to_uppercase();
+        let constant = format_ident!("{}", upper, span = f.ident.span());
+        let key_type = if f.observed {
+            format_ident!("ObservedColumn")
+        } else {
+            format_ident!("ColumnKey")
+        };
+        let doc = format!("The key of the `{column}` column.");
+        let relation = f.relation.then(|| {
+            let constant = format_ident!("BY_{}", upper, span = f.ident.span());
+            let doc = format!("The key of the reverse index of the `{column}` relation.");
+            quote_spanned! {ty.span()=>
+                #[doc = #doc]
+                #[allow(dead_code)]
+                pub const #constant: ::parva_sim::RelationKey<#table, #ty> =
+                    ::parva_sim::RelationKey::new(#column);
+            }
+        });
+        quote_spanned! {ty.span()=>
+            #[doc = #doc]
+            #[allow(dead_code)]
+            pub const #constant: ::parva_sim::#key_type<#table, #ty> =
+                ::parva_sim::#key_type::new(#column);
+            #relation
+        }
+    });
+    quote! {
+        impl #table {
+            #(#keys)*
+        }
+    }
+}
+
+/// The frames table of a table with `#[observed]` columns, and `impl Observed`:
+/// the copying the engine's knowledge system calls.
+fn expand_observed(input: &TableInput) -> TokenStream {
+    let observed: Vec<&FieldInput> = input.fields.iter().filter(|f| f.observed).collect();
+    if observed.is_empty() {
+        return quote! {};
+    }
+    let TableInput {
+        row,
+        vis,
+        name,
+        table,
+        ..
+    } = input;
+    let frame_row = format_ident!("{row}Frame");
+    let frame_id = format_ident!("{row}FrameId");
+    let frame_table = format_ident!("{row}FrameTable");
+    let system = format!("knowledge:{name}");
+
+    let column = |ident: syn::Ident, ty: Type| FieldInput {
+        ident,
+        ty,
+        relation: false,
+        derived: false,
+        canonical: true,
+        observed: false,
+        origin: Origin::Declared { history: None },
+    };
+    // A relation column is framed as the raw id, without the relation: a save
+    // reads the type of a column that is no relation from its name, and the id
+    // types of a game are not among those it knows. `RawRef` is.
+    let mut fields: Vec<FieldInput> = observed
+        .iter()
+        .map(|f| {
+            let ty = if f.relation {
+                parse_quote!(::parva_sim::RawRef)
+            } else {
+                f.ty.clone()
+            };
+            column(f.ident.clone(), ty)
+        })
+        .collect();
+    fields.push(column(
+        format_ident!("{}", RECORDED_COLUMN, span = row.span()),
+        parse_quote!(bool),
+    ));
+
+    let row_fields: Vec<TokenStream> = fields
+        .iter()
+        .map(|f| {
+            let ident = &f.ident;
+            let ty = &f.ty;
+            let doc = format!("The `{ident}` cell.");
+            quote_spanned! {ty.span()=>
+                #[doc = #doc]
+                pub #ident: #ty,
+            }
+        })
+        .collect();
+    let row_doc =
+        format!("A row of the frames of `{name}`: one row of that table as one frame recorded it.");
+    let frames = expand(&TableInput {
+        row: frame_row.clone(),
+        vis: vis.clone(),
+        name: format!("{name}_frames"),
+        id: frame_id,
+        table: frame_table.clone(),
+        kind: Kind::Static,
+        pair: None,
+        fields,
+    });
+
+    let records = observed.iter().map(|f| {
+        let ident = &f.ident;
+        let copy = if f.relation {
+            quote!(copy_ids)
+        } else {
+            quote!(copy_cells)
+        };
+        quote! {
+            ::parva_sim::knowledge::#copy(&self.#ident, 0, &mut frames.#ident, first_row, rows);
+        }
+    });
+    let widens = observed
+        .iter()
+        .map(|f| f.ident.clone())
+        .chain(::core::iter::once(format_ident!("{}", RECORDED_COLUMN, span = row.span())))
+        .map(|ident| {
+            quote! {
+                ::parva_sim::knowledge::copy_cells(&old.#ident, old_row, &mut new.#ident, new_row, rows);
+            }
+        });
+    let recorded = format_ident!("{}", RECORDED_COLUMN, span = row.span());
+
+    quote! {
+        #[doc = #row_doc]
+        #[derive(Clone, Debug, Default, PartialEq)]
+        #[allow(dead_code)]
+        #vis struct #frame_row {
+            #(#row_fields)*
+        }
+
+        #frames
+
+        impl ::parva_sim::Observed for #table {
+            type Frames = #frame_table;
+            const SYSTEM: &'static str = #system;
+
+            fn blank_frames(rows: usize) -> #frame_table {
+                let mut frames = #frame_table::new();
+                for _ in 0..rows {
+                    if frames.insert(::core::default::Default::default()).is_none() {
+                        break;
+                    }
+                }
+                frames
+            }
+
+            fn record_frame(&self, frames: &mut #frame_table, first_row: usize) {
+                let rows = self.__arena.slot_count();
+                #(#records)*
+                ::parva_sim::knowledge::mark_recorded(&mut frames.#recorded, first_row, rows);
+            }
+
+            fn copy_frame(
+                old: &#frame_table,
+                old_row: usize,
+                new: &mut #frame_table,
+                new_row: usize,
+                rows: usize,
+            ) {
+                #(#widens)*
             }
         }
     }

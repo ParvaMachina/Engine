@@ -11,17 +11,20 @@ use parva_cli::{Game, SimStart};
 use parva_content::ContentDb;
 use parva_det::{CanonWriter, Fx};
 use parva_save::{
-    Expect, Limits, ManifestEntry, SaveError, SaveIdentity, SaveOptions, SimResume, dump_json,
-    encode_sim, encode_snapshot, load_save, load_save_file, read_save_header,
+    Expect, Limits, ManifestEntry, ReplayStart, SaveError, SaveIdentity, SaveOptions, SimResume,
+    dump_json, encode_sim, encode_snapshot, load_save, load_save_file, read_replay_file,
+    read_save_header, write_replay_file,
 };
 use parva_sim::{
     Chosen, EVENT_NONE_OPTION, EventHistoryTable, EventKind, PendingChoiceTable, RowId, Sim, World,
     encode_chosen,
 };
 use sandbox::SandboxGame;
+use sandbox::sim::assemble;
 use sandbox::sim::commands::{SetController, issuer_of};
 use sandbox::sim::events::EVENT_M1_CONTENT;
-use sandbox::sim::tables::CountryTable;
+use sandbox::sim::map::graph;
+use sandbox::sim::tables::{CountryTable, ProvinceFrameTable, ProvinceTable};
 use serde_json::{Value, json};
 
 fn identity(db: &parva_content::ContentDb) -> SaveIdentity {
@@ -924,4 +927,258 @@ fn a_waiting_m1_event_the_content_lost_is_refused_with_its_id() {
             if kind == "event" && id == "harvest_failure"),
         "{error}"
     );
+}
+
+/// A save of a new game whose world `change` altered, written as a game without
+/// the sizes of the province and country tables would write it.
+fn altered_save(db: &ContentDb, change: impl FnOnce(&mut World)) -> Vec<u8> {
+    altered_save_as(db, &identity(db), change)
+}
+
+/// As [`altered_save`], written under `identity`.
+fn altered_save_as(
+    db: &ContentDb,
+    identity: &SaveIdentity,
+    change: impl FnOnce(&mut World),
+) -> Vec<u8> {
+    let start = SimStart::New {
+        scenario: parva_cli::DEFAULT_SCENARIO,
+    };
+    let (builder, mut world) = assemble(db, SEED, start).expect("the world is built");
+    change(&mut world);
+    let rows = world.table::<ProvinceTable>().expect("provinces").len();
+    let countries = world.table::<CountryTable>().expect("countries").len();
+    let mut registry = SandboxGame
+        .content_registry(db)
+        .expect("the registry builds");
+    registry
+        .set_row_count("province", rows as u64)
+        .expect("the table is registered")
+        .set_max_row_count("country", countries as u64)
+        .expect("the table is registered");
+    let sim = builder.build(world).expect("the simulation builds");
+    encode_sim(&sim, identity, &registry, &SaveOptions::default()).expect("the save encodes")
+}
+
+/// Inserts copies of the first country until there are `rows`.
+fn grow_countries(world: &mut World, rows: usize) {
+    let countries = world.table_mut::<CountryTable>().expect("countries");
+    let first = countries.ids().next().expect("a country");
+    while countries.len() < rows {
+        let copy = countries.get(first).expect("a live row");
+        countries.insert(copy).expect("room");
+    }
+}
+
+/// Replaces the province table with one of `rows` rows.
+fn resize_provinces(world: &mut World, rows: usize) {
+    let provinces = world.table::<ProvinceTable>().expect("provinces");
+    let ids: Vec<_> = provinces.ids().collect();
+    let mut resized = ProvinceTable::new();
+    for id in ids.iter().cycle().take(rows) {
+        resized
+            .insert(provinces.get(*id).expect("a live row"))
+            .expect("room");
+    }
+    *world.table_mut::<ProvinceTable>().expect("provinces") = resized;
+}
+
+/// Every command that builds a simulation from a save, or plays a replay that
+/// starts from one, refuses it as an invalid file that names the table.
+fn assert_every_command_refuses(name: &str, save: Vec<u8>, table: &str) {
+    let dir = scratch(name);
+    let db = base_db();
+    let good = dir.join("good.prvs");
+    let bad = dir.join("bad.prvs");
+    fs::write(&good, save_of(&new_sim(&db, SEED), &db)).expect("written");
+    fs::write(&bad, &save).expect("written");
+
+    let recorded = dir.join("good.prvr");
+    run_json(&[
+        "--ticks",
+        "2",
+        "--from-save",
+        text(&good),
+        "--replay-out",
+        text(&recorded),
+    ]);
+    let mut replay = read_replay_file(&recorded, &Limits::default()).expect("the replay reads");
+    replay.start = ReplayStart::Save(save);
+    let forged = dir.join("forged.prvr");
+    write_replay_file(&forged, &replay, &SaveOptions::default()).expect("written");
+
+    let (bad, good, forged) = (text(&bad), text(&good), text(&forged));
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["run", "--ticks", "1", "--from-save", bad],
+        vec!["replay", forged],
+        vec!["inspect", forged],
+        vec!["query", forged, "--table", "country"],
+        vec!["explain", forged, "--cell", "country:0:treasury"],
+        vec!["diff", good, forged],
+    ];
+    for mut command in commands {
+        command.extend(["--format", "json"]);
+        let out = sandbox(&command);
+        assert_eq!(
+            out.code,
+            parva_cli::exit::CONTAINER,
+            "{command:?}: {}",
+            out.stdout
+        );
+        let error = document(&out)["error"].clone();
+        assert_eq!(error["code"], "save.invalid", "{command:?}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(
+            message.contains(&format!("table `{table}` has")),
+            "{command:?}: {message}"
+        );
+    }
+}
+
+/// The result of a command that must succeed.
+fn state_command(command: &[&str]) -> Value {
+    let mut command = command.to_vec();
+    command.extend(["--format", "json"]);
+    let out = sandbox(&command);
+    assert_eq!(out.code, 0, "{command:?}: {}", out.stdout);
+    document(&out)["result"].clone()
+}
+
+/// The live rows `inspect` counts in `table`.
+fn rows_of(path: &str, table: &str) -> u64 {
+    let result = state_command(&["inspect", path, "--table", table]);
+    result["tables"][0]["rows"].as_u64().expect("a count")
+}
+
+/// `inspect`, `query`, `diff` and `explain` read the save at `path`, which has
+/// `provinces` provinces, and lay out no frames for them.
+fn assert_state_commands_read(path: &str, provinces: u64, frames: u64) {
+    assert_eq!(rows_of(path, "province"), provinces);
+    assert_eq!(rows_of(path, "province_frames"), frames);
+    let found = state_command(&["query", path, "--table", "province", "--limit", "1"]);
+    assert_eq!(found["matched"], provinces);
+    assert_eq!(state_command(&["diff", path, path])["identical"], true);
+    state_command(&[
+        "explain",
+        path,
+        "--expr",
+        "country.treasury",
+        "--scope",
+        "country=0",
+    ]);
+}
+
+#[test]
+fn a_save_with_more_or_fewer_provinces_than_the_map_is_not_played() {
+    let db = base_db();
+    let provinces = graph().expect("the map decodes").provinces().len();
+    for (name, rows) in [
+        ("more_provinces", provinces + 1),
+        ("fewer_provinces", provinces - 1),
+    ] {
+        let save = altered_save(&db, |world| resize_provinces(world, rows));
+        // The client loads through the same call.
+        let error = load_into(save.clone(), &db).expect_err("the loader refuses it");
+        assert!(
+            matches!(
+                &error,
+                SaveError::RowCount { table, actual, .. }
+                    if table == "province" && *actual == rows as u64
+            ),
+            "{error}"
+        );
+        assert_every_command_refuses(name, save, "province");
+    }
+}
+
+#[test]
+fn a_save_with_more_countries_than_the_content_is_refused_before_it_runs() {
+    let db = base_db();
+    let countries = new_sim(&db, SEED)
+        .world()
+        .table::<CountryTable>()
+        .expect("countries")
+        .len();
+    let save = altered_save(&db, |world| grow_countries(world, countries + 1));
+    assert_every_command_refuses("more_countries", save, "country");
+}
+
+#[test]
+fn a_save_with_far_too_many_countries_is_refused_before_they_are_read() {
+    let db = base_db();
+    let save = altered_save(&db, |world| grow_countries(world, 4097));
+    // The loader alone: no simulation is built, so no frames are.
+    let error = load_into(save.clone(), &db).expect_err("the loader refuses it");
+    assert!(
+        matches!(
+            &error,
+            SaveError::LimitExceeded { what, limit: 4096, actual: 4097 }
+                if what == "rows of `country`"
+        ),
+        "{error}"
+    );
+    let path = scratch("far_too_many_countries").join("bad.prvs");
+    fs::write(&path, save).expect("written");
+    let out = sandbox(&[
+        "run",
+        "--ticks",
+        "1",
+        "--from-save",
+        text(&path),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
+    assert_eq!(document(&out)["error"]["code"], "save.invalid");
+}
+
+#[test]
+fn a_save_of_another_map_is_not_played_and_can_be_looked_at() {
+    let db = base_db();
+    let other = SaveIdentity {
+        map_fingerprint: [1; 32],
+        ..identity(&db)
+    };
+    let provinces = graph().expect("the map decodes").provinces().len();
+    let frames = new_sim(&db, SEED)
+        .world()
+        .table::<ProvinceFrameTable>()
+        .expect("frames")
+        .len() as u64;
+    for (name, rows) in [
+        ("another_map_more", provinces + 1),
+        ("another_map_fewer", provinces - 1),
+    ] {
+        let save = altered_save_as(&db, &other, |world| resize_provinces(world, rows));
+        let path = scratch(name).join("other.prvs");
+        fs::write(&path, save).expect("written");
+        let path = text(&path);
+        let out = sandbox(&[
+            "run",
+            "--ticks",
+            "1",
+            "--from-save",
+            path,
+            "--format",
+            "json",
+        ]);
+        assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
+        assert_eq!(document(&out)["error"]["code"], "save.identity_mismatch");
+        assert_state_commands_read(path, rows as u64, frames);
+    }
+}
+
+#[test]
+fn looking_at_a_save_of_far_more_provinces_than_the_map_builds_no_frames() {
+    let db = base_db();
+    let frames = new_sim(&db, SEED)
+        .world()
+        .table::<ProvinceFrameTable>()
+        .expect("frames")
+        .len() as u64;
+    let save = altered_save(&db, |world| resize_provinces(world, 1 << 16));
+    let path = scratch("far_more_provinces").join("big.prvs");
+    fs::write(&path, save).expect("written");
+    // The frames stay those of the map's provinces the save was written with.
+    assert_state_commands_read(text(&path), 1 << 16, frames);
 }

@@ -7,11 +7,15 @@
 //! [`assemble`] is the one place a simulation is put together; a test that needs
 //! to change it (say, to inject a fault for `bisect`) takes the builder from it.
 //!
+//! The computer's countries are driven by [`parva_ai`] ([`ai`]): what each
+//! knows is [`knowledge`], and how eagerly it does what is its `ai_profile`.
+//!
 //! Fractions are `Fx` everywhere in here: float arithmetic is denied for the
 //! module, as the world hash must be the same on every platform.
 
 #![deny(clippy::float_arithmetic)]
 
+use parva_ai::{AiGoalTable, AiMemoryTable, Profiles};
 use parva_cli::game::{SetupFinding, set_content_ids};
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
@@ -21,8 +25,10 @@ use parva_save::{MigrationStep, SaveError, TableRegistry};
 use parva_sim::{
     Access, ContentSwap, CooldownTable, EventHistoryTable, GroupMemberTable, GroupTable,
     PendingChoiceTable, ProcessTable, Schedule, Sim, SimBuilder, SimConfig, SystemSpec,
-    TemplateOriginTable, World, cooldown_sweep, history_systems, register_processes,
+    TemplateOriginTable, World, cooldown_sweep, ensure_frames, history_systems, knowledge_system,
+    register_processes,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub mod ai;
@@ -32,6 +38,7 @@ pub mod construction;
 pub mod content;
 pub mod diplomacy;
 pub mod events;
+pub mod knowledge;
 pub mod map;
 pub mod migration;
 pub mod resources;
@@ -42,7 +49,9 @@ pub mod view;
 
 use content::Runtime;
 use map::MapRoutes;
-use tables::{ArmyTable, CountryTable, OpinionTable, ProvinceTable};
+use tables::{
+    ArmyTable, CountryFrameTable, CountryTable, OpinionTable, ProvinceFrameTable, ProvinceTable,
+};
 
 /// [`tables::Province::kind`] of a land province.
 pub const KIND_LAND: u8 = 0;
@@ -127,21 +136,6 @@ pub const DECLARATION_OPINION_AGGRESSOR: Fx = Fx::from_int(-25);
 /// What taking a province costs the taker in the eyes of who lost it.
 pub const CAPTURE_OPINION: Fx = Fx::from_int(-5);
 
-/// The treasury an AI country wants before it develops a province.
-pub const AI_BUILD_TREASURY: Fx = Fx::from_int(150);
-/// The AI never sets a tax rate above this.
-pub const AI_MAX_TAX_RATE: Fx = Fx::from_ratio(4, 10);
-/// The AI never sets a tax rate below this.
-pub const AI_MIN_TAX_RATE: Fx = Fx::from_ratio(5, 100);
-/// How much the AI moves its tax rate at once.
-pub const AI_TAX_STEP: Fx = Fx::from_ratio(2, 100);
-/// The treasury an AI country wants before it considers a war.
-pub const AI_MIN_TREASURY_FOR_WAR: Fx = Fx::from_int(100);
-/// The army strength an AI country wants before it considers a war.
-pub const AI_MIN_ARMY_STRENGTH_FOR_WAR: Fx = Fx::from_int(50);
-/// The utility a war must reach for the AI to declare it.
-pub const AI_WAR_THRESHOLD: Fx = Fx::from_int(10);
-
 /// Puts a simulation together: the world (new, or the loaded one), the resources
 /// (the compiled content and events, and the map's routes), the systems, the
 /// event handlers, the commands and the invariants.
@@ -164,17 +158,46 @@ pub fn assemble(
     let builder = configure(content, seed)?;
     let world = match start {
         SimStart::New { scenario } => setup::build_world(content, scenario)?,
-        SimStart::Loaded { world } => {
+        SimStart::Loaded { mut world } => {
             check_countries(content, &world)?;
             events::check_m1_events(content, &world)?;
+            complete_loaded(&mut world)?;
             world
         }
     };
     Ok((builder, world))
 }
 
+/// What a save of before M3b's AI does not hold: the summaries of its armies
+/// and the frames of the observed tables, filled with the state it loads with.
+/// A save that has them is left as it is.
+fn complete_loaded(world: &mut World) -> Result<(), BoxError> {
+    systems::summarise_world(world);
+    ensure_frames::<ProvinceTable>(world)?;
+    ensure_frames::<CountryTable>(world)?;
+    parva_ai::add_tables(world)?;
+    Ok(())
+}
+
+/// The AI profiles of `content`.
+///
+/// # Errors
+///
+/// Fails when an expression of a profile reads a scope nothing is bound to where
+/// it stands.
+fn profiles(content: &ContentDb) -> Result<Profiles, BoxError> {
+    Ok(Profiles::compile(
+        content,
+        &ai::VOCABULARY,
+        &content::rules_schema()?,
+    )?)
+}
+
 /// Every country of a saved world is one the content defines: the rows carry
-/// their content id as a tag, not an index a load could follow.
+/// their content id as a tag, not an index a load could follow. And there are no
+/// more rows than countries in the content: a country is never removed, and the
+/// frames take many times the memory of the slots they are laid out for. (The
+/// loader has already refused far too many, [`MAX_COUNTRY_ROWS_READ`].)
 fn check_countries(content: &ContentDb, world: &World) -> Result<(), BoxError> {
     let defined = content.kind(content::KIND_COUNTRY);
     let countries = world
@@ -190,6 +213,14 @@ fn check_countries(content: &ContentDb, world: &World) -> Result<(), BoxError> {
             }));
         }
     }
+    let defined = defined.map_or(0, |kind| kind.iter().count());
+    if countries.slot_count() > defined {
+        return Err(Box::new(SaveError::RowCount {
+            table: "country".to_owned(),
+            expected: u64::try_from(defined)?,
+            actual: u64::try_from(countries.slot_count())?,
+        }));
+    }
     Ok(())
 }
 
@@ -204,7 +235,8 @@ fn configure(content: &ContentDb, seed: u64) -> Result<SimBuilder, BoxError> {
     });
     builder
         .resource(runtime)?
-        .resource(Arc::new(MapRoutes::new()))?;
+        .resource(Arc::new(MapRoutes::new()))?
+        .resource(Arc::new(profiles(content)?))?;
     add_systems(&mut builder, &events)?;
     register_processes(&mut builder)?;
     builder.subscribe(construction::completion_handler())?;
@@ -223,8 +255,9 @@ fn configure(content: &ContentDb, seed: u64) -> Result<SimBuilder, BoxError> {
     Ok(builder)
 }
 
-/// The tables of a save and the step that brings an M1 save to them.
-fn save_tables(step: MigrationStep) -> Result<TableRegistry, SaveError> {
+/// The tables of a save and the steps that bring an older save to them; `m1` is
+/// the step from the saves of M1 and `ai_step` the step to the AI tables.
+fn save_tables(m1: MigrationStep, ai_step: MigrationStep) -> Result<TableRegistry, BoxError> {
     let mut registry = TableRegistry::new();
     registry
         .register::<tables::ProvinceTable>()?
@@ -238,8 +271,25 @@ fn save_tables(step: MigrationStep) -> Result<TableRegistry, SaveError> {
         .register::<GroupTable>()?
         .register::<GroupMemberTable>()?
         .register::<TemplateOriginTable>()?
+        .register::<ProvinceFrameTable>()?
+        .register::<CountryFrameTable>()?
+        .register::<AiGoalTable>()?
+        .register::<AiMemoryTable>()?
+        .declare_row_refs(&parva_ai::row_ref_columns())?
         .set_save_schema(migration::SAVE_SCHEMA)?
-        .add_migration(step)?;
+        .add_migration(m1)?
+        .add_migration(migration::m2_to_m3b())?
+        .add_migration(ai_step)?;
+    // One row per province of the map, which is part of the game. A save with
+    // another number is not loaded to be played, and is refused before its rows
+    // are read: the frames take many times the memory of the rows. Looking at a
+    // save takes one of another size, so what it may read is bounded as well: a
+    // small file can hold rows by the million, and a migration step gives every
+    // country a treasury history, however little the file holds of it.
+    registry
+        .set_row_count("province", u64::try_from(map::graph()?.provinces().len())?)?
+        .set_max_row_count("province", u64::try_from(MAX_PROVINCE_ROWS_READ)?)?
+        .set_max_row_count("country", u64::try_from(MAX_COUNTRY_ROWS_READ)?)?;
     Ok(registry)
 }
 
@@ -250,6 +300,24 @@ fn rules_access(access: Access) -> Access {
         .resource::<Runtime>()
         .resource::<EventRuntime>()
         .read::<EventHistoryTable>()
+}
+
+/// What the AI reads: what a country knows is made of these, and the framework
+/// keeps its goals and memory.
+fn ai_access() -> Access {
+    parva_ai::access(
+        rules_access(Access::new())
+            .resource::<MapRoutes>()
+            .resource::<Profiles>()
+            .read::<ProvinceTable>()
+            .read::<CountryTable>()
+            .read::<ArmyTable>()
+            .read::<OpinionTable>()
+            .read::<ProcessTable>()
+            .read::<CooldownTable>()
+            .read::<ProvinceFrameTable>()
+            .read::<CountryFrameTable>(),
+    )
 }
 
 /// Registers the systems, in the order their effects apply.
@@ -304,26 +372,51 @@ fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), Bo
             diplomacy::drift,
         ))?;
     events.install(builder)?;
-    builder.add_system(SystemSpec::decide(
-        "ai",
-        Schedule::monthly().staggered(),
-        // The AI writes nothing itself: it asks for commands.
-        Access::new()
-            .resource::<MapRoutes>()
-            .read::<ProvinceTable>()
-            .read::<CountryTable>()
-            .read::<ArmyTable>()
-            .read::<OpinionTable>()
-            .read::<ProcessTable>()
-            .read::<CooldownTable>(),
-        ai::think,
-    ))?;
+    builder
+        .add_system(SystemSpec::decide_each::<CountryTable>(
+            "ai.strategy",
+            Schedule::every(90).staggered().starting_after(1),
+            ai_access(),
+            0,
+            ai::plan,
+        ))?
+        // The AI changes nothing itself: it asks for commands.
+        .add_system(SystemSpec::decide_each::<CountryTable>(
+            "ai",
+            Schedule::monthly().staggered().starting_after(1),
+            ai_access(),
+            0,
+            ai::think,
+        ))?
+        // After everything that moves, raises or loses armies, and before the
+        // frames: a frame holds the summaries of its day.
+        .add_system(SystemSpec::exclusive(
+            "summaries",
+            Schedule::daily(),
+            Access::new()
+                .read::<ArmyTable>()
+                .write::<ProvinceTable>()
+                .write::<CountryTable>(),
+            systems::summaries,
+        ))?
+        .add_system(knowledge_system::<ProvinceTable>())?
+        .add_system(knowledge_system::<CountryTable>())?;
     for sampler in history_systems::<CountryTable>() {
         builder.add_system(sampler)?;
     }
     builder.add_system(cooldown_sweep())?;
     Ok(())
 }
+
+/// The most province rows a save is read with, far above any map of the game: a
+/// save of another map can still be looked at.
+const MAX_PROVINCE_ROWS_READ: usize = 1 << 16;
+
+/// The most country rows a save is read with (a load into content that defines
+/// more countries reads that many): a save with more is refused before any of
+/// them is read. It is far above the content on purpose, so that a save of
+/// content that lost countries is read, and refused by the id it misses.
+const MAX_COUNTRY_ROWS_READ: usize = 4096;
 
 /// The sandbox as a game of the engine's command line.
 #[derive(Clone, Copy, Debug, Default)]
@@ -350,7 +443,7 @@ impl Game for SandboxGame {
     }
 
     fn table_registry(&self) -> Result<TableRegistry, BoxError> {
-        let mut registry = save_tables(migration::m1_to_m2()?)?;
+        let mut registry = save_tables(migration::m1_to_m2()?, migration::m3b_to_ai()?)?;
         // Queued events of these kinds hold only row ids no migration step moves.
         registry.declare_plain_events(&[events::EVENT_PEACE.0, events::EVENT_M1_CONTENT.0]);
         Ok(registry)
@@ -363,14 +456,35 @@ impl Game for SandboxGame {
     fn content_registry(&self, content: &ContentDb) -> Result<TableRegistry, BoxError> {
         let mut step = migration::m1_to_m2()?;
         step.ops.extend(migration::m1_content_ids());
-        let mut registry = save_tables(step)?;
+        let mut ai_step = migration::m3b_to_ai()?;
+        ai_step.ops.extend(migration::ai_content_ids());
+        let mut registry = save_tables(step, ai_step)?;
+        let countries = content
+            .kind(content::KIND_COUNTRY)
+            .map_or(0, |kind| kind.len());
+        registry.set_max_row_count(
+            "country",
+            u64::try_from(countries.max(MAX_COUNTRY_ROWS_READ))?,
+        )?;
         // The sandbox makes no groups and no templates: their id tables are
         // empty, and the columns are declared so that the engine can tell.
         registry
             .declare_content_ref("group", "def", "group")?
             .declare_content_ref("template_origin", "template", "template")?;
-        registry.declare_event_payloads(configure(content, 0)?.event_handlers())?;
+        let declared = configure(content, 0)?;
+        registry
+            .declare_event_payloads(declared.event_handlers())?
+            .declare_command_payloads(declared.command_registry(), commands::remap_issuer)?;
+        let columns = ai::VOCABULARY.content_columns();
+        for (table, column, kind, _) in &columns {
+            registry.declare_content_ref(table, column, kind)?;
+        }
         set_content_ids(&mut registry, content)?;
+        // The goals and actions are the game's vocabulary, not content: their
+        // names are what a save maps the indices by.
+        for (_, _, kind, ids) in columns {
+            registry.set_content_ids(kind, ids, BTreeMap::new())?;
+        }
         Ok(registry)
     }
 
@@ -395,7 +509,8 @@ impl Game for SandboxGame {
         let events = content::event_runtime(content)?;
         Ok(ContentSwap::new(*content.fingerprint().as_bytes())
             .with_resource(Arc::new(runtime))
-            .with_resource(Arc::new(events)))
+            .with_resource(Arc::new(events))
+            .with_resource(Arc::new(profiles(content)?)))
     }
 
     fn build_sim(

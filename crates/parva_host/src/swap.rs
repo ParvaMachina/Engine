@@ -3,7 +3,7 @@
 //! A swap puts new compiled content under a running simulation **at a tick
 //! boundary**, before the commands of that tick, and writes it to the command log
 //! so that a replay can do the same thing at the same boundary
-//! ([`Sim::apply_content_swap`]). The simulation only knows resources and an
+//! ([`Sim::apply_content_swap`](parva_sim::Sim::apply_content_swap)). The simulation only knows resources and an
 //! opaque fingerprint; this module is where compiled content meets them.
 //!
 //! # The path of a swap
@@ -12,7 +12,7 @@
 //!    ([`LiveContent::prepare`]). Nothing changes while it does: a build that
 //!    fails ([`SwapError::Build`]) leaves the old content in place, and so does
 //!    every refusal after it. A candidate that adds, removes or reorders rows
-//!    ([`ContentDiff::changes_shape`]) is refused as
+//!    ([`ContentDiff::changes_shape`](parva_content::ContentDiff::changes_shape)) is refused as
 //!    [`SwapError::NeedsRestart`]: a running world has rows that refer to the
 //!    old ones. The game's [`ContentBinder`] turns the database into the
 //!    resources its systems read ([`ContentSwap`]).
@@ -25,7 +25,7 @@
 //!    with: the [`SaveContext`](crate::SaveContext) takes the new content
 //!    fingerprint (a save, an autosave or a crash bundle written from now on
 //!    carries it), the timeline is restarted (its keyframes were taken with the
-//!    old resources, and [`Sim::rewind_to`] refuses them), and a snapshot with
+//!    old resources, and [`Sim::rewind_to`](parva_sim::Sim::rewind_to) refuses them), and a snapshot with
 //!    the new resources is published.
 //!
 //! Commands that are queued and not yet run are left alone; they run at their

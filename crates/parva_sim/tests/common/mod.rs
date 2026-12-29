@@ -473,6 +473,43 @@ pub fn wealth_of(sim: &Sim, slot: u32) -> Fx {
         .unwrap()
 }
 
+/// Says `apply` never refuses, writes 999 gold, and then refuses all the same
+/// when `broken`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Promise {
+    pub agent: AgentId,
+    pub broken: bool,
+}
+
+impl Command for Promise {
+    const KIND: &'static str = "test.promise";
+    const APPLY_NEVER_REFUSES: bool = true;
+
+    fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
+        out.write_u64(self.agent.to_raw()).write_bool(self.broken);
+    }
+
+    fn decode(input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Promise {
+            agent: agent_from_raw(input.read_u64()?),
+            broken: input.read_bool()?,
+        })
+    }
+
+    fn validate(&self, _view: &Snapshot, _issuer: Issuer) -> Result<(), Denial> {
+        Ok(())
+    }
+
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        let agents = ctx.table_mut::<AgentTable>().map_err(access_denial)?;
+        agents.set_gold(self.agent, Fx::from_int(999));
+        if self.broken {
+            return Err(Denial::new("promise.broken"));
+        }
+        Ok(())
+    }
+}
+
 // --- assembly ------------------------------------------------------------------
 
 /// Registers the full set of test systems, the plague handler, the commands and

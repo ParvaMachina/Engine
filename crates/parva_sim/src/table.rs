@@ -46,6 +46,11 @@ pub trait Table: Reflect + Clone + Send + Sync + 'static {
     /// derived data and never saved.
     fn rebuild_indexes(&mut self);
 
+    /// The rows whose relation column `column` points at the row with the raw id
+    /// `target` ([`RowId::to_raw`]), ascending by slot: the reverse index, by
+    /// column name. Empty for a column that is not a relation.
+    fn related_rows(&self, column: &str, target: u64) -> &[Self::Id];
+
     /// The column called `name`, canonical or not, history rings included.
     /// The allocator's `$generations` and `$links` are not reachable this way;
     /// [`Table::visit`] reports them.

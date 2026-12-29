@@ -14,6 +14,9 @@
 //! the sequential way. The error, the panic message (and whatever a panic hook
 //! reads from the thread it runs on) and what the observer is told are therefore
 //! those of a simulation on one thread, without a second copy of that logic.
+//! The one exception is a row of a row system that panics outside strict mode:
+//! the system catches it and goes on, so the worker reports it itself
+//! ([`report_panics`]) and the phase does not run again.
 //!
 //! [`Sim::set_threads`]: crate::Sim::set_threads
 
@@ -23,6 +26,11 @@ use std::sync::Once;
 
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
+
+/// What the name of every worker thread of a simulation begins with. A tool
+/// that must keep its error stream quiet tells the workers' panics by it: a row
+/// of a row system that panics on one is reported there, where it happens.
+pub const WORKER_THREAD_PREFIX: &str = "parva-decide-";
 
 /// The most threads [`Sim::set_threads`](crate::Sim::set_threads) takes.
 pub const MAX_THREADS: u32 = 256;
@@ -82,6 +90,15 @@ fn silence_tries() {
     });
 }
 
+/// Runs `run` with its panics reported where they are raised, on a worker too:
+/// for a call that catches its own panics and is not run again.
+pub(crate) fn report_panics<R>(run: impl FnOnce() -> R) -> R {
+    let was = TRYING.replace(false);
+    let result = run();
+    TRYING.set(was);
+    result
+}
+
 /// Runs `run`; `None` when it fails or panics.
 fn attempt<R>(run: impl FnOnce() -> Option<R>) -> Option<R> {
     let was = TRYING.replace(true);
@@ -102,7 +119,7 @@ impl Workers {
         let pool = ThreadPoolBuilder::new()
             .num_threads(usize::try_from(threads).unwrap_or(usize::MAX))
             .stack_size(WORKER_STACK)
-            .thread_name(|index| format!("parva-decide-{index}"))
+            .thread_name(|index| format!("{WORKER_THREAD_PREFIX}{index}"))
             .build()
             .map_err(|error| ThreadsError::Spawn(error.to_string()))?;
         Ok(Workers { pool })

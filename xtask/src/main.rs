@@ -52,6 +52,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("parva_map", 1),
     ("parva_content", 2),
     ("parva_save", 2),
+    ("parva_ai", 2),
     ("parva_host", 3),
 ];
 

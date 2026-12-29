@@ -1,7 +1,7 @@
 //! The debug console: a line of text in, a command to the simulation out.
 //!
 //! The console writes nothing to the world. A verb a game registers turns its words into a typed
-//! command and submits it through the [`HostView`](parva_host::HostView), the same queue and the
+//! command and submits it through the [`HostView`], the same queue and the
 //! same two-stage validation as the player's (ADR-011); the command shows up in the command log at its
 //! tick boundary like any other. What the verb answers is what the console prints: a short
 //! confirmation, or why nothing was submitted.

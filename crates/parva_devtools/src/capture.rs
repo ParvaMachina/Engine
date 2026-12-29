@@ -13,9 +13,12 @@
 //! it does not wait for the copy: the capture arrives in a later frame. Verifying the caches
 //! hashes the whole world from scratch, so it is done only when the request asks for it.
 
+use std::collections::BTreeMap;
+
 use parva_sim::{
-    CacheMismatch, CommandOutcome, CommandRecord, CommandSource, DecisionRecord, Shuffle, Sim,
-    Writer,
+    AiOrder, AiRecord, CacheMismatch, CausalityLog, CommandDecision, CommandOutcome, CommandRecord,
+    CommandSource, Decision, DecisionOutcome, DecisionRecord, Denial, RawRef, RowId, Shuffle, Sim,
+    SystemKey, Writer,
 };
 
 use crate::names::{NameSource, event_kind_label, issuer_label};
@@ -64,6 +67,10 @@ pub struct CommandRow {
     /// The lane.
     pub source: CommandSource,
 }
+
+/// The systems of a simulation by their keys, which is how the command log names
+/// the one that asked for an internal command: registration index and name.
+pub type SystemNames = BTreeMap<SystemKey, (u32, &'static str)>;
 
 /// One cell and who wrote it last.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +142,8 @@ pub struct SimCapture {
     pub commands_total: usize,
     /// The newest entries of the command log, oldest first.
     pub commands: Vec<CommandRow>,
+    /// The simulation's systems, to name those the log refers to.
+    pub systems: SystemNames,
     /// The causality log's state, `None` when it is off.
     pub causality: Option<CausalityStats>,
     /// The newest causality records, oldest first (empty when the log is off).
@@ -210,6 +219,11 @@ pub fn capture_sim(sim: &Sim, request: &CaptureRequest) -> SimCapture {
         pending_commands: sim.pending_commands(),
         commands_total: log.len(),
         commands,
+        systems: sim
+            .systems()
+            .iter()
+            .map(|system| (system.key(), (system.id(), system.name())))
+            .collect(),
         causality,
         decisions,
         attribution: AttributionStats {
@@ -230,6 +244,157 @@ pub fn capture_sim(sim: &Sim, request: &CaptureRequest) -> SimCapture {
             result: sim.verify_caches(),
         }),
     }
+}
+
+/// Which actor's decisions to copy out ([`capture_ai`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiRequest {
+    /// The table of the actor.
+    pub table: String,
+    /// The slot of its row.
+    pub row: u32,
+    /// The most records to copy, the newest ones.
+    pub records: usize,
+}
+
+/// What became of one order of a decision, at the boundary after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderOutcome {
+    /// It validated and applied.
+    Applied,
+    /// It was refused, and why.
+    Refused(Denial),
+    /// The simulation has not reached that boundary yet.
+    Pending,
+    /// The log no longer holds its command.
+    Unknown,
+}
+
+/// One recorded decision of an actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiRow {
+    /// The record.
+    pub record: AiRecord,
+    /// What became of each of its orders, in the order they were asked for.
+    pub orders: Vec<OrderOutcome>,
+}
+
+/// A copy of the recorded decisions of one actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiCapture {
+    /// The tick the simulation was at.
+    pub tick: u64,
+    /// Whether the causality log is on; without it there are no records.
+    pub causality: bool,
+    /// The actor's decisions, newest first.
+    pub rows: Vec<AiRow>,
+    /// Records the ring of the row systems pushed out.
+    pub dropped: u64,
+}
+
+/// Copies the recorded decisions of the actor `request` names out of `sim`, with what became of
+/// their orders. Reads only.
+pub fn capture_ai(sim: &Sim, request: &AiRequest) -> AiCapture {
+    let Some(log) = sim.causality() else {
+        return AiCapture {
+            tick: sim.tick(),
+            causality: false,
+            rows: Vec::new(),
+            dropped: 0,
+        };
+    };
+    AiCapture {
+        tick: sim.tick(),
+        causality: true,
+        rows: ai_rows(sim.tick(), log, request),
+        dropped: log.ai_dropped(),
+    }
+}
+
+/// The records of the actor with their order outcomes, newest first. An order of the tick `t`
+/// runs at the boundary of `t + 1`, in the lane of the system that asked for it.
+fn ai_rows(now: u64, log: &CausalityLog, request: &AiRequest) -> Vec<AiRow> {
+    let of_actor = |record: &AiRecord| {
+        record.decision.table == request.table
+            && RawRef::from_raw(record.decision.actor).index() == request.row
+    };
+    let total = log.ai_decisions().filter(|record| of_actor(record)).count();
+    let skip = total.saturating_sub(request.records);
+    let wanted: BTreeMap<u64, &AiRecord> = log
+        .ai_decisions()
+        .filter(|record| of_actor(record))
+        .skip(skip)
+        .map(|record| (record.id, record))
+        .collect();
+
+    // The commands of the boundaries the orders ran at, by system.
+    let mut commands: BTreeMap<(u64, SystemKey), Vec<&CommandDecision>> = BTreeMap::new();
+    for record in wanted.values() {
+        commands.insert(
+            (record.tick.saturating_add(1), record.decision.system),
+            Vec::new(),
+        );
+    }
+    for logged in log.iter() {
+        if let Decision::Command(command) = &logged.decision
+            && let CommandSource::Internal { system } = command.source
+            && let Some(listed) = commands.get_mut(&(logged.tick, system))
+        {
+            listed.push(command);
+        }
+    }
+
+    // The commands of one system run in row order, so identical ones asked for by earlier rows
+    // come first: count them while the records go by.
+    let mut rows = Vec::with_capacity(wanted.len());
+    let mut asked: BTreeMap<SystemKey, Vec<&AiOrder>> = BTreeMap::new();
+    let mut tick = None;
+    for record in log.ai_decisions() {
+        if tick != Some(record.tick) {
+            tick = Some(record.tick);
+            asked.clear();
+        }
+        let earlier = asked.entry(record.decision.system).or_default();
+        if !wanted.contains_key(&record.id) {
+            earlier.extend(record.decision.orders.iter());
+            continue;
+        }
+        let boundary = record.tick.saturating_add(1);
+        let listed = commands.get(&(boundary, record.decision.system));
+        let orders = record
+            .decision
+            .orders
+            .iter()
+            .map(|order| {
+                let skip = earlier.iter().filter(|other| **other == order).count();
+                earlier.push(order);
+                let found = listed.and_then(|listed| {
+                    listed
+                        .iter()
+                        .filter(|command| {
+                            command.issuer == order.issuer
+                                && command.kind == order.kind
+                                && command.payload == order.payload
+                        })
+                        .nth(skip)
+                });
+                match found.map(|command| &command.outcome) {
+                    Some(DecisionOutcome::Applied) => OrderOutcome::Applied,
+                    Some(DecisionOutcome::Rejected(denial)) => {
+                        OrderOutcome::Refused(denial.clone())
+                    }
+                    None if now <= boundary => OrderOutcome::Pending,
+                    None => OrderOutcome::Unknown,
+                }
+            })
+            .collect();
+        rows.push(AiRow {
+            record: record.clone(),
+            orders,
+        });
+    }
+    rows.reverse();
+    rows
 }
 
 /// What a scan of a table's writers found.
@@ -289,13 +454,24 @@ fn writers_of(sim: &Sim, table: &str, limit: usize) -> Listed {
     }
 }
 
-/// A command-log lane as text.
-pub fn source_label(names: &dyn NameSource, source: CommandSource) -> String {
+/// A command-log lane as text. `systems` finds the system that asked for an
+/// internal command ([`SimCapture::systems`]); a name the game gives it wins over
+/// the registered one.
+pub fn source_label(
+    names: &dyn NameSource,
+    systems: &SystemNames,
+    source: CommandSource,
+) -> String {
     match source {
         CommandSource::External => "external".to_owned(),
-        CommandSource::Internal { system } => match names.system_name(system) {
-            Some(name) => format!("internal ({name})"),
-            None => format!("internal (system {system})"),
+        CommandSource::Internal { system } => match systems.get(&system) {
+            Some((index, registered)) => format!(
+                "internal ({})",
+                names
+                    .system_name(*index)
+                    .unwrap_or_else(|| (*registered).to_owned())
+            ),
+            None => format!("internal (system key {:#010x})", system.0),
         },
         CommandSource::Engine => "engine".to_owned(),
         // `CommandSource` is non-exhaustive: a lane added later shows by its debug name.
@@ -311,8 +487,8 @@ pub fn outcome_label(outcome: &CommandOutcome) -> String {
     }
 }
 
-/// What wrote a cell, as text.
-pub fn writer_label(names: &dyn NameSource, writer: &Writer) -> String {
+/// What wrote a cell, as text. `systems` as in [`source_label`].
+pub fn writer_label(names: &dyn NameSource, systems: &SystemNames, writer: &Writer) -> String {
     match writer {
         Writer::Command {
             issuer,
@@ -322,7 +498,7 @@ pub fn writer_label(names: &dyn NameSource, writer: &Writer) -> String {
         } => format!(
             "command `{kind}` by {} #{seq} ({})",
             issuer_label(names, *issuer),
-            source_label(names, *source)
+            source_label(names, systems, *source)
         ),
         Writer::Effects { system } => format!("effects of {}", system_label(names, *system)),
         Writer::Exclusive { system } => format!("exclusive {}", system_label(names, *system)),
@@ -375,19 +551,33 @@ mod tests {
 
     #[test]
     fn engine_writes_have_no_issuer() {
-        assert_eq!(writer_label(&NoNames, &Writer::Engine), "engine");
+        let systems = SystemNames::new();
+        assert_eq!(writer_label(&NoNames, &systems, &Writer::Engine), "engine");
         assert_eq!(
-            writer_label(&NoNames, &Writer::Exclusive { system: 2 }),
+            writer_label(&NoNames, &systems, &Writer::Exclusive { system: 2 }),
             "exclusive system 2"
         );
     }
 
     #[test]
     fn lanes_and_outcomes_read_as_words() {
-        assert_eq!(source_label(&NoNames, CommandSource::External), "external");
+        let system = SystemKey::of("ai");
+        let systems = SystemNames::from([(system, (3, "ai"))]);
         assert_eq!(
-            source_label(&NoNames, CommandSource::Internal { system: 3 }),
-            "internal (system 3)"
+            source_label(&NoNames, &systems, CommandSource::External),
+            "external"
+        );
+        assert_eq!(
+            source_label(&NoNames, &systems, CommandSource::Internal { system }),
+            "internal (ai)"
+        );
+        // A system the simulation does not have shows its key.
+        let gone = CommandSource::Internal {
+            system: SystemKey(0x2a),
+        };
+        assert_eq!(
+            source_label(&NoNames, &systems, gone),
+            "internal (system key 0x0000002a)"
         );
         assert_eq!(outcome_label(&CommandOutcome::Applied), "applied");
         assert_eq!(

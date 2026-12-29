@@ -2237,6 +2237,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "parva_ai"
+version = "0.0.0"
+dependencies = [
+ "parva_content",
+ "parva_det",
+ "parva_rules",
+ "parva_sim",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parva_app"
 version = "0.0.0"
 dependencies = [
@@ -2268,6 +2282,7 @@ dependencies = [
  "clap",
  "insta",
  "jsonschema",
+ "parva_ai",
  "parva_content",
  "parva_det",
  "parva_host",
@@ -3014,6 +3029,7 @@ name = "sandbox"
 version = "0.0.0"
 dependencies = [
  "insta",
+ "parva_ai",
  "parva_app",
  "parva_cli",
  "parva_content",
@@ -3314,6 +3330,7 @@ name = "stress"
 version = "0.0.0"
 dependencies = [
  "insta",
+ "parva_ai",
  "parva_cli",
  "parva_content",
  "parva_det",

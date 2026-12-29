@@ -18,6 +18,7 @@ parva_sim.workspace = true
 parva_rules.workspace = true
 parva_map.workspace = true
 parva_content.workspace = true
+parva_ai.workspace = true
 parva_save.workspace = true
 parva_host.workspace = true
 parva_mapbake.workspace = true

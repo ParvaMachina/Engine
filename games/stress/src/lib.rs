@@ -5,12 +5,14 @@
 //! on no presentation crate. The code here is simulation code and keeps the determinism rules
 //! of ADR-010.
 //!
-//! A world is a [`Scenario`] (a profile of row counts, with loads that can be switched off)
-//! on a baked map, usually a synthetic one. [`StressGame`] implements [`parva_cli::Game`],
-//! and [`run`] is the whole command line of the `stress` binary.
+//! A world is a [`Scenario`] (a profile of row counts, with loads that can be switched off,
+//! and the `ai` and `knowledge` loads that can be switched on) on a baked map, usually a
+//! synthetic one. [`StressGame`] implements [`parva_cli::Game`], and [`run`] is the whole
+//! command line of the `stress` binary.
 
 #![deny(clippy::float_arithmetic)]
 
+pub mod ai;
 pub mod commands;
 pub mod content;
 pub mod game;

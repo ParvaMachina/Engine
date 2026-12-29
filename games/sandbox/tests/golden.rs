@@ -23,6 +23,27 @@
 //! terrain and typed edges that armies route by, the AI speaks with an issuer of
 //! its own (which keys the random draws of its commands), and the `setup` table
 //! is gone. That moved every value below, on purpose.
+//!
+//! **M3b, phase 04:** what reaches the state is keyed by a hash of a system's
+//! name instead of its registration index (`SystemKey`, ADR-010): the random
+//! streams of the systems, the system a waiting order names, and the draws of
+//! the AI's orders, which no longer depend on where an order stands among all of
+//! the boundary. Adding or moving a system now moves no other system's draws.
+//! That moved every value below, on purpose, and it is the only cause: with the
+//! key set back to the registration index and the old draws of the orders, every
+//! earlier value came out unchanged. The values until then, after a hundred
+//! years: seed 1 `0xab25_ab39_ea8d_a1b3`, seed 2 `0x6068_38b9_5ce1_5499`.
+//! The other change of the phase, what an event subscriber draws from, moves no
+//! value here: no subscriber of the sandbox draws.
+//!
+//! **M3b, phase 10:** the AI is `parva_ai` and knows only what its country
+//! knows (ADR-031, ADR-032). Its character is content (`ai_profile`), it keeps
+//! goals and a memory of unanswered orders, it starts on the second day, what
+//! lies beyond the borders is as old as the news of it, and the world holds two
+//! new columns (the armies of a province and of a country), their frames and the
+//! AI tables. That moved every value below, on purpose. The values until then,
+//! after a hundred years: seed 1 `0xdf1b_9101_25b9_2755`, seed 2
+//! `0x6ee9_3291_9f04_c78a`.
 
 mod common;
 
@@ -32,26 +53,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0xab25_ab39_ea8d_a1b3;
+const GOLDEN_SEED_1: u64 = 0xadb5_49b0_2d76_901d;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0x6068_38b9_5ce1_5499;
+const GOLDEN_SEED_2: u64 = 0xb9eb_8f36_85da_58b4;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0x8160_b27e_4f4c_2e51),
-    (10, 0x499c_0807_d424_5c31),
-    (50, 0x8ad2_cc99_f6f0_53ab),
-    (100, 0xab25_ab39_ea8d_a1b3),
+    (1, 0xcd1b_fef4_62d1_54d6),
+    (10, 0x9f8a_0621_af68_f2bb),
+    (50, 0x5378_9f06_5a60_bd8a),
+    (100, 0xadb5_49b0_2d76_901d),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x8e1d_f648_deee_9724),
-    (10, 0xa8f1_7203_a8b9_3fa3),
-    (50, 0x3c70_7781_e23f_917e),
-    (100, 0x6068_38b9_5ce1_5499),
+    (1, 0x066d_9773_8966_61e5),
+    (10, 0x4ee1_b7c0_9be9_8633),
+    (50, 0xcb33_d8a1_7cbc_6197),
+    (100, 0xb9eb_8f36_85da_58b4),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {
@@ -203,9 +224,12 @@ fn table_hashes_are_stable_between_runs() {
     assert_eq!(
         names,
         [
+            "ai_goal",
+            "ai_memory",
             "army",
             "cooldown",
             "country",
+            "country_frames",
             "event_history",
             "group",
             "group_member",
@@ -213,6 +237,7 @@ fn table_hashes_are_stable_between_runs() {
             "pending_choice",
             "process",
             "province",
+            "province_frames",
             "template_origin"
         ]
     );

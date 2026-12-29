@@ -53,7 +53,7 @@ expression: value
       "end_tick": 10,
       "file": "<tmp>/run.prva",
       "game_id": "test-game",
-      "hash": "0x0476d5ac55b0b9fa",
+      "hash": "0x8a7010c5a391c979",
       "kind": "save",
       "start_tick": 10,
       "tick": 10

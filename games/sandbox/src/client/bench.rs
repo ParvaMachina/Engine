@@ -63,6 +63,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use parva_app::{App, CpuPhases, FrameCx, FrameTimes, WindowFacts};
 use parva_gfx::{GpuFrameTime, MAX_TIMED_PASSES, StampTally};
+use parva_map::ProvinceId;
 use parva_map_render::{FrameStats, PALETTE_SIDE};
 use parva_platform::InputEvent;
 
@@ -72,6 +73,7 @@ use super::panels::country_table;
 use super::{
     ClientMode, ClientOptions, SandboxClient, Script, app_config, level_speed, new_game, new_panels,
 };
+use crate::sim::tables::CountryTable;
 
 /// The worst work time that passes, in milliseconds (ADR-023).
 pub const GATE_MS: f64 = 8.0;
@@ -539,6 +541,17 @@ struct CpuRecord {
     submitted_ns: Option<u128>,
 }
 
+/// The capital of the country the player plays.
+fn player_capital(client: &SandboxClient, cx: &FrameCx<'_>) -> Option<ProvinceId> {
+    let row = cx
+        .host
+        .latest()
+        .snapshot
+        .table::<CountryTable>()?
+        .get_capital(client.player()?)?;
+    SandboxClient::province_at_row(cx, row.index())
+}
+
 impl BenchScript {
     /// A script that measures `frames` frames after the warm-up, with the diagnostic `switches`.
     pub fn new(frames: u64, switches: BenchSwitches) -> BenchScript {
@@ -609,7 +622,11 @@ impl BenchScript {
         }
         if frame.is_multiple_of(90) && !self.land.is_empty() {
             let index = usize::try_from(frame / 90 * 7919).unwrap_or(0) % self.land.len();
-            client.select(cx, Some(self.land[index]));
+            // Only the player's own tax efficiency has sources to explain (ADR-031): while the
+            // pointer is to open them, the player's capital is the province shown.
+            let explained = (frame..frame + 90).any(|at| at % 240 == 100);
+            let capital = explained.then(|| player_capital(client, cx)).flatten();
+            client.select(cx, Some(capital.unwrap_or(self.land[index])));
             self.pending.selected = true;
         }
 

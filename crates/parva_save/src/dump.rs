@@ -11,7 +11,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::cell::{CellType, Scalar};
-use crate::container::{Container, Count, VALUES_PER_COLUMN, VALUES_PER_EVENT};
+use crate::container::{Container, Count, VALUES_PER_COLUMN, VALUES_PER_EVENT, VALUES_PER_REFUSAL};
 use crate::doc::{count_content_ids, read_content_ids};
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
@@ -20,7 +20,7 @@ use crate::limits::Limits;
 use crate::replay::{ReplayStart, decode_replay_with};
 use crate::scope::{count_scope_tables, read_scope_columns};
 use crate::section::names;
-use crate::state::{TableMetaPayload, check_shape, read_events, read_sim_state};
+use crate::state::{TableMetaPayload, check_shape, declared_events, read_events, read_sim_state};
 
 const FX_SCALE: i64 = 10_000;
 
@@ -134,12 +134,10 @@ fn dump_save(container: &Container) -> Result<Value, SaveError> {
         "tables": tables,
     });
     if reader.has(names::EVENTS) {
-        // The queue's length is the second word; charge it before the section
+        // The events are charged by the number the section declares, before it
         // is read.
-        if let Some(prefix) = reader.prefix(names::EVENTS)
-            && let Some(count) = prefix.last_chunk()
-        {
-            reader.charge(u64::from_le_bytes(*count).saturating_mul(VALUES_PER_EVENT))?;
+        if let Some(count) = declared_events(&reader, container.limits())? {
+            reader.charge(count.saturating_mul(VALUES_PER_EVENT))?;
         }
         let events = read_events(&reader, container.limits())?;
         reader.charge_bytes(events.iter().map(|e| e.payload.len() as u64).sum())?;
@@ -271,6 +269,12 @@ fn scalar_value(scalar: Scalar, cell: &[u8]) -> Value {
 fn dump_replay(container: &Container) -> Result<Value, SaveError> {
     let reader = container.dump_reader();
     let replay = decode_replay_with(container, &reader)?;
+    let refused = replay
+        .commands
+        .iter()
+        .filter(|command| matches!(command.outcome, ReplayOutcomeRef::Rejected(_)))
+        .count();
+    reader.charge((refused as u64).saturating_mul(VALUES_PER_REFUSAL))?;
     reader.charge_bytes(replay.commands.iter().map(|c| c.payload.len() as u64).sum())?;
     let start = match &replay.start {
         ReplayStart::Save(bytes) => json!({ "save_bytes": bytes.len() }),

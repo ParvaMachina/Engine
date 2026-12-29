@@ -21,12 +21,20 @@
 //! - [`diff()`]: the cells that differ between two worlds, found by descending the Merkle tree;
 //! - [`World::dirty_chunks`], [`AnyColumn::chunk_hash`]: the chunk hashes and dirty flags behind them.
 //!
+//! - [`knowledge`]: what an actor knows, as opposed to what is (ADR-031): frames of
+//!   the `#[observed]` columns in an ordinary table, [`Known`] values with their
+//!   age, [`ActorView`] and [`PlayerView`], which have no way to a table.
+//!
 //! On top of storage sit the tick and the ways to drive it (ADR-009, ADR-011):
 //!
 //! - [`Sim`] / [`SimBuilder`]: the deterministic tick loop (commands, scheduled
 //!   events, Observe -> Decide -> Apply systems, invariants, tick hash);
 //! - [`SystemSpec`], [`Access`], [`Schedule`]: systems with declared read/write
 //!   sets and daily/monthly/yearly frequencies, optionally staggered by entity;
+//!   a decide system may run row by row ([`SystemSpec::decide_each`]), each row
+//!   with its own output, [`WorkBudget`] and command limit, so that a failing
+//!   row loses only its own, and [`Sim::counters`] says what every system
+//!   decided;
 //! - [`Command`], [`Denial`], [`CommandLog`]: the only way to change state from
 //!   outside, validated twice and replayable; a decide system asks for commands
 //!   too ([`EffectSink::command`]) and they take the same road, one boundary later;
@@ -65,7 +73,8 @@
 //!
 //! - [`attribution`]: who wrote each cell last ([`Sim::last_writer`]);
 //! - [`causality`]: a ring of what every command and event subscriber decided,
-//!   with the whole denial of a refusal ([`CausalityLog`]);
+//!   with the whole denial of a refusal, and one of what every row of a row
+//!   system decided ([`CausalityLog`]);
 //! - [`shuffle`]: effects and exclusive systems in a random order that keeps the
 //!   declared conflicts ([`Shuffle`]), to find a dependence the declarations miss;
 //! - [`verify`]: every cache recomputed from scratch and compared ([`Verifiable`]);
@@ -98,6 +107,7 @@ pub mod hash;
 pub mod history;
 pub mod id;
 pub mod invariant;
+pub mod knowledge;
 pub mod log;
 pub mod notify;
 pub mod observe;
@@ -135,16 +145,17 @@ pub use calendar::{
     UniformCalendar,
 };
 pub use causality::{
-    CausalityLog, CommandDecision, DEFAULT_CAUSALITY_CAPACITY, Decision, DecisionOutcome,
-    DecisionRecord, EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY,
+    AiDecision, AiOrder, AiOutcome, AiRecord, CausalityLog, ChosenOption, CommandDecision,
+    DEFAULT_CAUSALITY_CAPACITY, Decision, DecisionNote, DecisionOutcome, DecisionRecord,
+    EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY,
 };
 pub use column::{
     AnyColumn, Cell, Column, ColumnWriter, DEFAULT_CHUNK_SHIFT, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT,
 };
 pub use command::{
     ByteReader, CONTENT_SWAP_KIND, Command, CommandRegistry, CommandRegistryError, CommandTicket,
-    DecodeError, Denial, DenialValue, DynCommand, ENGINE_ISSUER, Issuer, SubmitError,
-    content_swap_payload, parse_content_swap_payload,
+    DecodeError, Denial, DenialValue, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer,
+    IssuerMapFn, SubmitError, content_swap_payload, parse_content_swap_payload,
 };
 pub use diff::{CellChange, Change, WorldDiff, diff};
 pub use effect::{ApplyCtx, Effect, EffectSink, Probe, RngCoord};
@@ -162,14 +173,20 @@ pub use history::{
 };
 pub use id::RowId;
 pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
+pub use knowledge::{
+    ActorView, ColumnKey, FRAME_COUNT, FRAME_INTERVAL, FromCellValue, KnowledgeError,
+    KnowledgePolicy, KnowledgeView, Known, Observed, ObservedColumn, Observer, PlayerView,
+    RelationKey, Source, TruthView, ViewCell, ensure_frames, knowledge_system,
+};
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 pub use notify::{AnyRowId, Notification, NotificationBatch};
 pub use observe::{
     Boundary, ChunkHashes, ChunkIdentities, DirtyChunk, IndexMemory, LogMemory, QueueMemory,
-    SimMemory, Stage, SystemSpan, TableMemory, TickObserver, TickPhase, WorldMemory,
+    SimMemory, Stage, SystemCounters, SystemSpan, TableMemory, TickObserver, TickPhase,
+    WorldMemory,
 };
 pub use pair::{PairError, PairIndex};
-pub use parallel::{MAX_THREADS, ThreadsError};
+pub use parallel::{MAX_THREADS, ThreadsError, WORKER_THREAD_PREFIX};
 pub use parva_det::{ByteSink, CanonWriter, Fx};
 pub use parva_table_derive::Table;
 pub use payload::{
@@ -197,8 +214,10 @@ pub use restore::{ColumnParts, RestoreError, TableParts};
 pub use schedule::{Frequency, Schedule, ScheduleError, Slice};
 pub use shuffle::Shuffle;
 pub use system::{
-    Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, ExclusiveFn, Phase,
-    RegisteredSystem, RegistryError, SystemError, SystemRegistry, SystemSpec, TableAccessError,
+    Access, AccessConflict, AccessError, AccessMode, DecideCtx, DecideFn, DecideRowFn, ExclusiveFn,
+    LiveRows, Phase, ROW_COMMAND_LIMIT, ROW_FAILED_NOTIFICATION, ROW_FAILED_NOTIFICATION_LIMIT,
+    RegisteredSystem, RegistryError, RowFailure, SystemError, SystemKey, SystemRegistry,
+    SystemSpec, TableAccessError, WorkBudget,
 };
 pub use table::{AnyTable, RelationIndex, Table};
 pub use tag::{RawRef, RowRefColumn, TableTag, TagReader, TagSource, TaggedRow};

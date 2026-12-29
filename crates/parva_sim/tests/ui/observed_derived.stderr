@@ -1,0 +1,5 @@
+error: an `#[observed]` column must be authoritative state: framing a `#[derived]` or `#[save(skip)]` column would make the saved frames depend on a value that is not saved
+ --> tests/ui/observed_derived.rs:8:5
+  |
+8 |     income: u32,
+  |     ^^^^^^

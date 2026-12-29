@@ -250,7 +250,7 @@ fn a_capital_that_is_not_on_the_map_stops_the_run_before_it_starts() {
         r#"
         { "kind": "country", "id": "xyz",
           "data": { "name": "country.xyz.name", "capital": "xyz_nowhere", "treasury": 1,
-                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true, "profile": "balanced" } }
         "#,
     );
     let out = with_base(&extra, &["run", "--headless", "--years", "1"]);
@@ -281,7 +281,9 @@ fn bench_times_every_system_of_the_game() {
         "diplomacy",
         "events.pulse",
         "events.ai_choice",
+        "ai.strategy",
         "ai",
+        "summaries",
     ] {
         assert!(names.contains(&name), "{name} is not timed: {names:?}");
     }
@@ -312,7 +314,7 @@ fn validate_refuses_a_capital_that_is_not_on_the_map() {
         r#"
         { "kind": "country", "id": "xyz",
           "data": { "name": "country.xyz.name", "capital": "xyz_nowhere", "treasury": 1,
-                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true, "profile": "balanced" } }
         "#,
     );
     let findings = setup_findings(&extra);
@@ -344,7 +346,7 @@ fn validate_refuses_the_capital_of_another_country() {
         r#"
         { "kind": "country", "id": "xyz",
           "data": { "name": "country.xyz.name", "capital": "ita_roma", "treasury": 1,
-                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true, "profile": "balanced" } }
         "#,
     );
     let findings = setup_findings(&extra);
@@ -374,7 +376,7 @@ fn validate_refuses_an_id_that_is_not_a_tag_and_an_event_that_writes_what_it_may
         r#"
         { "kind": "country", "id": "toolong",
           "data": { "name": "country.toolong.name", "capital": "toolong_nowhere", "treasury": 1,
-                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true, "profile": "balanced" } }
         "#,
     );
     translate(&bad_tag, &["country-toolong-name"]);
@@ -412,10 +414,10 @@ fn every_mistake_is_reported_not_only_the_first() {
         r#"
         { "kind": "country", "id": "aaa",
           "data": { "name": "country.aaa.name", "capital": "aaa_nowhere", "treasury": 1,
-                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } },
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true, "profile": "balanced" } },
         { "kind": "country", "id": "bbb",
           "data": { "name": "country.bbb.name", "capital": "fra_paris", "treasury": 1,
-                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true } }
+                    "tax_permille": 100, "armies": 1, "army_strength": 10, "ai": true, "profile": "balanced" } }
         "#,
     );
     translate(&extra, &["country-aaa-name", "country-bbb-name"]);

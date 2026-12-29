@@ -13,6 +13,7 @@ ParvaMachina Engine is a Rust game engine for developers who build grand strateg
 What exists today:
 
 - **Simulation:** column tables with copy-on-write snapshots, an incremental world hash, a deterministic tick with commands, events and declared system access; timed processes, action preview and save migration. No floating point, no unordered collections, identical results on Windows, macOS and Linux (checked in CI by golden hashes).
+- **Knowledge and AI:** actors, computer and player alike, read the world as delayed news; an AI framework whose characters are content decides on that, and `explain --actor` shows why.
 - **Rules and content:** a small typed expression language with explainable results, events and choices as content, JSONC content in layers (base plus mods) with schemas generated from Rust types and precise diagnostics, and rule tests.
 - **Saves and replays:** a versioned, checksummed container, replay verification and `bisect`, which finds the first tick where two builds disagree and, with a trace or a second replay, the tables, columns, rows or cells.
 - **Maps:** an offline baker and a runtime reader with a province graph, regions, terrain and weighted pathfinding.

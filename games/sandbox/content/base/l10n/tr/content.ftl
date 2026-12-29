@@ -56,3 +56,6 @@ event-peasant_demands-concede = Kabul et
 event-peasant_demands-suppress = Bastır
 event-uprising-title = Ayaklanma
 event-uprising-body = { $country } köylüleri bastırılınca ayaklandı.
+
+## Notices of the engine
+engine-row_failed = { $system } sistemi bir ülkenin turunu atladı: { $reason }

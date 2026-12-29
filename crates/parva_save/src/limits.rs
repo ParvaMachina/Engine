@@ -40,6 +40,11 @@ pub struct Limits {
     /// under 200 MB; payloads come on top of that and are bounded by the
     /// length of the section (`max_section_len`), not by this ceiling.
     pub max_events: u64,
+    /// Most issuer marks a save may carry: one for each issuer whose commands
+    /// the world has applied. A mark takes two bytes of the file and many times
+    /// that in memory, so this is much lower than the row ceiling; a world with
+    /// more issuers cannot be saved.
+    pub max_issuer_marks: u64,
     /// Largest event sequence counter a save may carry (a sanity ceiling: the
     /// counter only grows, one per event ever scheduled).
     pub max_event_seq: u64,
@@ -52,7 +57,9 @@ pub struct Limits {
     /// Longest bookkeeping section (a table's column declarations, replay
     /// settings), in bytes. These are tiny in any real save.
     pub max_meta_len: u64,
-    /// Most cells (values) a JSON dump may build, over all tables.
+    /// Most cells (values) a JSON dump may build, over all tables, ids, queued
+    /// events, commands and tick hashes. An event or a command is an object and
+    /// costs 64, a refused command 112, a tick hash 50.
     pub max_dump_cells: u64,
 }
 
@@ -97,6 +104,7 @@ impl Default for Limits {
             // `parva_content::limits::MAX_DEFINITIONS`.
             max_list_names: 1 << 18,
             max_events: 1 << 20,
+            max_issuer_marks: 1 << 16,
             max_event_seq: 1 << 62,
             max_records: 1 << 24,
             // A swap is a development-time content reload.

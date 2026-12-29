@@ -1,0 +1,545 @@
+---
+source: crates/parva_cli/tests/cli_json.rs
+expression: value
+---
+{
+  "command": "explain",
+  "error": null,
+  "ok": true,
+  "result": {
+    "explanation": {
+      "actor": "0:0",
+      "decided_tick": 5,
+      "decisions": [
+        {
+          "chosen": [
+            {
+              "name": "water",
+              "score": "110",
+              "target": "bed 0:0"
+            },
+            {
+              "name": "water",
+              "score": "110",
+              "target": "bed 6:0"
+            }
+          ],
+          "considered": 9,
+          "failure": null,
+          "nodes": 0,
+          "orders": [
+            {
+              "command": "garden.water",
+              "denial": null,
+              "issuer": 0,
+              "outcome": "applied",
+              "tick": 6
+            },
+            {
+              "command": "garden.water",
+              "denial": null,
+              "issuer": 0,
+              "outcome": "applied",
+              "tick": 6
+            }
+          ],
+          "outcome": "acted",
+          "routes": 2,
+          "scored": 8,
+          "system": "ai.operation",
+          "truncated": true,
+          "turns": [
+            {
+              "budget": {
+                "candidates": 9,
+                "nodes": 0,
+                "orders": 2,
+                "routes": 2
+              },
+              "chosen": [
+                {
+                  "condition": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "actor.water",
+                        "value": "2"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "1",
+                        "value": "1"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "actor.water >= 1",
+                    "value": "true"
+                  },
+                  "features": [
+                    {
+                      "name": "dryness",
+                      "value": "100"
+                    }
+                  ],
+                  "knowledge": [
+                    {
+                      "age": 0,
+                      "column": "gardener.water",
+                      "row": 0,
+                      "source": "live",
+                      "value": "2"
+                    }
+                  ],
+                  "name": "water",
+                  "orders": [
+                    {
+                      "command": "garden.water",
+                      "denial": null,
+                      "issuer": 0,
+                      "outcome": "applied",
+                      "tick": 6
+                    }
+                  ],
+                  "rank": 1,
+                  "retry_at": null,
+                  "score": "110",
+                  "target": "bed 0:0",
+                  "tree": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "sense.dryness",
+                        "value": "100"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "10",
+                        "value": "10"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "sense.dryness + 10",
+                    "value": "110"
+                  },
+                  "verdict": "chosen",
+                  "weight": 100
+                },
+                {
+                  "condition": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "actor.water",
+                        "value": "2"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "1",
+                        "value": "1"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "actor.water >= 1",
+                    "value": "true"
+                  },
+                  "features": [
+                    {
+                      "name": "dryness",
+                      "value": "100"
+                    }
+                  ],
+                  "knowledge": [
+                    {
+                      "age": 0,
+                      "column": "gardener.water",
+                      "row": 0,
+                      "source": "live",
+                      "value": "2"
+                    }
+                  ],
+                  "name": "water",
+                  "orders": [
+                    {
+                      "command": "garden.water",
+                      "denial": null,
+                      "issuer": 0,
+                      "outcome": "applied",
+                      "tick": 6
+                    }
+                  ],
+                  "rank": 2,
+                  "retry_at": null,
+                  "score": "110",
+                  "target": "bed 6:0",
+                  "tree": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "sense.dryness",
+                        "value": "100"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "10",
+                        "value": "10"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "sense.dryness + 10",
+                    "value": "110"
+                  },
+                  "verdict": "chosen",
+                  "weight": 100
+                }
+              ],
+              "eliminated": [
+                {
+                  "condition": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "actor.water",
+                        "value": "2"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "1",
+                        "value": "1"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "actor.water >= 1",
+                    "value": "true"
+                  },
+                  "features": [
+                    {
+                      "name": "dryness",
+                      "value": "93"
+                    }
+                  ],
+                  "knowledge": [
+                    {
+                      "age": 0,
+                      "column": "gardener.water",
+                      "row": 0,
+                      "source": "live",
+                      "value": "2"
+                    }
+                  ],
+                  "name": "water",
+                  "orders": [],
+                  "rank": 3,
+                  "retry_at": null,
+                  "score": "103",
+                  "target": "bed 11:0",
+                  "tree": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "sense.dryness",
+                        "value": "93"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "10",
+                        "value": "10"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "sense.dryness + 10",
+                    "value": "103"
+                  },
+                  "verdict": "declined",
+                  "weight": 100
+                },
+                {
+                  "condition": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "actor.water",
+                        "value": "2"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "1",
+                        "value": "1"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "actor.water >= 1",
+                    "value": "true"
+                  },
+                  "features": [
+                    {
+                      "name": "dryness",
+                      "value": "89"
+                    }
+                  ],
+                  "knowledge": [
+                    {
+                      "age": 0,
+                      "column": "gardener.water",
+                      "row": 0,
+                      "source": "live",
+                      "value": "2"
+                    }
+                  ],
+                  "name": "water",
+                  "orders": [],
+                  "rank": 4,
+                  "retry_at": null,
+                  "score": "99",
+                  "target": "bed 3:0",
+                  "tree": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "sense.dryness",
+                        "value": "89"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "10",
+                        "value": "10"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "sense.dryness + 10",
+                    "value": "99"
+                  },
+                  "verdict": "declined",
+                  "weight": 100
+                },
+                {
+                  "condition": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "actor.water",
+                        "value": "2"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "1",
+                        "value": "1"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "actor.water >= 1",
+                    "value": "true"
+                  },
+                  "features": [
+                    {
+                      "name": "dryness",
+                      "value": "67"
+                    }
+                  ],
+                  "knowledge": [
+                    {
+                      "age": 0,
+                      "column": "gardener.water",
+                      "row": 0,
+                      "source": "live",
+                      "value": "2"
+                    }
+                  ],
+                  "name": "water",
+                  "orders": [],
+                  "rank": 5,
+                  "retry_at": null,
+                  "score": "77",
+                  "target": "bed 9:0",
+                  "tree": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "sense.dryness",
+                        "value": "67"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "10",
+                        "value": "10"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "sense.dryness + 10",
+                    "value": "77"
+                  },
+                  "verdict": "declined",
+                  "weight": 100
+                },
+                {
+                  "condition": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "actor.water",
+                        "value": "2"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "1",
+                        "value": "1"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "actor.water >= 1",
+                    "value": "true"
+                  },
+                  "features": [
+                    {
+                      "name": "dryness",
+                      "value": "63"
+                    }
+                  ],
+                  "knowledge": [
+                    {
+                      "age": 0,
+                      "column": "gardener.water",
+                      "row": 0,
+                      "source": "live",
+                      "value": "2"
+                    }
+                  ],
+                  "name": "water",
+                  "orders": [],
+                  "rank": 6,
+                  "retry_at": null,
+                  "score": "73",
+                  "target": "bed 1:0",
+                  "tree": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "sense.dryness",
+                        "value": "63"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "10",
+                        "value": "10"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "sense.dryness + 10",
+                    "value": "73"
+                  },
+                  "verdict": "declined",
+                  "weight": 100
+                },
+                {
+                  "condition": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "actor.water",
+                        "value": "2"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "1",
+                        "value": "1"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "actor.water >= 1",
+                    "value": "true"
+                  },
+                  "features": [
+                    {
+                      "name": "dryness",
+                      "value": "52"
+                    }
+                  ],
+                  "knowledge": [
+                    {
+                      "age": 0,
+                      "column": "gardener.water",
+                      "row": 0,
+                      "source": "live",
+                      "value": "2"
+                    }
+                  ],
+                  "name": "water",
+                  "orders": [],
+                  "rank": 7,
+                  "retry_at": null,
+                  "score": "62",
+                  "target": "bed 4:0",
+                  "tree": {
+                    "children": [
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "sense.dryness",
+                        "value": "52"
+                      },
+                      {
+                        "children": [],
+                        "kind": "expr",
+                        "text": "10",
+                        "value": "10"
+                      }
+                    ],
+                    "kind": "expr",
+                    "text": "sense.dryness + 10",
+                    "value": "62"
+                  },
+                  "verdict": "declined",
+                  "weight": 100
+                }
+              ],
+              "eliminated_omitted": 2,
+              "truncated": true,
+              "turn": "operation"
+            }
+          ],
+          "work": 0
+        }
+      ],
+      "dropped": 0,
+      "row": 0,
+      "table": "gardener",
+      "target": "actor"
+    },
+    "state": {
+      "date": "0001-01-08",
+      "end_tick": 48,
+      "file": "<tmp>/garden.prvr",
+      "game_id": "garden-game",
+      "hash": "0xd24d054b247de354",
+      "kind": "replay",
+      "start_tick": 0,
+      "tick": 7
+    }
+  },
+  "schema_version": 1
+}

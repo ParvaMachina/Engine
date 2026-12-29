@@ -9,12 +9,12 @@ use parva_save::replay::{
 use parva_save::{CommandLane, DerivedLane};
 use parva_save::{
     ContainerKind, Expect, Header, Limits, Replay, ReplayError, ReplayOutcome, ReplayOutcomeRef,
-    ReplayStart, SaveError, SaveOptions, decode_replay, encode_replay, encode_sim, load_save,
-    read_replay_file, verify_replay, write_replay_file,
+    ReplayStart, SaveError, SaveOptions, SystemNaming, decode_replay, encode_replay, encode_sim,
+    load_save, read_replay_file, verify_replay, write_replay_file,
 };
 use parva_sim::{
     Access, CommandOutcome, CommandSource, ContentSwap, DecideCtx, EffectSink, Fx, Issuer,
-    Resource, Schedule, Sim, SimBuilder, SystemError, SystemSpec,
+    Resource, Schedule, Sim, SimBuilder, SystemError, SystemKey, SystemSpec,
 };
 
 use common::*;
@@ -439,11 +439,13 @@ fn the_dump_does_not_charge_its_budget_for_the_embedded_start_save() {
     let replay = Replay::record(&leg, identity(), ReplayStart::Save(save.clone()), 400, 100);
     let bytes = encode_replay(&replay, &SaveOptions::default()).unwrap();
 
-    // The embedded save alone would cost more than the whole budget if it were
-    // rendered; the dump prints only its length, so it must not be charged.
-    let budget = 100;
+    // The budget covers what the dump prints, two tick hashes among it, but not
+    // the embedded save on top: only its length is printed, so it must not be
+    // charged.
+    assert_eq!(replay.tick_hashes.len(), 2);
+    let budget = 200;
     assert!(
-        save.len() as u64 / 16 > budget,
+        2 * 50 + save.len() as u64 / 16 > budget,
         "the embedded save must cost more than the budget: {} bytes",
         save.len()
     );
@@ -482,7 +484,23 @@ fn ask_gifts(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemErro
 const ASKING_SYSTEM: u32 = 4;
 
 fn asking_sim() -> Sim {
+    asking_sim_with(false)
+}
+
+/// [`asking_sim`], with a system that does nothing registered before `ask_gifts`
+/// when `idle`.
+fn asking_sim_with(idle: bool) -> Sim {
     let mut builder = full_builder(SEED);
+    if idle {
+        builder
+            .add_system(SystemSpec::decide(
+                "idle",
+                Schedule::daily(),
+                Access::new(),
+                |_, _| Ok(()),
+            ))
+            .unwrap();
+    }
     builder
         .add_system(SystemSpec::decide(
             "ask_gifts",
@@ -530,8 +548,10 @@ fn a_replay_keeps_internal_commands_apart_and_derives_them_again() {
         replay
             .derived
             .iter()
-            .all(|derived| derived.system == ASKING_SYSTEM)
+            .all(|derived| derived.system == SystemKey::of("ask_gifts").0),
+        "the system is named by its key"
     );
+    assert_eq!(replay.derived_naming, SystemNaming::Key);
     // None of them is fed: the external list has the script's commands only.
     assert!(
         replay.commands.iter().all(|command| command.issuer != 3),
@@ -589,6 +609,92 @@ fn a_derived_command_that_ran_differently_is_a_mismatch() {
     assert!(matches!(
         verify_replay(&mut asking_sim(), &other_system).unwrap_err(),
         ReplayError::CommandMismatch { index } if index == external
+    ));
+}
+
+#[test]
+fn a_system_added_before_the_asking_one_leaves_the_derived_lane_alone() {
+    let replay = recorded_with_internal_commands();
+    let mut moved = asking_sim_with(true);
+    let asker = moved
+        .systems()
+        .by_key(SystemKey::of("ask_gifts"))
+        .expect("the system is registered")
+        .id();
+    assert_eq!(asker, ASKING_SYSTEM + 1, "it moved");
+    let report = verify_replay(&mut moved, &replay).expect("the replay reproduces");
+    assert_eq!(report.derived_commands, replay.derived.len() as u64);
+}
+
+/// The replay as a build before the keys wrote it: registration indexes.
+fn named_by_index(mut replay: Replay) -> Replay {
+    let mut derived = replay.derived.to_vec();
+    for command in &mut derived {
+        command.system = ASKING_SYSTEM;
+    }
+    replay.derived = derived.into();
+    replay.derived_naming = SystemNaming::RegistrationIndex;
+    replay
+}
+
+/// Re-encodes a replay container with the schema version of one section changed.
+fn with_section_version(bytes: &[u8], name: &str, version: u16) -> Vec<u8> {
+    use parva_save::{Codec, Container, Section, encode_container};
+    let limits = Limits::default();
+    let container = Container::parse(bytes.to_vec(), ContainerKind::Replay, &limits).unwrap();
+    let header = container.header().clone();
+    let sections = header
+        .sections
+        .iter()
+        .map(|entry| {
+            let payload = container.reader().bytes(&entry.name, u64::MAX).unwrap();
+            let mut section = Section::new(entry.name.clone(), Codec::Zstd, payload);
+            section.schema_version = if entry.name == name {
+                version
+            } else {
+                entry.schema_version
+            };
+            section
+        })
+        .collect();
+    encode_container(header, sections, &limits).unwrap()
+}
+
+#[test]
+fn the_derived_section_says_how_it_names_the_system() {
+    let version_of = |bytes: &[u8]| {
+        parva_save::container::Container::parse(
+            bytes.to_vec(),
+            ContainerKind::Replay,
+            &Limits::default(),
+        )
+        .unwrap()
+        .header()
+        .section("replay/derived")
+        .expect("the section")
+        .schema_version
+    };
+    let keyed = recorded_with_internal_commands();
+    let bytes = encode_replay(&keyed, &SaveOptions::default()).unwrap();
+    assert_eq!(version_of(&bytes), 2);
+    assert!(matches!(
+        decode_replay(
+            with_section_version(&bytes, "replay/derived", 3),
+            &Limits::default()
+        ),
+        Err(SaveError::UnsupportedVersion { found: 3, .. })
+    ));
+
+    // An older file holds indexes, is read as such and is written back as such.
+    let old = named_by_index(keyed);
+    let bytes = encode_replay(&old, &SaveOptions::default()).unwrap();
+    assert_eq!(version_of(&bytes), 1);
+    let decoded = decode_replay(bytes, &Limits::default()).unwrap();
+    assert_eq!(decoded, old);
+    verify_replay(&mut asking_sim(), &decoded).expect("its own systems reproduce it");
+    assert!(matches!(
+        verify_replay(&mut asking_sim_with(true), &decoded).unwrap_err(),
+        ReplayError::CommandMismatch { index } if index == decoded.commands.len()
     ));
 }
 

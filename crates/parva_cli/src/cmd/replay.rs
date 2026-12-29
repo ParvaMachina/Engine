@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::playback::{ReplaySwaps, swap_error};
+use super::run::{RowFailuresOut, render_row_failures, row_failures};
 use super::state::check_playable;
 use super::{
     ContentArgs, ContentInfo, GameInfo, ThreadsArgs, hash, hex32, load_content, path_text,
@@ -102,24 +103,29 @@ pub struct ReplayResult {
     pub final_hash: Option<String>,
     /// Where it diverged, when it did.
     pub divergence: Option<DivergenceOut>,
+    /// The row systems with rows that failed while the replay was played, up
+    /// to where it ended; empty when none did.
+    pub row_failures: Vec<RowFailuresOut>,
 }
 
 impl Render for ReplayResult {
     fn text(&self) -> String {
-        if let Some(divergence) = &self.divergence {
-            return format!(
+        let mut text = match &self.divergence {
+            Some(divergence) => format!(
                 "{} diverged at tick {}: recorded {}, got {}",
                 self.file, divergence.tick, divergence.expected_hash, divergence.actual_hash
-            );
-        }
-        format!(
-            "{}: {} tick(s) reproduced ({} hashes, {} commands), final hash {}",
-            self.file,
-            self.ticks_run,
-            self.hashes_checked,
-            self.commands_replayed,
-            self.final_hash.as_deref().unwrap_or("-"),
-        )
+            ),
+            None => format!(
+                "{}: {} tick(s) reproduced ({} hashes, {} commands), final hash {}",
+                self.file,
+                self.ticks_run,
+                self.hashes_checked,
+                self.commands_replayed,
+                self.final_hash.as_deref().unwrap_or("-"),
+            ),
+        };
+        render_row_failures(&self.row_failures, &mut text);
+        text
     }
 }
 
@@ -227,6 +233,7 @@ pub(crate) fn prepare(
                 |error| {
                     let code = match error {
                         SaveError::MissingContentId { .. } => codes::SAVE_MISSING_CONTENT,
+                        SaveError::UnmappableCommand { .. } => codes::SAVE_UNMAPPABLE_COMMAND,
                         _ => codes::SAVE_INVALID,
                     };
                     CliError::new(
@@ -241,7 +248,15 @@ pub(crate) fn prepare(
                     save.resume.seed,
                     SimStart::Loaded { world: save.world },
                 )
-                .map_err(|error| setup_error(&error))?;
+                // A game refuses the size of a table as the loader does: the
+                // file is at fault, not the game.
+                .map_err(|error| match error.downcast_ref::<SaveError>() {
+                    Some(error @ SaveError::RowCount { .. }) => CliError::new(
+                        codes::SAVE_INVALID,
+                        format!("{}: the embedded save: {error}", file.display()),
+                    ),
+                    _ => setup_error(&error),
+                })?;
             save.resume.apply_to(&mut sim);
             sim
         }
@@ -300,12 +315,19 @@ pub fn run(game: &dyn Game, args: &ReplayArgs) -> Done<ReplayResult> {
         content_swaps: 0,
         final_hash: None,
         divergence: None,
+        row_failures: Vec::new(),
     };
     let replay = &prepared.replay;
     let mut swaps = ReplaySwaps::new(game);
-    let verified = match catch_sim(&mut prepared.sim, |sim| {
+    let verified = catch_sim(&mut prepared.sim, |sim| {
         verify_replay_with(sim, replay, &mut swaps)
-    }) {
+    });
+    // However the replay ended, these are the rows that failed until then.
+    let base = ReplayResult {
+        row_failures: row_failures(&prepared.sim),
+        ..base
+    };
+    let verified = match verified {
         Ok(verified) => verified,
         Err(panic) => return Done::failed_with(base, panic),
     };

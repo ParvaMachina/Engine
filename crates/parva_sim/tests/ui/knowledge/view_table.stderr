@@ -1,0 +1,11 @@
+error[E0599]: no method named `table` found for reference `&ActorView<'_>` in the current scope
+  --> tests/ui/knowledge/view_table.rs:13:18
+   |
+13 |     let _ = view.table::<NationTable>();
+   |                  ^^^^^ method not found in `&ActorView<'_>`
+
+error[E0599]: no method named `table` found for reference `&PlayerView<'_>` in the current scope
+  --> tests/ui/knowledge/view_table.rs:17:18
+   |
+17 |     let _ = view.table::<NationTable>();
+   |                  ^^^^^ method not found in `&PlayerView<'_>`

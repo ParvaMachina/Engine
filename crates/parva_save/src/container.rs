@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::marker::PhantomData;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -205,14 +206,25 @@ impl Container {
     }
 }
 
-/// JSON values a dump builds per queued event (the object and its fields).
-pub(crate) const VALUES_PER_EVENT: u64 = 6;
+/// What a queued event costs the budget of a dump. It is an object with a key of
+/// its own for each of its five fields, which in memory takes what some fifty
+/// plain cells take (measured 1.7 KB), so it is charged as much more than the
+/// values it holds.
+pub(crate) const VALUES_PER_EVENT: u64 = 64;
 /// JSON values a dump builds per issuer mark.
 pub(crate) const VALUES_PER_MARK: u64 = 3;
-/// JSON values a dump builds per replay command.
+/// JSON values a dump builds per replay command it decodes and does not print:
+/// the derived commands, the content swaps and the embedded contents.
 pub(crate) const VALUES_PER_COMMAND: u64 = 8;
-/// JSON values a dump builds per replay tick hash.
-pub(crate) const VALUES_PER_HASH: u64 = 3;
+/// What a command the dump prints costs its budget: as a queued event, it is an
+/// object with keys of its own (measured 1.8 KB).
+pub(crate) const VALUES_PER_LISTED_COMMAND: u64 = 64;
+/// What a printed command that was refused costs on top: its outcome is an
+/// object of its own (measured 3 KB for the whole command).
+pub(crate) const VALUES_PER_REFUSAL: u64 = 48;
+/// What a tick hash costs a dump: it is an object too, with two keys (measured
+/// 1.5 KB).
+pub(crate) const VALUES_PER_HASH: u64 = 50;
 /// JSON values a dump builds per column declaration of a table.
 pub(crate) const VALUES_PER_COLUMN: u64 = 6;
 
@@ -246,7 +258,7 @@ const DUMP_BYTES_PER_VALUE: u64 = 16;
 /// decompressor and `postcard` decoding are private to this module. Every call
 /// states the largest inflated length it will accept; that is checked, with
 /// the container-wide ceilings, **against the length the entry declares before
-/// any buffer is reserved**. [`SectionReader::postcard`] also bounds the
+/// any buffer is reserved**. `SectionReader::postcard` also bounds the
 /// element count a payload declares before the deserialiser sees it, and a
 /// dump reader charges its budget for every byte inflated and every record
 /// the caller is about to turn into JSON.
@@ -265,6 +277,15 @@ impl SectionReader<'_> {
     /// The inflated bytes of section `name`, which must not exceed `max_len`
     /// (nor `Limits::max_section_len`).
     pub fn bytes(&self, name: &str, max_len: u64) -> Result<Vec<u8>, SaveError> {
+        let entry = self.entry_within(name, max_len)?;
+        self.charge(entry.raw_len.div_ceil(DUMP_BYTES_PER_VALUE))?;
+        let stored = stored_bytes(&self.container.bytes, entry)?;
+        inflate(entry, stored)
+    }
+
+    /// The entry of section `name`, whose declared lengths are within `max_len`
+    /// and the ceilings.
+    fn entry_within(&self, name: &str, max_len: u64) -> Result<&SectionEntry, SaveError> {
         let container = self.container;
         let limits = &container.limits;
         let entry = container
@@ -286,16 +307,30 @@ impl SectionReader<'_> {
                 entry.raw_len,
             ));
         }
-        self.charge(entry.raw_len.div_ceil(DUMP_BYTES_PER_VALUE))?;
-        let stored = stored_bytes(&container.bytes, entry)?;
-        inflate(entry, stored)
+        Ok(entry)
     }
 
     /// The first [`PREFIX_LEN`] bytes of section `name`, without inflating
     /// the rest: what a count at the head of a section is checked by before
-    /// the memory for all of it is taken. `None` when the section is missing,
-    /// shorter or broken; reading it in full then says why.
-    pub(crate) fn prefix(&self, name: &str) -> Option<[u8; PREFIX_LEN]> {
+    /// the memory for all of it is taken. `None` when the section is missing
+    /// or declares fewer bytes, so that reading it in full costs next to
+    /// nothing (and says what is wrong with it). A section that declares them
+    /// and does not yield them is refused here: inflating it whole to find out
+    /// why would take the memory the check is there to save.
+    pub(crate) fn head(&self, name: &str) -> Result<Option<[u8; PREFIX_LEN]>, SaveError> {
+        match self.container.header.section(name) {
+            Some(entry) if entry.raw_len >= PREFIX_LEN as u64 => self
+                .prefix(name)
+                .map(Some)
+                .ok_or_else(|| SaveError::Decompress {
+                    name: name.to_owned(),
+                    reason: "the head of the section does not decompress".into(),
+                }),
+            _ => Ok(None),
+        }
+    }
+
+    fn prefix(&self, name: &str) -> Option<[u8; PREFIX_LEN]> {
         let entry = self.container.header.section(name)?;
         if entry.stored_len > self.container.limits.max_stored_section_len {
             return None;
@@ -310,6 +345,70 @@ impl SectionReader<'_> {
                 Some(prefix)
             }
             Codec::Lz4 => lz4_prefix(stored),
+        }
+    }
+
+    /// Hands the inflated bytes of section `name`, which must be exactly `len`
+    /// long, to `sink` piece by piece, holding no more of them than the codec
+    /// looks back at: what a list is checked by, record by record, before the
+    /// memory for all of it is taken. Stops at the first error of `sink`.
+    pub(crate) fn scan(
+        &self,
+        name: &str,
+        len: u64,
+        mut sink: impl FnMut(&[u8]) -> Result<(), SaveError>,
+    ) -> Result<(), SaveError> {
+        let entry = self.entry_within(name, u64::MAX)?;
+        let wrong_length = |actual| SaveError::InflatedSizeMismatch {
+            name: name.to_owned(),
+            expected: len,
+            actual,
+        };
+        if entry.raw_len != len {
+            return Err(wrong_length(entry.raw_len));
+        }
+        let broken = |reason: String| SaveError::Decompress {
+            name: name.to_owned(),
+            reason,
+        };
+        let stored = stored_bytes(&self.container.bytes, entry)?;
+        // A stream that goes on past its declared length is not followed there.
+        let mut seen = 0u64;
+        let mut take = |piece: &[u8]| {
+            seen = seen.saturating_add(piece.len() as u64);
+            if seen > len {
+                return Err(wrong_length(seen));
+            }
+            sink(piece)
+        };
+        match entry.codec {
+            Codec::Raw => take(stored),
+            Codec::Zstd => {
+                let mut decoder = zstd::stream::read::Decoder::new(stored)
+                    .map_err(|error| broken(error.to_string()))?;
+                let mut piece = vec![0; SCAN_PIECE];
+                loop {
+                    let read = decoder
+                        .read(&mut piece)
+                        .map_err(|error| broken(error.to_string()))?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    take(&piece[..read])?;
+                }
+            }
+            Codec::Lz4 => {
+                let mut outcome = Ok(());
+                let walked = lz4_walk(stored, |piece| match take(piece) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(error) => {
+                        outcome = Err(error);
+                        ControlFlow::Break(())
+                    }
+                });
+                outcome?;
+                walked.ok_or_else(|| broken("the block is broken".into()))
+            }
         }
     }
 
@@ -328,19 +427,34 @@ impl SectionReader<'_> {
         self.bytes(name, len)
     }
 
+    /// As [`SectionReader::bytes`], for a payload that starts with the count of
+    /// its elements: a count above `max` is refused before the section is
+    /// inflated.
+    fn counted_bytes(&self, name: &str, max_len: u64, max: u64) -> Result<Vec<u8>, SaveError> {
+        self.entry_within(name, max_len)?;
+        if let Some(head) = self.head(name)? {
+            check_count(name, &head, max)?;
+        }
+        self.bytes(name, max_len)
+    }
+
     /// Deserialises the `postcard` payload of section `name`.
     ///
     /// The section may inflate to at most `max_len` bytes. When `count` is
     /// given, the payload's leading element count (the first field must be a
-    /// `Vec`) is checked against its ceiling and charged to the dump budget
-    /// before deserialising. Trailing bytes are an error.
+    /// `Vec`) is checked against its ceiling before the section is inflated,
+    /// and charged to the dump budget before deserialising. Trailing bytes are
+    /// an error.
     pub(crate) fn postcard<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
         max_len: u64,
         count: Option<Count>,
     ) -> Result<T, SaveError> {
-        let bytes = self.bytes(name, max_len)?;
+        let bytes = match count {
+            Some(count) => self.counted_bytes(name, max_len, count.max)?,
+            None => self.bytes(name, max_len)?,
+        };
         self.decode(name, &bytes, count)
     }
 
@@ -354,15 +468,8 @@ impl SectionReader<'_> {
         max_len: u64,
         count: Count,
     ) -> Result<Packed<K>, SaveError> {
-        let mut bytes = self.bytes(name, max_len)?;
-        let declared = leading_count(name, &bytes)?;
-        if declared > count.max {
-            return Err(SaveError::limit(
-                format!("elements in section `{name}`"),
-                count.max,
-                declared,
-            ));
-        }
+        let mut bytes = self.counted_bytes(name, max_len, count.max)?;
+        let declared = check_count(name, &bytes, count.max)?;
         self.charge(declared.saturating_mul(count.dump_values_each))?;
         let malformed = |error: postcard::Error| SaveError::malformed(name, error);
         let (_, records) = postcard::take_from_bytes::<u64>(&bytes).map_err(malformed)?;
@@ -400,7 +507,7 @@ impl SectionReader<'_> {
         count: Count,
         lists: Lists,
     ) -> Result<T, SaveError> {
-        let bytes = self.bytes(name, max_len)?;
+        let bytes = self.counted_bytes(name, max_len, count.max)?;
         check_lists(name, &bytes, count.max, lists)?;
         self.decode(name, &bytes, Some(count))
     }
@@ -412,14 +519,7 @@ impl SectionReader<'_> {
         count: Option<Count>,
     ) -> Result<T, SaveError> {
         if let Some(count) = count {
-            let declared = leading_count(name, bytes)?;
-            if declared > count.max {
-                return Err(SaveError::limit(
-                    format!("elements in section `{name}`"),
-                    count.max,
-                    declared,
-                ));
-            }
+            let declared = check_count(name, bytes, count.max)?;
             self.charge(declared.saturating_mul(count.dump_values_each))?;
         }
         let (value, rest) =
@@ -578,6 +678,19 @@ fn check_lists(
     Ok(())
 }
 
+/// The element count `bytes` starts with, refused when it is above `max`.
+fn check_count(section: &str, bytes: &[u8], max: u64) -> Result<u64, SaveError> {
+    let declared = leading_count(section, bytes)?;
+    if declared > max {
+        return Err(SaveError::limit(
+            format!("elements in section `{section}`"),
+            max,
+            declared,
+        ));
+    }
+    Ok(declared)
+}
+
 /// The element count a postcard `Vec` payload starts with (a LEB128 varint),
 /// read without deserialising anything.
 fn leading_count(section: &str, bytes: &[u8]) -> Result<u64, SaveError> {
@@ -597,10 +710,34 @@ fn leading_count(section: &str, bytes: &[u8]) -> Result<u64, SaveError> {
 /// How much of a section [`SectionReader::prefix`] gives.
 pub(crate) const PREFIX_LEN: usize = 16;
 
-/// The first bytes an lz4 block decodes to. The block decoder of `lz4_flex`
-/// only fills a buffer that holds all of them, so the sequences are followed
-/// here until the prefix is full; nothing past it is read.
-fn lz4_prefix(mut block: &[u8]) -> Option<[u8; PREFIX_LEN]> {
+/// How much of a zstd section [`SectionReader::scan`] reads at a time.
+const SCAN_PIECE: usize = 1 << 16;
+
+/// The first bytes an lz4 block decodes to; nothing past them is read.
+fn lz4_prefix(block: &[u8]) -> Option<[u8; PREFIX_LEN]> {
+    let mut prefix = [0; PREFIX_LEN];
+    let mut filled = 0;
+    lz4_walk(block, |piece| {
+        let take = piece.len().min(PREFIX_LEN - filled);
+        prefix[filled..filled + take].copy_from_slice(&piece[..take]);
+        filled += take;
+        if filled == PREFIX_LEN {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+    (filled == PREFIX_LEN).then_some(prefix)
+}
+
+/// The farthest back a match of an lz4 block reaches.
+const LZ4_REACH: usize = 1 << 16;
+
+/// Follows the sequences of an lz4 block and hands what they decode to `sink`,
+/// piece by piece, until the block ends or `sink` has had enough. The block
+/// decoder of `lz4_flex` only fills a buffer that holds everything; this keeps
+/// no more than a match can reach back to. `None` for a block that is broken.
+fn lz4_walk(mut block: &[u8], mut sink: impl FnMut(&[u8]) -> ControlFlow<()>) -> Option<()> {
     fn byte(block: &mut &[u8]) -> Option<u8> {
         let (first, rest) = block.split_first()?;
         *block = rest;
@@ -620,31 +757,55 @@ fn lz4_prefix(mut block: &[u8]) -> Option<[u8; PREFIX_LEN]> {
         }
         Some(length)
     }
+    /// Gives the bytes from `from` on, then drops what no match can reach.
+    fn give(
+        window: &mut Vec<u8>,
+        from: usize,
+        sink: &mut impl FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let flow = sink(&window[from..]);
+        if window.len() > 2 * LZ4_REACH {
+            window.drain(..window.len() - LZ4_REACH);
+        }
+        flow
+    }
 
-    let mut prefix = [0; PREFIX_LEN];
-    let mut filled = 0;
+    let mut window = Vec::new();
     loop {
         let token = byte(&mut block)?;
         let literals = length(&mut block, token >> 4)?;
-        let take = literals.min(PREFIX_LEN - filled);
-        prefix[filled..filled + take].copy_from_slice(block.get(..take)?);
-        filled += take;
-        if filled == PREFIX_LEN {
-            return Some(prefix);
+        // A block cut short still gives the literals it has.
+        for piece in block[..literals.min(block.len())].chunks(LZ4_REACH) {
+            let from = window.len();
+            window.extend_from_slice(piece);
+            if give(&mut window, from, &mut sink).is_break() {
+                return Some(());
+            }
         }
         block = block.get(literals..)?;
+        // The last sequence is literals alone.
+        if block.is_empty() {
+            return Some(());
+        }
         let offset = usize::from(u16::from_le_bytes([byte(&mut block)?, byte(&mut block)?]));
-        if offset == 0 || offset > filled {
+        if offset == 0 || offset > window.len() {
             return None;
         }
         // A match is at least four bytes and may run into its own output.
-        let matched = length(&mut block, token & 15)?.saturating_add(4);
-        for _ in 0..matched.min(PREFIX_LEN - filled) {
-            prefix[filled] = prefix[filled - offset];
-            filled += 1;
-        }
-        if filled == PREFIX_LEN {
-            return Some(prefix);
+        let mut left = length(&mut block, token & 15)?.saturating_add(4);
+        // What it writes repeats every `offset` bytes, so a copy may start any
+        // whole number of periods back, and grows as there are more of them.
+        let mut repeated = offset;
+        while left > 0 {
+            let back = repeated.min(LZ4_REACH) / offset * offset;
+            let count = left.min(back);
+            let from = window.len();
+            window.extend_from_within(from - back..from - back + count);
+            left -= count;
+            repeated = repeated.saturating_add(count);
+            if give(&mut window, from, &mut sink).is_break() {
+                return Some(());
+            }
         }
     }
 }
@@ -757,7 +918,50 @@ fn verify_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::{PREFIX_LEN, lz4_prefix};
+    use std::ops::ControlFlow;
+
+    use super::{Container, PREFIX_LEN, lz4_prefix, lz4_walk};
+    use crate::codec::Codec;
+    use crate::error::SaveError;
+    use crate::header::{ContainerKind, Header};
+    use crate::limits::Limits;
+    use crate::section::SectionEntry;
+
+    /// A frame that asks the streaming decoder for a larger window than it
+    /// gives, and that the one-shot decoder inflates all the same. Its head
+    /// cannot be read, so it must not be inflated to count what it holds.
+    #[test]
+    fn a_section_whose_head_does_not_decompress_is_not_inflated_to_be_counted() {
+        const LEN: u8 = 64;
+        // Magic; a frame with a window descriptor and a 4-byte content size; a
+        // window of 2^28 bytes; the size; one last raw block holding it all.
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x80, 18 << 3, LEN, 0, 0, 0];
+        frame.extend_from_slice(&[(LEN << 3) | 1, LEN >> 5, 0]);
+        frame.extend_from_slice(&[0; LEN as usize]);
+        assert_eq!(
+            zstd::bulk::decompress(&frame, usize::from(LEN)).unwrap(),
+            [0; LEN as usize]
+        );
+
+        let limits = Limits::default();
+        let mut header = Header::new(ContainerKind::Save, "g", "1");
+        header.sections = vec![SectionEntry {
+            name: "sim/state".to_owned(),
+            schema_version: 1,
+            codec: Codec::Zstd,
+            offset: 0,
+            stored_len: frame.len() as u64,
+            raw_len: u64::from(LEN),
+            crc32: crc32fast::hash(&frame),
+        }];
+        let container = Container {
+            header,
+            bytes: frame,
+            limits,
+        };
+        let error = container.reader().head("sim/state").unwrap_err();
+        assert!(matches!(error, SaveError::Decompress { .. }), "{error}");
+    }
 
     /// The prefix of a block is the first bytes it was compressed from, through
     /// literals of any length and matches that run into their own output.
@@ -791,6 +995,79 @@ mod tests {
                 data.first_chunk::<PREFIX_LEN>(),
                 "{data:?}"
             );
+        }
+    }
+
+    /// Data far longer than what the walk keeps, with matches near and far.
+    #[test]
+    fn the_walk_of_an_lz4_block_gives_all_it_holds() {
+        let mut state = 1u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state >> 33
+        };
+        let mut data = Vec::new();
+        while data.len() < 700_000 {
+            match next() % 4 {
+                // A long run, a short period, a far repeat, noise.
+                0 => data.resize(data.len() + (next() % 200_000) as usize, 7),
+                1 => {
+                    let period = 1 + next() % 300;
+                    data.extend((0..next() % 5_000).map(|at| (at % period) as u8));
+                }
+                2 => {
+                    let back = data.len().min(1 + (next() % 70_000) as usize);
+                    let from = data.len() - back;
+                    data.extend_from_within(from..from + back.min(1_000));
+                }
+                _ => data.extend((0..next() % 3_000).map(|_| next() as u8)),
+            }
+        }
+        let block = lz4_flex::block::compress(&data);
+        let mut walked = Vec::new();
+        let done = lz4_walk(&block, |piece| {
+            walked.extend_from_slice(piece);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(done, Some(()));
+        assert!(walked == data, "{} of {} bytes", walked.len(), data.len());
+    }
+
+    /// A block is untrusted: whatever a damaged one says, the walk ends.
+    #[test]
+    fn the_walk_of_a_damaged_lz4_block_ends() {
+        let mut state = 1u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state >> 33
+        };
+        let data: Vec<u8> = (0..100_000u32).map(|at| (at / 7 % 251) as u8).collect();
+        let sound = lz4_flex::block::compress(&data);
+        for round in 0..3_000 {
+            let block: Vec<u8> = if round % 2 == 0 {
+                (0..next() % 200).map(|_| next() as u8).collect()
+            } else {
+                let mut damaged = sound.clone();
+                for _ in 0..1 + next() % 4 {
+                    let at = next() as usize % damaged.len();
+                    damaged[at] = next() as u8;
+                }
+                damaged.truncate(1 + next() as usize % damaged.len());
+                damaged
+            };
+            let mut walked = 0;
+            lz4_walk(&block, |piece| {
+                walked += piece.len();
+                if walked > 1 << 20 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
         }
     }
 

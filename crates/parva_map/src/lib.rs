@@ -5,7 +5,7 @@
 //! are [`parva_det::Fx`] and every route is decided with integer arithmetic. The crate root enforces the
 //! determinism rules of ADR-010.
 //!
-//! - [`format`]: the artifact container and its reader/writer ([`BakedMap`]).
+//! - [`mod@format`]: the artifact container and its reader/writer ([`BakedMap`]).
 //! - [`graph`]: provinces and the CSR province graph ([`MapGraph`]).
 //! - [`path`]: deterministic shortest paths and travel time: plain distance paths and weighted
 //!   paths ([`find_path`]) with their shortest-path trees ([`PathTree`]).
@@ -14,6 +14,7 @@
 //! - [`path_cache`]: the deterministic [`PathCache`] of shortest-path trees, bounded in bytes.
 //! - [`analysis`]: questions about many provinces at once: [`distance_field`] from several
 //!   sources, connected [`components`], [`within_hops`] and [`within_box`].
+//! - [`travel`]: the cost between every two regions of a map ([`TravelMatrix`]).
 //! - [`axis`]: the lines labels are written along, one per connected piece of a set of
 //!   provinces ([`region_axes`]).
 //! - [`coord`]: wrap-aware map coordinates ([`MapSize`], [`MapPos`]).
@@ -40,6 +41,7 @@ pub mod projection;
 pub mod raster;
 pub mod region;
 pub mod terrain;
+pub mod travel;
 
 pub use analysis::{
     AnalysisError, Components, DistanceField, PixelBox, components, distance_field, within_box,
@@ -69,3 +71,4 @@ pub use projection::{Georef, GeorefError};
 pub use raster::{IdRaster, RasterError};
 pub use region::{Region, RegionError, RegionId, check_regions};
 pub use terrain::{Terrain, TerrainId};
+pub use travel::{MAX_TRAVEL_COST, MAX_TRAVEL_ROWS, TravelError, TravelMatrix, TravelOptions};

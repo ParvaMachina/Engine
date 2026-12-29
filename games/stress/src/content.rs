@@ -1,6 +1,8 @@
 //! The content of the stress world: one `tuning` definition that says how hard the loads
-//! push. How many rows there are is not content; it is the profile.
+//! push, and the `ai_profile` definitions of the `ai` load. How many rows there are is not
+//! content; it is the profile.
 
+use parva_ai::{Profiles, register_profiles};
 use parva_cli::BoxError;
 use parva_content::{ContentCompiler, ContentDb, KindRegistry};
 use parva_rules::Schema;
@@ -8,6 +10,7 @@ use parva_sim::{Reflect, Resource};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::ai::{SenseTable, VOCABULARY};
 use crate::tables::{ActorTable, ArmyTable, CohortTable, ProvinceTable};
 
 /// The kind of tuning definitions.
@@ -78,11 +81,31 @@ impl Tuning {
 /// Fails if the schema does not compile (a bug in this crate).
 pub fn compiler() -> Result<ContentCompiler, BoxError> {
     let kinds = KindRegistry::new().register::<TuningDef>(KIND_TUNING)?;
-    let rules = Schema::new(&[
+    let kinds = register_profiles(kinds, &VOCABULARY)?;
+    Ok(ContentCompiler::new(kinds, rules_schema()?)?)
+}
+
+/// The tables and scopes the expressions of the content are checked against.
+fn rules_schema() -> Result<Schema, BoxError> {
+    let schema = Schema::new(&[
         ProvinceTable::table_meta(),
         ActorTable::table_meta(),
         ArmyTable::table_meta(),
         CohortTable::table_meta(),
+        SenseTable::table_meta(),
     ])?;
-    Ok(ContentCompiler::new(kinds, rules)?)
+    Ok(schema
+        .with_scope("actor", "actor")?
+        .with_scope("rival", "actor")?
+        .with_scope("site", "province")?
+        .with_scope("sense", "sense")?)
+}
+
+/// The AI profiles of `content`.
+///
+/// # Errors
+///
+/// An expression of a profile reads a scope nothing is bound to where it stands.
+pub fn profiles(content: &ContentDb) -> Result<Profiles, BoxError> {
+    Ok(Profiles::compile(content, &VOCABULARY, &rules_schema()?)?)
 }

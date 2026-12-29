@@ -19,6 +19,11 @@
 //! exactly those again. A replay without internal commands has no `derived`
 //! section and is byte for byte what it was before the lane existed.
 //!
+//! The system is named by the key of its name
+//! ([`SystemKey`]), so a build that added or moved systems
+//! checks the same lane. Schema version 2 of `replay/derived` says so; version 1
+//! holds registration indexes and is still read ([`SystemNaming`]).
+//!
 //! In memory both lanes and the hashes are held **encoded**, one buffer each,
 //! and read front to back ([`CommandLane`], [`DerivedLane`], [`TickHashes`]).
 //!
@@ -30,15 +35,16 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use parva_sim::{
-    CONTENT_SWAP_KIND, CommandSource, ContentSwap, Sim, SubmitError, SwapError, TickError,
-    parse_content_swap_payload,
+    CONTENT_SWAP_KIND, CommandSource, ContentSwap, Sim, SubmitError, SwapError, SystemKey,
+    TickError, parse_content_swap_payload,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_atomic;
 use crate::codec::Codec;
 use crate::container::{
-    Container, Count, SectionReader, VALUES_PER_COMMAND, VALUES_PER_HASH, encode_container,
+    Container, Count, PREFIX_LEN, SectionReader, VALUES_PER_COMMAND, VALUES_PER_HASH,
+    encode_container,
 };
 use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
@@ -91,10 +97,50 @@ pub struct ReplayCommand {
 /// system that asked for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCommand {
-    /// Registration index of the system that asked for the command.
+    /// The system that asked for the command, named as
+    /// [`Replay::derived_naming`] says.
     pub system: u32,
     /// The command as logged.
     pub command: ReplayCommand,
+}
+
+/// How the derived commands of a replay name the system that asked. It is the
+/// schema version of the `replay/derived` section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemNaming {
+    /// By its key ([`SystemKey`]): what this build
+    /// records, schema version 2.
+    #[default]
+    Key,
+    /// By its registration index: a replay recorded before the keys, schema
+    /// version 1.
+    RegistrationIndex,
+}
+
+impl SystemNaming {
+    fn section_version(self) -> u16 {
+        match self {
+            SystemNaming::Key => 2,
+            SystemNaming::RegistrationIndex => 1,
+        }
+    }
+
+    /// The naming of the derived section of `header`; a replay without the
+    /// section is one this build would write.
+    fn of(header: &Header) -> Result<SystemNaming, SaveError> {
+        match header
+            .section(REPLAY_DERIVED)
+            .map(|entry| entry.schema_version)
+        {
+            None | Some(2) => Ok(SystemNaming::Key),
+            Some(1) => Ok(SystemNaming::RegistrationIndex),
+            Some(found) => Err(SaveError::UnsupportedVersion {
+                what: format!("section `{REPLAY_DERIVED}`"),
+                found: u32::from(found),
+                supported: u32::from(SystemNaming::Key.section_version()),
+            }),
+        }
+    }
 }
 
 /// A content swap of the run: the boundary it happened at and what it switched to.
@@ -157,6 +203,8 @@ pub struct Replay {
     /// Every internal command that reached a tick boundary, in execution order:
     /// the ones the simulation derives and a replay only checks.
     pub derived: DerivedLane,
+    /// How the commands of `derived` name their system.
+    pub derived_naming: SystemNaming,
     /// Every content swap of the run, in order. Re-applied, not fed.
     pub swaps: Vec<ReplaySwap>,
     /// The content the swaps switched to, one bundle per fingerprint. A swap
@@ -198,9 +246,10 @@ impl Replay {
         for (record, source) in sim.command_log().sourced() {
             let command = ReplayCommandRef::of_record(record);
             match source {
-                CommandSource::Internal { system } => {
-                    derived.push(DerivedCommandRef { system, command })
-                }
+                CommandSource::Internal { system } => derived.push(DerivedCommandRef {
+                    system: system.0,
+                    command,
+                }),
                 CommandSource::Engine => {
                     if record.kind == CONTENT_SWAP_KIND
                         && let Some(fingerprint) = parse_content_swap_payload(&record.payload)
@@ -223,6 +272,7 @@ impl Replay {
             end_tick: sim.tick(),
             commands,
             derived,
+            derived_naming: SystemNaming::Key,
             swaps,
             contents: Vec::new(),
             origin: None,
@@ -306,11 +356,9 @@ pub fn encode_replay(replay: &Replay, options: &SaveOptions) -> Result<Vec<u8>, 
         replay.commands.to_section(),
     ));
     if !replay.derived.is_empty() {
-        sections.push(Section::new(
-            REPLAY_DERIVED,
-            options.codec,
-            replay.derived.to_section(),
-        ));
+        let mut section = Section::new(REPLAY_DERIVED, options.codec, replay.derived.to_section());
+        section.schema_version = replay.derived_naming.section_version();
+        sections.push(section);
     }
     if let Some(origin) = &replay.origin {
         let bytes = encode_payload(REPLAY_ORIGIN, origin)?;
@@ -407,6 +455,7 @@ pub(crate) fn decode_replay_with(
         limits.max_section_len,
         limits.max_records,
     )?;
+    let derived_naming = SystemNaming::of(header)?;
     let derived = if reader.has(REPLAY_DERIVED) {
         DerivedLane::from_section(
             reader,
@@ -455,13 +504,7 @@ pub(crate) fn decode_replay_with(
     } else {
         Vec::new()
     };
-    let hash_bytes = reader.bytes(
-        names::REPLAY_HASHES,
-        limits.max_records.saturating_mul(16).saturating_add(8),
-    )?;
-    reader.charge(hash_count(&hash_bytes).saturating_mul(VALUES_PER_HASH))?;
-    let tick_hashes = decode_hashes(hash_bytes, limits)?;
-    let replay = Replay {
+    let mut replay = Replay {
         identity: SaveIdentity {
             game_id: header.game_id.clone(),
             game_version: header.game_version.clone(),
@@ -474,10 +517,11 @@ pub(crate) fn decode_replay_with(
         end_tick: meta.end_tick,
         commands,
         derived,
+        derived_naming,
         swaps,
         contents,
         origin,
-        tick_hashes,
+        tick_hashes: TickHashes::new(),
         dropped: 0,
     };
     if header.tick != replay.start_tick {
@@ -485,7 +529,10 @@ pub(crate) fn decode_replay_with(
             "the header's start tick differs from the replay's".into(),
         ));
     }
+    // Everything else is checked before the hashes, the largest list of a long
+    // run, are read: a file refused for another reason never holds them.
     check_replay(&replay, limits)?;
+    replay.tick_hashes = read_hashes(reader, replay.start_tick, replay.end_tick, limits)?;
     Ok(replay)
 }
 
@@ -504,11 +551,82 @@ pub fn write_replay_file(
     write_atomic(path, &encode_replay(replay, options)?)
 }
 
-/// The record count a hashes section declares (`0` when it is too short to say).
-fn hash_count(bytes: &[u8]) -> u64 {
-    bytes
-        .first_chunk::<8>()
-        .map_or(0, |count| u64::from_le_bytes(*count))
+/// The hashes section, checked. A run has at most one hash a tick, so a longer
+/// list is refused on the count it declares, before the section is inflated; a
+/// dump pays for the records there too. The ticks of the records are then
+/// checked as the section streams by, and only a list that passes is held.
+fn read_hashes(
+    reader: &SectionReader<'_>,
+    start: u64,
+    end: u64,
+    limits: &Limits,
+) -> Result<TickHashes, SaveError> {
+    let head = reader.head(names::REPLAY_HASHES)?;
+    let Some(count) = head.as_ref().and_then(|head| head.first_chunk()) else {
+        // Too short to hold a record.
+        return decode_hashes(
+            reader.bytes(names::REPLAY_HASHES, PREFIX_LEN as u64)?,
+            limits,
+        );
+    };
+    let count = u64::from_le_bytes(*count);
+    let most = limits.max_records.min(end.saturating_sub(start));
+    if count > most {
+        return Err(SaveError::limit("tick hashes", most, count));
+    }
+    reader.charge(count.saturating_mul(VALUES_PER_HASH))?;
+    let len = count.saturating_mul(16).saturating_add(8);
+    check_hash_records(reader, len, start, end)?;
+    decode_hashes(reader.exact_bytes(names::REPLAY_HASHES, len)?, limits)
+}
+
+/// Holds every record of a hashes section of `len` bytes to the tick rule,
+/// without keeping the section.
+fn check_hash_records(
+    reader: &SectionReader<'_>,
+    len: u64,
+    start: u64,
+    end: u64,
+) -> Result<(), SaveError> {
+    let mut count_left = 8;
+    let mut record = [0; 16];
+    let mut filled = 0;
+    let mut previous = None;
+    reader.scan(names::REPLAY_HASHES, len, |mut piece| {
+        let skipped = piece.len().min(count_left);
+        count_left -= skipped;
+        piece = &piece[skipped..];
+        while !piece.is_empty() {
+            let taken = piece.len().min(record.len() - filled);
+            record[filled..filled + taken].copy_from_slice(&piece[..taken]);
+            filled += taken;
+            piece = &piece[taken..];
+            if filled == record.len() {
+                filled = 0;
+                if let Some(tick) = record.first_chunk() {
+                    let tick = u64::from_le_bytes(*tick);
+                    check_hash_tick(tick, previous, start, end)?;
+                    previous = Some(tick);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A tick hash belongs to a tick of the run, after the one of the hash before.
+fn check_hash_tick(
+    tick: u64,
+    previous: Option<u64>,
+    start: u64,
+    end: u64,
+) -> Result<(), SaveError> {
+    if tick < start || tick >= end || previous.is_some_and(|previous| previous >= tick) {
+        return Err(SaveError::Replay(format!(
+            "tick hash for tick {tick} is out of order or range"
+        )));
+    }
+    Ok(())
 }
 
 /// The longest encoding of a `u64` count.
@@ -665,14 +783,7 @@ fn check_replay(replay: &Replay, limits: &Limits) -> Result<(), SaveError> {
     }
     let mut previous_hash_tick: Option<u64> = None;
     for (tick, _) in replay.tick_hashes.iter() {
-        if tick < replay.start_tick
-            || tick >= replay.end_tick
-            || previous_hash_tick.is_some_and(|previous| previous >= tick)
-        {
-            return Err(bad(format!(
-                "tick hash for tick {tick} is out of order or range"
-            )));
-        }
+        check_hash_tick(tick, previous_hash_tick, replay.start_tick, replay.end_tick)?;
         previous_hash_tick = Some(tick);
     }
     if let ReplayStart::Save(bytes) = &replay.start {
@@ -993,8 +1104,15 @@ fn run_and_compare(
         }
         .into());
     }
+    let asked_by = |system: SystemKey, recorded: u32| match replay.derived_naming {
+        SystemNaming::Key => system.0 == recorded,
+        SystemNaming::RegistrationIndex => sim
+            .systems()
+            .by_key(system)
+            .is_some_and(|system| system.id() == recorded),
+    };
     for (index, ((system, ran), recorded)) in internal().zip(&replay.derived).enumerate() {
-        if system != recorded.system || !recorded.command.matches(ran) {
+        if !asked_by(system, recorded.system) || !recorded.command.matches(ran) {
             return Err(ReplayError::CommandMismatch {
                 index: offset + index,
             }

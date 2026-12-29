@@ -31,6 +31,8 @@
 //!   modifier contributions (flat, increase, multiplier, caps) into a
 //!   [`Breakdown`] that names the source of every item (ADR-021). Explanations
 //!   are recomputed, never stored.
+//! - **Knowing.** A rule an actor decides by reads through [`known::KnownData`],
+//!   which has only what the actor knows (ADR-031).
 //! - **Declared.** The columns content may write and the modifier keys it may
 //!   use are declared on the [`Schema`] ([`Schema::writable`],
 //!   [`Schema::modifier_key`]); [`vocabulary`] turns the schema into the rule
@@ -59,6 +61,7 @@ pub mod eval;
 pub mod event;
 pub mod explain;
 pub mod ir;
+pub mod known;
 pub mod limits;
 pub mod modifier;
 pub mod parser;
@@ -84,6 +87,7 @@ pub use effect::{
 pub use eval::{Ctx, DataSource, MemorySource, Value};
 pub use explain::{BlockKind, ExplainKind, ExplainNode, MAX_EXPLAIN_ROWS};
 pub use ir::{Node, NodeId, Program};
+pub use known::KnownData;
 pub use limits::{
     MAX_CALL_ARGS, MAX_EFFECT_NESTING, MAX_EFFECTS, MAX_NESTING, MAX_PATH_SEGMENTS,
     MAX_SCOPE_DEPTH, MAX_SCOPE_ROWS, MAX_SCOPE_VISITS, MAX_SOURCE_LEN, MAX_STRING_LEN,

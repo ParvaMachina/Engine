@@ -1,6 +1,6 @@
 //! `explain`: why a value is what it is, and why an event did or did not happen.
 //!
-//! Four questions, one per run:
+//! Five questions, one per run:
 //!
 //! - `--expr <EXPR>`: the value of a rule-language expression, with the value
 //!   of every sub-expression (the branch of an `if` that was not taken
@@ -17,6 +17,10 @@
 //! - `--event <ID> --scope <TABLE=SLOT>`: what the event's trigger says for that
 //!   row, which conditions do not hold, when it was last drawn for and came due,
 //!   and what can start it. Needs a replay.
+//! - `--actor <[TABLE=]SLOT>`: what the row systems decided for one actor in the
+//!   tick of `--tick`: what was chosen and what was not, the score trees, how old
+//!   the knowledge they read was and what became of the orders
+//!   ([`explain_actor`]). Needs a replay.
 //!
 //! Explanations are recomputed from the state and the log, never stored; the
 //! observers a replay is played with never change its hashes. The conditions of
@@ -33,6 +37,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::cells::{CellOut, WorldData, rule_schema};
+use super::explain_actor::{self, ActorOut, ActorSpec};
 use super::explain_events::{self, EventStandingOut, FiringExplanationOut};
 use super::query::{expression_error, rejected};
 use super::state::{Observers, State, StateArgs, StateInfo, needs_replay};
@@ -43,7 +48,7 @@ use crate::output::{CliError, Done, Render};
 /// Arguments of `explain`.
 #[derive(Args, Clone, Debug)]
 #[command(
-    group(ArgGroup::new("target").required(true).multiple(false).args(["expr", "cell", "decisions", "event"])),
+    group(ArgGroup::new("target").required(true).multiple(false).args(["expr", "cell", "decisions", "event", "actor"])),
     group(ArgGroup::new("scoped").multiple(false).args(["expr", "event"]))
 )]
 pub struct ExplainArgs {
@@ -68,6 +73,12 @@ pub struct ExplainArgs {
     /// `--scope`.
     #[arg(long, value_name = "ID", requires = "scopes")]
     pub event: Option<String>,
+    /// Explain what was decided for this actor, a row of the table of a row
+    /// system (`SLOT`, or `TABLE=SLOT` when there are several). Here `--tick` is
+    /// the tick of the decision, not the tick to play to; without it, the last
+    /// tick in which the actor decided.
+    #[arg(long, value_name = "[TABLE=]SLOT")]
+    pub actor: Option<String>,
 }
 
 /// A node of an explanation tree.
@@ -169,9 +180,11 @@ fn writer_out(sim: &Sim, tick: u64, writer: &Writer) -> WriterOut {
             out.issuer = Some(issuer.0);
             out.seq = Some(*seq);
             out.command = Some((*kind).to_owned());
-            if let CommandSource::Internal { system } = source {
-                out.system_id = Some(*system);
-                out.system = name_of(*system);
+            if let CommandSource::Internal { system } = source
+                && let Some(system) = sim.systems().by_key(*system)
+            {
+                out.system_id = Some(system.id());
+                out.system = Some(system.name().to_owned());
             }
         }
         Writer::Effects { system } => {
@@ -220,7 +233,7 @@ pub struct DenialOut {
 }
 
 impl DenialOut {
-    fn of(denial: &Denial) -> DenialOut {
+    pub(super) fn of(denial: &Denial) -> DenialOut {
         DenialOut {
             key: denial.key.clone(),
             params: denial
@@ -365,6 +378,8 @@ pub enum Explanation {
     },
     /// Why a content event did or did not happen for one row.
     Event(Box<EventStandingOut>),
+    /// What was decided for one actor in one tick.
+    Actor(Box<ActorOut>),
 }
 
 /// Result of `explain`.
@@ -469,6 +484,7 @@ impl Render for ExplainResult {
                 }
                 text
             }
+            Explanation::Actor(actor) => actor.text(),
             Explanation::Event(standing) => {
                 let mut text = String::new();
                 standing.render(&mut text);
@@ -492,7 +508,10 @@ fn execute(game: &dyn Game, args: &ExplainArgs) -> Result<ExplainResult, CliErro
         .as_ref()
         .map(|event| watched_row(event, &args.scopes))
         .transpose()?;
+    let actor = args.actor.as_deref().map(ActorSpec::parse).transpose()?;
+    let asks_actor = actor.is_some();
     let observers = Observers {
+        actor,
         attribution: args.cell.is_some(),
         causality: args.decisions,
         events: (args.decisions || watched.is_some())
@@ -500,6 +519,7 @@ fn execute(game: &dyn Game, args: &ExplainArgs) -> Result<ExplainResult, CliErro
     };
     let state = State::load(game, &args.state, observers)?;
     let explanation = match (&args.expr, &args.cell, &watched) {
+        _ if asks_actor => Explanation::Actor(Box::new(explain_actor::explain(&state)?)),
         (Some(source), _, _) => explain_expression(&state, source, &args.scopes)?,
         (None, Some(cell), _) => explain_cell(&state, cell)?,
         (None, None, Some((watch, table))) => explain_event(&state, watch, table)?,

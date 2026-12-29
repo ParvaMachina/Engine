@@ -41,7 +41,7 @@ expression: value
         "path": "<tmp>/resumed.prva"
       }
     ],
-    "final_hash": "0x4426eb8389a3bb05",
+    "final_hash": "0xb7e1c85dce1c5cab",
     "game": {
       "id": "test-game",
       "version": "0.1.0"
@@ -57,6 +57,7 @@ expression: value
       "ticks": 40
     },
     "planned": null,
+    "row_failures": [],
     "scenario": "",
     "seed": 7,
     "start": "save",

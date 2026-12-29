@@ -7,6 +7,9 @@
 //! and it is evaluated by the same evaluator rules run on. Without `--where` the
 //! rows come straight from the storage layer's [`World::query`].
 //!
+//! `--table engine` reads the counters of the simulation a replay was played
+//! in, as one row of what the engine counted; a save has no simulation and none.
+//!
 //! Rows are returned in slot order unless `--order-by` says otherwise; equal
 //! keys keep slot order, so the answer never depends on the sort. `matched`
 //! counts every row that satisfies the condition, `returned` the ones listed.
@@ -14,7 +17,7 @@
 use std::cmp::Ordering;
 
 use clap::Args;
-use parva_rules::{Ctx, compile_condition};
+use parva_rules::{Ctx, Moment, compile_condition};
 use parva_sim::{
     AnyTable, DEFAULT_QUERY_LIMIT, Dir, MAX_QUERY_LIMIT, Query, QueryError, ValueKind, World,
 };
@@ -22,9 +25,10 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::cells::{CellOut, WorldData, rule_schema};
-use super::state::{Observers, State, StateArgs, StateInfo};
+use super::state::{Observers, State, StateArgs, StateInfo, needs_replay};
 use crate::codes;
 use crate::game::Game;
+use crate::lab::engine;
 use crate::output::{CliError, Done, Render};
 
 /// Arguments of `query`.
@@ -154,15 +158,24 @@ pub fn run(game: &dyn Game, args: &QueryArgs) -> Done<QueryOut> {
 
 fn execute(game: &dyn Game, args: &QueryArgs) -> Result<QueryOut, CliError> {
     let state = State::load(game, &args.state, Observers::default())?;
-    let world = state.world();
     let order = args.order_by.as_deref().map(parse_order).transpose()?;
+    let counted;
+    let world = if engine::is_meant(state.world(), &args.table) {
+        let sim = state
+            .sim()
+            .ok_or_else(|| needs_replay(&state, "--table engine"))?;
+        counted = engine::world(sim)?;
+        &counted
+    } else {
+        state.world()
+    };
     let table = world
         .any_table(&args.table)
         .ok_or_else(|| rejected(&QueryError::UnknownTable(args.table.clone())))?;
 
     let (columns, matched, rows) = match &args.filter {
         None => storage_query(world, args, order)?,
-        Some(source) => filtered_query(&state, table, source, args, order)?,
+        Some(source) => filtered_query(world, state.moment(), table, source, args, order)?,
     };
     Ok(QueryOut {
         state: state.info(),
@@ -211,13 +224,13 @@ fn storage_query(
 
 /// The rows that satisfy a rule-language condition.
 fn filtered_query(
-    state: &State,
+    world: &World,
+    moment: Moment,
     table: &dyn AnyTable,
     source: &str,
     args: &QueryArgs,
     order: Option<(String, Dir)>,
 ) -> Result<Answer, CliError> {
-    let world = state.world();
     let meta = table.meta();
     let schema = rule_schema(world, Some(&args.table))?;
     if schema.scope_index(&args.table) != Some(0) {
@@ -265,7 +278,7 @@ fn filtered_query(
         None => None,
     };
 
-    let data = WorldData::new(world, state.moment());
+    let data = WorldData::new(world, moment);
     let mut matches = Vec::new();
     for (slot, generation) in table.live_slot_list() {
         let scopes = [Some(slot)];

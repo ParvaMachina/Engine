@@ -16,7 +16,8 @@ use parva_save::{
     load_save_file, read_replay_file, verify_replay,
 };
 use parva_sim::{
-    Access, DecideCtx, EffectSink, Issuer, Schedule, Sim, SimBuilder, SystemError, SystemSpec,
+    Access, ApplyCtx, ByteReader, CanonWriter, Command, CommandOutcome, DecideCtx, DecodeError,
+    Denial, EffectSink, Fx, Issuer, Schedule, Sim, SimBuilder, Snapshot, SystemError, SystemSpec,
 };
 
 use common::*;
@@ -657,4 +658,148 @@ fn a_crash_bundle_of_a_bounded_log_has_no_replay_and_says_why() {
     // What the bundle does carry is good.
     let sim = recovered_sim(&bundle, Fault::Panic);
     assert_eq!(sim.world().hash(), bundle.recovery_hash);
+}
+
+// --- a command that panics in apply ------------------------------------------------
+
+/// A command whose `apply` panics, after it wrote.
+struct Detonate;
+
+impl Command for Detonate {
+    const KIND: &'static str = "test.detonate";
+
+    fn encode(&self, _out: &mut CanonWriter<Vec<u8>>) {}
+
+    fn decode(_input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Detonate)
+    }
+
+    fn validate(&self, _view: &Snapshot, _issuer: Issuer) -> Result<(), Denial> {
+        Ok(())
+    }
+
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        if let Ok(regions) = ctx.table_mut::<RegionTable>() {
+            regions.set_wealth(RegionId::new(0, 0), Fx::ZERO);
+        }
+        panic!("scripted apply panic");
+    }
+}
+
+/// At [`FAULT_TICK`]: orders the command that panics.
+fn order_detonation(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
+    if ctx.tick() == FAULT_TICK {
+        out.command(Issuer(2), Detonate);
+    }
+    Ok(())
+}
+
+fn detonating_builder(seed: u64, ordered_by_a_system: bool) -> SimBuilder {
+    let mut builder = builder(seed, Fault::None);
+    builder.register_command::<Detonate>().unwrap();
+    if ordered_by_a_system {
+        builder
+            .add_system(SystemSpec::decide(
+                "detonator",
+                Schedule::daily(),
+                Access::new(),
+                order_detonation,
+            ))
+            .unwrap();
+    }
+    builder
+}
+
+fn detonating_host(ordered_by_a_system: bool, dir: &TestDir) -> Host {
+    let sim = detonating_builder(SEED, ordered_by_a_system)
+        .build(test_world())
+        .unwrap();
+    let mut host = Host::new(sim, HostConfig::default()).unwrap();
+    host.set_save_context(save_context());
+    host.enable_recovery(RecoveryConfig::new(dir.path(), "test-build-1"))
+        .unwrap();
+    host
+}
+
+/// Loads the recovery point of `bundle`, replays it and expects the panic.
+fn assert_replay_panics_the_same_way(
+    bundle: &CrashBundle,
+    ordered_by_a_system: bool,
+    replay: &Replay,
+) {
+    let loaded = load_save_file(
+        &bundle.recovery_path(),
+        &registry(),
+        &Expect::default(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let mut sim = detonating_builder(loaded.resume.seed, ordered_by_a_system)
+        .build(loaded.world)
+        .unwrap();
+    loaded.resume.apply_to(&mut sim);
+    let payload = catch_unwind(AssertUnwindSafe(|| verify_replay(&mut sim, replay)))
+        .expect_err("the replay panics");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"scripted apply panic")
+    );
+    let record = sim.command_log().records().last().unwrap();
+    assert_eq!(record.kind, Detonate::KIND);
+    assert_eq!(
+        record.outcome,
+        CommandOutcome::Rejected {
+            key: "engine.apply_panicked".to_owned()
+        }
+    );
+}
+
+fn detonated(host: &Host) -> (CrashBundle, Replay) {
+    match host.status() {
+        Status::Halted(HaltReason::Panicked { message, .. }) => {
+            assert!(message.contains("scripted apply panic"), "{message}");
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+    let bundle = host.view().take_crash_report().unwrap().unwrap();
+    let replay = read_replay_file(&bundle.replay_path(), &Limits::default()).unwrap();
+    assert_eq!(replay.end_tick, bundle.failed_tick + 1);
+    (bundle, replay)
+}
+
+#[test]
+fn a_submitted_command_that_panics_is_in_the_replay_of_the_bundle() {
+    let dir = TestDir::new("apply-external");
+    let mut host = detonating_host(false, &dir);
+    run_frames(&mut host, 3);
+    host.view().submit(Issuer(1), 1, Detonate).unwrap();
+    run_frames(&mut host, 100);
+
+    let (bundle, replay) = detonated(&host);
+    assert_eq!(bundle.failed_tick, 3);
+    assert!(replay.commands.iter().any(|c| c.kind == Detonate::KIND));
+    assert_replay_panics_the_same_way(&bundle, false, &replay);
+}
+
+#[test]
+fn an_ordered_command_that_panics_is_in_the_replay_of_the_bundle() {
+    // Once with the order given inside the replay, once with it waiting in the
+    // queue of the recovery save.
+    for published in [3, FAULT_TICK + 1] {
+        let dir = TestDir::new("apply-internal");
+        let mut host = detonating_host(true, &dir);
+        run_frames(&mut host, published);
+        run_frames(&mut host, 100);
+
+        let (bundle, replay) = detonated(&host);
+        assert_eq!(bundle.failed_tick, FAULT_TICK + 1);
+        assert_eq!(bundle.recovery_tick, published);
+        assert!(
+            replay
+                .derived
+                .iter()
+                .any(|d| d.command.kind == Detonate::KIND)
+        );
+        assert_replay_panics_the_same_way(&bundle, true, &replay);
+    }
 }

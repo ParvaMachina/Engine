@@ -2,12 +2,14 @@
 //! tick boundary.
 //!
 //! An expression is compiled by the compiler `query --where` uses, with the
-//! metric's table as its scope, and evaluated by the same evaluator.
+//! metric's table as its scope, and evaluated by the same evaluator. The table
+//! is one of the game's world or the [`engine`] table of the counters.
 
 use parva_det::Fx;
 use parva_rules::{Ctx, Moment, Program, Ty, compile_as, compile_condition};
 use parva_sim::{Sim, World};
 
+use super::engine;
 use super::experiment::{Document, Fold};
 use crate::cmd::cells::{WorldData, rule_schema};
 use crate::output::CliError;
@@ -15,6 +17,8 @@ use crate::output::CliError;
 struct Compiled {
     id: String,
     table: String,
+    /// Whether the table is the [`engine`] table.
+    of_engine: bool,
     fold: Fold,
     filter: Option<Program>,
     value: Option<Program>,
@@ -36,16 +40,24 @@ pub(crate) struct Sample<'a> {
 }
 
 impl Sampler {
-    /// Compiles the metrics of `document` against the tables of `world`.
-    pub(crate) fn compile(document: &Document, world: &World) -> Result<Sampler, CliError> {
+    /// Compiles the metrics of `document` against the tables of the world of
+    /// `sim` and the [`engine`] table.
+    pub(crate) fn compile(document: &Document, sim: &Sim) -> Result<Sampler, CliError> {
+        let game = sim.world();
+        let counted = engine::world(sim)?;
         let metrics = document
             .experiment
             .metrics
             .iter()
             .zip(&document.places)
             .map(|(metric, place)| {
+                let of_engine = engine::is_meant(game, &metric.table);
+                let world = if of_engine { &counted } else { game };
                 if world.any_table(&metric.table).is_none() {
-                    let tables: Vec<&str> = world.table_names().collect();
+                    let mut tables: Vec<&str> = game.table_names().collect();
+                    if game.any_table(engine::TABLE).is_none() {
+                        tables.push(engine::TABLE);
+                    }
                     return Err(document.error(
                         place.table,
                         &format!(
@@ -82,6 +94,7 @@ impl Sampler {
                 Ok(Compiled {
                     id: metric.id.clone(),
                     table: metric.table.clone(),
+                    of_engine,
                     fold: metric.fold,
                     filter,
                     value,
@@ -97,7 +110,11 @@ impl Sampler {
     }
 
     /// The value of every metric in the state of `sim`.
-    pub(crate) fn sample<'a>(&'a self, sim: &Sim) -> Vec<Sample<'a>> {
+    ///
+    /// # Errors
+    ///
+    /// `internal` when the [`engine`] table cannot be made.
+    pub(crate) fn sample<'a>(&'a self, sim: &Sim) -> Result<Vec<Sample<'a>>, CliError> {
         let world = sim.world();
         let tick = world.tick();
         let moment = sim.date().map_or_else(
@@ -113,10 +130,23 @@ impl Sampler {
             },
         );
         let data = WorldData::new(world, moment);
-        self.metrics
+        let counted = self
+            .metrics
             .iter()
-            .map(|metric| metric.fold_rows(world, &data))
-            .collect()
+            .any(|metric| metric.of_engine)
+            .then(|| engine::world(sim))
+            .transpose()?;
+        let counters = counted
+            .as_ref()
+            .map(|world| (world, WorldData::new(world, moment)));
+        Ok(self
+            .metrics
+            .iter()
+            .map(|metric| match &counters {
+                Some((world, data)) if metric.of_engine => metric.fold_rows(world, data),
+                _ => metric.fold_rows(world, &data),
+            })
+            .collect())
     }
 }
 

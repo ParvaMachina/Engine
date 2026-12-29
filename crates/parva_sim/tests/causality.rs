@@ -7,10 +7,11 @@ mod common;
 use std::sync::Arc;
 
 use parva_sim::{
-    Access, ApplyCtx, CanonWriter, Command, CommandRecord, CommandSource,
+    Access, AiOutcome, ApplyCtx, CanonWriter, ChosenOption, Command, CommandRecord, CommandSource,
     DEFAULT_CAUSALITY_CAPACITY, DayCalendar, DecideCtx, Decision, DecisionOutcome, DenialValue,
-    EffectSink, EventHandler, EventHistoryTable, EventKind, Fx, Issuer, Schedule, Sim, SimBuilder,
-    SystemError, SystemSpec, World, record_event,
+    Effect, EffectSink, EventHandler, EventHistoryTable, EventKind, Fx, Issuer, RowFailure, RowId,
+    Schedule, Sim, SimBuilder, SimConfig, SystemError, SystemKey, SystemSpec, TaggedRow,
+    WorkBudget, World, record_event,
 };
 
 use common::*;
@@ -243,7 +244,12 @@ fn a_decide_systems_choice_is_a_command_of_the_internal_lane() {
     // Asked for in tick 0, decided at the boundary of tick 1.
     assert_eq!(record.tick, 1);
     assert_eq!(gift.issuer, Issuer(9));
-    assert_eq!(gift.source, CommandSource::Internal { system: 0 });
+    assert_eq!(
+        gift.source,
+        CommandSource::Internal {
+            system: SystemKey::of("ask")
+        }
+    );
     assert_eq!(gift.outcome, DecisionOutcome::Applied);
     assert!(matches!(record.decision, Decision::Command(_)));
 }
@@ -466,4 +472,229 @@ fn a_history_row_written_outside_a_subscriber_is_not_the_next_subscribers() {
     // The system's row (def 99, written at tick 0) is not the subscriber's.
     assert_eq!(fired.len(), 1);
     assert_eq!((fired[0].def, fired[0].scope), (7, 42));
+}
+
+// --- the ring of the row systems -----------------------------------------------------
+
+/// What an agent's row does, by its slot.
+const ACTS: u32 = 0;
+const SITS: u32 = 1;
+const ERRS: u32 = 2;
+const PANICS: u32 = 3;
+
+struct Nothing;
+
+impl Effect for Nothing {
+    fn apply(&self, _: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        Ok(())
+    }
+}
+
+/// A row decides by its slot, and says so in a note the way a decider would.
+fn decide_agent(
+    _: &DecideCtx<'_>,
+    row: u32,
+    work: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    let kind = row % 4;
+    assert!(work.spend(2));
+    let id = agent(row);
+    if let Some(note) = out.decision_note() {
+        note.considered += 3;
+        note.scored += 2;
+        if kind != SITS {
+            note.chosen.push(ChosenOption {
+                name: "gift",
+                target: Some(TaggedRow::of(id)),
+                score: Fx::from_int(7),
+            });
+        }
+    }
+    // Whoever sits still keeps a note for itself, which is no action.
+    out.emit(id.to_raw(), Nothing);
+    if kind != SITS {
+        out.command(
+            Issuer(row),
+            Gift {
+                agent: id,
+                amount: Fx::from_int(1),
+            },
+        );
+    }
+    match kind {
+        ERRS => Err(SystemError::Failed("broken row".to_owned())),
+        PANICS => panic!("broken row {row}"),
+        _ => Ok(()),
+    }
+}
+
+/// A row that writes no note is judged by what it emitted.
+fn silent_row(
+    _: &DecideCtx<'_>,
+    row: u32,
+    _: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    if row == 0 {
+        out.emit(0, Nothing);
+    }
+    Ok(())
+}
+
+fn row_sim(seed: u64) -> Sim {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar)).config(SimConfig {
+        seed,
+        strict: false,
+        ..SimConfig::default()
+    });
+    builder
+        .add_system(SystemSpec::decide_each::<AgentTable>(
+            "deciders",
+            Schedule::daily(),
+            Access::new().read::<AgentTable>(),
+            8,
+            decide_agent,
+        ))
+        .unwrap()
+        .add_system(SystemSpec::decide_each::<AgentTable>(
+            "silent",
+            Schedule::daily(),
+            Access::new().read::<AgentTable>(),
+            8,
+            silent_row,
+        ))
+        .unwrap()
+        .register_command::<Gift>()
+        .unwrap();
+    builder.build(test_world()).unwrap()
+}
+
+#[test]
+fn every_row_of_a_row_system_leaves_a_record_in_a_ring_of_its_own() {
+    let mut sim = row_sim(3);
+    sim.set_causality(Some(1 << 12));
+    sim.run(2).unwrap();
+    let log = sim.causality().unwrap();
+
+    let of = |tick: u64, system: &str, slot: u32| {
+        log.ai_decisions()
+            .find(|record| {
+                record.tick == tick
+                    && record.decision.system_name == system
+                    && record.decision.actor == agent(slot).to_raw()
+            })
+            .map(|record| record.decision.clone())
+            .unwrap()
+    };
+    let acted = of(0, "deciders", ACTS);
+    assert_eq!(acted.system, SystemKey::of("deciders"));
+    assert_eq!(acted.table, "agent");
+    assert_eq!((acted.considered, acted.scored, acted.work), (3, 2, 2));
+    assert_eq!(acted.outcome, AiOutcome::Acted);
+    assert_eq!(acted.chosen.len(), 1);
+    assert_eq!(acted.orders.len(), 1);
+    assert_eq!(acted.orders[0].issuer, Issuer(ACTS));
+    assert_eq!(acted.orders[0].kind, "test.gift");
+
+    let sat = of(0, "deciders", SITS);
+    assert_eq!(sat.outcome, AiOutcome::Nothing);
+    assert!(sat.chosen.is_empty() && sat.orders.is_empty());
+    assert_eq!((sat.considered, sat.scored), (3, 2));
+
+    // What a failed row chose and asked for is gone with it.
+    for (slot, failure) in [
+        (
+            ERRS,
+            RowFailure::Error(SystemError::Failed("broken row".to_owned())),
+        ),
+        (PANICS, RowFailure::Panic(format!("broken row {PANICS}"))),
+    ] {
+        let failed = of(0, "deciders", slot);
+        assert_eq!(failed.outcome, AiOutcome::Failed(failure));
+        assert!(failed.chosen.is_empty() && failed.orders.is_empty());
+        assert_eq!(failed.considered, 3);
+    }
+
+    assert_eq!(of(0, "silent", 0).outcome, AiOutcome::Acted);
+    assert_eq!(of(0, "silent", 1).outcome, AiOutcome::Nothing);
+
+    // The order is at the next boundary, under the same system key and issuer.
+    let order = &acted.orders[0];
+    assert!(log.commands().any(|(record, command)| {
+        record.tick == 1
+            && command.source
+                == CommandSource::Internal {
+                    system: acted.system,
+                }
+            && command.issuer == order.issuer
+            && command.payload == order.payload
+    }));
+
+    // Ids are shared with the other ring and never reused.
+    let ids: Vec<u64> = log
+        .iter()
+        .map(|record| record.id)
+        .chain(log.ai_decisions().map(|record| record.id))
+        .collect();
+    let distinct: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+    assert_eq!(distinct.len(), ids.len());
+}
+
+#[test]
+fn the_rows_do_not_push_commands_out_and_a_full_ring_of_theirs_counts() {
+    let mut sim = row_sim(3);
+    sim.set_causality(Some(5));
+    let gift = Gift {
+        agent: agent(1),
+        amount: Fx::from_int(1),
+    };
+    sim.submit_at(0, Issuer(9), 1, gift).unwrap();
+    sim.run(1).unwrap();
+    let log = sim.causality().unwrap();
+    // Far more rows decided than the ring holds; the command is still there.
+    assert_eq!(log.commands().count(), 1);
+    assert_eq!(log.dropped(), 0);
+    assert_eq!(log.ai_decisions().count(), 5);
+    let rows = sim.world().table::<AgentTable>().unwrap().len() as u64;
+    assert_eq!(log.ai_dropped(), 2 * rows - 5);
+}
+
+#[test]
+fn the_records_of_the_rows_change_nothing_and_do_not_depend_on_the_threads() {
+    let mut plain = row_sim(4);
+    let mut watched = row_sim(4);
+    watched.set_causality(Some(1 << 12));
+    let mut threaded = row_sim(4);
+    threaded.set_causality(Some(1 << 12));
+    threaded.set_threads(4).unwrap();
+    threaded.set_dispatch_threshold(0);
+    for sim in [&mut plain, &mut watched, &mut threaded] {
+        sim.run(12).unwrap();
+    }
+    assert_eq!(watched.hash_log().entries(), plain.hash_log().entries());
+    assert_eq!(watched.command_log().hash(), plain.command_log().hash());
+    let records = |sim: &Sim| {
+        sim.causality()
+            .unwrap()
+            .ai_decisions()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(records(&threaded), records(&watched));
+    assert!(!records(&watched).is_empty());
+}
+
+#[test]
+fn a_rewind_takes_back_the_records_of_the_rows() {
+    let mut sim = row_sim(5);
+    sim.set_causality(Some(1 << 12));
+    sim.run(2).unwrap();
+    let (world, seqs) = (sim.world().clone(), sim.applied_seqs());
+    let commands: Vec<_> = Vec::new();
+    sim.run(3).unwrap();
+    sim.rewind_to(&world, &seqs, &commands, &[]).unwrap();
+    let log = sim.causality().unwrap();
+    assert!(log.ai_decisions().all(|record| record.tick < 2));
+    assert!(log.ai_decisions().count() > 0);
 }

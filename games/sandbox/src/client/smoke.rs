@@ -38,7 +38,7 @@ use parva_gfx::capture::{Image, write_png};
 use parva_gfx::{GfxError, Rect};
 use parva_host::Mode;
 use parva_l10n::Arg;
-use parva_map_render::MapTheme;
+use parva_map_render::{MapMode, MapTheme};
 use parva_platform::{InputEvent, Modifiers, PointerButton};
 
 use super::commands::{Attempt, CommandPort, TAX_STEP};
@@ -719,6 +719,15 @@ fn first_lines(text: &str, count: usize) -> String {
 
 impl SmokeScript {
     fn column_check(&mut self, client: &SandboxClient, cx: &FrameCx<'_>, column: &str) {
+        // Without the developer tools the script's choice of the debug map is refused.
+        if !client.tools_open() {
+            self.check(
+                "the debug map mode is out of reach without the developer tools",
+                cx.map.mode() != MapMode::Debug,
+                format!("the map shows {:?}", cx.map.mode()),
+            );
+            return;
+        }
         let l10n = client.panels().l10n();
         let wanted = l10n.format("mode-debug", &[("column", Arg::Text(text(l10n, column)))]);
         let hud = texts_under(cx.ui, "hud");

@@ -25,6 +25,9 @@ graph TD
   sim --> content[parva_content]
   rules --> content
   sim --> save[parva_save]
+  sim --> ai[parva_ai]
+  rules --> ai
+  content --> ai
   sim --> host[parva_host]
   save --> host
   content --> host
@@ -58,8 +61,8 @@ graph TD
 | Layer | Crates | Responsibility |
 |---|---|---|
 | 0, foundation | `parva_det`, `parva_table_derive` | `Fx`, random numbers, stable hash, canonical bytes; the `#[derive(Table)]` macro |
-| 1, core | `parva_sim`, `parva_rules`, `parva_map` | tables, tick, commands, events; expression language and explain trees; baked map and pathfinding |
-| 2, data | `parva_content`, `parva_save` | layered content pipeline; save, replay and command-log formats |
+| 1, core | `parva_sim`, `parva_rules`, `parva_map` | tables, tick, commands, events, knowledge; expression language and explain trees; baked map and pathfinding |
+| 2, data | `parva_content`, `parva_save`, `parva_ai` | layered content pipeline; save, replay and command-log formats; the AI framework (goals, memory, scoring by content) |
 | 3, host | `parva_host` | simulation thread, command queue, speed control, snapshot publishing, headless runner |
 | presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | window and input; GPU; text; map drawing; retained UI |
 | 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli`, `parva_mcp` | the client loop; developer tools overlay; the command line library; the Model Context Protocol server (no workspace dependencies) |
@@ -86,7 +89,7 @@ Applies to layers 0 to 3 and to the simulation code of a game.
 | No hash maps with random iteration order | `HashMap` and `HashSet` are banned; use the sorted collections in `parva_det::collections` or `BTreeMap` |
 | No wall-clock time in the simulation | `Instant` and `SystemTime` are banned; time comes from the simulation calendar |
 | Fractions are `Fx` | decimal fixed point, `i64`, scale 10^4, saturating, truncating toward zero |
-| Randomness is stateless | `rng_u64(seed, stream, counter)`; a stream is keyed by tick, system, entity and purpose, so no draw depends on how many came before it |
+| Randomness is stateless | `rng_u64(seed, stream, counter)`; a stream is keyed by tick, system, entity and purpose, so no draw depends on how many came before it. A system is named by a hash of its name (`SystemKey`) and an event subscriber by its name, so adding one moves no other's draws |
 | Bytes are canonical | `CanonWriter` is the only way to turn state into bytes (little endian, lengths as `u64`); there is no `usize` writer |
 | Hashes are portable | `StableHasher` (XXH64, seed 0) is the only hash; it deliberately does not implement `core::hash::Hasher` |
 | No `usize` or floats in state | `#[derive(Table)]` rejects `usize`, `isize`, `f32` and `f64` fields |
@@ -129,6 +132,8 @@ Any error halts the simulation, because a failed system may have left a half-app
 
 A system may also ask for a **command** (this is how the AI acts). It waits in the event queue, is validated and applied at the next tick boundary like a command from outside, and is logged with its source; a refused order is a recorded refusal, not a lost effect.
 
+A **row system** (`SystemSpec::decide_each`) is a decide system that runs once for every row of a table its slice owns, with a command limit and a work budget per row. A row that returns an error or panics loses only its own output: it is counted and reported, and the tick goes on (a strict simulation, the default of a debug build and of every laboratory run, halts instead). `Sim::counters` says per system how many rows ran, asked, were refused, were cut short and failed.
+
 Each system declares the tables it reads and writes (`Access`) and its frequency (`Schedule`: daily, monthly or yearly, optionally *staggered* so that entities are spread over the period instead of all acting on one day). Because Decide only reads the snapshot, and effects are sorted before they are applied, the order does not depend on which system finished first.
 
 Decide systems can run on several threads: `--threads <N>` on `run`, `bench` and `replay`; code that embeds the engine calls `Sim::set_threads`. The default is `1`. Each due system is one task; commands, events, effects and exclusive systems stay on one thread. The number of threads never changes a hash, a save or a replay. A tick goes to the threads only when the tables its due decide systems declare hold at least 16384 rows beside those of the system with the most, so a small game stays on one thread whatever the number.
@@ -141,7 +146,8 @@ A command is the only way to change the simulation from outside the tick. Player
 
 - A command has a stable `KIND` string, a canonical byte encoding (so the command log can be saved and replayed), and two checks.
 - `validate` runs against a snapshot, twice: at submission, to give the UI an answer to "why can't I do this?", and again at the tick boundary against the current state, which is the authority.
-- A refusal is a `Denial`: a localisation key, parameters and a tree of causes. A refused command leaves the state untouched; if `apply` fails after writing, the tick restores the previous state.
+- A refusal is a `Denial`: a localisation key, parameters and a tree of causes. A refused command leaves the state untouched; if `apply` fails after writing, the tick restores the previous state. A command that declares it never refuses in `apply` (`APPLY_NEVER_REFUSES`) runs without the copy that restoring needs, and an error from it halts the simulation.
+- A command declares which bytes of its payload are content or rows (`PAYLOAD`), so that orders waiting in a save follow reordered content and moved rows.
 - `(issuer, seq)` is the idempotency key. The engine keeps the highest applied `seq` per issuer and refuses anything not above it, and that mark is part of a save.
 - **Preview** runs the real `validate` and `apply` on a copy of the world and returns the changed cells, so an interface can say what an order would do without a second implementation of the rules.
 
@@ -152,6 +158,14 @@ An **event** is an entry of the world's queue: a kind, a tick, an order key and 
 **Content events** are built on this: triggers, chance or mean time to happen, delays, options, chains and recurring actions are content, compiled by `parva_rules` into a runtime. A choice waits in the `pending_choice` table and is answered by a command; what fired is in the `event_history` table, which rules can ask about. A chain that loops with a fork and no bound is refused when content is built, and a budget of chained firings per tick keeps the rest finite. Notifications for the player are an output of the tick, not state.
 
 **Processes** make time cheap: progress grows by a rate and the completion is a scheduled event, planned again when the rate changes. Cooldowns, groups of rows and template origins are engine tables as well.
+
+## Knowledge and the AI
+
+What an actor **knows** is not what **is**. A column marked `#[observed]` keeps its recent past, once for all actors, in a frames table that is ordinary state: a frame every 4 ticks, 32 kept. Knowing a row is reading it in the frame that is as old as the news takes to arrive, so there is no state per actor. The game's `KnowledgePolicy` says what an actor owns (read live), what it sees (observed columns, live), what everybody knows and how long news travels; `parva_map::travel` gives the cost of the way between regions. Actors and player panels read through `ActorView` and `PlayerView`, which answer `Known<T>` (a value, its age and source) and have no way to a table. The truth is reached by name, through `TruthView::for_devtools()`, and by the map painting of the client.
+
+`parva_ai` (layer 2) is the frame of a computer-played actor and holds no mechanic of a game: the game's code offers candidates, the `ai_profile` content scores them with rule expressions that read what the actor knows. A strategy turn keeps a few goals, an operation turn turns candidates into commands, both on a budget counted in candidates, nodes, route searches and orders, never in time. Goals and memory (refused orders that back off) are ordinary tables. In the sandbox the computer's countries are two row systems over this framework.
+
+Both follow the determinism contract: the frames, goals and memory are hashed and saved like any table. Every turn tells the causality log what it chose, and [`explain --actor`](cli.md#--actor-why-an-actor-did-that) shows it with the score trees and the age of what was read.
 
 ## Rules, modifiers and explanations
 
@@ -171,7 +185,7 @@ Content is JSONC in **layers**: a base and any number of mods on top. Each file 
 - A layer's `layer.jsonc` can give it a **namespace** (`my_mod:golden_age`), so that mods do not collide. Definitions can extend **templates**, and a conflict report lists where layers overrode each other.
 - A layer's `ui/` directory is interface and its `l10n/` directory is text; neither is part of the content fingerprint.
 - The layer reader cannot escape its root (`..`, absolute paths and symbolic links are rejected) and every input has a ceiling (`Limits`).
-- The content has a **fingerprint** that is written into every save and replay. A replay of other content is refused. A save of other content is loaded only when every reference it holds (content ids, the table a definition is scoped to, event options) can be followed by id and no queued event stands in the way (an internal command, or a kind that declared no payload layout), and is refused otherwise instead of silently misbehaving (the one reference it may lose is an option chosen in the past: the history forgets it and the load reports that).
+- The content has a **fingerprint** that is written into every save and replay. A replay of other content is refused. A save of other content is loaded only when every reference it holds (content ids, the table a definition is scoped to, event options) can be followed by id and nothing queued stands in the way (an event or an order whose payload layout was not declared, or an order that points at something gone), and is refused otherwise instead of silently misbehaving (the one reference it may lose is an option chosen in the past: the history forgets it and the load reports that).
 
 ## Saves and replays
 
@@ -183,7 +197,7 @@ A save also carries the game's **save schema** and the ids of the content it ref
 
 ## Looking inside
 
-The same state answers questions from the command line: `inspect`, `query` and `diff` read a save or a replay at a tick; `explain` shows a value's sub-expressions, who wrote a cell last, or what a tick's commands and events decided. In development mode, write attribution, a causality log, order shuffling, cache verification and a seekable timeline are observers around the simulation: the world hash is the same with each on or off.
+The same state answers questions from the command line: `inspect`, `query` and `diff` read a save or a replay at a tick; `explain` shows a value's sub-expressions, who wrote a cell last, what a tick's commands and events decided, or why an actor decided as it did (`--actor`, with the trace of its turns). Developer tools in the client add a Knowledge and an AI panel over the same. In development mode, write attribution, a causality log, order shuffling, cache verification and a seekable timeline are observers around the simulation: the world hash is the same with each on or off.
 
 ## Laboratory and agents
 
@@ -210,7 +224,7 @@ The presentation crates are independent of the simulation:
 - `parva_platform` wraps `winit` behind the engine's own input event type; `parva_gfx` wraps `wgpu` (resources, pass list, shaders with reload, batchers, turned glyph quads, frame capture, device-loss recovery); `parva_text` shapes styled text with `parley` and keeps a glyph atlas.
 - `parva_map_render` draws the map from the province id raster plus a palette texture. Map modes write the palette, never the raster, so changing the mode or one province's colour is a small upload. Borders are baked polylines with level of detail; the camera wraps horizontally. Country names run along their territory from afar and province names appear up close. A debug mode colours provinces by any per-province number, and the whole map or a region can be exported as an image independently of the camera.
 - `parva_ui` is a retained UI on `taffy` with a data layer (snapshot queries, bindings that re-run only when a column they read changed, virtual row sources) that knows nothing about widgets. It never sees the simulation: the game maps simulation values onto its types. Screens can be defined as data: widgets, styles, theme colours, bindings and action names.
-- `parva_app` ties them together. A game implements `GameModule`; the loop draws one render pass per frame: the map, then the UI, then an optional overlay. It loads UI definitions and translations through the content pipeline, so mods can change them, and in development mode reloads them and the shaders. `parva_devtools` is such an overlay (an `egui` window with table, event, command, write, rule, timeline, console, text and profile panels), in its own failure domain: if it panics, the loop switches it off and the game continues.
+- `parva_app` ties them together. A game implements `GameModule`; the loop draws one render pass per frame: the map, then the UI, then an optional overlay. It loads UI definitions and translations through the content pipeline, so mods can change them, and in development mode reloads them and the shaders. `parva_devtools` is such an overlay (an `egui` window with table, event, command, write, rule, knowledge, AI, timeline, console, text and profile panels), in its own failure domain: if it panics, the loop switches it off and the game continues.
 
 The client never writes the world. It reads published snapshots and sends commands.
 
@@ -242,15 +256,18 @@ The sandbox map is derived from Natural Earth; see `games/sandbox/map/ATTRIBUTIO
 
 ## Frame time
 
-The client's limit is 8 ms of work per frame at 1920 by 1080, interface scale 1. `sandbox --bench` runs its scenario five times, takes for every frame the median of its work time over the five runs, and judges the worst of those medians. A spike that only one or two runs have drops out; a frame that is heavy in three of the five stays. The verdict counts on an external display at scale 1. On an Apple M4 Pro it passed on an external display (worst medians between 4.06 and 6.28 ms over three measurements) and did not pass on that machine's built-in display.
+The client's limit is 8 ms of work per frame at 1920 by 1080, interface scale 1. `sandbox --bench` runs its scenario five times, takes for every frame the median of its work time over the five runs, and judges the worst of those medians. A spike that only one or two runs have drops out; a frame that is heavy in three of the five stays. The verdict counts on an external display at scale 1. On an Apple M4 Pro it passed on an external display (worst medians between 4.06 and 6.28 ms over three measurements) and did not pass on that machine's built-in display. These measurements are older than the player's knowledge panels, which changed the scenario; they have not been repeated since.
 
 ## Tick time at scale
 
-The tick budget of the engine at scale is **p50 at most 4 ms and p99 at most 8 ms**, on an Apple M4 Pro with one thread, for 30000 provinces, 1000 actors, 5000 armies, a population table of 100000 rows and 10000 queued events (the `s30k` profile of [the stress world](../games/stress/README.md)). It applies to the tick on its own, without a snapshot held by a reader.
+The tick budget of the engine at scale is **p50 at most 4 ms and p99 at most 8 ms**, on an Apple M4 Pro with one thread, for 30000 provinces, 1000 actors, 5000 armies, a population table of 100000 rows and 10000 queued events (the `s30k` profile of [the stress world](../games/stress/README.md)). The main point includes the AI and knowledge loads (`--with ai,knowledge`): all 1000 actors are played by `parva_ai`, with 5 orders per actor and month and at most 64 candidates per turn, and the past of six columns is sampled every 4 days. The Decide stage of the `ai` system has its own limit, **p50 at most 0.8 ms**. The budget applies to the tick on its own, without a snapshot held by a reader.
 
 | `s30k` on an Apple M4 Pro, one thread | p50 | p99 |
 |---|---|---|
-| tick on its own (the budget) | 2.26 ms | 7.52 ms |
-| while the host holds the snapshot of the last tick (information) | 2.39 ms | 8.33 ms |
+| with AI and knowledge (the budget) | 3.05 ms | 7.38 ms |
+| `ai` Decide stage, in the run above (limit 0.8 ms) | 0.69 ms | |
+| `ai.strategy` Decide stage, in the run above (no limit) | 0.10 ms | |
+| without the two loads | 1.94 ms | 7.20 ms |
+| with the loads, while the host holds the snapshot of the last tick (information) | 3.22 ms | 8.33 ms |
 
-These are medians of five runs, which differed by 2 to 3%, on a machine that was not completely idle. They say nothing about other hardware. `games/stress/scripts/measure.sh` takes the measurement again.
+These are medians of five runs, which differed by 1 to 2%. The machine **ran on battery power**, which the script warns about. The p99 with the loads leaves little room below the limit. The numbers say nothing about other hardware; `games/stress/scripts/measure.sh` takes the measurement again.

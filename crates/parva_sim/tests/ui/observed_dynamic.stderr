@@ -1,0 +1,5 @@
+error: `#[observed]` needs a `kind = Static` table: a frame is addressed by row slot, and a freed slot of a dynamic or pair table is given to another row
+ --> tests/ui/observed_dynamic.rs:7:5
+  |
+7 |     strength: u32,
+  |     ^^^^^^^^

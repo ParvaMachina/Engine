@@ -1,0 +1,17 @@
+error[E0616]: field `truth` of struct `KnowledgeView` is private
+ --> tests/ui/knowledge/view_internals.rs:6:18
+  |
+6 |     let _ = view.truth;
+  |                  ^^^^^ private field
+
+error[E0616]: field `view` of struct `ActorView` is private
+ --> tests/ui/knowledge/view_internals.rs:7:18
+  |
+7 |     let _ = view.view;
+  |                  ^^^^ private field
+
+error[E0616]: field `truth` of struct `KnowledgeView` is private
+  --> tests/ui/knowledge/view_internals.rs:11:18
+   |
+11 |     let _ = view.truth;
+   |                  ^^^^^ private field

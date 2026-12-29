@@ -36,7 +36,7 @@ expression: value
       "p99": 2,
       "total": 400
     },
-    "final_hash": "0x5713b5d5498ea178",
+    "final_hash": "0x015f535031d0f2a8",
     "game": {
       "id": "test-game",
       "version": "0.1.0"
@@ -46,7 +46,7 @@ expression: value
         "command_bytes": 0,
         "command_records": 0,
         "command_records_dropped": 0,
-        "tick_hash_bytes": 4096,
+        "tick_hash_bytes": 3520,
         "tick_hashes": 220
       },
       "queue": {
@@ -55,19 +55,19 @@ expression: value
       },
       "tables": [
         {
-          "column_bytes": 12288,
+          "column_bytes": 12,
           "indexes": [],
           "name": "ledger",
           "rows": 1
         },
         {
-          "column_bytes": 25600,
+          "column_bytes": 75,
           "indexes": [],
           "name": "region",
           "rows": 3
         }
       ],
-      "total_bytes": 41984
+      "total_bytes": 3607
     },
     "phases": [
       {
@@ -135,6 +135,7 @@ expression: value
         "runs": 200
       }
     ],
+    "row_failures": [],
     "scenario": "default",
     "seed": 7,
     "systems": [

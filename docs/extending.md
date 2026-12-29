@@ -1,6 +1,6 @@
 # Extending the engine
 
-How to add a table, a system, a command, an event, a process, content, a save migration, interface, translations, map data and a CLI command. Every recipe points at working code in `games/sandbox`, the reference game; read it next to this page. Read [architecture.md](architecture.md) first for the vocabulary.
+How to add a table, a system, a command, an observed column, an AI goal and profile, an event, a process, content, a save migration, interface, translations, map data and a CLI command. Every recipe points at working code in `games/sandbox`, the reference game; read it next to this page. Read [architecture.md](architecture.md) first for the vocabulary.
 
 Two things hold for every recipe:
 
@@ -145,8 +145,38 @@ Rules of thumb:
 - A system that must run alone and may write directly is an *exclusive* system (`SystemSpec::exclusive`); prefer Decide systems.
 - Add an **invariant** (`builder.add_invariant(Invariant::new("name", check))`) for anything that must always hold; it is checked at the end of every tick and a violation halts the run.
 - To act later than today, [schedule or publish an event](#add-an-event); for work that takes time, [start a process](#add-a-process).
+- **The name of a system is part of the simulation.** Its random streams and the orders it has waiting in the queue are keyed by a stable hash of the name (`SystemKey`), not by the order of registration. Adding or moving a system therefore changes nothing for the others; renaming one changes its draws, and so the world hash, and leaves its waiting orders without an owner. Two systems whose names give the same key are refused. Event subscribers are keyed by their names in the same way, and two subscribers of one kind may not share one.
 
 Check with: `sandbox bench --years 1` shows the new system's time under its name; `sandbox run --headless --years 1 --measure` too. Run the invariants and the determinism tests in `cargo test -p sandbox`.
+
+### Decide row by row
+
+A decide system that does the same for every row of a table, and may fail for one of them, is a **row system** (`SystemSpec::decide_each`). The engine calls it once for each live row its slice owns, in slot order. The sandbox's AI is two of them (`add_systems` in `sim/mod.rs`):
+
+```rust
+.add_system(SystemSpec::decide_each::<CountryTable>(
+    "ai",
+    Schedule::monthly().staggered().starting_after(1),
+    ai_access(), // declares `CountryTable` and whatever a row reads
+    0,           // work units per row: the sandbox counts none here, `parva_ai` has its own budget
+    ai::think,
+))?
+
+pub fn think(
+    ctx: &DecideCtx<'_>,
+    row: u32,
+    work: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    // Decide for the row in slot `row`.
+}
+```
+
+- Each row has a command limit of 16 (`ROW_COMMAND_LIMIT`); what it asks for beyond that is dropped before it reaches the log. `SimConfig::internal_commands_per_system` does not apply to row systems.
+- `work` is the row's budget in units the game defines: `work.spend(n)` answers `false` when it is used up, and a row that stops short for a limit of its own calls `work.truncate()`.
+- A row that returns an error or panics loses only its own output. The run counts it, raises an `engine.row_failed` notification (at most 8 per run of a system) and goes on. In a **strict** simulation (`SimConfig::strict`, `Sim::set_strict`; on by default in a build with debug assertions) the first failed row halts the run with `TickError::Row`.
+- `Schedule::every(n)` and `.starting_after(t)` shape when the rows run: `starting_after(1)` leaves the first tick of each period free.
+- `Sim::counters()` reports decisions, commands, refusals, truncations and row errors of every system. They are not state.
 
 ## Add a command
 
@@ -162,6 +192,14 @@ impl Command for CloseRoute {
     // Stable name, written in every command log. Never rename it.
     const KIND: &'static str = "sandbox.close_route";
 
+    // Which bytes of the payload are rows or content, so that an order waiting in a save
+    // can follow them (below). `RowRaw(Fixed("route"))` is a packed id of the route table.
+    const PAYLOAD: PayloadSchema = PayloadSchema::Declared(PayloadLayout::from_static(&[
+        FieldKind::RowRaw(RowTable::Fixed("route")),
+    ]));
+    // Every refusal is in `validate`, so the engine keeps no copy of the world to restore.
+    const APPLY_NEVER_REFUSES: bool = true;
+
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
         out.write_u64(self.route.to_raw());
     }
@@ -174,7 +212,7 @@ impl Command for CloseRoute {
     // boundary against the current state, which is the authority.
     fn validate(&self, view: &Snapshot, issuer: Issuer) -> Result<(), Denial> { /* ... */ }
 
-    // Applies the command. If it returns `Err` after writing, the tick restores the state.
+    // Applies the command. With `APPLY_NEVER_REFUSES` it must not return `Err`.
     fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> { /* ... */ }
 }
 ```
@@ -185,6 +223,8 @@ Then register it: `builder.register_command::<commands::CloseRoute>()?` in `asse
 - A refusal is a `Denial` with a localisation key and parameters (`Denial::new("route.not_yours").with_param(...)`), not a string. The UI turns it into text and into a tree of "why not" causes; add the key to the game's text.
 - The payload encoding is part of the command log and of replays. Changing it breaks old replays; add a new command `KIND` instead.
 - The issuer is a plain `u32` the game assigns meaning to. The engine only orders by it and keeps the idempotency mark per issuer.
+- `APPLY_NEVER_REFUSES` (default `false`) saves the copy of the world that restoring a refused command needs. Set it only when every condition to refuse on is in `validate`: if `apply` returns an error all the same, the state may be half written and the simulation halts (`TickError::CommandApplyRefused`). The command is in the log by then, as it is when `apply` panics, so the replay of the crash bundle reaches the same failure.
+- `PAYLOAD` declares the references in the encoded bytes. Give the save registry the layouts and a function that says which row an issuer speaks for: `registry.declare_command_payloads(sim.command_registry(), remap_issuer)` (see `SandboxGame::content_registry` in `sim/mod.rs` and `remap_issuer` in `sim/commands.rs`). A load into changed content or moved rows then rewrites the waiting orders, the owners of open choices and the applied marks; a migration step must not rewrite those owners itself. A command that declares nothing is refused by such a load (`save.unmappable_command`).
 
 ### Preview a command
 
@@ -205,8 +245,165 @@ A decide system sends a command with `out.command(issuer, command)` (see `sim/ai
 
 - The AI's decisions therefore take effect one day after they are made. A system must not assume otherwise; the order is checked again when it runs.
 - The system needs no table access for the commands it sends: commands run with the rules' own access, not the system's. Declare only what the system itself reads.
+- An AI that is to back off from refused orders has its commands say that they went through: see [the AI recipe](#add-an-ai-goal-or-profile).
 - An internal command has no idempotency key (`seq` in the log is its position among the internal commands of that boundary) and a replay never feeds it: the simulation derives it again, and `verify_replay` checks that it derives exactly what was recorded (the replay keeps them apart in `Replay::derived`).
-- While it waits for its boundary the command sits in the world's event queue (kind `EventKind::INTERNAL_COMMAND`, reserved), so a save taken in between carries it and the world hash covers it. A system that asks for more than `SimConfig::internal_commands_per_system` commands in one tick has the excess refused with `engine.internal_queue_full`.
+- While it waits for its boundary the command sits in the world's event queue (kind `EventKind::INTERNAL_COMMAND`, reserved), so a save taken in between carries it and the world hash covers it. A system other than a [row system](#decide-row-by-row) that asks for more than `SimConfig::internal_commands_per_system` commands in one tick has the excess refused with `engine.internal_queue_full`.
+
+## Add an observed column
+
+An actor, computer or player, does not read the world as it is. It reads **knowledge**: its own rows live, what it can see live, and everything else as news that is as old as the way takes. A column takes part in this when it is marked `#[observed]`. The engine then keeps its recent past once for all actors, in an ordinary table `<name>_frames`: one frame every 4 ticks, the last 32 of them (128 days). The frames are state, so they are hashed, saved and queried like any table. The API is in `parva_sim::knowledge` (`cargo doc -p parva_sim --open`).
+
+Only a `kind = Static` table can have observed columns. The sandbox observes six (`sim/tables.rs`); here is how `province.development` is wired, and another column or table is wired the same way.
+
+1. **Mark the column.** The derive adds the row, id and table types of the frames (`ProvinceFrameTable`) and a typed key per column (`ProvinceTable::DEVELOPMENT`, `ProvinceTable::BY_OWNER`).
+
+   ```rust
+   /// How developed the province is; its monthly tax base.
+   #[observed]
+   pub development: Fx,
+   ```
+
+2. **Give the world the frames.** Call `ensure_frames::<ProvinceTable>(&mut world)` when a world is created, after its rows (`sim/setup.rs`), and after a load (`complete_loaded` in `sim/mod.rs`). Frames that are there are kept. A load builds them for as many rows as the save has, at many times the memory of the rows, so hold the table to the size the game gives it: `TableRegistry::set_row_count` for a fixed one (`province`, one per map province), `set_max_row_count` for an upper bound, and a check of your own before `ensure_frames` where the loader cannot know the exact size (`check_countries`).
+3. **Save them.** `.register::<tables::ProvinceFrameTable>()?` in the save registry.
+4. **Sample them.** `builder.add_system(knowledge_system::<ProvinceTable>())?`, registered after every system that writes the table, so that a frame holds the end of its tick.
+5. **Declare access.** A system that reads knowledge declares the table and its frames: `.read::<ProvinceTable>().read::<ProvinceFrameTable>()`. A system that reads rules through `KnownData` must declare the frames tables of every observed table.
+6. **Migrate.** Adding an observed column changes the saved format of the frames table, so it takes a new save schema and a migration step. The example adds a new observed column, `province.harbour` (a new column also gets a value where the rows are made, in `sim/setup.rs`). Do these in order, in `sim/migration.rs` unless said otherwise:
+
+   - **Pin the step that is last today.** Every step writes `to:` a constant of its own, except the last, which writes `to: SAVE_SCHEMA` (today `m3b_to_ai`). Give the old number a constant and make that step end there. Without this, raising `SAVE_SCHEMA` turns it into a step from 3 to 5: the new step never runs, and saves older than the old schema no longer load.
+
+     ```rust
+     const AI_SAVE_SCHEMA: u32 = 4;
+     // in m3b_to_ai: `to: AI_SAVE_SCHEMA,` instead of `to: SAVE_SCHEMA,`
+     ```
+
+   - **Raise `SAVE_SCHEMA`** (to `5`) and write the new step from the old number to it. It drops `province_frames` and adds it again empty; the column of the table itself is added as usual:
+
+     ```rust
+     pub fn add_harbour() -> Result<MigrationStep, SaveError> {
+         Ok(MigrationStep {
+             from: AI_SAVE_SCHEMA,
+             to: SAVE_SCHEMA,
+             ops: vec![
+                 MigrationOp::AddColumn {
+                     table: "province".to_owned(),
+                     column: "harbour".to_owned(),
+                     default: CellValue::Fx(Fx::ZERO),
+                 },
+                 MigrationOp::DropTable { table: "province_frames".to_owned() },
+                 MigrationOp::AddTable { table: DocTable::from_table(&ProvinceFrameTable::new())? },
+             ],
+         })
+     }
+     ```
+
+   - **Register it** after the others, in `save_tables` (`sim/mod.rs`): `.add_migration(migration::add_harbour()?)?`.
+
+   `ensure_frames` fills the empty table after the load, so for the first 128 days such a save has news that look fresher than they are. A migration that reorders the rows of an observed table, or of a table an observed relation points at, drops and adds the frames the same way: they are addressed by slot and are not moved. Check that the saves in `tests/fixtures/` still load (`sandbox run --headless --years 1 --from-save <FILE>`). The tests of `tests/save_compat.rs` that name the current schema number move with it.
+
+**Who knows what** is the game's rule, a `KnowledgePolicy` (the sandbox's is `CountryKnowledge` in `sim/knowledge.rs`):
+
+| Method | Says |
+|---|---|
+| `owns(observer, table, row)` | the row is the observer's: every column is read as it is |
+| `sees(observer, table, row)` | the observed columns of the row are read as they are (a neighbour) |
+| `public(table, column)` | everybody knows the column |
+| `delay(observer, table, row)` | the ticks news of the row takes; `None` reads as the oldest frame |
+
+`parva_map::travel::TravelMatrix` gives the cost of the way between any two regions of a map, which the sandbox turns into the delay (`MapRoutes::news_days`).
+
+**Read through a view.** A decide system makes an `ActorView`, the presentation a `PlayerView`. Neither has a way to a table: a cell that is not observed cannot be asked for as news, and what is not known reads as such.
+
+```rust
+let view = ActorView::new(ctx, Observer::new::<CountryTable>(id), &knowledge);
+let owner = view.known(ProvinceTable::OWNER, province)?; // `Known<CountryId>`: value, age, source
+match owner.value() { Some(country) => { /* as of `owner.age()` ticks ago */ } None => { /* unknown */ } }
+let mine = view.owned_by(ProvinceTable::BY_OWNER, id)?;  // its own rows
+```
+
+`KnownData` lets rule-language expressions read the same view. `TruthView::for_devtools()` is the one named way to the truth, for developer tools. The protection is against reading the truth by accident: a decide system also holds its context, which reads every table it declared, so keep what chooses and scores in functions that take the view alone.
+
+Check with: `cargo test -p sandbox`; `sandbox explain <replay> --actor 0` lists the cells the rules read with their source and age. A new observed column or table moves the golden hashes, because the frames are part of the world.
+
+## Add an AI goal or profile
+
+The computer-played actors of the sandbox are built on `parva_ai`. **Code offers what an actor could do; content says how much each of those is worth.** So a new character is content, and a new kind of goal or action is a little code and then content.
+
+### A profile
+
+An `ai_profile` is a definition like any other; the sandbox's three are in `content/base/ai_profiles.jsonc`, and a country definition names one with `profile` (required). A mod can give a country a character of its own without any code; the mod's own profile is named with its namespace:
+
+```jsonc
+// my_ai/layer.jsonc
+{ "namespace": "my_ai" }
+```
+
+```jsonc
+// my_ai/profiles.jsonc
+{
+  "definitions": [
+    { "kind": "ai_profile", "id": "raider", "data": {
+        "goals": {
+          "conquer": {
+            "priority": "100 + actor.army_strength - rival.army_strength",
+            "when": "rival.army_strength < actor.army_strength",
+          },
+        },
+        "actions": {
+          "declare_war": { "when": "actor.army_strength >= 50 and sense.roll < 40", "score": "10" },
+          "march": { "when": "site.owner != actor", "score": "100000 - sense.distance" },
+          "return_home": { "score": "1" },
+        },
+    } },
+    { "op": "patch", "kind": "country", "id": "fra", "patch": { "profile": "my_ai:raider" } },
+  ],
+}
+```
+
+```bash
+sandbox validate --content games/sandbox/content/base --content my_ai
+```
+
+- A goal is adopted while `priority` (times `weight` percent) is positive and `when` holds; it lapses after `lifetime_days` (default 360). An action is ordered while `score` is positive and `when` holds, best first.
+- An action or goal that a profile does not name is never taken.
+- Expressions read what the actor **knows**. In the sandbox `actor` is the country, `rival` the other country, `site` the province of a candidate and `sense.<name>` the numbers the game works out (`Sense` in `sim/ai.rs`). Those three scopes exist in profiles only; `validate` refuses them elsewhere.
+- `budget` lowers the ceilings of a turn and `backoff` sets how long a refused order waits.
+
+### A goal
+
+A goal kind or an action is an entry of the game's `Vocabulary` (`sim/ai.rs`). Append it and give it a constant for its index:
+
+```rust
+/// Index of the goal `defend`.
+pub const DEFEND: u32 = 1;
+
+goals: &[
+    GoalKind { name: "conquer", target: Some("rival") },
+    GoalKind { name: "defend", target: Some("rival") },
+],
+```
+
+Offer it in the strategy turn (`Ambition::goals`, the game's `Strategist`), next to the one that is there:
+
+```rust
+if offers.wants(DEFEND) {
+    for rival in &self.neighbours {
+        let offer = GoalOffer::new(DEFEND)
+            .at(TaggedRow::of(*rival))
+            .feature("opinion", opinion_of(turn, self.me, *rival)?);
+        if !offers.offer(offer)? {
+            break;
+        }
+    }
+}
+```
+
+The `conquer` half of that function must then skip only itself when the profile does not want conquest (it returns early today). Then a profile names it: `"defend": { "priority": "rival.army_strength - actor.army_strength" }`.
+
+A goal does nothing by itself. The operation turn (`Government`, the game's `Operator`) says where each goal stands (`progress`) and offers actions, which read the goals. A new **action** is an `ActionKind` in the vocabulary, an `ActionOffer` in `actions`, an arm of `order` that sends a command, and, with `Confirm::ByCommand`, a call of `parva_ai::confirm` in that command's `apply`. Without that call every order counts as refused and waits longer each time.
+
+The steps that wire a game to the framework (tables, saves, the two row systems) are listed in the crate documentation (`cargo doc -p parva_ai --open`) and in `crates/parva_ai/tests/common`, a small game wired that way. Saves refer to goal kinds and actions by name, so adding and reordering them keeps older saves loadable.
+
+Check with: `sandbox validate`, rule tests of the profile (`content/rule_tests/ai_profiles.jsonc`), `sandbox explain <replay> --actor <SLOT>` for why an actor chose what it did, and `sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out <DIR>` for how the computer's countries behave over many seeds.
 
 ## Add a resource
 
@@ -387,17 +584,17 @@ set_content_ids(&mut registry, content)?;                    // parva_cli::game
 A game whose declarations depend on the content, like the event layouts, overrides `Game::content_registry` and builds all of this there; its wrappers must forward it. With the ids in the save, a save made with other content (values tuned, definitions added or reordered) loads when every reference in it can be followed by id; event options are followed by id as well. It is refused when something it still refers to is gone, and also when:
 
 - an event of a kind that declared no payload layout, and is not declared plain, waits in the queue;
-- an internal command (an order of the AI or of a system) waits in the queue;
+- an order waits in the queue whose command declared no payload layout, or one of whose references is gone ([`PAYLOAD`](#add-a-command));
 - a content item is now scoped to another table than when the save was written.
 
-A migration step can lift each of these (`MapEvents` for a queued event, `AcceptScopeChange` for a scope). Without one, resume with the content the save was made with; for a queued event, saving at another tick also avoids it. The exit codes are in [`sandbox run`](cli.md#sandbox-run), the full rules in [`parva_save`](../crates/parva_save/README.md).
+A migration step can lift these (`MapEvents` for a queued event, `AcceptScopeChange` for a scope). A save that was made before orders were keyed by system name needs `KeyQueuedCommands` with the names of that build's systems in their registration order (`m2_to_m3b` in `sim/migration.rs`); without it the old numbers are read as keys. Without one, resume with the content the save was made with; for a queued event, saving at another tick also avoids it. The exit codes are in [`sandbox run`](cli.md#sandbox-run), the full rules in [`parva_save`](../crates/parva_save/README.md).
 
 **Migrations.** When tables or columns change, raise the save schema and add one step from the old one. A step is a list of `MigrationOp`s on the raw document: add, drop, rename or map columns and tables, move rows, rewrite queued events, supply content ids, accept old content or map fingerprints. From `sim/migration.rs`:
 
 ```rust
 Ok(MigrationStep {
     from: 1,
-    to: SAVE_SCHEMA, // 2
+    to: M2_SAVE_SCHEMA, // 2
     ops: vec![
         MigrationOp::DropTable { table: "setup".to_owned() },
         MigrationOp::AddColumn {
@@ -416,6 +613,8 @@ registry
     .set_save_schema(migration::SAVE_SCHEMA)?
     .add_migration(step)?;
 ```
+
+Only the last step of the chain is written `to: SAVE_SCHEMA`; every earlier one ends at a constant of its own. Before you add a step, give the target of the one that is last a constant, as in [Add an observed column](#add-an-observed-column).
 
 Loading is strict: a column a step forgot or left behind is an error, never skipped or defaulted. Keep a save written by the old build as a fixture and test that it loads (`tests/save_compat.rs`, `tests/fixtures/m1/`). Replays are not migrated: they demand the content and code of the recording. [`parva_save`](../crates/parva_save/README.md) documents every rule.
 
@@ -446,6 +645,8 @@ In a screen, a widget names its text key, its bindings and its action:
 { "kind": "button", "id": "tax_up", "props": { "width": 130 }, "text": { "key": "tax-up" },
   "enabled": "can_tax_up", "on_click": { "action": "set_tax", "args": { "up": 1 } } }
 ```
+
+In the sandbox, an expression of a UI definition that reads `province.*` or `country.*` reads what the player's country knows, not what is: a foreign value is as old as its news, and one that is not known reads as the rule language's default (`0` for a number).
 
 A binding is a named rule-language expression (`{ "kind": "ui_binding", "id": "can_tax_up", "data": { "expr": "ui.can_tax_up" } }`), evaluated again only when something it reads changed. The game's Rust side maps action names to `ActionId`s (`Ui::register_action`), may add widget kinds (`Ui::register_widget`, which needs a rebuild) and drives a `UiPipeline` of `parva_app` (`src/client/panels.rs`).
 

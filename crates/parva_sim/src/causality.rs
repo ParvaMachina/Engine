@@ -13,6 +13,16 @@
 //!   handler, the payload, and the rows it added to the `event_history` table
 //!   (event definition, scope row, tick) when the handler declares that table.
 //!
+//! Each row of a [row system](crate::SystemSpec::decide_each) leaves one more
+//! record, an [`AiDecision`], in a **ring of its own** of the same size
+//! ([`CausalityLog::ai_decisions`]): an AI of many actors decides far more often
+//! than commands and events happen, and must not push those out. It says who
+//! decided, how much was looked at, what was chosen, which commands were asked
+//! for, and whether the row acted, did nothing or failed. The candidates and
+//! their score trees are not kept: the tick is played again with a tool that
+//! captures them as they are worked out (ADR-021). What became of an order is in
+//! the command records of the next tick, under the same system key and issuer.
+//!
 //! The record is compact on purpose. What it does not keep is the derivation (the
 //! rule tree, the modifier breakdown) behind a refusal or a firing: the language is
 //! pure and the simulation deterministic, so that tree is **recomputed** when it is
@@ -37,10 +47,14 @@
 
 use std::collections::VecDeque;
 
+use parva_det::Fx;
+
 use crate::command::{Denial, Issuer};
 use crate::effect::RngCoord;
 use crate::events::EventKind;
 use crate::log::CommandSource;
+use crate::system::{RowFailure, SystemKey};
+use crate::tag::TaggedRow;
 
 /// The ring's default size, in records.
 pub const DEFAULT_CAUSALITY_CAPACITY: usize = 65_536;
@@ -116,6 +130,102 @@ pub struct EventDecision {
     pub fired: Vec<EventFiring>,
 }
 
+/// What came of one row of a row system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiOutcome {
+    /// It chose something or asked for a command.
+    Acted,
+    /// It chose nothing.
+    Nothing,
+    /// It failed, and what it had emitted was dropped.
+    Failed(RowFailure),
+}
+
+/// Something a row chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChosenOption {
+    /// What it is, in the words of whoever decided (an action, a goal).
+    pub name: &'static str,
+    /// The row it is about.
+    pub target: Option<TaggedRow>,
+    /// The score it was chosen with.
+    pub score: Fx,
+}
+
+/// A command a row asked for. It runs at the next tick boundary; its record there
+/// has the same system key, issuer, kind and payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiOrder {
+    /// Who the command is issued for.
+    pub issuer: Issuer,
+    /// The command's `KIND`.
+    pub kind: &'static str,
+    /// Its canonical payload.
+    pub payload: Vec<u8>,
+}
+
+/// What a row tells the causality log about how it decided
+/// ([`EffectSink::decision_note`](crate::EffectSink::decision_note)): what the
+/// engine cannot see in what the row emitted. A row that fills it in twice adds up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecisionNote {
+    /// Candidates looked at.
+    pub considered: u32,
+    /// Candidates that got a score.
+    pub scored: u32,
+    /// Nodes walked to find candidates.
+    pub nodes: u32,
+    /// Route searches made.
+    pub routes: u32,
+    /// Whether a limit of the decider's own left something out.
+    pub truncated: bool,
+    /// What was chosen.
+    pub chosen: Vec<ChosenOption>,
+}
+
+/// One row of a row system at one tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiDecision {
+    /// The key of the system, as in the source of its commands.
+    pub system: SystemKey,
+    /// Its name.
+    pub system_name: &'static str,
+    /// The table of the row.
+    pub table: &'static str,
+    /// The row that decided, as a packed raw id.
+    pub actor: u64,
+    /// Candidates looked at; `0` for a row that left no [`DecisionNote`].
+    pub considered: u32,
+    /// Candidates that got a score.
+    pub scored: u32,
+    /// Nodes walked to find candidates.
+    pub nodes: u32,
+    /// Route searches made.
+    pub routes: u32,
+    /// Units the row took of its [`WorkBudget`](crate::WorkBudget).
+    pub work: u32,
+    /// Whether a limit left something out.
+    pub truncated: bool,
+    /// What was chosen; nothing for a row that failed.
+    pub chosen: Vec<ChosenOption>,
+    /// The commands asked for, in order; none for a row that failed.
+    pub orders: Vec<AiOrder>,
+    /// Whether it acted.
+    pub outcome: AiOutcome,
+}
+
+/// One entry of the ring of the row systems.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiRecord {
+    /// Order of the record since the log was switched on; the two rings share
+    /// the numbers.
+    pub id: u64,
+    /// The tick it was decided in.
+    pub tick: u64,
+    /// What the row decided.
+    pub decision: AiDecision,
+}
+
 /// One decision of the tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -143,6 +253,8 @@ pub struct CausalityLog {
     records: VecDeque<DecisionRecord>,
     next_id: u64,
     dropped: u64,
+    ai: VecDeque<AiRecord>,
+    ai_dropped: u64,
 }
 
 impl CausalityLog {
@@ -153,6 +265,8 @@ impl CausalityLog {
             records: VecDeque::new(),
             next_id: 0,
             dropped: 0,
+            ai: VecDeque::new(),
+            ai_dropped: 0,
         }
     }
 
@@ -161,10 +275,24 @@ impl CausalityLog {
             self.records.pop_front();
             self.dropped = self.dropped.saturating_add(1);
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+        let id = self.take_id();
         self.records
             .push_back(DecisionRecord { id, tick, decision });
+    }
+
+    pub(crate) fn push_ai(&mut self, tick: u64, decision: AiDecision) {
+        if self.ai.len() >= self.capacity {
+            self.ai.pop_front();
+            self.ai_dropped = self.ai_dropped.saturating_add(1);
+        }
+        let id = self.take_id();
+        self.ai.push_back(AiRecord { id, tick, decision });
+    }
+
+    fn take_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
     }
 
     /// Forgets the records of `tick` and later: the ticks a rewind takes back.
@@ -176,14 +304,17 @@ impl CausalityLog {
         {
             self.records.pop_back();
         }
+        while self.ai.back().is_some_and(|record| record.tick >= tick) {
+            self.ai.pop_back();
+        }
     }
 
-    /// The most records the ring keeps.
+    /// The most records each of the two rings keeps.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Records kept now.
+    /// Records of commands and events kept now.
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -198,7 +329,7 @@ impl CausalityLog {
         self.dropped
     }
 
-    /// The records kept, oldest first.
+    /// The records of commands and events kept, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = &DecisionRecord> + '_ {
         self.records.iter()
     }
@@ -208,6 +339,16 @@ impl CausalityLog {
         self.records
             .iter()
             .filter(move |record| record.tick == tick)
+    }
+
+    /// The records of the row systems kept, oldest first.
+    pub fn ai_decisions(&self) -> impl DoubleEndedIterator<Item = &AiRecord> + '_ {
+        self.ai.iter()
+    }
+
+    /// Records the ring of the row systems pushed out.
+    pub fn ai_dropped(&self) -> u64 {
+        self.ai_dropped
     }
 
     /// The command records, oldest first.

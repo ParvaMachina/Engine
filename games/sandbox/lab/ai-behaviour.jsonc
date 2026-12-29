@@ -1,0 +1,60 @@
+// How the computer's countries behave: 200 seeds of 50 years, sampled every ten.
+//
+//   sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out <DIR>
+//   sandbox lab report <DIR>
+//
+// The table `engine` holds what the engine counted since the start of the run,
+// summed over all systems, so every `engine` metric is cumulative. A rate has
+// no value at year 0, when there is nothing to divide by.
+{
+  "name": "ai-behaviour",
+  "years": 50,
+  "seeds": { "from": 1, "count": 200 },
+  "sample_every_years": 10,
+  "metrics": [
+    // Turns of the AI (a country's row run once by `ai` or `ai.strategy`) and
+    // the orders the systems gave: those of the AI and, in the same counter, the
+    // options the computer's countries choose in events.
+    { "id": "turns", "table": "engine", "value": "engine.decisions", "fold": "max" },
+    { "id": "orders", "table": "engine", "value": "engine.commands", "fold": "max" },
+    // Percent of the orders that the check at the next tick boundary refused:
+    // an order given on old news is checked against the truth.
+    { "id": "rejected-orders-percent", "table": "engine", "where": "engine.commands > 0",
+      "value": "engine.rejected * 100 / engine.commands", "fold": "max" },
+    // Percent of the turns in which something was left out, by the work budget
+    // (candidates, map nodes, routes) OR by the limit of orders of a turn (16 in
+    // the sandbox unless a profile sets fewer). The counter does not tell them
+    // apart, so a value above zero is not the share of turns that ran out of
+    // budget.
+    { "id": "budget-or-order-cut-percent", "table": "engine", "where": "engine.decisions > 0",
+      "value": "engine.truncated * 100 / engine.decisions", "fold": "max" },
+    // Percent of the turns that failed. NOT the check for errors: the
+    // laboratory is strict, so a failed turn ends its seed, and the report
+    // makes its distributions from the seeds that ran to the end. This column
+    // is therefore zero whatever happened (no value when every seed failed) and
+    // has no expectation. A failure shows as `failed` out of `total` in the
+    // report, and `lab run` and `lab report` then both exit with an error:
+    // `lab.seed_failed`, unless the report has a broken expectation to name
+    // first.
+    { "id": "failed-turns-percent", "table": "engine", "where": "engine.decisions > 0",
+      "value": "engine.row_errors * 100 / engine.decisions", "fold": "max" },
+    // The goals held at the sample, by stage (0 prepares, 2 carries out). The
+    // only kind of goal is to conquer a neighbour.
+    { "id": "goals", "table": "ai_goal", "fold": "count" },
+    { "id": "goals-preparing", "table": "ai_goal", "where": "ai_goal.stage == 0", "fold": "count" },
+    { "id": "goals-executing", "table": "ai_goal", "where": "ai_goal.stage == 2", "fold": "count" },
+    { "id": "goal-priority-mean", "table": "ai_goal", "value": "ai_goal.priority", "fold": "mean" },
+    // Orders remembered as unconfirmed, and the longest such streak.
+    { "id": "memories", "table": "ai_memory", "fold": "count" },
+    { "id": "memory-streak-max", "table": "ai_memory", "value": "ai_memory.value", "fold": "max" },
+  ],
+  // What the AI holds to, with room around what it does today, over the seeds
+  // that ran to the end; a failed seed fails the report by itself. The orders
+  // by kind, applied and refused, are in `commands` of `report.json`.
+  "expect": [
+    { "metric": "rejected-orders-percent", "at": "end", "stat": "p95", "max": 2 },
+    { "metric": "budget-or-order-cut-percent", "at": "end", "stat": "p95", "max": 5 },
+    { "metric": "orders", "at": "end", "stat": "p5", "min": 1500 },
+    { "metric": "goals", "at": "end", "stat": "p5", "min": 20 },
+  ],
+}

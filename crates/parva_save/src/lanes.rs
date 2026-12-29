@@ -16,7 +16,9 @@ use std::fmt;
 use parva_sim::{CommandOutcome, CommandRecord, Issuer};
 use serde::{Deserialize, Serialize};
 
-use crate::container::{Count, Kind, Packed, SectionReader, VALUES_PER_COMMAND};
+use crate::container::{
+    Count, Kind, Packed, SectionReader, VALUES_PER_COMMAND, VALUES_PER_LISTED_COMMAND,
+};
 use crate::error::SaveError;
 use crate::replay::{DerivedCommand, ReplayCommand, ReplayOutcome};
 
@@ -133,7 +135,8 @@ impl<'a> ReplayCommandRef<'a> {
 /// [`DerivedCommand`], in the same order: both encode alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCommandRef<'a> {
-    /// Registration index of the system that asked for the command.
+    /// The system that asked for the command, named as
+    /// [`Replay::derived_naming`](crate::Replay::derived_naming) says.
     pub system: u32,
     /// The command as logged.
     #[serde(borrow)]
@@ -249,7 +252,7 @@ impl CommandLane {
     ) -> Result<CommandLane, SaveError> {
         let count = Count {
             max,
-            dump_values_each: VALUES_PER_COMMAND,
+            dump_values_each: VALUES_PER_LISTED_COMMAND,
         };
         reader.packed(name, max_len, count).map(CommandLane)
     }

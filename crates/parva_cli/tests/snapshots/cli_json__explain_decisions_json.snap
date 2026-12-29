@@ -35,7 +35,7 @@ expression: value
       "end_tick": 60,
       "file": "<tmp>/commands.prvr",
       "game_id": "test-game",
-      "hash": "0xa57d0c57f65b4f7c",
+      "hash": "0x5ef069a723eb9bf7",
       "kind": "replay",
       "start_tick": 0,
       "tick": 4

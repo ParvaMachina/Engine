@@ -1,12 +1,14 @@
 //! The panels draw over a running session, and a panel that panics is closed without taking the
-//! window, the other panels or the frame down.
+//! window, the other panels or the frame down. The knowledge and AI panels draw what their sources
+//! hand over, and the AI panel reads the decision log of the running simulation.
 
 #![allow(missing_docs)]
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -20,12 +22,18 @@ use parva_devtools::strings::StringsPanel;
 use parva_devtools::timeline::TimelinePanel;
 use parva_devtools::writes::WritesPanel;
 use parva_devtools::{
-    CaptureRequest, ExplainTree, HostTimeline, NoNames, NoVerbs, Panel, PanelCx, PanelSlot,
-    RestartCause, RuleEntry, RuleSource, Shared, SimCapture, StringsReport, StringsSource,
-    TimelineControl, TimelineInfo,
+    ActorEntry, ActorState, AiPanel, AiRequest, AiRow, AiSource, CandidateView, CaptureRequest,
+    ExplainTree, GoalRow, HostTimeline, KnowledgePanel, KnowledgeRow, KnowledgeSource, MapLayer,
+    MapRequest, MemoryRow, NoNames, NoVerbs, OrderOutcome, Panel, PanelCx, PanelSlot,
+    PendingReplay, ReplayReply, Replayed, RestartCause, RuleEntry, RuleSource, Shared, SimCapture,
+    StringsReport, StringsSource, TimelineControl, TimelineInfo, TurnView, capture_ai,
+    replay_channel,
 };
 use parva_host::{SeekError, SeekReport, Speed, Status, TimelineConfig, TimelineStats};
-use parva_sim::{Issuer, Snapshot};
+use parva_sim::{
+    Access, AiRecord, DayCalendar, DecideCtx, EffectSink, Issuer, Schedule, Sim, SimBuilder,
+    Snapshot, Source, SystemError, SystemSpec, Table, TaggedRow, WorkBudget, World,
+};
 
 use common::{Bump, Busy, egui_context, frame, host, paused, run_ticks, sim, wait_for};
 
@@ -582,4 +590,615 @@ fn a_session_without_a_timeline_says_so_and_refuses_the_seek() {
         matches!(outcome, Some(Err(SeekError::NoTimeline))),
         "{outcome:?}"
     );
+}
+
+// --- the knowledge and AI panels --------------------------------------------------------------------
+
+#[derive(Table)]
+#[table(name = "herder", id = HerderId, kind = Static)]
+struct Herder {
+    /// How much it adds to counter `0` each tick; `0` is refused.
+    by: u32,
+}
+
+/// Every herder asks each tick to add its `by` to counter `0`; two herders ask for the same.
+fn graze(
+    ctx: &DecideCtx<'_>,
+    row: u32,
+    _work: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    let by = ctx
+        .table::<HerderTable>()?
+        .get_by(HerderId::new(row, 0))
+        .unwrap_or_default();
+    out.command(Issuer(9), Bump { row: 0, by });
+    Ok(())
+}
+
+fn herd(causality: bool) -> Sim {
+    let mut counters = common::CounterTable::new();
+    counters
+        .insert(common::Counter { value: 0 })
+        .expect("a row");
+    let mut herders = HerderTable::new();
+    for by in [2, 0, 2] {
+        herders.insert(Herder { by }).expect("a row");
+    }
+    let mut world = World::new();
+    world.insert(counters).expect("the counters");
+    world.insert(herders).expect("the herders");
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar)).seed(7);
+    builder
+        .register_command::<Bump>()
+        .expect("a command")
+        .add_system(SystemSpec::decide_each::<HerderTable>(
+            "graze",
+            Schedule::daily(),
+            Access::new().read::<HerderTable>(),
+            0,
+            graze,
+        ))
+        .expect("a system");
+    let mut sim = builder.build(world).expect("a simulation");
+    sim.set_causality(causality.then_some(1024));
+    sim
+}
+
+fn herder(row: u32, records: usize) -> AiRequest {
+    AiRequest {
+        table: "herder".to_owned(),
+        row,
+        records,
+    }
+}
+
+#[test]
+fn the_decisions_of_an_actor_carry_what_became_of_their_orders() {
+    let host = host(herd(true));
+    run_ticks(&host, 4);
+    let read = |request: AiRequest| {
+        host.inspect(move |host| capture_ai(host.sim(), &request))
+            .expect("a read")
+    };
+    let refused = read(herder(1, 100));
+    assert!(refused.causality);
+    assert_eq!(refused.tick, 4);
+    let ticks: Vec<u64> = refused.rows.iter().map(|row| row.record.tick).collect();
+    assert_eq!(ticks, [3, 2, 1, 0], "newest first");
+    // The boundary after the last tick has not run yet.
+    assert_eq!(refused.rows[0].orders, [OrderOutcome::Pending]);
+    for row in &refused.rows[1..] {
+        assert!(
+            matches!(&row.orders[..], [OrderOutcome::Refused(denial)] if denial.key == "bump.nothing"),
+            "{:?}",
+            row.orders
+        );
+    }
+    // Two herders ask for the very same command: each still finds its own.
+    for row in [0, 2] {
+        let applied = read(herder(row, 100));
+        assert_eq!(applied.rows.len(), 4);
+        assert!(
+            applied.rows[1..]
+                .iter()
+                .all(|row| row.orders == [OrderOutcome::Applied]),
+            "{:?}",
+            applied.rows
+        );
+    }
+    let newest = read(herder(0, 2));
+    assert_eq!(
+        newest
+            .rows
+            .iter()
+            .map(|row| row.record.tick)
+            .collect::<Vec<_>>(),
+        [3, 2]
+    );
+    assert!(read(herder(9, 100)).rows.is_empty());
+}
+
+#[test]
+fn without_a_causality_log_there_are_no_decisions_to_read() {
+    let host = host(herd(false));
+    run_ticks(&host, 2);
+    let capture = host
+        .inspect(|host| capture_ai(host.sim(), &herder(0, 10)))
+        .expect("a read");
+    assert!(!capture.causality);
+    assert!(capture.rows.is_empty());
+}
+
+/// A knowledge source with one difference, that keeps the map request it was given.
+struct Knows {
+    painted: Rc<Cell<Option<MapRequest>>>,
+    breaks: bool,
+}
+
+impl KnowledgeSource for Knows {
+    fn observers(&self, _snapshot: &Snapshot) -> Vec<ActorEntry> {
+        vec![
+            ActorEntry {
+                row: 0,
+                name: "France".to_owned(),
+            },
+            ActorEntry {
+                row: 1,
+                name: "Italy".to_owned(),
+            },
+        ]
+    }
+
+    fn default_observer(&self, _snapshot: &Snapshot) -> Option<u32> {
+        Some(1)
+    }
+
+    fn report(&self, _snapshot: &Snapshot, observer: u32) -> Result<Vec<KnowledgeRow>, String> {
+        assert!(!self.breaks, "the knowledge source broke");
+        Ok(vec![KnowledgeRow {
+            subject: format!("seen by {observer}"),
+            column: "province.owner".to_owned(),
+            known: Some("France".to_owned()),
+            truth: "Italy".to_owned(),
+            age: Some(12),
+            source: Source::Report,
+            differs: true,
+        }])
+    }
+
+    fn paint(&mut self, request: Option<MapRequest>) {
+        self.painted.set(request);
+    }
+
+    fn painted(&self) -> Option<MapRequest> {
+        self.painted.get()
+    }
+}
+
+/// The replays asked of [`Herds`]: the record of each and the end its answer goes into.
+type Asked = Rc<RefCell<Vec<(AiRecord, ReplayReply)>>>;
+
+/// An AI source over the herders; a replay is answered when the test says so.
+struct Herds {
+    asked: Asked,
+}
+
+impl AiSource for Herds {
+    fn table(&self) -> &str {
+        "herder"
+    }
+
+    fn actors(&self, _snapshot: &Snapshot) -> Vec<ActorEntry> {
+        vec![
+            ActorEntry {
+                row: 1,
+                name: "the second herder".to_owned(),
+            },
+            ActorEntry {
+                row: 0,
+                name: "the first herder".to_owned(),
+            },
+        ]
+    }
+
+    fn state(&self, _snapshot: &Snapshot, _row: u32) -> Result<ActorState, String> {
+        Ok(ActorState {
+            goals: vec![GoalRow {
+                kind: "graze".to_owned(),
+                target: "-".to_owned(),
+                priority: "1".to_owned(),
+                stage: "execute".to_owned(),
+                adopted_at: 0,
+                expires_at: 90,
+            }],
+            memory: vec![MemoryRow {
+                key: "graze".to_owned(),
+                subject: "-".to_owned(),
+                value: "2".to_owned(),
+                updated_at: 1,
+                expires_at: 30,
+            }],
+        })
+    }
+
+    fn row_name(&self, _snapshot: &Snapshot, row: TaggedRow) -> String {
+        format!("row {}", row.raw)
+    }
+
+    fn explain(&mut self, _host: &HostHandle, record: &AiRecord) -> PendingReplay {
+        let (reply, pending) = replay_channel();
+        self.asked.borrow_mut().push((record.clone(), reply));
+        pending
+    }
+}
+
+/// An explanation of the decision of `tick`, as a source would hand it over.
+fn herd_replay(tick: u64) -> Replayed {
+    let tree = ExplainTree {
+        text: "1 + 1".to_owned(),
+        value: "2".to_owned(),
+        children: vec![ExplainTree {
+            text: "1".to_owned(),
+            value: "1".to_owned(),
+            children: Vec::new(),
+        }],
+    };
+    Replayed {
+        tick,
+        from: 0,
+        matches_record: true,
+        turns: vec![TurnView {
+            kind: "operation".to_owned(),
+            budget: "1 candidates".to_owned(),
+            truncated: false,
+            candidates: vec![CandidateView {
+                name: "graze".to_owned(),
+                target: "-".to_owned(),
+                score: Some("2".to_owned()),
+                verdict: "chosen".to_owned(),
+                weight: Some(100),
+                features: vec![("grass".to_owned(), "3".to_owned())],
+                reads: vec!["herder.by of row 1 = 0 (live)".to_owned()],
+                condition: None,
+                tree: Some(tree),
+                orders: vec!["`test.bump`".to_owned()],
+            }],
+        }],
+    }
+}
+
+/// Answers the `index`th replay asked for.
+fn answer(asked: &Asked, index: usize, result: Result<Replayed, String>) {
+    let (_, reply) = asked.borrow_mut().remove(index);
+    reply.send(result);
+}
+
+/// How long a held thread waits before it goes on by itself: less than the five seconds a waiting
+/// read of the host (`HostHandle::inspect`) gives up after, so a caller that waits finds it gone.
+const HOLD: Duration = Duration::from_secs(4);
+
+/// Keeps the simulation's thread busy until [`Held::release`]: a slow tick or a long seek.
+struct Held {
+    release: mpsc::Sender<()>,
+    left: Receiver<()>,
+}
+
+impl Held {
+    fn new(host: &HostHandle) -> Held {
+        let (release, wait) = mpsc::channel::<()>();
+        let (reached, arrived) = mpsc::channel();
+        let (leaving, left) = mpsc::channel();
+        drop(
+            host.inspect_later(move |_| {
+                let _ = reached.send(());
+                let _ = wait.recv_timeout(HOLD);
+                let _ = leaving.send(());
+            })
+            .expect("queued"),
+        );
+        arrived
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the thread takes the read");
+        Held { release, left }
+    }
+
+    fn still_held(&self) -> bool {
+        matches!(self.left.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
+
+    fn release(self) {
+        self.release.send(()).expect("still waiting");
+        self.left
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the thread goes on");
+    }
+}
+
+/// Draws `panel` as the window would, without a slot, so that the test can read the panel.
+fn draw_panel(
+    ctx: &egui::Context,
+    panel: &mut dyn Panel,
+    host: &HostHandle,
+    time: f64,
+) -> egui::FullOutput {
+    let published = host.latest();
+    let metrics = host.metrics();
+    let profile = FrameProfile::default();
+    let view = host.view().clone();
+    let mut shared = Shared::default();
+    frame(ctx, time, |ui| {
+        let mut cx = PanelCx {
+            published: &published,
+            view: &view,
+            host,
+            generation: host.generation(),
+            metrics: &metrics,
+            profile: &profile,
+            names: &NoNames,
+            capture: None,
+            shared: &mut shared,
+        };
+        panel.show(ui, &mut cx);
+    })
+}
+
+#[test]
+fn the_knowledge_panel_reads_through_the_chosen_observer() {
+    let Some(ctx) = egui_context() else {
+        return;
+    };
+    let host = host(sim());
+    let painted = Rc::new(Cell::new(None));
+    let mut panel = KnowledgePanel::new(Box::new(Knows {
+        painted: Rc::clone(&painted),
+        breaks: false,
+    }));
+    assert!(!draw_panel(&ctx, &mut panel, &host, 0.0).shapes.is_empty());
+    assert_eq!(panel.rows().expect("read")[0].subject, "seen by 1");
+    panel.select_observer(0);
+    draw_panel(&ctx, &mut panel, &host, 0.016);
+    assert_eq!(panel.rows().expect("read")[0].subject, "seen by 0");
+    assert_eq!(painted.get(), None, "nothing is painted unasked");
+
+    // A map that is painted follows the observer the panel looks through.
+    painted.set(Some(MapRequest {
+        observer: 0,
+        layer: MapLayer::NewsAge,
+    }));
+    panel.select_observer(1);
+    draw_panel(&ctx, &mut panel, &host, 0.032);
+    assert_eq!(
+        painted.get(),
+        Some(MapRequest {
+            observer: 1,
+            layer: MapLayer::NewsAge,
+        })
+    );
+}
+
+#[test]
+fn the_ai_panel_reads_the_decision_log_and_replays_the_picked_decision() {
+    let Some(ctx) = egui_context() else {
+        return;
+    };
+    let host = host(herd(true));
+    run_ticks(&host, 3);
+    let asked = Asked::default();
+    let mut panel = AiPanel::new(Box::new(Herds {
+        asked: Rc::clone(&asked),
+    }));
+    let mut time = 0.0;
+    wait_for(|| {
+        time += 1.0;
+        draw_panel(&ctx, &mut panel, &host, time);
+        panel.capture().is_some()
+    });
+    let rows = panel.capture().expect("read").rows.clone();
+    assert_eq!(rows.len(), 3);
+
+    panel.explain_selected(&host);
+    assert!(asked.borrow().is_empty(), "nothing is picked yet");
+    panel.select_decision(rows[1].record.id);
+    panel.explain_selected(&host);
+    assert_eq!(asked.borrow()[0].0, rows[1].record);
+    // Frames go on while the answer is on its way.
+    for _ in 0..3 {
+        time += 0.016;
+        assert!(!draw_panel(&ctx, &mut panel, &host, time).shapes.is_empty());
+        assert!(panel.replaying() && panel.explained().is_none());
+    }
+    answer(&asked, 0, Ok(herd_replay(rows[1].record.tick)));
+    // Refused orders, the replayed turn and its trees draw.
+    for _ in 0..3 {
+        time += 0.016;
+        assert!(!draw_panel(&ctx, &mut panel, &host, time).shapes.is_empty());
+    }
+    assert!(!panel.replaying());
+    assert_eq!(
+        panel.explained(),
+        Some(&Ok(herd_replay(rows[1].record.tick)))
+    );
+
+    // The log is read again when the simulation has moved on.
+    run_ticks(&host, 2);
+    wait_for(|| {
+        time += 1.0;
+        draw_panel(&ctx, &mut panel, &host, time);
+        panel
+            .capture()
+            .is_some_and(|capture| capture.rows.len() == 5)
+    });
+
+    // Another actor never shows the records of the one before, not even while a read is on its way.
+    run_ticks(&host, 1);
+    time += 1.0;
+    draw_panel(&ctx, &mut panel, &host, time);
+    panel.select_actor(0);
+    draw_panel(&ctx, &mut panel, &host, time + 0.016);
+    assert!(panel.capture().is_none_or(|capture| {
+        capture
+            .rows
+            .iter()
+            .all(|row| row.record.decision.actor & u64::from(u32::MAX) == 0)
+    }));
+    wait_for(|| {
+        time += 1.0;
+        draw_panel(&ctx, &mut panel, &host, time);
+        panel.capture().is_some()
+    });
+}
+
+/// Draws `panel` until it has read a capture, then returns the records.
+fn read_rows(
+    ctx: &egui::Context,
+    panel: &mut AiPanel,
+    host: &HostHandle,
+    time: &mut f64,
+) -> Vec<AiRow> {
+    wait_for(|| {
+        *time += 1.0;
+        draw_panel(ctx, panel, host, *time);
+        panel.capture().is_some()
+    });
+    panel.capture().expect("read").rows.clone()
+}
+
+#[test]
+fn a_replay_that_is_not_wanted_any_more_is_cancelled_and_never_shown() {
+    let Some(ctx) = egui_context() else {
+        return;
+    };
+    let mut host = host(herd(true));
+    run_ticks(&host, 3);
+    let asked = Asked::default();
+    let mut panel = AiPanel::new(Box::new(Herds {
+        asked: Rc::clone(&asked),
+    }));
+    let mut time = 0.0;
+    let rows = read_rows(&ctx, &mut panel, &host, &mut time);
+    let mut draw = |panel: &mut AiPanel, host: &HostHandle| {
+        time += 0.016;
+        draw_panel(&ctx, panel, host, time);
+    };
+    let cancelled = |index: usize| asked.borrow()[index].1.is_cancelled();
+
+    panel.select_decision(rows[0].record.id);
+    panel.explain_selected(&host);
+    panel.explain_selected(&host);
+    assert_eq!(asked.borrow().len(), 1, "one request at a time");
+
+    // Another decision is picked: the one on its way is dropped, and its late answer with it.
+    panel.select_decision(rows[1].record.id);
+    draw(&mut panel, &host);
+    assert!(cancelled(0));
+    assert!(!panel.replaying());
+    panel.explain_selected(&host);
+    answer(&asked, 0, Ok(herd_replay(rows[0].record.tick)));
+    draw(&mut panel, &host);
+    assert!(panel.replaying() && panel.explained().is_none());
+    answer(&asked, 0, Ok(herd_replay(rows[1].record.tick)));
+    draw(&mut panel, &host);
+    assert_eq!(
+        panel.explained(),
+        Some(&Ok(herd_replay(rows[1].record.tick)))
+    );
+
+    // A new request takes the place of an answer that is there already.
+    panel.explain_selected(&host);
+    assert!(panel.replaying() && panel.explained().is_none());
+
+    // The worker fails, or dies without an answer.
+    answer(&asked, 0, Err("no state is kept".to_owned()));
+    draw(&mut panel, &host);
+    assert_eq!(panel.explained(), Some(&Err("no state is kept".to_owned())));
+    panel.explain_selected(&host);
+    drop(asked.borrow_mut().remove(0));
+    draw(&mut panel, &host);
+    assert!(
+        matches!(panel.explained(), Some(Err(why)) if why.contains("without a result")),
+        "{:?}",
+        panel.explained()
+    );
+
+    // Another actor.
+    panel.explain_selected(&host);
+    panel.select_actor(0);
+    draw(&mut panel, &host);
+    assert!(cancelled(0));
+    panel.select_actor(1);
+    draw(&mut panel, &host);
+    assert!(!panel.replaying() && panel.explained().is_none());
+    asked.borrow_mut().clear();
+
+    // The session is restarted: what was asked of the one before does not count.
+    let rows = read_rows(&ctx, &mut panel, &host, &mut time);
+    panel.select_decision(rows[0].record.id);
+    panel.explain_selected(&host);
+    host.swap(|_| ()).expect("a restart");
+    time += 1.0;
+    draw_panel(&ctx, &mut panel, &host, time);
+    assert!(asked.borrow()[0].1.is_cancelled());
+    asked.borrow_mut().clear();
+
+    // The panel goes away, with the window or the client.
+    let rows = read_rows(&ctx, &mut panel, &host, &mut time);
+    panel.select_decision(rows[0].record.id);
+    panel.explain_selected(&host);
+    drop(panel);
+    assert!(asked.borrow()[0].1.is_cancelled());
+}
+
+#[test]
+fn a_replay_is_dropped_when_the_game_goes_back_in_time() {
+    let Some(ctx) = egui_context() else {
+        return;
+    };
+    let host =
+        HostHandle::spawn_with_timeline(herd(true), paused(), Some(TimelineConfig::default()))
+            .expect("a session");
+    run_ticks(&host, 5);
+    let asked = Asked::default();
+    let mut panel = AiPanel::new(Box::new(Herds {
+        asked: Rc::clone(&asked),
+    }));
+    let mut time = 0.0;
+    let rows = read_rows(&ctx, &mut panel, &host, &mut time);
+    panel.select_decision(rows[0].record.id);
+    panel.explain_selected(&host);
+    host.seek(2).expect("requested");
+    wait_for(|| host.latest().tick == 2);
+    time += 0.016;
+    draw_panel(&ctx, &mut panel, &host, time);
+    assert!(asked.borrow()[0].1.is_cancelled());
+    assert!(!panel.replaying() && panel.explained().is_none());
+}
+
+#[test]
+fn the_ai_panel_draws_while_the_simulation_thread_is_busy() {
+    let Some(ctx) = egui_context() else {
+        return;
+    };
+    let host = host(herd(true));
+    run_ticks(&host, 3);
+    let asked = Asked::default();
+    let mut panel = AiPanel::new(Box::new(Herds {
+        asked: Rc::clone(&asked),
+    }));
+    let mut time = 0.0;
+    let rows = read_rows(&ctx, &mut panel, &host, &mut time);
+    panel.select_decision(rows[0].record.id);
+
+    let held = Held::new(&host);
+    panel.explain_selected(&host);
+    // A read of the log is due too.
+    for _ in 0..5 {
+        time += 1.0;
+        assert!(!draw_panel(&ctx, &mut panel, &host, time).shapes.is_empty());
+    }
+    assert!(panel.replaying());
+    assert!(held.still_held(), "a frame waited the thread out");
+    held.release();
+}
+
+#[test]
+fn a_knowledge_source_that_panics_closes_its_panel_only() {
+    let Some(ctx) = egui_context() else {
+        return;
+    };
+    let host = host(herd(true));
+    run_ticks(&host, 2);
+    let mut shared = Shared::default();
+    let mut knowledge = PanelSlot::new(Box::new(KnowledgePanel::new(Box::new(Knows {
+        painted: Rc::new(Cell::new(None)),
+        breaks: true,
+    }))));
+    let mut ai = PanelSlot::new(Box::new(AiPanel::new(Box::new(Herds {
+        asked: Asked::default(),
+    }))));
+    draw(&ctx, &mut knowledge, &host, None, &mut shared, 0.0);
+    assert_eq!(knowledge.failure(), Some("the knowledge source broke"));
+    let output = draw(&ctx, &mut ai, &host, None, &mut shared, 0.016);
+    assert!(!output.shapes.is_empty());
+    assert_eq!(ai.failure(), None);
 }

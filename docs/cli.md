@@ -93,16 +93,28 @@ A run that fails writes a crash bundle into the data directory (`details.crash_b
 ```console
 $ sandbox run --headless --years 1
 sandbox 0.0.0: ran 365 tick(s), tick 0 -> 365 (1401-01-01)
-final hash 0x8160b27e4f4c2e51
-seed 1, scenario default, content 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
-commands: 117 applied, 0 rejected
+final hash 0xcd1bfef462d154d6
+seed 1, scenario default, content a5810f186bb69f36a0b0421c34de4c7f0b71abc0955b3b982a48cc3dea78f277
+commands: 104 applied, 0 rejected
 ```
 
 A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
 
-A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content (in the sandbox, an order of the AI that had not run yet: resume with the content the save was made with, or save at another tick). `replay` and `bisect` still demand the content of the recording.
+A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content; `save.unmappable_command` means an order waiting in the queue cannot be carried over (its command declared no payload layout, or a row it names is gone). Resume with the content the save was made with, or save at another tick. The sandbox's commands declare their layouts, so its waiting orders follow. `replay` and `bisect` still demand the content of the recording.
 
-The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, and `planned`, `watch` and `autosave` (each `null` unless its flag was given).
+The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, `planned`, `watch` and `autosave` (each `null` unless its flag was given), and [`row_failures`](#rows-that-failed).
+
+#### Rows that failed
+
+A row of a row system (`SystemSpec::decide_each`) that returns an error or panics stops the command in a strict simulation (a build with debug assertions) and exits with `sim.failed`. A simulation that is not strict (a release build) drops what that row emitted and goes on, exits `0`, and writes nothing to stderr, whatever `--threads` is. `run`, `replay` and `bench` say that it happened in `row_failures`: one entry for each row system that had failed rows, with `system` and `rows` (the failed row runs over the ticks the command played, warm-up included); the list is empty when none did, and the text form has a `row failures:` line for each entry.
+
+A command that fails says it too, for the rows that failed up to there (in a strict simulation the list names the row that stopped it):
+
+- `replay` always has a `result` once it has played a tick, and `result.row_failures` holds however the replay ended: a divergence, a tick that failed or panicked, a content swap that could not be redone.
+- `run` and `bench` have no `result` when they fail (`bench.budget_exceeded` is the exception and has one). Once they have played ticks, `error.details.row_failures` carries the same list, empty when no row failed, and a list that is not empty is also written at the end of `error.message` (`row runs that failed until then: ...`), which is what the text form prints.
+- An error without `row_failures` says nothing about rows: the command failed before it played a tick.
+
+`explain --actor` shows the message of one actor's failed row. `lab run` is strict in every build: a failed row ends its seed, which is reported as a [failed seed](#sandbox-lab-run-experiment) with the system, the row and the message.
 
 ### `sandbox validate`
 
@@ -116,7 +128,7 @@ Compiles the content and reports every problem. Content that compiles is then ch
 ```console
 $ sandbox validate
 content is valid: 0 error(s), 0 warning(s)
-layers [base], 19 country, 8 modifier, 11 event, 1 recurring_action; fingerprint 023a59fe5d3cac66157b650f5d5f28dc5a13d1d381aaa65ab942ab63403962d5
+layers [base], 19 country, 8 modifier, 11 event, 1 recurring_action, 3 ai_profile; fingerprint a5810f186bb69f36a0b0421c34de4c7f0b71abc0955b3b982a48cc3dea78f277
 ```
 
 Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no content file (no `.json` or `.jsonc` besides its `layer.jsonc` manifest and no translation) is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path.
@@ -138,12 +150,14 @@ Re-runs a replay and verifies every recorded hash.
 
 ```console
 $ sandbox replay run.replay
-run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x39f1db458b1a2fdc
+run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x4e9d966b6f03cd69
 ```
 
-A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents), and a save at most `1048576` queued events; more exits `5` with `save.invalid`, whether it is being written or read.
+A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents) and one tick hash for each tick of its run, and a save at most `1048576` queued events and `65536` issuer marks (one for each issuer whose commands were applied); more exits `5` with `save.invalid`, whether it is being written or read.
 
 A replay longer than `4000000` ticks exits `2` with `state.tick_out_of_range`. A tick hash that differs from the recording exits `6` (`replay.diverged`); commands that ran differently than recorded also exit `6` (`replay.commands_differ`). A replay made by another game, content or map exits `5` (`save.identity_mismatch`) unless `--ignore-identity` is given.
+
+The result also has [`row_failures`](#rows-that-failed).
 
 A replay of a development run that swapped content is played with its swaps: at each recorded boundary the content bundle the replay embeds is compiled and bound by the game (`Game::bind_content`) and put under the simulation before that tick's commands. `content_swaps` in the result counts them. A swap whose content is not in the file, does not build, or that the game cannot bind exits `5` with `replay.swap_failed`, naming the swap and its tick. `bisect`, `inspect`, `query`, `diff` and `explain` play replays the same way.
 
@@ -193,7 +207,7 @@ Describes what a world is made of: its tables with their columns (type, relation
 | `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. `memory` still covers the whole world. |
 | `--content <DIR>`, `--ignore-identity` | As for `replay`: a replay is built from content; a save needs none. |
 
-A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
+A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A save of a world of another size (another number of provinces than the map has) can be looked at too, though it cannot be resumed. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings, and a sandbox save with more than 65536 `province` rows or 4096 `country` rows is refused as above a limit (`save.invalid`).
 
 ### `sandbox query <FILE> --table <NAME>`
 
@@ -201,7 +215,7 @@ Reads the rows of a table. The state is chosen as for `inspect`.
 
 | Option | Meaning |
 |---|---|
-| `--table <NAME>` | The table to read. |
+| `--table <NAME>` | The table to read: one of the game's, or [`engine`](#the-engine-table). |
 | `--where <EXPR>` | A condition a row must satisfy, in the rule language, with the table as its scope: `--where 'country.treasury < 100 and country.capital.development > 3'`. It is compiled against the tables of the world, so a mistake is reported with its position (`query.invalid_expression`: `details.rule_code`, `line`, `column`), and evaluated by the evaluator rules run on. |
 | `--select <COLUMNS>` | The columns to return, comma separated (default: all, in declaration order). |
 | `--order-by <COLUMN[:desc]>` | Sort by a column; equal keys keep slot order. A history ring cannot be sorted. |
@@ -209,14 +223,33 @@ Reads the rows of a table. The state is chosen as for `inspect`.
 
 ```console
 $ sandbox query run.replay --tick 365 --table country --where 'country.treasury > 100 and country.ai' --select tag,treasury --order-by treasury:desc --limit 3
-run.replay: 3 of 14 row(s) of country at tick 365
+run.replay: 3 of 16 row(s) of country at tick 365
 row	tag	treasury
-1:0	6713953	681.5712
-0:0	6911073	642.2919
-2:0	6648688	486.7885
+1:0	6713953	774.4646
+0:0	6911073	728.1747
+2:0	6648688	613.0322
 ```
 
 `matched` counts every row that satisfies the condition, `returned` the rows listed. Each cell is `{ "kind": ..., "value": ... }`: `bool`, `unsigned` and `signed` carry JSON values; `fx` is its exact decimal text; `id` is `index:generation` (or `none`); `series` is the samples of a history ring. An unknown table or column is `query.rejected`.
+
+#### The `engine` table
+
+What the engine counted while it simulated, summed over the systems into one row. It is no table of the game's world: it is in neither the hash nor a save, and a game with a table of that name keeps its own. `query` needs a replay for it (`state.needs_replay` for a save) and counts from the start of the replay up to `--tick`; `--where`, `--select` and `--order-by` work as on any table, and the [metrics of a laboratory](#the-experiment-file) read it too.
+
+| Column | Meaning |
+|---|---|
+| `decisions` | Runs of a row of a row system (`SystemSpec::decide_each`), failed ones included; in the sandbox, the turns of the countries. Runs of other systems are not counted. |
+| `commands` | Commands the systems asked for and queued; for the sandbox, the orders of the AI and the options the computer's countries choose in events (`engine.choose_option`). |
+| `rejected` | Commands of the systems that the check at a tick boundary refused, one tick after they were asked for. A command that was waiting in the loaded state a replay starts from counts here and not in `commands`, so `rejected` can exceed it early on. |
+| `truncated` | Row runs cut short, by the work budget **or** by a limit on commands or orders (the engine's ceiling per row, a game's limit of orders per turn). The two are not told apart: a value above zero does not say that the budget ran out. |
+| `row_errors` | Row runs that returned an error or panicked, whose output was dropped. |
+
+```console
+$ sandbox query run.replay --table engine
+run.replay: 1 of 1 row(s) of engine at tick 730
+row	decisions	commands	rejected	truncated	row_errors
+0:0	617	204	0	0	0
+```
 
 ### `sandbox diff <FILE_A> <FILE_B>`
 
@@ -238,12 +271,45 @@ Explains why a value is what it is, and why a content event did or did not happe
 | `--expr <EXPR>` | The value of a rule-language expression with the value of every sub-expression (the branch of an `if` that was not taken is listed as `not_taken`, with its own values). `--scope <NAME=SLOT>` binds a scope, named like its table, to a live row; repeat for more. |
 | `--cell <TABLE:ROW:COLUMN>` | The value of one cell and what wrote it last: a command, the effects of a system, an exclusive system or an event subscriber, and the tick. Needs a replay, which is played with write attribution on; a cell nothing wrote since the start has no writer (`attribution_since` says where the record begins). |
 | `--decisions` | What every command and event subscriber of the last tick played decided: the outcome of each command with the reason a refused one was refused (the key, its parameters and its causes), and the random coordinates of the draws. Needs a replay, which is played with the causality log on. `--tick T` lists the decisions of tick `T-1`. |
+| `--actor <[TABLE=]SLOT>` | What the row systems decided for one actor in one tick: what was chosen and what was not, why, and what became of the orders. Needs a replay. Here `--tick T` is the tick of the decision itself; see below. |
 
-The state is chosen as for `inspect`. `--cell` and `--decisions` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
+The state is chosen as for `inspect`. `--cell`, `--decisions` and `--actor` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
 
 | Option | Meaning |
 |---|---|
 | `--event <ID> --scope <TABLE=SLOT>` | Why the content event `ID` did or did not happen for one row of the table it is scoped to: `now`, what its trigger says in the tick asked about, with every value and the conditions that did not hold (`unmet`; of a condition written `a and b`, the operands that were false); `probability`; `last_draw`, the last pulse that weighed it for the row; `last_firing`, the last time it came due; and `starters`, every option, `immediate` list and recurring action that can start it, with the last time each ran towards the row, the option chosen and the conditions on the way (`tick` is absent for one that did not). Needs a replay; `--tick T` asks about tick `T-1`. An unknown event, another table or a slot without a row exits `2` with `query.rejected`. |
+
+#### `--actor`: why an actor did that
+
+An actor is a row of the table a row system (`SystemSpec::decide_each`) runs over. `SLOT` alone is enough when the game has one such table; with several, name it (`TABLE=SLOT`). `--tick T` asks about the decisions **taken in** tick `T`; without it, about the last tick in which the actor decided. The replay is played to just past that tick (so that the orders, which run at the next tick boundary, have an outcome); `state` in the result describes where it stopped.
+
+`explanation` has `table`, `row`, `actor` (the row's `index:generation`), `decided_tick`, `dropped` (records the ring of decisions pushed out) and `decisions`, one for each row system that ran the actor's row in that tick:
+
+- `system`, and `outcome`: `acted`, `nothing` (it chose and asked for nothing, which is a decision too) or `failed`, with `failure`;
+- `considered`, `scored`, `nodes`, `routes`, `work`, `truncated`: what was looked at, and whether a limit left something out;
+- `chosen`: `name`, `target` and `score` as they were in the run;
+- `orders`: each command with its `issuer`, the `tick` it ran at, and its `outcome`: `applied`, `rejected` (with `denial`), `pending` (the replay ends before that tick) or `unknown` (the log no longer holds it);
+- `turns`: for a system that takes `parva_ai` turns, the turn worked out again as the tick was replayed, on the same state, so its scores are the ones of the run. It has `turn` (`strategy` or `operation`), `budget` (what was used), `truncated`, the `chosen` candidates, the best five of the others in `eliminated`, and `eliminated_omitted` for the rest.
+
+A candidate has its `rank`, `name`, `target`, `score`, `verdict` (`chosen`, `ineligible`: its condition did not hold or its target is gone, `not_positive`, `backing_off` with `retry_at`, `outranked`, `declined` by the game, `over_budget`), the `features` it was offered with, the `weight` of its rule in percent, the `condition` and the score `tree` with every value (the score is the tree's value times the weight; a candidate whose rule was not worked out in the turn has none of the three, `weight` being `null`: one the profile has no rule for, one whose target is gone, and a goal kept with the score it had because the budget cut the offers short), the `orders` it asked for, and `knowledge`: the cells the rules read, each with its `value`, its `source` (`live`, `report`, `unknown`) and for a report its `age` in ticks. What the game's own code read to work out the features is not listed, only what the rules read.
+
+```console
+$ sandbox explain run.replay --actor 0
+country 0:0 in tick 721: 1 decision(s)
+ai.strategy: acted (4 looked at, 4 scored)
+  strategy turn
+    1. conquer on country 14:0: chosen, score 146.4 (weight 100%)
+      score:
+        100 + (actor.army_strength - rival.army_strength) / 4 - sense.opinion / 5 = 146.4
+...
+      knows country.army_strength[0] = 300 (live)
+      knows country.army_strength[14] = 100 (live)
+...
+$ sandbox explain run.replay --actor country=1 --tick 400
+error[state.no_decision]: row 1 of `country` made no decision in tick 400; it decided in tick(s) 245, 272, 275, 306, 336, 362, 367, 398
+```
+
+Exit codes: `state.needs_replay` for a save; `state.no_decision` for an actor that did not decide at that tick (`details.decided_ticks` names earlier ticks in which it did); `query.rejected` for a row that is not there, a table no system runs over, or a game without row systems; `state.tick_out_of_range` for a tick the replay does not play.
 
 With `--decisions`, the decision of the subscriber that fires content events carries `content_event`: the event's id, the row, `origin` (`pulse` or `chain`), whether it fired and why not (`dropped`: `row_gone`, `chain_budget` or `not_allowed`), the trigger and the history when it came due (`evaluation`, absent for `row_gone`), and either the `draw` that queued it or `started_by`, the event, option or recurring action that did, with its conditions.
 
@@ -328,11 +394,11 @@ Times the simulation tick by tick.
 | `--budget-p99-ns <NS>` | Fail when the 99th percentile tick time is above this many nanoseconds. |
 | `--threads <N>` | Threads the decide systems run on, `1` to `256` (default `1`), as for `run`. With more than one, the time of a decide system is what it took on its thread, beside the others, so their sum can exceed the time of the `decide` phase. |
 
-The report has the tick time (p50, p99, max, mean); the same per phase of the tick (`phases`: `commands`, `events`, `decide` with the snapshot, `apply`, `exclusive`, `queue`, `invariants`, `hash`) and per system and stage (`systems`: `decide`, `effects` and `exclusive`); the effects applied per tick (`effects`); how many chunks of state changed per tick (`chunks`); and the [memory](#the-memory-section) held at the end of the run (`memory`). When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
+The report has the tick time (p50, p99, max, mean); the same per phase of the tick (`phases`: `commands`, `events`, `decide` with the snapshot, `apply`, `exclusive`, `queue`, `invariants`, `hash`) and per system and stage (`systems`: `decide`, `effects` and `exclusive`); the effects applied per tick (`effects`); how many chunks of state changed per tick (`chunks`); the [memory](#the-memory-section) held at the end of the run (`memory`); and the [rows that failed](#rows-that-failed) (`row_failures`). When the budget is exceeded the command exits `8` (`bench.budget_exceeded`) and still prints the measurements. Timings depend on the machine; they are not part of any determinism guarantee, so compare them only on one machine.
 
 #### The `memory` section
 
-`bench` and `inspect` report the bytes the data takes: `total_bytes`; `tables`, each with `rows`, `column_bytes` (every column, history rings and the slot allocator included) and `indexes` (one per relation column, `$pair` for a pair table, with `entries` and `bytes`); `queue` (the scheduled events and their payloads); and `logs` (`command_records`, `command_records_dropped`, `command_bytes`, `tick_hashes`, `tick_hash_bytes`), which is `null` for a save. They count cells, keys, records and payloads, not the allocator's overhead or the slack of the trees, so they are below the memory use of the process.
+`bench` and `inspect` report the bytes the data takes: `total_bytes`; `tables`, each with `rows`, `column_bytes` (every column, history rings and the slot allocator included) and `indexes` (one per relation column, `$pair` for a pair table, with `entries` and `bytes`); `queue` (the scheduled events and their payloads); and `logs` (`command_records`, `command_records_dropped`, `command_bytes`, `tick_hashes`, `tick_hash_bytes`), which is `null` for a save. They count cells, keys, records and payloads from how many there are, not the room set aside for them, the allocator's overhead or the slack of the trees, so they are below the memory use of the process. A save and a replay of the same world therefore report the same `tables` and `queue`; a replay also holds `logs`, and its `total_bytes` includes their `command_bytes` and `tick_hash_bytes`.
 
 ### `sandbox lab run <EXPERIMENT>`
 
@@ -355,7 +421,7 @@ runs in /tmp/balance
 
 #### The experiment file
 
-A JSONC file of at most 1 MiB. An unknown key is an error, and every problem of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example.
+A JSONC file of at most 1 MiB, in UTF-8. An unknown key is an error, and every problem in the text of the file, an expression included, is `lab.invalid_experiment` with its `file:line:column` (also in `details`) before anything runs or is written. A file that is larger than 1 MiB or is not UTF-8 is not read as JSONC and gets the same code without a position: the message names the file alone and `details` is `null`. [`games/sandbox/lab/default-balance.jsonc`](../games/sandbox/lab/default-balance.jsonc) is an example; [`games/sandbox/lab/ai-behaviour.jsonc`](../games/sandbox/lab/ai-behaviour.jsonc) measures the AI.
 
 | Key | Meaning |
 |---|---|
@@ -363,7 +429,7 @@ A JSONC file of at most 1 MiB. An unknown key is an error, and every problem of 
 | `years` | Simulated years of every run, `1` to `10000`. Required. |
 | `seeds` | `{ "from": 1, "count": 200 }`: the seeds `from`, `from + 1`, ... `from` defaults to `1`, `count` is at most `100000`. Required. |
 | `sample_every_years` | Years between two samples (default: `years`). A series is sampled at the start (year `0`), every so many years and at the end; at most 1001 samples. |
-| `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game; `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
+| `metrics` | At most 64 of `{ "id", "table", "where", "value", "fold" }`. `id` is 1 to 64 of `A-Z a-z 0-9 _ - .` and unique. `table` is a table of the game or [`engine`](#the-engine-table), the counters of the run since its start (its one row is made at every sample, so the values are cumulative); `where` (optional) is a condition and `value` a number, both expressions of the rule language with the table as their scope, compiled like `query --where`. `fold` is `count` (rows that satisfy `where`; takes no `value`), `sum`, `mean` (truncated toward zero), `min` or `max`. |
 | `expect` | At most 256 of `{ "metric", "at", "stat", "min", "max" }`: bounds on the distribution over the seeds. `at` is `"end"` or a sample year; `stat` is `min`, `p5`, `p25`, `p50`, `p75`, `p95`, `max` or `mean`; `min` and `max` (at least one) are whole numbers or decimals in a string (`"2.5"`). `lab run` checks that they are well formed and records them; [`lab report`](#sandbox-lab-report-dir) judges them. |
 | `memory` | `{ "warmup_years": 200, "max_bytes_per_century": 8388608 }`: the gate of a [soak](#soaks-and-the-memory-gate) on the growth of the resident set. Both keys are required; at least 3 sample years are at or after `warmup_years`. [`lab report`](#sandbox-lab-report-dir) judges it. |
 
@@ -386,6 +452,15 @@ Seeds times samples times metrics is at most 20000000.
 A directory is resumed when its `manifest.json` matches in everything but `experiment.expect` and `experiment.memory`. A change of the expectations or of the memory gate alone keeps the runs: the manifest is replaced and `report.json` and `series.csv`, which were judged by the old ones, are removed. Anything else that differs (experiment, build, content or map) is `lab.output_mismatch`, and `--force` starts over. It removes `runs.jsonl`, `timing.json`, `memory.json`, `report.json` and `series.csv` only where `manifest.json` has a `format` that starts with `parva-lab-`. A directory that has one of these files without such a manifest (none, another tool's, or one that cannot be read), or that has a link or a directory under one of the names, is refused with and without `--force` and left as it is: choose another directory.
 
 **Failed seeds:** a seed whose tick fails or panics gets a line with its `error` and the other seeds go on. The command then exits `1` with `lab.seed_failed`; `result.failures` lists the first twenty with a command that reproduces each. A failure is a result: it is not played again.
+
+**Strict runs:** the simulations of a laboratory are strict in every build, so the first [row of a row system that fails](#rows-that-failed) ends its seed; nothing is measured over dropped output. The share of failed seeds is therefore the measure of errors (`failed` of `total`). The command that reproduces such a failure is a `run`, which in a release build is not strict: it goes on, exits `0` and names the system in `row_failures`.
+
+**The AI experiment:** `ai-behaviour.jsonc` reports how the computer's countries behave: the percent of orders refused, of turns cut short (by the budget or the limit of orders, see [`engine`](#the-engine-table)) and of turns that failed, the goals held by stage and the orders remembered as unconfirmed. The percent of failed turns is zero in every report, since only seeds that ran to the end are measured: errors are caught by `failed` and the failing exit of `lab run` and `lab report` (`lab.seed_failed`; a report with a broken expectation names that first), and the experiment has no expectation on that metric. The orders by kind are in `commands` of `report.json`.
+
+```console
+$ sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out /tmp/ai
+$ sandbox lab report /tmp/ai
+```
 
 The JSON `result` (`schema output lab-run`; the `command` of the document is `lab-run`, also for a usage error; a command line that names no subcommand of `lab` is `parse`) carries the game, the content summary, the experiment's name, `out`, the paths `manifest`, `runs`, `timing` and `memory` (`null` when the directory has no `memory.json`), `jobs`, `total`, `done`, `ran`, `complete`, `failed`, `failures` and `wall_ms`.
 
@@ -428,7 +503,7 @@ $ sandbox lab report /tmp/soak
 
 The gate is not on the size of the resident set, which depends on the content, the map and the allocator, but on its growth: for every seed that ran to the end, the slope of the least squares line through the samples from `warmup_years` on, in bytes per 100 years. The steepest seed is judged. The warm-up is for what grows and then stops: allocator pools, caches and logs with a limit (the laboratory keeps the newest 65536 commands).
 
-`result.memory` of `lab report` has `warmup_years` (a quarter of the run without a `memory` section), `max_bytes_per_century`, `seeds` (with a slope), `seed` (the steepest), its `bytes_per_century`, and beside it `log_bytes_per_century` and `state_bytes_per_century` as the engine counts them, `peak_rss_bytes`, `holds` and `problem`. The tick hash log keeps every tick, so logs grow without a leak; that share is what `log_bytes_per_century` says. `report.json` holds none of this.
+`result.memory` of `lab report` has `warmup_years` (a quarter of the run without a `memory` section), `max_bytes_per_century`, `seeds` (with a slope), `seed` (the steepest), its `bytes_per_century`, and beside it `log_bytes_per_century` and `state_bytes_per_century` as the engine counts them, `peak_rss_bytes`, `holds` and `problem`. When the command line has something to do about the `problem` (seeds without samples), `hint` says what; otherwise the key is absent, not `null`. The tick hash log keeps every tick, so logs grow without a leak; that share is what `log_bytes_per_century` says. `report.json` holds none of this.
 
 `holds` is `false`, and the command exits `8` with `lab.memory_gate_failed`, when the growth is above the gate, and also when there is nothing to judge: no `memory.json`, a seed with fewer than 3 samples from the warm-up on (played without `--sample-memory`; `--force` starts over) or no seed that ran to the end. On a system other than Linux the samples have no resident set and `holds` is `null`: the gate is not judged.
 
@@ -496,7 +571,7 @@ The server ends when its stdin does. A client therefore keeps stdin open until i
 
 "Nothing" leaves one thing out: a long result of any tool is kept in `work:.mcp-results/` (see [Results and limits](#results-and-limits)).
 
-The arguments of a tool are the flags of its command with `_` for `-` (`where`, `order_by`, `ignore_identity`); `tools/list` gives the JSON Schema of each. No tool writes content or replaces a save or a replay, and `--force`, `--inject-fault`, `--watch-content`, the other development flags and `bench` are not offered. `run_simulation` reads no `config.jsonc` of the user and keeps the crash bundle of a failed run below `.mcp-data` in the work directory.
+The arguments of a tool are the flags of its command with `_` for `-` (`where`, `order_by`, `ignore_identity`); `tools/list` gives the JSON Schema of each. No tool writes content or replaces a save or a replay, and `--force`, `--inject-fault`, `--watch-content`, the other development flags and `bench` are not offered. Where the command line hints at such a flag, the result carries the server's own `hint`, and `describe` lists the commands without `--force`, both as the capabilities and as `schema` `docs`. `run_simulation` reads no `config.jsonc` of the user and keeps the crash bundle of a failed run below `.mcp-data` in the work directory.
 
 #### Paths
 
@@ -582,6 +657,8 @@ $ parva save-dump run.replay
 
 A file that is corrupt, truncated, above a limit or of an unsupported version exits `5` (`save.invalid`).
 
+A dump builds at most `33554432` JSON values over everything it prints. A queued event of a save and a command of a replay count as `64` of them each, a refused command as `112` and a tick hash of a replay as `50`, so a save with about half a million queued events, a replay with about half a million commands (some three hundred thousand when they were refused), or a replay of about 650,000 ticks, or more, is refused with the same code. These share the budget, so a long run with many commands is refused earlier. `run`, `inspect`, `replay` and the other commands that load such a file are not bound by this. The budget bounds what is printed, not the memory to a small figure: the dump of a large file it accepts can take more than 1 GB.
+
 ### `parva schema`
 
 `schema output <COMMAND>` and `schema errors` work as in `sandbox`. `schema content`, `schema docs` and `schema rules` need a game and exit `2` with `usage.requires_game`; use `sandbox schema ...`.
@@ -592,7 +669,7 @@ A file that is corrupt, truncated, above a limit or of an unsupported version ex
 
 | Flag | Meaning |
 |---|---|
-| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` switches between the political and the development map (from the debug map, back to political), `F12` opens and closes the developer tools (closed at the start). |
+| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` goes from the political to the development map, then to the news age map and back (from the debug map, to political), `F12` opens and closes the developer tools (closed at the start). |
 | `--smoke-offscreen [--frames N]` | `N` is at least `180` (default `240`); a smaller value is a command line error (exit `2`), because the script needs about 110 frames and its result would depend on the machine. The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, shows the debug map and the Turkish panels, swaps the content of the running game, follows an event chain to the player's choice, answers it, loads the save made before the swap and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
 | `--bench` | The frame-time measurement, five runs one after the other, each in a window of its own. The frames are drawn into 1920 by 1080 physical pixels at interface scale 1 on every display (see below). The one `RESULT:` line at the end is the verdict: `PASS` (exit `0`), `FAIL` (`1`) or `INVALID` (`2`). |
 
@@ -608,7 +685,9 @@ Save writes the game as it stands. An order that waits for its day (a tax order,
 
 A window narrower than 1000 logical pixels shows the first three columns of the country table, so that the map stays in view between the panels. The client logs warnings and errors to stderr; that is the log its notifications refer to. The command line commands are not affected: with `--format json` they write nothing to stderr.
 
-The debug map mode paints a column of the province table; choosing it again moves to the next column (development, owner, kind, population, besieger, siege days).
+**What the player knows.** The province panel and the country table show what the country the player plays knows, not what is. A value of another country is as old as the news of it takes to reach the capital and is shown with its age; what is not known is `?`. The country table has a News column, and the news age map (button or `M`) colours every province by the age of the news of it. Orders about another country's province follow the owner the panel shows. The developer tools are not filtered, and neither are the political and development maps: the **development map shows the true development** of every province and the political map the true owners.
+
+The debug map mode paints a column of the province table as it is; choosing it again moves to the next column (development, owner, kind, population, besieger, siege days). Its button is there only while the developer tools window is open (`F12`), and closing the window goes back to the political map. The tools have a Knowledge tab and an AI tab (see [`parva_devtools`](../crates/parva_devtools/README.md)); the recorded decisions of the AI tab need a debug build.
 
 In a debug build the client reloads changed content, UI definitions, translations and shaders while it runs, and records a timeline for the developer tools. A change of content that adds, removes or reorders definitions or event options is refused with a notification (`swap.needs_restart`) that names the content kinds; restart the game. Content that does not build leaves the old content running: the notification shows the first problem and how many more there are, and the log has all of them. The notification is taken back when the files load again (the same holds for UI definitions and translations). Release builds (and `--bench`) reload nothing.
 

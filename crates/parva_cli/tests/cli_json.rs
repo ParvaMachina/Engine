@@ -8,19 +8,29 @@
 //! depend on the machine.
 
 mod common;
+// The game of `parva_ai`'s own tests: actors to explain.
+#[path = "../../parva_ai/tests/common/mod.rs"]
+mod garden;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
+use parva_ai::{AiGoalTable, AiMemoryTable, register_profiles};
 use parva_cli::codes::{self, CATALOGUE};
-use parva_cli::{Game, Io, OutputCommand, SimStart, exit, output_schema, run_game, run_tools};
-use parva_content::{DiskSource, Vfs};
-use parva_save::{
-    Limits, Replay, ReplayStart, SaveIdentity, SaveOptions, read_replay_file, write_replay_file,
+use parva_cli::{
+    BoxError, ContentLayer, Game, Io, OutputCommand, SimStart, exit, output_schema, run_game,
+    run_tools,
 };
-use parva_sim::Issuer;
+use parva_content::{ContentCompiler, ContentDb, DiskSource, KindRegistry, Vfs};
+use parva_save::{
+    Limits, Replay, ReplayStart, SaveIdentity, SaveOptions, TableRegistry, encode_sim,
+    read_replay_file, write_replay_file, write_save_file,
+};
+use parva_sim::{ContentSwap, Issuer, Sim};
 use serde_json::Value;
 
 use common::*;
+use garden::Garden;
 
 const SEED: &str = "7";
 
@@ -492,6 +502,65 @@ fn a_save_with_content_ids_resumes_into_other_content_and_says_so() {
     assert_eq!(out.code, 0, "{}", out.stdout);
 }
 
+/// A command of the test game declares no payload layout: a save that holds one
+/// in its queue does not load into content whose ids moved.
+#[test]
+fn a_save_with_a_queued_command_that_cannot_follow_is_refused_with_its_code() {
+    let subject = TestGame {
+        tracked: true,
+        bounded_log: true,
+        ..TestGame::default()
+    };
+    let dir = scratch("run_unmappable");
+    let save = dir.join("a.prva");
+    let out = game(
+        &subject,
+        &[
+            "run",
+            "--ticks",
+            "10",
+            "--seed",
+            SEED,
+            "--save-out",
+            p(&save),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    // The regions of the default content in another order.
+    let turned = dir.join("turned");
+    std::fs::create_dir_all(&turned).unwrap();
+    let text = std::fs::read_to_string(fixtures().join("content/regions.jsonc")).unwrap();
+    let (north, south) = (r#""id": "north""#, r#""id": "south""#);
+    let swapped = text
+        .replace(north, r#""id": "@""#)
+        .replace(south, north)
+        .replace(r#""id": "@""#, south);
+    assert_ne!(swapped, text);
+    std::fs::write(turned.join("regions.jsonc"), swapped).unwrap();
+
+    let out = game(
+        &subject,
+        &[
+            "run",
+            "--ticks",
+            "1",
+            "--from-save",
+            p(&save),
+            "--content",
+            p(&turned),
+            "--format",
+            "json",
+        ],
+    );
+    let value = envelope(&out, OutputCommand::Run);
+    assert_failure(&out, &value, "save.unmappable_command");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("test.gift"), "{message}");
+}
+
 #[test]
 fn run_lengths_have_an_upper_bound() {
     use parva_cli::cmd::run::{MAX_TICKS, MAX_YEARS};
@@ -898,7 +967,8 @@ fn run_writes_no_replay_of_a_log_that_dropped_records() {
     assert_eq!(out.code, 0, "{}", out.stdout);
 }
 
-/// A replay with commands in its log, written the way a game would.
+/// A replay with commands in its log, written the way a game would, and a save
+/// of the same world beside it (`commands.prva`).
 fn replay_with_commands(dir: &Path) -> PathBuf {
     let game = TestGame::default();
     let mut vfs = Vfs::new();
@@ -945,6 +1015,9 @@ fn replay_with_commands(dir: &Path) -> PathBuf {
     );
     let path = dir.join("commands.prvr");
     write_replay_file(&path, &replay, &SaveOptions::default()).unwrap();
+    let registry = game.content_registry(&db).unwrap();
+    let save = encode_sim(&sim, &replay.identity, &registry, &SaveOptions::default()).unwrap();
+    write_save_file(&dir.join("commands.prva"), &save).unwrap();
     path
 }
 
@@ -1848,6 +1921,33 @@ fn inspect_describes_the_tables_of_a_save_and_the_systems_of_a_replay() {
     assert_eq!(result["resources"][0]["name"], "test.tuning");
     assert_eq!(result["memory"]["logs"]["tick_hashes"], 40);
     snapshot("inspect_replay_json", value, Some(&dir));
+}
+
+#[test]
+fn a_save_and_a_replay_of_one_world_report_the_same_memory() {
+    let dir = scratch("inspect_memory");
+    // Commands write into chunks a backup still shares, so the played world
+    // holds copies of them with less room than the loaded ones have.
+    let replay = replay_with_commands(&dir);
+    let save = dir.join("commands.prva");
+    let memory = |file: &Path| {
+        let out = game(&clean(), &["inspect", p(file), "--format", "json"]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let value = envelope(&out, OutputCommand::Inspect);
+        value["result"]["memory"].clone()
+    };
+    let (saved, played) = (memory(&save), memory(&replay));
+    assert_eq!(saved["tables"], played["tables"]);
+    assert_eq!(saved["queue"], played["queue"]);
+    // Only a replay has a simulation, and with it logs.
+    assert!(saved["logs"].is_null(), "{saved}");
+    let number = |value: &Value| value.as_u64().unwrap();
+    assert_eq!(
+        number(&played["total_bytes"]),
+        number(&saved["total_bytes"])
+            + number(&played["logs"]["command_bytes"])
+            + number(&played["logs"]["tick_hash_bytes"])
+    );
 }
 
 #[test]
@@ -2981,7 +3081,11 @@ fn bisect_checks_that_a_trace_began_where_a_replay_from_a_save_did() {
 /// A replay of a run that swapped to `content_alt` at tick 30 and ran to 60;
 /// with `embed` the replay carries the content it swapped to.
 fn swapped_replay(dir: &Path, embed: bool) -> PathBuf {
-    let game_impl = TestGame::default();
+    swapped_replay_of(TestGame::default(), dir, embed)
+}
+
+/// The same, recorded by `game_impl`.
+fn swapped_replay_of(game_impl: TestGame, dir: &Path, embed: bool) -> PathBuf {
     let compile = |layer: &str| {
         let mut vfs = Vfs::new();
         vfs.add_layer("base", DiskSource::new(fixtures().join(layer)).unwrap())
@@ -3555,7 +3659,7 @@ fn capabilities_lists_every_command_and_schema() {
     assert_eq!(argument("run", "settings")["value_type"], "string");
     assert_eq!(
         argument("explain", "cell")["conflicts_with"],
-        serde_json::json!(["--expr", "--scope", "--decisions", "--event"])
+        serde_json::json!(["--expr", "--scope", "--decisions", "--event", "--actor"])
     );
     let content = argument("run", "content");
     assert_eq!(content["value_type"], "path");
@@ -3797,6 +3901,21 @@ fn an_existing_output_is_replaced_only_with_force() {
     assert_eq!(value["error"]["code"], "io.would_overwrite");
     assert_eq!(value["error"]["details"]["kind"], "save");
     assert_eq!(std::fs::read(&save).unwrap(), b"precious");
+    // The flag is a hint, not part of the message; text output shows both.
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("the file exists"), "{message}");
+    assert_eq!(
+        value["error"]["details"]["hint"],
+        "pass --force to replace it"
+    );
+    let text = game(&clean(), &args);
+    assert_eq!(text.code, 2);
+    assert!(
+        text.stderr
+            .contains(&format!("{message}; pass --force to replace it")),
+        "{}",
+        text.stderr
+    );
 
     let mut forced = args.to_vec();
     forced.push("--force");
@@ -4539,4 +4658,768 @@ fn a_layer_with_only_a_manifest_is_empty() {
     let (code, value) = json_of(&clean(), OutputCommand::Validate, &args);
     assert_eq!(code, 0, "{value}");
     assert_eq!(value["result"]["diagnostics"], serde_json::json!([]));
+}
+
+// --- explain --actor ----------------------------------------------------------------
+
+/// Gardeners keeping beds moist, played by `parva_ai`.
+#[derive(Default)]
+struct GardenGame {
+    /// Every gate is shut: each watering is refused.
+    shut: bool,
+    /// The row function gives an order of its own besides its turn's.
+    nudge: bool,
+}
+
+impl GardenGame {
+    fn garden(&self) -> Garden {
+        let mut garden = Garden::new(6, 12);
+        garden.knobs.nudge = self.nudge;
+        for bed in &mut garden.beds {
+            bed.2 = self.shut;
+        }
+        garden
+    }
+}
+
+impl Game for GardenGame {
+    fn id(&self) -> &str {
+        "garden-game"
+    }
+
+    fn version(&self) -> &str {
+        "0.1.0"
+    }
+
+    fn content_compiler(&self) -> Result<ContentCompiler, BoxError> {
+        let kinds = register_profiles(KindRegistry::new(), &garden::VOCABULARY)?;
+        Ok(ContentCompiler::new(kinds, garden::schema())?)
+    }
+
+    fn default_content_layers(&self) -> Vec<ContentLayer> {
+        Vec::new()
+    }
+
+    fn table_registry(&self) -> Result<TableRegistry, BoxError> {
+        let mut registry = TableRegistry::new();
+        registry
+            .register::<garden::GardenerTable>()?
+            .register::<garden::BedTable>()?
+            .register::<garden::BedFrameTable>()?
+            .register::<AiGoalTable>()?
+            .register::<AiMemoryTable>()?;
+        Ok(registry)
+    }
+
+    fn map_fingerprint(&self) -> [u8; 32] {
+        [3; 32]
+    }
+
+    fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
+        Ok(ContentSwap::new(*content.fingerprint().as_bytes()))
+    }
+
+    fn build_sim(
+        &self,
+        _content: &ContentDb,
+        seed: u64,
+        start: SimStart<'_>,
+    ) -> Result<Sim, BoxError> {
+        let garden = self.garden();
+        let world = match start {
+            SimStart::New { .. } => garden.world(),
+            SimStart::Loaded { world } => world,
+        };
+        Ok(garden.builder().seed(seed).build(world)?)
+    }
+}
+
+const GARDEN_TICKS: u64 = 48;
+
+/// A recorded run of the garden.
+fn garden_replay(dir: &Path, shut: bool) -> PathBuf {
+    let replay = dir.join("garden.prvr");
+    let data = dir.join("data");
+    let out = run_garden(
+        shut,
+        &[
+            "run",
+            "--data-dir",
+            p(&data),
+            "--ticks",
+            &GARDEN_TICKS.to_string(),
+            "--seed",
+            SEED,
+            "--replay-out",
+            p(&replay),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    replay
+}
+
+fn run_garden(shut: bool, args: &[&str]) -> Out {
+    run_as(&GardenGame { shut, nudge: false }, args)
+}
+
+fn run_as(game: &GardenGame, args: &[&str]) -> Out {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut argv = vec!["garden-game"];
+    argv.extend_from_slice(args);
+    let code = run_game(
+        game,
+        argv,
+        &mut Io {
+            out: &mut stdout,
+            err: &mut stderr,
+        },
+    );
+    Out {
+        code,
+        stdout: String::from_utf8(stdout).unwrap(),
+        stderr: String::from_utf8(stderr).unwrap(),
+    }
+}
+
+/// `explain <replay> --actor ... --format json`, checked against the schema.
+fn explain_actor(replay: &Path, shut: bool, extra: &[&str]) -> (Out, Value) {
+    let mut args = vec!["explain", p(replay), "--format", "json"];
+    args.extend_from_slice(extra);
+    let out = run_garden(shut, &args);
+    let value = envelope(&out, OutputCommand::Explain);
+    (out, value)
+}
+
+/// The decisions of gardener `row` at `tick`, or at the last tick it decided in.
+fn decided(replay: &Path, shut: bool, row: u32, tick: Option<u64>) -> Value {
+    let (actor, tick) = (row.to_string(), tick.map(|tick| tick.to_string()));
+    let mut extra = vec!["--actor", actor.as_str()];
+    if let Some(tick) = &tick {
+        extra.extend(["--tick", tick]);
+    }
+    let (out, value) = explain_actor(replay, shut, &extra);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    value["result"]["explanation"].clone()
+}
+
+/// The first decision of a gardener the predicate takes.
+fn find_decision(replay: &Path, shut: bool, wanted: impl Fn(&Value) -> bool) -> (Value, u32) {
+    for tick in 1..GARDEN_TICKS - 1 {
+        for row in 0..6 {
+            let actor = row.to_string();
+            let at = tick.to_string();
+            let (out, value) = explain_actor(replay, shut, &["--actor", &actor, "--tick", &at]);
+            if out.code == 0 && wanted(&value["result"]["explanation"]) {
+                return (value, row);
+            }
+        }
+    }
+    panic!("no decision of the garden matches");
+}
+
+fn outcomes(explanation: &Value) -> Vec<&str> {
+    let decisions = explanation["decisions"].as_array().unwrap();
+    decisions
+        .iter()
+        .map(|decision| decision["outcome"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn explain_actor_shows_what_was_chosen_what_was_not_and_what_came_of_it() {
+    let dir = scratch("explain_actor");
+    let replay = garden_replay(&dir, false);
+    let (value, row) = find_decision(&replay, false, |explanation| {
+        explanation["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|decision| {
+                let turn = &decision["turns"][0];
+                turn["turn"] == "operation"
+                    && !turn["chosen"].as_array().unwrap().is_empty()
+                    && !turn["eliminated"].as_array().unwrap().is_empty()
+            })
+    });
+    let explanation = &value["result"]["explanation"];
+    assert_eq!(explanation["target"], "actor");
+    assert_eq!(explanation["table"], "gardener");
+    assert_eq!(explanation["row"], row);
+    let decision = explanation["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|decision| decision["turns"][0]["turn"] == "operation")
+        .unwrap();
+    assert_eq!(decision["system"], "ai.operation");
+    assert_eq!(decision["outcome"], "acted");
+
+    // The score of the run, and the same one worked out again with its tree.
+    let turn = &decision["turns"][0];
+    let chosen = &turn["chosen"][0];
+    assert_eq!(chosen["verdict"], "chosen");
+    assert_eq!(chosen["name"], decision["chosen"][0]["name"]);
+    assert_eq!(chosen["score"], decision["chosen"][0]["score"]);
+    assert!(chosen["tree"]["value"].is_string(), "{chosen}");
+    let eliminated = &turn["eliminated"][0];
+    assert_ne!(eliminated["verdict"], "chosen");
+    assert!(eliminated["rank"].as_u64().unwrap() >= 1);
+
+    // The order ran at the next boundary.
+    let order = &decision["orders"][0];
+    assert_eq!(
+        order["tick"],
+        explanation["decided_tick"].as_u64().unwrap() + 1
+    );
+    assert_eq!(order["outcome"], "applied");
+    assert_eq!(chosen["orders"][0], *order);
+    snapshot("explain_actor_json", value, Some(&dir));
+
+    // Asked without a tick, the last tick it decided in is explained.
+    let last = decided(&replay, false, row, None);
+    let last_tick = last["decided_tick"].as_u64().unwrap();
+    assert_eq!(decided(&replay, false, row, Some(last_tick)), last);
+
+    // The text form says the same.
+    let actor = row.to_string();
+    let out = run_garden(false, &["explain", p(&replay), "--actor", &actor]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(out.stdout.contains("ai."), "{}", out.stdout);
+    assert!(out.stdout.contains("turn"), "{}", out.stdout);
+}
+
+#[test]
+fn explain_actor_explains_a_turn_that_did_nothing_and_old_news() {
+    let dir = scratch("explain_actor_nothing");
+    let replay = garden_replay(&dir, false);
+    let (value, _) = find_decision(&replay, false, |explanation| {
+        outcomes(explanation).contains(&"nothing")
+            && explanation["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|decision| {
+                    decision["outcome"] == "nothing" && decision["considered"].as_u64() > Some(0)
+                })
+    });
+    let decision = value["result"]["explanation"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|decision| decision["outcome"] == "nothing")
+        .unwrap()
+        .clone();
+    assert_eq!(decision["chosen"], serde_json::json!([]));
+    assert_eq!(decision["orders"], serde_json::json!([]));
+    let turn = &decision["turns"][0];
+    assert!(!turn["eliminated"].as_array().unwrap().is_empty());
+
+    // A gardener reads the beds of others from news that is days old.
+    let (value, _) = find_decision(&replay, false, |explanation| {
+        explanation.to_string().contains("\"source\":\"report\"")
+    });
+    let text = value.to_string();
+    assert!(text.contains("\"source\":\"live\""), "{text}");
+}
+
+#[test]
+fn explain_actor_says_why_an_order_was_refused() {
+    let dir = scratch("explain_actor_refused");
+    let replay = garden_replay(&dir, true);
+    let (value, _) = find_decision(&replay, true, |explanation| {
+        explanation.to_string().contains("\"outcome\":\"rejected\"")
+    });
+    let text = value.to_string();
+    assert!(text.contains("garden.gate_shut"), "{text}");
+}
+
+/// A build with a row that fails: recorded by one that is not strict.
+fn failing_rows(strict_rows: bool) -> TestGame {
+    TestGame {
+        bad_row: true,
+        strict_rows,
+        ..TestGame::default()
+    }
+}
+
+#[test]
+fn explain_actor_explains_a_row_that_failed() {
+    let dir = scratch("explain_actor_failed");
+    let replay = dir.join("bad.prvr");
+    let recorded = [
+        "run",
+        "--ticks",
+        "5",
+        "--seed",
+        SEED,
+        "--replay-out",
+        p(&replay),
+    ];
+    let out = game(&failing_rows(false), &recorded);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    // The text form of the run says so too.
+    assert!(
+        out.stdout.contains("row failures: bad_row: 5 row run(s)"),
+        "{}",
+        out.stdout
+    );
+
+    // A build that stops at a failed row still explains it.
+    let strict = failing_rows(true);
+    let explain = |actor: &str| {
+        let args = ["explain", p(&replay), "--actor", actor, "--format", "json"];
+        let out = game(&strict, &args);
+        let value = envelope(&out, OutputCommand::Explain);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        value["result"]["explanation"]["decisions"][0].clone()
+    };
+    let failed = explain("1");
+    assert_eq!(failed["system"], "bad_row");
+    assert_eq!(failed["outcome"], "failed");
+    let failure = failed["failure"].as_str().unwrap();
+    assert!(failure.contains("the test game has a bad row"), "{failure}");
+    let spared = explain("0");
+    assert_eq!(spared["outcome"], "nothing");
+    assert!(spared["failure"].is_null());
+
+    let out = game(&strict, &["explain", p(&replay), "--actor", "1"]);
+    assert!(out.stdout.contains("bad_row: failed"), "{}", out.stdout);
+    assert!(out.stdout.contains("has a bad row"), "{}", out.stdout);
+}
+
+#[test]
+fn explain_actor_finds_a_decision_the_ring_let_go_of() {
+    let dir = scratch("explain_actor_crowd");
+    let replay = dir.join("crowd.prvr");
+    let crowd = TestGame {
+        crowd: true,
+        ..TestGame::default()
+    };
+    let recorded = [
+        "run",
+        "--ticks",
+        "20",
+        "--seed",
+        SEED,
+        "--replay-out",
+        p(&replay),
+    ];
+    let out = game(&crowd, &recorded);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let explain = |extra: &[&str]| {
+        let mut args = vec!["explain", p(&replay), "--format", "json"];
+        args.extend_from_slice(extra);
+        let out = game(&crowd, &args);
+        let value = envelope(&out, OutputCommand::Explain);
+        (out, value)
+    };
+
+    // The council decided in tick 0; the census pushed that out of the ring.
+    let (out, value) = explain(&["--actor", "region=1"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let explanation = &value["result"]["explanation"];
+    assert_eq!(explanation["decided_tick"], 0);
+    assert_eq!(explanation["decisions"][0]["system"], "council");
+    assert_eq!(explanation["decisions"][0]["outcome"], "nothing");
+    // The same as asking for that tick.
+    let (_, asked) = explain(&["--actor", "region=1", "--tick", "0"]);
+    assert_eq!(asked["result"], value["result"]);
+
+    for tick in ["5", "19"] {
+        let (out, value) = explain(&["--actor", "region=1", "--tick", tick]);
+        assert_failure(&out, &value, "state.no_decision");
+        assert_eq!(
+            value["error"]["details"]["decided_ticks"],
+            serde_json::json!([0]),
+            "tick {tick}"
+        );
+    }
+    // Two tables have rows that decide.
+    let (out, value) = explain(&["--actor", "1"]);
+    assert_failure(&out, &value, "usage.invalid_arguments");
+}
+
+#[test]
+fn explain_actor_shows_an_order_given_outside_the_turn() {
+    let dir = scratch("explain_actor_nudge");
+    let replay = dir.join("garden.prvr");
+    let data = dir.join("data");
+    let garden = GardenGame {
+        shut: false,
+        nudge: true,
+    };
+    let recorded = [
+        "run",
+        "--data-dir",
+        p(&data),
+        "--ticks",
+        "12",
+        "--seed",
+        SEED,
+        "--replay-out",
+        p(&replay),
+    ];
+    let out = run_as(&garden, &recorded);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    // The last operation turn of gardener 0.
+    let args = ["explain", p(&replay), "--actor", "0", "--format", "json"];
+    let out = run_as(&garden, &args);
+    let value = envelope(&out, OutputCommand::Explain);
+    let decision = value["result"]["explanation"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|decision| decision["system"] == "ai.operation")
+        .unwrap_or_else(|| panic!("{value}"))
+        .clone();
+    let orders = decision["orders"].as_array().unwrap();
+    assert!(
+        orders.iter().any(|order| order["command"] == "garden.open"),
+        "{decision}"
+    );
+    let turns = decision["turns"].to_string();
+    assert!(turns.contains("operation"), "{turns}");
+    assert!(!turns.contains("garden.open"), "{turns}");
+
+    let out = run_as(&garden, &["explain", p(&replay), "--actor", "0"]);
+    assert!(out.stdout.contains("order garden.open"), "{}", out.stdout);
+}
+
+#[test]
+fn explain_actor_refuses_what_it_cannot_explain() {
+    let dir = scratch("explain_actor_errors");
+    let replay = garden_replay(&dir, false);
+    for (extra, code) in [
+        (&["--actor", "bed=0"][..], "query.rejected"),
+        (&["--actor", "99"], "query.rejected"),
+        (&["--actor", "gardener"], "usage.invalid_arguments"),
+        (&["--actor", "=1"], "usage.invalid_arguments"),
+        (&["--actor", "1", "--decisions"], "usage.invalid_arguments"),
+        (&["--actor", "1", "--tick", "48"], "state.tick_out_of_range"),
+    ] {
+        let (out, value) = explain_actor(&replay, false, extra);
+        assert_failure(&out, &value, code);
+    }
+
+    // Nobody decides in tick 0: the systems start at tick 1.
+    let (out, value) = explain_actor(&replay, false, &["--actor", "0", "--tick", "0"]);
+    assert_failure(&out, &value, "state.no_decision");
+    assert_eq!(
+        value["error"]["details"]["decided_ticks"],
+        serde_json::json!([])
+    );
+
+    // A save holds no history.
+    let save = dir.join("garden.prvs");
+    let data = dir.join("data");
+    let out = run_garden(
+        false,
+        &[
+            "run",
+            "--data-dir",
+            p(&data),
+            "--ticks",
+            "10",
+            "--save-out",
+            p(&save),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    for extra in [&["--actor", "1"][..], &["--actor", "1", "--tick", "4"]] {
+        let (out, value) = explain_actor(&save, false, extra);
+        assert_failure(&out, &value, "state.needs_replay");
+    }
+
+    // A game no system of which decides row by row has no actors.
+    let (_, replay) = run_to(&dir, "plain", "10", false, true);
+    let out = game(
+        &clean(),
+        &["explain", p(&replay), "--actor", "0", "--format", "json"],
+    );
+    let value = envelope(&out, OutputCommand::Explain);
+    assert_failure(&out, &value, "query.rejected");
+}
+
+// --- the error stream with worker threads -------------------------------------------
+
+/// Set in the child process of the test below.
+const CHILD: &str = "PARVA_CLI_WORKER_PANIC_CHILD";
+
+/// A row that panics on a worker thread writes nothing to the process's error
+/// stream: the contract of `--format json` holds with `--threads` too. The
+/// message of a panic goes to the real stream of the process, so the command
+/// runs in a copy of this test binary whose streams can be read.
+#[test]
+fn a_row_that_panics_on_a_worker_leaves_the_error_stream_empty() {
+    if std::env::var_os(CHILD).is_some() {
+        let bad = TestGame {
+            bad_row: true,
+            ..TestGame::default()
+        };
+        let replay = scratch("worker_panic").join("bad.prvr");
+        let failed = serde_json::json!([{ "system": "bad_row", "rows": 5 }]);
+        let commands = [
+            (
+                vec![
+                    "run",
+                    "--ticks",
+                    "5",
+                    "--seed",
+                    SEED,
+                    "--replay-out",
+                    p(&replay),
+                ],
+                OutputCommand::Run,
+            ),
+            (vec!["replay", p(&replay)], OutputCommand::Replay),
+            (
+                vec!["bench", "--ticks", "5", "--seed", SEED],
+                OutputCommand::Bench,
+            ),
+        ];
+        for (mut args, command) in commands {
+            args.extend(["--threads", "4", "--format", "json"]);
+            let out = game(&bad, &args);
+            assert_eq!(out.code, 0, "{}", out.stdout);
+            let value = envelope(&out, command);
+            // The panic is not on the error stream; the result says it happened.
+            assert_eq!(value["result"]["row_failures"], failed, "{args:?}");
+        }
+        assert_eq!(WORKER_PANICS.load(Ordering::SeqCst), 15);
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_row_that_panics_on_a_worker_leaves_the_error_stream_empty",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert_eq!(String::from_utf8_lossy(&child.stderr), "");
+}
+
+// --- failed rows on the error paths -------------------------------------------------
+
+/// Rows of `bad_row` fail every tick, and the game panics in tick 40.
+fn failing_then_panicking() -> TestGame {
+    TestGame {
+        bad_row: true,
+        panic: true,
+        ..TestGame::default()
+    }
+}
+
+fn bad_rows(rows: u64) -> Value {
+    serde_json::json!([{ "system": "bad_row", "rows": rows }])
+}
+
+/// The failed rows of ticks `0..=PANIC_TICK`: the row system runs before the
+/// system that panics.
+const ROWS_AT_PANIC: u64 = PANIC_TICK + 1;
+
+#[test]
+fn a_replay_says_which_rows_failed_however_it_ends() {
+    let dir = scratch("row_failures_replay");
+    let replay = dir.join("bad.prvr");
+    let recorded = [
+        "run",
+        "--ticks",
+        "50",
+        "--seed",
+        SEED,
+        "--replay-out",
+        p(&replay),
+    ];
+    let out = game(&failing_rows(false), &recorded);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+
+    let glitched = TestGame {
+        bad_row: true,
+        glitch: true,
+        ..TestGame::default()
+    };
+    for (subject, code, rows) in [
+        (failing_then_panicking(), "sim.failed", ROWS_AT_PANIC),
+        (glitched, "replay.diverged", GLITCH_TICK + 1),
+        // A strict build stops at the first failed row, and names it too.
+        (failing_rows(true), "sim.failed", 1),
+    ] {
+        let (_, value) = json_of(&subject, OutputCommand::Replay, &["replay", p(&replay)]);
+        assert_eq!(value["error"]["code"], code, "{value}");
+        assert_eq!(value["result"]["row_failures"], bad_rows(rows), "{code}");
+    }
+    let out = game(&failing_then_panicking(), &["replay", p(&replay)]);
+    assert!(
+        out.stdout.contains("row failures: bad_row: 41 row run(s)"),
+        "{}",
+        out.stdout
+    );
+
+    // A swap that cannot be redone, at tick 30: its content is not there, or
+    // the game panics binding it.
+    let missing = swapped_replay_of(failing_rows(false), &scratch("row_failures_swap"), false);
+    let embedded = swapped_replay_of(failing_rows(false), &scratch("row_failures_bind"), true);
+    let broken = TestGame {
+        bad_row: true,
+        bind_panic: true,
+        ..TestGame::default()
+    };
+    for (subject, replay, code) in [
+        (failing_rows(false), &missing, "replay.swap_failed"),
+        (broken, &embedded, "game.panicked"),
+    ] {
+        let (_, value) = json_of(&subject, OutputCommand::Replay, &["replay", p(replay)]);
+        assert_eq!(value["error"]["code"], code, "{value}");
+        assert_eq!(value["result"]["row_failures"], bad_rows(30), "{code}");
+    }
+}
+
+#[test]
+fn a_run_that_fails_says_which_rows_failed_until_then() {
+    let dir = scratch("row_failures_run");
+    let data = dir.join("data");
+    let fails = |subject: &TestGame, extra: &[&str], code: &str| {
+        let mut args = vec!["run", "--seed", SEED, "--data-dir", p(&data)];
+        args.extend_from_slice(extra);
+        let (_, value) = json_of(subject, OutputCommand::Run, &args);
+        assert_eq!(value["error"]["code"], code, "{value}");
+        assert!(value["result"].is_null(), "{value}");
+        value["error"].clone()
+    };
+    let replay = dir.join("run.prvr");
+
+    // A tick that panics, in the plain loop and in a host.
+    let panicked = ["--ticks", "50", "--replay-out", p(&replay)];
+    let hosted = ["--ticks", "50", "--autosave"];
+    for extra in [&panicked[..], &hosted[..]] {
+        let error = fails(&failing_then_panicking(), extra, "sim.failed");
+        assert_eq!(error["details"]["row_failures"], bad_rows(ROWS_AT_PANIC));
+        assert_eq!(error["details"]["kind"], "panic", "what was there stays");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("; row runs that failed until then: 41 of `bad_row`"),
+            "{message}"
+        );
+    }
+    // The text form has the message only.
+    let mut args = vec!["run", "--seed", SEED, "--data-dir", p(&data)];
+    args.extend_from_slice(&hosted);
+    let out = game(&failing_then_panicking(), &args);
+    assert!(out.stderr.contains("41 of `bad_row`"), "{}", out.stderr);
+
+    // A strict build fails the tick at the first failed row.
+    let error = fails(&failing_rows(true), &["--ticks", "5"], "sim.failed");
+    assert_eq!(error["details"]["row_failures"], bad_rows(1));
+
+    // Failures after the last tick: a replay the run cannot give, a file that
+    // cannot be written, an exit save that cannot be written.
+    let bounded = TestGame {
+        bad_row: true,
+        bounded_log: true,
+        ..TestGame::default()
+    };
+    let extra = ["--ticks", "10", "--replay-out", p(&replay), "--force"];
+    let error = fails(&bounded, &extra, "replay.log_incomplete");
+    assert_eq!(error["details"]["row_failures"], bad_rows(10));
+
+    let taken = dir.join("taken.prvs");
+    std::fs::create_dir_all(taken.join("in-the-way")).unwrap();
+    let extra = ["--ticks", "5", "--save-out", p(&taken), "--force"];
+    let error = fails(&failing_rows(false), &extra, "io.write_failed");
+    assert_eq!(error["details"]["row_failures"], bad_rows(5));
+
+    let args = ["run", "--ticks", "5", "--data-dir", p(&data), "--autosave"];
+    let (code, value) = json_of(&failing_rows(false), OutputCommand::Run, &args);
+    assert_eq!(code, 0, "{value}");
+    let exit_save = PathBuf::from(value["result"]["autosave"]["exit_save"].as_str().unwrap());
+    std::fs::remove_file(&exit_save).unwrap();
+    std::fs::create_dir_all(exit_save.join("in-the-way")).unwrap();
+    let extra = ["--ticks", "5", "--autosave"];
+    let error = fails(&failing_rows(false), &extra, "io.write_failed");
+    assert_eq!(error["details"]["kind"], "exit_save");
+    assert_eq!(error["details"]["row_failures"], bad_rows(5));
+
+    // With no failed row the list is empty and the message is as it was; an
+    // error before the first tick says nothing about rows.
+    let error = fails(&panicky(), &["--ticks", "50"], "sim.failed");
+    assert_eq!(error["details"]["row_failures"], serde_json::json!([]));
+    assert!(!error["message"].as_str().unwrap().contains("row runs"));
+    let extra = ["--ticks", "5", "--scenario", "nowhere"];
+    let error = fails(&failing_rows(false), &extra, "game.setup_failed");
+    assert!(error["details"]["row_failures"].is_null(), "{error}");
+}
+
+#[test]
+fn a_watching_run_that_fails_in_a_reload_says_which_rows_failed() {
+    let dir = scratch("row_failures_watch");
+    let layer = dir.join("live");
+    std::fs::create_dir_all(&layer).unwrap();
+    let file = layer.join("regions.jsonc");
+    std::fs::copy(fixtures().join("content/regions.jsonc"), &file).unwrap();
+    let broken = TestGame {
+        bad_row: true,
+        bind_panic: true,
+        ..TestGame::default()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            std::fs::copy(fixtures().join("content_alt/regions.jsonc"), &file).unwrap();
+        });
+        let (_, value) = json_of(
+            &broken,
+            OutputCommand::Run,
+            &[
+                "run",
+                "--ticks",
+                "300",
+                "--mode",
+                "dev",
+                "--content",
+                p(&layer),
+                "--watch-content",
+                "--ticks-per-second",
+                "100",
+            ],
+        );
+        assert_eq!(value["error"]["code"], "game.panicked", "{value}");
+        let failures = &value["error"]["details"]["row_failures"];
+        assert_eq!(failures[0]["system"], "bad_row", "{value}");
+        assert!(failures[0]["rows"].as_u64() > Some(0), "{value}");
+    });
+}
+
+#[test]
+fn a_bench_that_fails_says_which_rows_failed_until_then() {
+    // In the warm-up and in the timed ticks there is no result.
+    for extra in [
+        &["--warmup-ticks", "50", "--ticks", "1"][..],
+        &["--ticks", "50"],
+    ] {
+        let mut args = vec!["bench", "--seed", SEED];
+        args.extend_from_slice(extra);
+        let (_, value) = json_of(&failing_then_panicking(), OutputCommand::Bench, &args);
+        assert_eq!(value["error"]["code"], "sim.failed", "{value}");
+        assert!(value["result"].is_null(), "{value}");
+        assert_eq!(
+            value["error"]["details"]["row_failures"],
+            bad_rows(ROWS_AT_PANIC),
+            "{extra:?}"
+        );
+    }
+    // A budget that does not hold still has the measurements.
+    let args = ["bench", "--ticks", "5", "--budget-p99-ns", "1"];
+    let (_, value) = json_of(&failing_rows(false), OutputCommand::Bench, &args);
+    assert_eq!(value["error"]["code"], "bench.budget_exceeded", "{value}");
+    assert_eq!(value["result"]["row_failures"], bad_rows(5));
 }

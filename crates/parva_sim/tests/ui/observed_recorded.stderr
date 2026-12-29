@@ -1,0 +1,5 @@
+error: `recorded` is the name of a column of the frames table; rename the observed column
+ --> tests/ui/observed_recorded.rs:7:5
+  |
+7 |     recorded: bool,
+  |     ^^^^^^^^

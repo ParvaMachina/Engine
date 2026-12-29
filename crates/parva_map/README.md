@@ -13,6 +13,7 @@ The baked map reader: province graph, pathfinding, wrap-aware coordinates and th
 - `nav`: what a mover pays and may cross. `NavMap` (built once per map), `NavProfile` (integer per-mille factors by terrain, link kind and transition, plus entry costs; values above `MAX_PERMILLE` are clamped), `Passability`, and `NavOverrides` for what the current game state closes or reprices. A search is a pure function of these inputs.
 - `path_cache`: `PathCache`, a least-recently-used cache of shortest path trees per origin, bounded in bytes (`with_budget`, `DEFAULT_BUDGET` of 64 MiB; a tree larger than the budget is returned but not kept), keyed by digests of the map, profile, passability and overrides. It returns exactly what a fresh search returns.
 - `analysis`: questions about many provinces at once: `distance_field` (from several sources, with a cost limit), `components` (connected pieces that share a key), `within_hops` and `within_box`.
+- `travel`: `TravelMatrix`, the travel cost between every two leaf regions (at most 4096) as `u16` steps of a chosen unit, built once when the map is loaded; `None` for what cannot be reached within the limit. On a map without regions every province is its own.
 - `axis`: `region_axes`, the lines labels are written along, one polyline with per-point clearance for each connected piece of a set of provinces.
 - `coord`: wrap-aware map coordinates (`MapSize`, `MapPos`).
 - `raster`: the province id raster and CPU picking (`IdRaster`).

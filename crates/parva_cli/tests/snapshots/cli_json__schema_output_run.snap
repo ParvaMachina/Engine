@@ -379,7 +379,7 @@ expression: run
       "description": "A file a command would write (`--dry-run`).",
       "properties": {
         "exists": {
-          "description": "Whether a file is there already (then `--force` was given).",
+          "description": "Whether a file is there already, which the command would then replace.",
           "type": "boolean"
         },
         "kind": {
@@ -428,6 +428,26 @@ expression: run
         "code",
         "message",
         "diagnostics"
+      ],
+      "type": "object"
+    },
+    "RowFailuresOut": {
+      "description": "The failed rows of one row system.",
+      "properties": {
+        "rows": {
+          "description": "Runs of a row that failed, over the ticks the command played.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "system": {
+          "description": "The system.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system",
+        "rows"
       ],
       "type": "object"
     },
@@ -501,6 +521,13 @@ expression: run
           ],
           "description": "What the run would do; present only with `--dry-run`."
         },
+        "row_failures": {
+          "description": "The row systems with rows that failed and were left out of their tick;\nempty when none did. Only a simulation that is not strict goes on after\nsuch a row.",
+          "items": {
+            "$ref": "#/$defs/RowFailuresOut"
+          },
+          "type": "array"
+        },
         "scenario": {
           "description": "Scenario; empty when the run resumed a save.",
           "type": "string"
@@ -554,7 +581,8 @@ expression: run
         "commands",
         "metrics",
         "files",
-        "dry_run"
+        "dry_run",
+        "row_failures"
       ],
       "type": "object"
     },

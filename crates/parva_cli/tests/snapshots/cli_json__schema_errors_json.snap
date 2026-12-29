@@ -250,7 +250,7 @@ expression: value
         {
           "code": "io.would_overwrite",
           "exit_code": 2,
-          "summary": "an output file exists already; pass `--force` to replace it"
+          "summary": "an output file exists already and is not replaced unasked; `details.hint` says how to go on"
         },
         {
           "code": "io.write_failed",
@@ -275,7 +275,7 @@ expression: value
         {
           "code": "lab.output_mismatch",
           "exit_code": 3,
-          "summary": "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; `lab run --force` starts over in a laboratory's own directory only"
+          "summary": "a laboratory directory cannot be used: it holds runs of another experiment, build or content, files that are no runs, or nothing to report or compare; only a laboratory's own directory can be started over, and `details.hint` says how to go on where it can"
         },
         {
           "code": "lab.seed_failed",
@@ -363,6 +363,11 @@ expression: value
           "summary": "the save is older than this build's save schema and no chain of migration steps leads to it"
         },
         {
+          "code": "save.unmappable_command",
+          "exit_code": 5,
+          "summary": "a command waiting in the save's queue cannot be carried over to the changed content or rows"
+        },
+        {
           "code": "sim.cache_mismatch",
           "exit_code": 1,
           "summary": "with `--verify-caches`, a cache disagrees with its recomputation; the simulation halted"
@@ -381,6 +386,11 @@ expression: value
           "code": "state.needs_replay",
           "exit_code": 2,
           "summary": "the option needs a replay to play (a save holds one state and no history)"
+        },
+        {
+          "code": "state.no_decision",
+          "exit_code": 2,
+          "summary": "the actor made no decision at the tick asked for; `details.decided_ticks` lists the latest ticks before it in which it did"
         },
         {
           "code": "state.tick_out_of_range",

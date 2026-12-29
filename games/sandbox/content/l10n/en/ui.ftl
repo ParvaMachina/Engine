@@ -30,6 +30,8 @@ speed-pause = Pause
 speed-resume = Resume
 mode-political = Political
 mode-development = Development
+mode-news = News age
+news-legend = News age on the map: blue is current, yellow is { $days } days old or more, or unknown.
 mode-debug = Debug: { $column }
 
 ## Map debug columns
@@ -48,25 +50,35 @@ province-line = { $kind ->
     [0] Land
     [1] Water
    *[2] Impassable
-  } | development { $development } | population { $population }k
-province-besieged = Besieged by { $name }
+  } | development { $development } | population { $population ->
+    [unknown] ?
+   *[other] { $population }k
+  }
+province-besieged = { $name ->
+    [unknown] Siege: ?
+   *[other] Besieged by { $name }
+  }
 province-owner = Owner: { $name }
 nobody = nobody
 country-treasury = Treasury { $value }
 country-stability = Stability { $value }
-country-war = At war: { $atWar ->
-    [1] yes
-   *[0] no
+country-war = At war: { $atWar }
+tax-rate = Tax rate { $rate ->
+    [unknown] ?
+   *[other] { $rate }%
   }
-tax-rate = Tax rate { $rate }%
 tax-down = Tax -2%
 tax-up = Tax +2%
-tax-efficiency = Tax efficiency { $value } (hover for the sources)
+tax-efficiency = Tax efficiency { $value ->
+    [unknown] ?
+   *[other] { $value } (hover for the sources)
+  }
 play-as = Play as { $name }
 
 ## Country table
 countries-title = Countries
 col-country = Country
+col-news = News
 col-treasury = Treasury
 col-tax = Tax
 col-stability = Stability
@@ -74,6 +86,15 @@ col-provinces = Prov.
 col-war = War
 war-yes = yes
 war-no = no
+news-now = now
+news-days = { $days } d
+
+## News: what is shown of another country is as old as it takes to reach the capital
+value-number = { $value }
+value-aged = { $value } (~{ $days } { $days ->
+    [one] day
+   *[other] days
+  } ago)
 
 ## Tooltips
 why-not = Why not

@@ -10,27 +10,41 @@
 //!   months (see [`super::construction`]);
 //! - [`SetController`]: a country is handed to a player, or back to the AI.
 //!
+//! An applied command tells the AI so ([`parva_ai::confirm`]): an order the AI
+//! gave that nothing confirms was refused, and waits longer the next time.
+//!
 //! Every command validates twice, as the engine requires: on submission against a
 //! snapshot, and again when its tick boundary comes. Both go through one `check`
 //! function. The AI sends these very commands (a decide system asks for them with
 //! `EffectSink::command` and they run at the next tick boundary, in the engine's
 //! internal lane), so it is held to exactly the rules the player is, and a
 //! command the rules refuse is a refusal in the log, not a lost order.
+//!
+//! Every condition a command is refused on is in `check`, so `apply` never
+//! refuses what `validate` accepted and each command says so
+//! (`Command::APPLY_NEVER_REFUSES`): the engine then keeps no copy of the world
+//! while it applies. Each also declares which bytes of its payload are rows
+//! (`Command::PAYLOAD`), and [`remap_issuer`] says which country an issuer speaks
+//! for, so a save with orders waiting in its queue loads into changed content.
 
 use parva_det::Fx;
 use parva_sim::{
     ApplyCtx, ByteReader, CanonWriter, Command, CooldownTable, DecodeError, Denial, DenialValue,
-    Issuer, PendingChoiceId, PendingChoiceTable, ProcessSpec, ProcessTable, ResourceError, RowId,
-    Snapshot, TableAccessError,
+    FieldKind, Issuer, PayloadLayout, PayloadSchema, PendingChoiceId, PendingChoiceTable,
+    ProcessSpec, ProcessTable, RefMapper, ResourceError, RowId, RowTable, Snapshot,
+    TableAccessError, TaggedRow,
 };
 
+use super::ai::{BUILD, DECLARE_WAR, LOWER_TAX, MARCH, RAISE_TAX, RETURN_HOME};
 use super::construction::{province_ref, under_way, work_per_day};
 use super::content::Runtime;
 use super::diplomacy::shift_opinion;
 use super::events::{EVENT_PEACE, encode_peace};
 use super::map::{Hop, MapRoutes};
 use super::resources::Resources;
-use super::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
+use super::tables::{
+    ArmyId, ArmyTable, CountryId, CountryTable, OpinionTable, ProvinceId, ProvinceTable,
+};
 use super::view::View;
 use super::{
     BUILD_COST, BUILD_DEVELOPMENT_GAIN, BUILD_WORK, COOLDOWN_BUILD, DECLARATION_OPINION_AGGRESSOR,
@@ -65,6 +79,29 @@ pub fn controller_issuer(country: CountryId, ai: bool) -> Issuer {
 pub fn is_ai_issuer(issuer: Issuer) -> bool {
     issuer.0 & AI_ISSUER_BIT != 0
 }
+
+/// Which country `issuer` speaks for, and who speaks for it once the rows of
+/// the save have moved (`parva_sim::IssuerMapFn`): the same controller of the
+/// country at its new row. An issuer that speaks for nobody stays as it is.
+///
+/// # Errors
+///
+/// The mapper refuses the country's row.
+pub fn remap_issuer(issuer: Issuer, mapper: &mut dyn RefMapper) -> Result<Issuer, String> {
+    let Some(row) = (issuer.0 & !AI_ISSUER_BIT).checked_sub(1) else {
+        return Ok(issuer);
+    };
+    let row = mapper.row("country", row)?;
+    let moved = controller_issuer(CountryId::new(row, 0), is_ai_issuer(issuer));
+    Ok(moved)
+}
+
+/// A row of the payload that is a country.
+const COUNTRY_ROW: FieldKind = FieldKind::RowRaw(RowTable::Fixed("country"));
+/// A row of the payload that is a province.
+const PROVINCE_ROW: FieldKind = FieldKind::RowRaw(RowTable::Fixed("province"));
+/// A row of the payload that is an army.
+const ARMY_ROW: FieldKind = FieldKind::RowRaw(RowTable::Fixed("army"));
 
 /// Whether `issuer` may give orders for `country`: the country's own issuer
 /// always, the AI's only while the AI plays it, so an order the AI gave before a
@@ -101,6 +138,22 @@ fn resource_denial(error: ResourceError) -> Denial {
     Denial::new(RESOURCE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
 }
 
+/// Tells the AI that an order it may be waiting on went through: `actions` are
+/// the actions of the AI that send this command.
+fn confirm_order(
+    ctx: &mut ApplyCtx<'_>,
+    country: CountryId,
+    actions: &[u32],
+    target: Option<TaggedRow>,
+) -> Result<(), Denial> {
+    for action in actions {
+        parva_ai::confirm(ctx, TaggedRow::of(country), *action, target).map_err(|error| {
+            denied(TABLE_UNAVAILABLE).with_param("error", DenialValue::Text(error.to_string()))
+        })?;
+    }
+    Ok(())
+}
+
 /// A command of the sandbox: its check and its effect on the world, apart from
 /// the engine's plumbing.
 pub trait Act: Command {
@@ -111,8 +164,11 @@ pub trait Act: Command {
     /// The reason it may not.
     fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial>;
 
-    /// Checks, then does it. Every refusal happens before the first write, so a
-    /// refused command leaves the world as it was.
+    /// Checks, then does it. Every refusal of a rule is in [`check`](Act::check),
+    /// and it happens before the first write, so a refused command leaves the
+    /// world as it was. What could still fail afterwards is a bug in the wiring
+    /// (a missing table or event handler); on the engine's path it halts the
+    /// simulation, because the command declares it never refuses in `apply`.
     ///
     /// # Errors
     ///
@@ -150,12 +206,15 @@ impl Act for SetTaxRate {
         self.check(&*ctx, issuer)?;
         let countries = ctx.table_mut::<CountryTable>().map_err(table_denial)?;
         countries.set_tax_rate(self.country, self.rate);
-        Ok(())
+        confirm_order(ctx, self.country, &[RAISE_TAX, LOWER_TAX], None)
     }
 }
 
 impl Command for SetTaxRate {
     const KIND: &'static str = "sandbox.set_tax_rate";
+    const PAYLOAD: PayloadSchema =
+        PayloadSchema::Declared(PayloadLayout::from_static(&[COUNTRY_ROW, FieldKind::Fx]));
+    const APPLY_NEVER_REFUSES: bool = true;
 
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
         out.write_u64(self.country.to_raw()).write_fx(self.rate);
@@ -262,12 +321,16 @@ impl Act for MoveArmy {
         if army.next_stop.is_none() {
             start_leg(armies, self.army, hop);
         }
-        Ok(())
+        let target = Some(TaggedRow::of(self.destination));
+        confirm_order(ctx, army.owner, &[MARCH, RETURN_HOME], target)
     }
 }
 
 impl Command for MoveArmy {
     const KIND: &'static str = "sandbox.move_army";
+    const PAYLOAD: PayloadSchema =
+        PayloadSchema::Declared(PayloadLayout::from_static(&[ARMY_ROW, PROVINCE_ROW]));
+    const APPLY_NEVER_REFUSES: bool = true;
 
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
         out.write_u64(self.army.to_raw())
@@ -310,6 +373,7 @@ impl Act for DeclareWar {
         else {
             return Err(denied("war.unknown_country"));
         };
+        view.table::<OpinionTable>().map_err(table_denial)?;
         if !may_order(countries, issuer, self.aggressor) {
             return Err(denied("command.not_your_country"));
         }
@@ -346,8 +410,8 @@ impl Act for DeclareWar {
                 .rng(self.aggressor.to_raw(), PURPOSE_WAR_LENGTH)
                 .next_below(WAR_SPREAD_DAYS);
         let ends = ctx.tick().saturating_add(length);
-        // The only step that can still refuse goes first, so a refusal leaves the
-        // world as it was (the `Act::execute` contract).
+        // The only step that can still fail goes first, so a failure leaves the
+        // world as it was.
         ctx.schedule_event(
             ends,
             self.aggressor.to_raw(),
@@ -378,12 +442,16 @@ impl Act for DeclareWar {
                     .with_param("error", DenialValue::Text(error.to_string()))
             })?;
         }
-        Ok(())
+        let target = Some(TaggedRow::of(self.target));
+        confirm_order(ctx, self.aggressor, &[DECLARE_WAR], target)
     }
 }
 
 impl Command for DeclareWar {
     const KIND: &'static str = "sandbox.declare_war";
+    const PAYLOAD: PayloadSchema =
+        PayloadSchema::Declared(PayloadLayout::from_static(&[COUNTRY_ROW, COUNTRY_ROW]));
+    const APPLY_NEVER_REFUSES: bool = true;
 
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
         out.write_u64(self.aggressor.to_raw())
@@ -408,6 +476,16 @@ impl Command for DeclareWar {
 }
 
 // --- Build ----------------------------------------------------------------------
+
+fn cannot_start(error: String) -> Denial {
+    denied("build.cannot_start").with_param("error", DenialValue::Text(error))
+}
+
+/// The work a day of a construction of `owner` would do now.
+fn build_rate<V: View + Resources + ?Sized>(view: &V, owner: CountryId) -> Result<Fx, Denial> {
+    let runtime = view.resource::<Runtime>().map_err(resource_denial)?;
+    work_per_day(view, runtime, owner).map_err(|error| cannot_start(error.to_string()))
+}
 
 /// The owner of a province pays to develop it. The work takes months and goes on
 /// at the owner's construction speed.
@@ -459,14 +537,17 @@ impl Act for Build {
                 DenialValue::Int(i64::try_from(ready).unwrap_or(i64::MAX)),
             ));
         }
+        // The speed must be computable and the process cannot start with a
+        // negative rate. The cap of `construction_speed` keeps it positive
+        // today; a wider cap must be a refusal here, not a halt in `apply`.
+        if build_rate(view, owner)? < Fx::ZERO {
+            return Err(cannot_start("a process rate cannot be negative".to_owned()));
+        }
         Ok(())
     }
 
     fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial> {
         self.check(&*ctx, issuer)?;
-        let cannot_start = |error: parva_sim::SystemError| {
-            denied("build.cannot_start").with_param("error", DenialValue::Text(error.to_string()))
-        };
         let Some(owner) = ctx
             .table::<ProvinceTable>()
             .map_err(table_denial)?
@@ -474,27 +555,30 @@ impl Act for Build {
         else {
             return Err(denied("build.unowned"));
         };
-        let runtime = ctx.resource::<Runtime>().map_err(resource_denial)?;
-        let rate = work_per_day(&*ctx, runtime, owner).map_err(cannot_start)?;
-        // The only step that can still refuse goes first, so a refusal leaves the
-        // world as it was (the `Act::execute` contract).
+        let rate = build_rate(&*ctx, owner)?;
+        // The only step that can still fail goes first, so a failure leaves the
+        // world as it was.
         ctx.start_process(ProcessSpec::new(
             province_ref(self.province),
             PROCESS_BUILD,
             BUILD_WORK,
             rate,
         ))
-        .map_err(cannot_start)?;
+        .map_err(|error| cannot_start(error.to_string()))?;
         let countries = ctx.table_mut::<CountryTable>().map_err(table_denial)?;
         if let Some(gold) = countries.get_treasury(owner) {
             countries.set_treasury(owner, gold - BUILD_COST);
         }
-        Ok(())
+        let target = Some(province_ref(self.province));
+        confirm_order(ctx, owner, &[BUILD], target)
     }
 }
 
 impl Command for Build {
     const KIND: &'static str = "sandbox.build";
+    const PAYLOAD: PayloadSchema =
+        PayloadSchema::Declared(PayloadLayout::from_static(&[PROVINCE_ROW]));
+    const APPLY_NEVER_REFUSES: bool = true;
 
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
         out.write_u64(self.province.to_raw());
@@ -540,6 +624,7 @@ impl Act for SetController {
         if issuer != issuer_of(self.country) {
             return Err(denied("command.not_your_country"));
         }
+        view.table::<PendingChoiceTable>().map_err(table_denial)?;
         Ok(())
     }
 
@@ -566,6 +651,9 @@ impl Act for SetController {
 
 impl Command for SetController {
     const KIND: &'static str = "sandbox.set_controller";
+    const PAYLOAD: PayloadSchema =
+        PayloadSchema::Declared(PayloadLayout::from_static(&[COUNTRY_ROW, FieldKind::Bool]));
+    const APPLY_NEVER_REFUSES: bool = true;
 
     fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
         out.write_u64(self.country.to_raw()).write_bool(self.ai);

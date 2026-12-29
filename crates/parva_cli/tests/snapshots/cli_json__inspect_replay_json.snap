@@ -13,7 +13,7 @@ expression: value
         "command_bytes": 0,
         "command_records": 0,
         "command_records_dropped": 0,
-        "tick_hash_bytes": 1024,
+        "tick_hash_bytes": 640,
         "tick_hashes": 40
       },
       "queue": {
@@ -22,19 +22,19 @@ expression: value
       },
       "tables": [
         {
-          "column_bytes": 12288,
+          "column_bytes": 12,
           "indexes": [],
           "name": "ledger",
           "rows": 1
         },
         {
-          "column_bytes": 25600,
+          "column_bytes": 75,
           "indexes": [],
           "name": "region",
           "rows": 3
         }
       ],
-      "total_bytes": 38912
+      "total_bytes": 727
     },
     "resources": [
       {
@@ -47,7 +47,7 @@ expression: value
       "end_tick": 100,
       "file": "<tmp>/run.prvr",
       "game_id": "test-game",
-      "hash": "0xa92ed333a0f497f5",
+      "hash": "0x74e90316d6c4116e",
       "kind": "replay",
       "start_tick": 0,
       "tick": 40
@@ -117,7 +117,7 @@ expression: value
             "ty": "bool"
           }
         ],
-        "hash": "0x224a6cb7b503f8e3",
+        "hash": "0xd89d3837e6d27372",
         "id_type": "RegionId",
         "kind": "static",
         "name": "region",
