@@ -20,7 +20,7 @@ After its own options the binary takes the engine's commands (`run`, `bench`, `r
 | `--map <FILE>` | the baked map |
 | `--profile <NAME>` | `s1k`, `s5k`, `s10k` or `s30k` |
 | `--actors <N>`, `--cohorts <N>`, `--queue <N>` | change one row count of the profile |
-| `--with <LOADS>` | switch the optional loads `ai` and `knowledge` on, comma separated |
+| `--with <LOADS>` | switch the optional loads `ai`, `knowledge` and `economy` on, comma separated |
 | `--without <LOADS>` | switch loads off, comma separated |
 
 Everything here changes what a run computes, so it is all part of the game id (for example `stress-s30k-q100000-xw`: a queue of 100,000 and no march; `stress-s30k-oak`: with `ai` and `knowledge`): a save or a replay opens only with the options it was made with.
@@ -47,12 +47,24 @@ Tables: `province` (one row per map province), `actor`, `army` (five per actor, 
 | `commands` | each actor sends itself one command a month, spread over the month |
 | `paths` | one route search a day from an actor's capital; water can leave no route |
 
-Two more loads run only with `--with`, so that a profile computes what it always has without them:
+Three more loads run only with `--with`, so that a profile computes what it always has without them:
 
 | Load | What happens |
 |---|---|
 | `ai` | every actor is played by `parva_ai`: each quarter it takes the actors that hold land next to its own as goals, and each month it gives up to five orders (develop a province it holds, claim one next to them), scored by its `ai_profile` ([content/base/ai.jsonc](content/base/ai.jsonc)). The turns are spread over the month from its second day |
-| `knowledge` | the past of six columns is sampled (`owner`, `development` and `pulses` of the provinces; `focus`, `orders` and `route_cost` of the actors), and an actor of the `ai` load reads what it does not hold as news, as old as the way to its capital |
+| `knowledge` | the past of six columns is sampled (`owner`, `development` and `pulses` of the provinces; `focus`, `orders` and `route_cost` of the actors; with `economy` also `population` of the census and `price` of the market goods), and an actor of the `ai` load reads what it does not hold as news, as old as the way to its capital |
+| `economy` | once a month, from its second day, every market runs a cycle: work, production, consumption, wages, tax and upkeep, births and deaths, moves of the destitute, prices, trade with the neighbouring markets. Every transfer of money, goods and people is a posting of the ledger |
+
+### The economy
+
+A market is the passable land of one leaf region of the map. It is built on the primitives of `parva_econ` (recipes, baskets, clearing, demography, prices, tax), `parva_map::flow` (trade) and `parva_sim::ledger` (balances). The `market` system decides the month of a market as one effect; its exports are a second one, applied after every market of the day has booked its month. The rates are constants of [src/economy.rs](src/economy.rs): the load models nothing.
+
+| Profile | Pops | Workplaces |
+|---|---|---|
+| `s1k`, `s5k` | 10,000 | 4,000 |
+| `s10k`, `s30k` | 100,000 | 40,000 |
+
+Its tables are `market`, `market_good` (8 goods in every market), `pop` and `workplace` (those of a market in rows that stand together), `census` (the people of each province) and `treasury` (one per actor), and the two tables of the ledger. `--cohorts` does not change the pops. A world without the load has none of these tables, so the profiles compute what they always have.
 
 A claim never takes one of the last five provinces of a holder, so every actor always has something to give orders about. Without `knowledge` the actors of `ai` read the world as it is.
 
@@ -68,11 +80,13 @@ games/stress/scripts/measure.sh --matrix         # the same, then one axis chang
 games/stress/scripts/measure.sh --out <dir>      # write to a new or empty directory
 ```
 
-The script needs bash, Python 3.9 or later and cargo. It builds release binaries without downloading anything (the dependencies must already be in the cargo cache), generates the maps, runs the `s30k` profile several times, as it is and with `--with ai,knowledge`, and writes `summary.md`, `environment.json` and the JSON of every run in `raw/` to one directory (by default `<cargo target>/measure/<time>`). Close other programs first; the summary says when the machine was busy. In the development container:
+The script needs bash, Python 3.9 or later and cargo. It builds release binaries without downloading anything (the dependencies must already be in the cargo cache), generates the maps, runs the `s30k` profile several times (as it is, with `--with ai,knowledge`, and the point with the economy), and writes `summary.md`, `environment.json` and the JSON of every run in `raw/` to one directory (by default `<cargo target>/measure/<time>`). Close other programs first; the summary says when the machine was busy. In the development container:
 
 ```bash
 tools/dev/run.sh games/stress/scripts/measure.sh
 ```
+
+The summary starts with the point the tick budget of a world with an economy is stated at, `--with ai,knowledge,economy --without monthly --cohorts 0`: the artificial `monthly` load and its cohorts give way to the real one. Its verdict table has the p50 and p99 tick and `economy total`, what the p50 tick gains over the same world without `economy` (at most 0.8 ms), with the snapshot not held and held below.
 
 The summary ends with what no command reports, from two release tests: the sampling of a column (`parva_sim`), and the full hash of the world with the turns and candidates of the actors (`tests/loaded.rs`). They need the dev dependencies in the cargo cache.
 
@@ -87,4 +101,4 @@ cargo test -p stress             # small profile
 cargo test -p stress --release   # also a year of s30k and the longest queue
 ```
 
-`tests/scale.rs` prints what `bench` measured with `-- --nocapture`; `tests/loads.rs` covers the optional loads. Run the checks of [CONTRIBUTING.md](../../CONTRIBUTING.md) before opening a pull request.
+`tests/scale.rs` prints what `bench` measured with `-- --nocapture`; `tests/loads.rs` covers the `ai` and `knowledge` loads and `tests/economy.rs` the `economy` load. Run the checks of [CONTRIBUTING.md](../../CONTRIBUTING.md) before opening a pull request.

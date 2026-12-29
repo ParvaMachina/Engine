@@ -17,6 +17,8 @@ pub const MAX_COHORTS: u32 = 1_000_000;
 pub const MAX_QUEUE: u32 = 1_000_000;
 /// Armies per actor.
 pub const ARMIES_PER_ACTOR: u32 = 5;
+/// The `economy` load has five population groups for every two workplaces.
+const POPS_PER_WORKPLACES: (u32, u32) = (5, 2);
 
 /// A named size of the world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,17 +49,18 @@ impl Profile {
 
     /// The rows of the profile.
     pub const fn shape(self) -> Shape {
-        let (provinces, actors, cohorts, queue) = match self {
-            Profile::S1k => (1_000, 50, 10_000, 1_000),
-            Profile::S5k => (5_000, 200, 10_000, 1_000),
-            Profile::S10k => (10_000, 200, 100_000, 10_000),
-            Profile::S30k => (30_000, 1_000, 100_000, 10_000),
+        let (provinces, actors, cohorts, queue, pops) = match self {
+            Profile::S1k => (1_000, 50, 10_000, 1_000, 10_000),
+            Profile::S5k => (5_000, 200, 10_000, 1_000, 10_000),
+            Profile::S10k => (10_000, 200, 100_000, 10_000, 100_000),
+            Profile::S30k => (30_000, 1_000, 100_000, 10_000, 100_000),
         };
         Shape {
             provinces,
             actors,
             cohorts,
             queue,
+            pops,
         }
     }
 }
@@ -73,12 +76,20 @@ pub struct Shape {
     pub cohorts: u32,
     /// Events waiting in the queue.
     pub queue: u32,
+    /// Population groups of the `economy` load, its own wide table; zero without the load.
+    /// `--cohorts` does not change it.
+    pub pops: u32,
 }
 
 impl Shape {
     /// Armies, [`ARMIES_PER_ACTOR`] for every actor.
     pub const fn armies(self) -> u32 {
         self.actors.saturating_mul(ARMIES_PER_ACTOR)
+    }
+
+    /// Workplaces of the `economy` load, two for every five population groups.
+    pub const fn workplaces(self) -> u32 {
+        self.pops / POPS_PER_WORKPLACES.0 * POPS_PER_WORKPLACES.1
     }
 }
 
@@ -101,8 +112,12 @@ pub enum Load {
     Paths,
     /// Actors are played by `parva_ai`: they keep goals and give up to five orders a month.
     Ai,
-    /// The recent past of six columns is kept, so that actors can know the world as old news.
+    /// The recent past of the observed columns is kept, so that actors can know the world as
+    /// old news: six of them, and two more with `economy`.
     Knowledge,
+    /// Markets produce, consume, pay, tax, move people and set prices once a month, and every
+    /// transfer goes through the ledger.
+    Economy,
 }
 
 impl Load {
@@ -117,7 +132,7 @@ impl Load {
     ];
 
     /// The loads that run only when they are switched on.
-    pub const OPTIONAL: [Load; 2] = [Load::Ai, Load::Knowledge];
+    pub const OPTIONAL: [Load; 3] = [Load::Ai, Load::Knowledge, Load::Economy];
 
     /// Whether the load runs only when it is switched on.
     pub fn is_optional(self) -> bool {
@@ -135,6 +150,7 @@ impl Load {
             Load::Paths => "paths",
             Load::Ai => "ai",
             Load::Knowledge => "knowledge",
+            Load::Economy => "economy",
         }
     }
 
@@ -149,6 +165,7 @@ impl Load {
             Load::Paths => 'p',
             Load::Ai => 'a',
             Load::Knowledge => 'k',
+            Load::Economy => 'y',
         }
     }
 }
@@ -233,11 +250,15 @@ impl Scenario {
         }
     }
 
-    /// The row counts; the queue is empty when [`Load::Events`] is off.
+    /// The row counts; the queue is empty when [`Load::Events`] is off and there are no
+    /// population groups without [`Load::Economy`].
     pub fn shape(&self) -> Shape {
         let mut shape = self.shape;
         if !self.runs(Load::Events) {
             shape.queue = 0;
+        }
+        if !self.runs(Load::Economy) {
+            shape.pops = 0;
         }
         shape
     }
@@ -249,7 +270,7 @@ impl Scenario {
     /// Actors, cohorts and queue are written `a`, `c` and `q`; the loads that are off follow
     /// an `x`, one letter each (`s` scatter, `m` monthly, `w` march, `e` events, `c`
     /// commands, `p` paths), and the optional loads that are on follow an `o` (`a` ai, `k`
-    /// knowledge). The engine takes a game id of 64 bytes at most; the longest of these is
+    /// knowledge, `y` economy). The engine takes a game id of 64 bytes at most; the longest of these is
     /// well below.
     pub fn id(&self) -> String {
         let mut id = format!("stress-{}", self.profile.name());
@@ -292,9 +313,9 @@ Stress world options, anywhere on the command line:
   --actors <N>       1 to 10000, instead of the profile's
   --cohorts <N>      0 to 1000000, instead of the profile's
   --queue <N>        0 to 1000000 queued events, instead of the profile's
-  --with <LOADS>     comma separated: ai, knowledge (off unless given)
+  --with <LOADS>     comma separated: ai, knowledge, economy (off unless given)
   --without <LOADS>  comma separated: scatter, monthly, march, events, commands, paths,
-                     ai, knowledge
+                     ai, knowledge, economy
 ";
 
 /// The value of one option, taken from `--name=value` or from the next argument.
@@ -516,7 +537,13 @@ mod tests {
             both.without(Load::Knowledge).without(Load::March).id(),
             "stress-s1k-xw-oa"
         );
-        assert_eq!(plain.without(Load::Ai).id(), "stress-s1k");
+        assert_eq!(plain.clone().without(Load::Ai).id(), "stress-s1k");
+        // The population of the economy is its own: `--cohorts` does not change it.
+        let economy = plain.clone().with_cohorts(0).with(Load::Economy);
+        assert_eq!(economy.id(), "stress-s1k-c0-oy");
+        assert_eq!(economy.shape().pops, 10_000);
+        assert_eq!(economy.shape().workplaces(), 4_000);
+        assert_eq!(plain.shape().pops, 0);
 
         let (options, _) = split("stress --profile s1k --with ai,knowledge --without ai").unwrap();
         let scenario = options.scenario.unwrap();

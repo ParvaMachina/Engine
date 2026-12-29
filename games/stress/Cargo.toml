@@ -11,6 +11,15 @@ publish.workspace = true
 [dependencies]
 parva_ai.workspace = true
 parva_det.workspace = true
+parva_econ = { workspace = true, features = [
+    "basket",
+    "market",
+    "population",
+    "price",
+    "recipe",
+    "share",
+    "tax",
+] }
 parva_table_derive.workspace = true
 parva_sim.workspace = true
 parva_rules.workspace = true

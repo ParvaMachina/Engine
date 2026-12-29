@@ -3347,6 +3347,7 @@ dependencies = [
  "parva_cli",
  "parva_content",
  "parva_det",
+ "parva_econ",
  "parva_host",
  "parva_map",
  "parva_mapbake",

@@ -1,8 +1,13 @@
 //! The tables of the stress world: provinces, actors, armies and the wide cohort table that
 //! stands in for a population.
 //!
-//! The `#[observed]` columns, three of the provinces and three of the actors, are those
-//! whose past the `knowledge` load keeps; without it no frames table is in the world.
+//! The `#[observed]` columns, three of the provinces, three of the actors and, with the
+//! `economy` load, the population of a province and the price of a good, are those whose past
+//! the `knowledge` load keeps; without it no frames table is in the world.
+//!
+//! The tables from [`Market`] on are those of the `economy` load, in the world only with it,
+//! so that a profile without it keeps its saved format and its hash. Their `#[balance]`
+//! columns change only through the ledger (`parva_sim::ledger`).
 //!
 //! Province rows follow the map graph's order, so the row index of a province is its position
 //! in [`MapGraph::provinces`](parva_map::MapGraph::provinces).
@@ -113,4 +118,96 @@ pub struct Cohort {
     pub growth: Fx,
     /// Taxes paid.
     pub taxes: Fx,
+}
+
+/// A market of the `economy` load: the passable land provinces of one leaf region. The row
+/// order is that of the region ids.
+#[derive(Table)]
+#[table(name = "market", id = MarketId, kind = Static)]
+pub struct Market {
+    /// Money it has taken in and not yet paid out.
+    #[balance(unit = "coin")]
+    pub cash: Fx,
+}
+
+/// One good in one market; the row is `market * GOODS + good` (see [`super::economy`]).
+#[derive(Table)]
+#[table(name = "market_good", id = MarketGoodId, kind = Static)]
+pub struct MarketGood {
+    /// The market.
+    #[relation]
+    pub market: MarketId,
+    /// The index of the good.
+    pub good: u32,
+    /// What the market holds of it.
+    #[balance(unit_by = "good")]
+    pub stock: Fx,
+    /// Price of one unit.
+    #[observed]
+    pub price: Fx,
+    /// The price before the last step.
+    pub price_before: Fx,
+    /// What was on offer in the last month.
+    pub supply: Fx,
+    /// What was asked for in the last month.
+    pub demand: Fx,
+    /// What changed hands in the last month.
+    pub traded: Fx,
+}
+
+/// A group of people of the `economy` load. The rows of a market stand together.
+#[derive(Table)]
+#[table(name = "pop", id = PopId, kind = Dynamic)]
+pub struct Pop {
+    /// The province it lives in.
+    #[relation]
+    pub home: ProvinceId,
+    /// The index of its stratum, which sets what it consumes.
+    pub stratum: u32,
+    /// Head count.
+    #[balance(unit = "person")]
+    pub size: Fx,
+    /// Money.
+    #[balance(unit = "coin")]
+    pub wealth: Fx,
+    /// The share of its needs met in the last month.
+    pub needs_met: Fx,
+    /// Its members at work in the last month.
+    pub employed: Fx,
+}
+
+/// A workplace of the `economy` load. The rows of a market stand together.
+#[derive(Table)]
+#[table(name = "workplace", id = WorkplaceId, kind = Dynamic)]
+pub struct Workplace {
+    /// The province it stands in.
+    #[relation]
+    pub province: ProvinceId,
+    /// The index of the recipe it runs.
+    pub recipe: u32,
+    /// Workers it has room for.
+    pub capacity: Fx,
+    /// Workers it had in the last month.
+    pub workers: Fx,
+    /// Units it made in the last month.
+    pub output: Fx,
+}
+
+/// The population of a province as its pops add up, one row for each province.
+#[derive(Table)]
+#[table(name = "census", id = CensusId, kind = Static)]
+pub struct Census {
+    /// Head count.
+    #[observed]
+    pub population: Fx,
+}
+
+/// The money of an actor, one row for each actor. It is apart from [`Actor`] so that the
+/// tables of a profile without the `economy` load do not change.
+#[derive(Table)]
+#[table(name = "treasury", id = TreasuryId, kind = Static)]
+pub struct Treasury {
+    /// What the actor holds; it may go below zero.
+    #[balance(unit = "coin", overdraft, lines)]
+    pub held: Fx,
 }

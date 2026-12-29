@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Measures the engine on the stress world and writes the results to one directory: the main
-# point as it is and with the `ai` and `knowledge` loads, and what explains both.
+# Measures the engine on the stress world and writes the results to one directory: the point
+# with the `economy` load the tick budget is stated at, the main point as it is and with the
+# `ai` and `knowledge` loads, and what explains them.
 #
 #   games/stress/scripts/measure.sh                  the main point and what explains it
 #   games/stress/scripts/measure.sh --matrix         the same, then one axis changed at a time
@@ -48,6 +49,12 @@ BUDGET_P99_NS = 8_000_000
 # The `ai` system's Decide stage, per run, with both optional loads.
 BUDGET_AI_P50_NS = 800_000
 LOADED = {"with": "ai,knowledge"}
+# The point of the tick budget with a real economy: it takes the place of the artificial
+# `monthly` load and its cohorts. The same world without it is what its cost is taken from.
+ECONOMY = {"with": "ai,knowledge,economy", "without": "monthly", "cohorts": 0}
+ECONOMY_BASE = {"with": "ai,knowledge", "without": "monthly", "cohorts": 0}
+# What the whole economy may add to the median tick.
+BUDGET_ECONOMY_P50_NS = 800_000
 THRESHOLD = 0.15
 # The least uncertainty of a share: between whole invocations on one machine the same
 # difference has moved by about two points of the p99 tick.
@@ -334,6 +341,8 @@ def disagreements(cases):
     found = []
     for name, kind, label in (("main", "bench", "main point"),
                               ("loaded", "bench", "main point with ai and knowledge"),
+                              ("economy", "bench", "point with the economy"),
+                              ("economy-base", "bench", "its reference without the economy"),
                               ("main", "plain", "reference of the differences"),
                               ("main-1y", "bench", "reference of the axes")):
         case = cases.get((name, kind))
@@ -481,6 +490,72 @@ def loaded_section(cases):
                      mib(index)])
     rows.append(["counted total", "-", mib(memory["total_bytes"]), "-"])
     rows.append(["process peak RSS", "-", mib(rss(loaded).mid), "-"])
+    lines += table(["item", "rows", "MiB", "index MiB"], rows)
+    lines += ["Final hash: `%s` (the same in every run of this world)." % first["final_hash"], ""]
+    return lines
+
+
+def economy_section(cases):
+    economy, base = cases[("economy", "bench")], cases[("economy-base", "bench")]
+    p50, p99, worst = (tick(economy, key) for key in ("p50_ns", "p99_ns", "max_ns"))
+    total = minus(cost(p50), cost(tick(base, "p50_ns")))
+    lines = ["## Point with the economy load, %d year(s), %d runs" % (economy.years, economy.reps),
+             "",
+             "`--with ai,knowledge,economy --without monthly --cohorts 0`. `economy total` is the",
+             "p50 tick of this point minus that of the same world without `economy`. Milliseconds,",
+             "median of the runs (lowest-highest).", ""]
+
+    def row(label, mid, shown, budget):
+        return [label, shown, "%g" % (budget / 1e6), "within" if mid <= budget else "OVER"]
+
+    lines += table(["tick", "measured", "budget", "verdict"], [
+        row("p50", p50.mid, p50.ms(), BUDGET_P50_NS),
+        row("p99", p99.mid, p99.ms(), BUDGET_P99_NS),
+        row("economy total p50", total[0],
+            "%.2f (%.2f-%.2f)" % tuple(part / 1e6 for part in total), BUDGET_ECONOMY_P50_NS),
+        ["max", worst.ms(), "-", "-"],
+    ])
+    first = economy.runs[0]["result"]
+    failed = first.get("row_failures") or []
+    if failed:
+        fail("rows failed in the economy run: %s" % failed)
+    lines += ["### Phases, without and with the economy", ""]
+    rows = []
+    for entry in first["phases"]:
+        name = entry["phase"]
+        a, b = phase(base, name, "p50_ns"), phase(economy, name, "p50_ns")
+        rows.append([name, a.ms(), b.ms(), "%+.2f" % ((b.mid - a.mid) / 1e6),
+                     phase(base, name, "p99_ns").ms(), phase(economy, name, "p99_ns").ms()])
+    lines += table(["phase", "p50 without", "p50 with", "difference", "p99 without", "p99 with"],
+                   rows)
+    lines += ["### Systems of the economy (per run of the stage, not per tick)", ""]
+    lines += table(["system", "stage", "runs", "p50", "p99", "max"], [
+        [entry["name"], entry["stage"], entry["runs"]]
+        + [system(economy, entry["name"], entry["stage"], key).ms()
+           for key in ("p50_ns", "p99_ns", "max_ns")]
+        for entry in first["systems"]
+        if entry["name"] in ("market", "knowledge:census", "knowledge:market_good")])
+    lines += ["### Snapshot not held and held", "",
+              "`run --measure` alone, and inside the host, which holds the snapshot of the last",
+              "tick while the next one runs.", ""]
+    rows = []
+    for key, label in (("p50_ns", "tick p50"), ("p99_ns", "tick p99"), ("max_ns", "tick max")):
+        for kind, how in (("plain", "not held"), ("held", "held")):
+            a = tick(cases[("economy-base", kind)], key)
+            b = tick(cases[("economy", kind)], key)
+            rows.append([label, how, a.ms(), b.ms(), "%+.2f" % ((b.mid - a.mid) / 1e6)])
+    lines += table(["", "snapshot", "without economy", "with economy", "economy total"], rows)
+    lines += ["### Memory after the run", ""]
+    rows = []
+    for entry in first["memory"]["tables"]:
+        if entry["name"].split("_")[0] in ("market", "pop", "workplace", "census", "treasury",
+                                           "ledger"):
+            rows.append(["table " + entry["name"], entry["rows"], mib(entry["column_bytes"]),
+                         mib(sum(item["bytes"] for item in entry["indexes"]))])
+    for case, label in ((base, "without economy"), (economy, "with economy")):
+        memory = case.runs[0]["result"]["memory"]
+        rows.append(["counted total " + label, "-", mib(memory["total_bytes"]), "-"])
+        rows.append(["process peak RSS " + label, "-", mib(rss(case).mid), "-"])
     lines += table(["item", "rows", "MiB", "index MiB"], rows)
     lines += ["Final hash: `%s` (the same in every run of this world)." % first["final_hash"], ""]
     return lines
@@ -903,6 +978,10 @@ def main():
         add("loaded", kind, LOADED)
     for load in ("ai", "knowledge"):
         add("with-" + load, "plain", {"with": load})
+    for name, world in (("economy", ECONOMY), ("economy-base", ECONOMY_BASE)):
+        add(name, "bench", world, MAIN_YEARS, MAIN_REPS)
+        for kind in ("plain", "held"):
+            add(name, kind, world)
     queue_names = []
     for queued in (0, 1000, MAIN_QUEUE, 100000):
         name = "main" if queued == MAIN_QUEUE else "queue-%d" % queued
@@ -982,6 +1061,7 @@ def main():
         ["load average", "%.2f before, %.2f after" % (loads[0]["load1"], loads[-1]["load1"])],
         ["measuring took", "%d s" % env["seconds_measuring"]],
     ])
+    lines += economy_section(cases)
     lines += main_section(cases)
     lines += loaded_section(cases)
     lines += optional_section(cases)

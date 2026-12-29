@@ -92,6 +92,12 @@ impl StressMap {
         self.fingerprint
     }
 
+    /// The leaf region of the province in `row`, when the map has one for it.
+    pub(crate) fn region_of(&self, row: u32) -> Option<u16> {
+        let province = self.graph.provinces().get(usize::try_from(row).ok()?)?;
+        self.geography.region_of(province.id).map(|region| region.0)
+    }
+
     /// Rows of the passable land provinces, ascending.
     pub fn land(&self) -> &[u32] {
         &self.land
