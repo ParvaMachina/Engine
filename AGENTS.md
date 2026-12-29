@@ -29,7 +29,7 @@ Crates sit in layers. A crate may depend only on crates of its own or a lower la
 |---|---|---|
 | 0, foundation | `parva_det`, `parva_table_derive` | nothing in the workspace |
 | 1, core | `parva_sim`, `parva_rules`, `parva_map` | layer 0 and 1 |
-| 2, data | `parva_content`, `parva_save`, `parva_ai` | layer 0 to 2 (`parva_ai`: only `parva_det`, `parva_sim`, `parva_rules` and `parva_content`) |
+| 2, data | `parva_content`, `parva_save`, `parva_ai`, `parva_econ` | layer 0 to 2 (`parva_ai`: only `parva_det`, `parva_sim`, `parva_rules` and `parva_content`; `parva_econ`: only `parva_det`, `parva_sim` and `parva_rules`) |
 | 3, host | `parva_host` | layer 0 to 2 |
 | presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | each other, `parva_map`, `parva_det` and `parva_l10n`; none of them depends on `parva_sim` or above |
 | 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli`, `parva_mcp` | everything below (`parva_mcp`: nothing in the workspace) |
