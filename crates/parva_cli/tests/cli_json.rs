@@ -3659,7 +3659,15 @@ fn capabilities_lists_every_command_and_schema() {
     assert_eq!(argument("run", "settings")["value_type"], "string");
     assert_eq!(
         argument("explain", "cell")["conflicts_with"],
-        serde_json::json!(["--expr", "--scope", "--decisions", "--event", "--actor"])
+        serde_json::json!([
+            "--expr",
+            "--scope",
+            "--decisions",
+            "--event",
+            "--actor",
+            "--why",
+            "--postings"
+        ])
     );
     let content = argument("run", "content");
     assert_eq!(content["value_type"], "path");

@@ -272,12 +272,36 @@ Explains why a value is what it is, and why a content event did or did not happe
 | `--cell <TABLE:ROW:COLUMN>` | The value of one cell and what wrote it last: a command, the effects of a system, an exclusive system or an event subscriber, and the tick. Needs a replay, which is played with write attribution on; a cell nothing wrote since the start has no writer (`attribution_since` says where the record begins). |
 | `--decisions` | What every command and event subscriber of the last tick played decided: the outcome of each command with the reason a refused one was refused (the key, its parameters and its causes), and the random coordinates of the draws. Needs a replay, which is played with the causality log on. `--tick T` lists the decisions of tick `T-1`. |
 | `--actor <[TABLE=]SLOT>` | What the row systems decided for one actor in one tick: what was chosen and what was not, why, and what became of the orders. Needs a replay. Here `--tick T` is the tick of the decision itself; see below. |
+| `--why <TABLE:ROW:COLUMN>` | What the value of one cell is made of, item by item, as the game explains it. Works on a save or a replay; see below. |
+| `--postings <TABLE:ROW:COLUMN>` | What came into and left one balance in the month of the state, with the other side and the reason of every entry. Needs a replay; see below. |
 
-The state is chosen as for `inspect`. `--cell`, `--decisions` and `--actor` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
+The state is chosen as for `inspect`. `--cell`, `--decisions`, `--actor` and `--postings` on a save exit `2` with `state.needs_replay`. The development observers never change a hash: the replay reaches the same hashes with them on and off.
 
 | Option | Meaning |
 |---|---|
 | `--event <ID> --scope <TABLE=SLOT>` | Why the content event `ID` did or did not happen for one row of the table it is scoped to: `now`, what its trigger says in the tick asked about, with every value and the conditions that did not hold (`unmet`; of a condition written `a and b`, the operands that were false); `probability`; `last_draw`, the last pulse that weighed it for the row; `last_firing`, the last time it came due; and `starters`, every option, `immediate` list and recurring action that can start it, with the last time each ran towards the row, the option chosen and the conditions on the way (`tick` is absent for one that did not). Needs a replay; `--tick T` asks about tick `T-1`. An unknown event, another table or a slot without a row exits `2` with `query.rejected`. |
+
+#### `--why`: what a value is made of
+
+A game explains the cells it chooses to (`Game::derivation`); which columns those are is the game's. `explanation` has `table`, `row`, `generation`, `column`, `value` (the cell) and `tree` (`kind`, `text`, `value`, `children`), whose root is the value worked out again from the state and the content. A cell the game does not explain exits `2` with `query.no_derivation`; a table, column or row that is not there exits `2` with `query.rejected`. `--cell` says what wrote the cell instead.
+
+The derivation reads content, so a save is loaded with the content of `--content` (by default the game's layers), unlike `inspect` on a save. A save of other content or another map exits `5` with `save.identity_mismatch`, as a replay does; with `--ignore-identity` it is explained with the content given, and the root of `tree` may then differ from `value`.
+
+#### `--postings`: the entries of a balance
+
+A balance is a column that changes only by a ledger posting (`#[balance]`). The entries are not saved: the replay plays the month again and gathers them. The month is that of the last tick played, so `--tick T` lists the entries of the ticks from the first day of the month of tick `T-1` up to `T-1`.
+
+`explanation` has `table`, `row`, `generation`, `column`, `value` (the balance), `unit` (`null` without an entry), `since` and `through` (the ticks listed), `complete` (`false` when the replay starts within the month, so that the earlier entries are not known), `received` and `paid` (the sums of what came in and what left), `entries`, `omitted` and `dropped`. An entry has `date`, `delta` (negative for what left), `reason`, `by` (the tick, and the command, system or event that posted it, as the writer of `--cell`), `counterparties` and `counterparties_omitted`. A counterparty is a leg of the same posting that moves the same unit the other way: `account` (`table`, `row`, `generation`, `column`; `null` for the outside world), `delta` and `reason`. A posting of two legs has one; a batch may have many, of which `16` are listed. At most `10000` entries are listed (`omitted` counts the rest, and the sums cover them). `dropped` is above `0` when one tick posted more legs than the log holds, and entries may then be missing.
+
+```console
+$ sandbox explain run.replay --postings country:0:treasury
+country[0].treasury = 90 at tick 14
+2 entry(ies) in ticks 12..=13: received 20, paid 5 (coin)
+tick 12: +20 tax from farm[0].cash (effects `taxes`)
+tick 13: -5 upkeep to outside (effects `upkeep`)
+```
+
+Exit codes: `state.needs_replay` for a save; `query.rejected` for a table, column or row that is not there, a column that is not a fixed-point number or a game without a ledger; `state.tick_out_of_range` when no tick has been played. A number column that is no balance is not refused: it succeeds with no entry and a `null` `unit`, which is also what a balance nothing moved gives, and the output cannot tell the two apart (the text output says so in a note).
 
 #### `--actor`: why an actor did that
 

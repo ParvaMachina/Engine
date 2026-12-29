@@ -231,6 +231,12 @@ pub const QUERY_EXPRESSION: ErrorCode = entry(
     exit::USAGE,
     "a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where",
 );
+/// A cell the game gives no derivation of.
+pub const QUERY_NO_DERIVATION: ErrorCode = entry(
+    "query.no_derivation",
+    exit::USAGE,
+    "the game explains no derivation of the cell `explain --why` names; `explain --cell` says what wrote it",
+);
 /// A question the world refuses.
 pub const QUERY_REJECTED: ErrorCode = entry(
     "query.rejected",
@@ -352,6 +358,7 @@ pub const CATALOGUE: &[ErrorCode] = &[
     MCP_DIRECTORY,
     MODE_DEV_ONLY,
     QUERY_EXPRESSION,
+    QUERY_NO_DERIVATION,
     QUERY_REJECTED,
     REPLAY_COMMANDS,
     REPLAY_DIVERGED,

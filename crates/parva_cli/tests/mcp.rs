@@ -676,6 +676,22 @@ fn flags_of_the_game() -> Vec<(String, BTreeSet<String>)> {
 
 #[cfg(unix)]
 #[test]
+fn explain_state_passes_why_and_postings_as_they_are() {
+    let setup = Setup::new("explain-why");
+    fs::write(setup.root().join("a.prvr"), "").unwrap();
+    let mut client = Client::new(&setup.args(), setup.script(RECORD));
+    for (name, cell) in [("why", "market:0:price"), ("postings", "-x:0:treasury")] {
+        let result = client.call("explain_state", json!({ "file": "a.prvr", name: cell }));
+        assert_eq!(result["isError"], false, "{result}");
+        // Joined to its flag, a value that starts with `-` stays a value.
+        let argv = setup.argv();
+        assert!(argv.contains(&format!("--{name}={cell}")), "{argv:?}");
+    }
+    client.close();
+}
+
+#[cfg(unix)]
+#[test]
 fn every_flag_a_tool_passes_is_a_flag_of_its_command() {
     let setup = Setup::new("flags");
     let root = setup.root();
@@ -735,9 +751,9 @@ fn every_flag_a_tool_passes_is_a_flag_of_its_command() {
             "explain_state",
             "explain",
             json!({
-                "file": file, "expr": "e", "scopes": ["region=0"], "cell": "c", "decisions": true,
-                "event": "v", "actor": "a=0", "tick": 1, "content": content,
-                "ignore_identity": true,
+                "file": file, "expr": "e", "scopes": ["region=0"], "cell": "c", "why": "w",
+                "postings": "p", "decisions": true, "event": "v", "actor": "a=0", "tick": 1,
+                "content": content, "ignore_identity": true,
             }),
         ),
         (

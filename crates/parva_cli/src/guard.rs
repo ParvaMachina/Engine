@@ -31,8 +31,9 @@ use std::sync::{Mutex, Once, PoisonError};
 
 use parva_content::{ContentCompiler, ContentDb};
 use parva_host::ContentBinder;
+use parva_rules::ExplainNode;
 use parva_save::TableRegistry;
-use parva_sim::{ContentSwap, Sim, WORKER_THREAD_PREFIX};
+use parva_sim::{ContentSwap, Sim, Snapshot, WORKER_THREAD_PREFIX};
 
 use crate::codes;
 use crate::game::{BoxError, ContentLayer, Game, SetupFinding, SimStart};
@@ -217,6 +218,18 @@ impl Game for Guarded<'_> {
 
     fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
         call("bind_content", || self.0.bind_content(content))
+    }
+
+    fn derivation(
+        &self,
+        snapshot: &Snapshot,
+        table: &str,
+        column: &str,
+        row: u32,
+    ) -> Option<ExplainNode> {
+        call("derivation", || {
+            self.0.derivation(snapshot, table, column, row)
+        })
     }
 
     fn build_sim(

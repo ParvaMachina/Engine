@@ -1,6 +1,6 @@
 //! `explain`: why a value is what it is, and why an event did or did not happen.
 //!
-//! Five questions, one per run:
+//! Seven questions, one per run:
 //!
 //! - `--expr <EXPR>`: the value of a rule-language expression, with the value
 //!   of every sub-expression (the branch of an `if` that was not taken
@@ -14,6 +14,11 @@
 //!   random coordinates of its draws; for a content event also its id, its
 //!   trigger with every value and what started it. Needs a replay, played with
 //!   the causality log on.
+//! - `--why <TABLE:ROW:COLUMN>`: what the value of one cell is made of, as the
+//!   game explains it ([`explain_why`]). Works on a save or a replay.
+//! - `--postings <TABLE:ROW:COLUMN>`: what came into and left one balance in the
+//!   month of the state, with the other side and the reason of every entry
+//!   ([`explain_why`]). Needs a replay.
 //! - `--event <ID> --scope <TABLE=SLOT>`: what the event's trigger says for that
 //!   row, which conditions do not hold, when it was last drawn for and came due,
 //!   and what can start it. Needs a replay.
@@ -39,7 +44,8 @@ use serde::Serialize;
 use super::cells::{CellOut, WorldData, rule_schema};
 use super::explain_actor::{self, ActorOut, ActorSpec};
 use super::explain_events::{self, EventStandingOut, FiringExplanationOut};
-use super::query::{expression_error, rejected};
+use super::explain_why::{self, CellSpec, PostingsOut, WhyOut};
+use super::query::expression_error;
 use super::state::{Observers, State, StateArgs, StateInfo, needs_replay};
 use crate::codes;
 use crate::game::Game;
@@ -48,7 +54,7 @@ use crate::output::{CliError, Done, Render};
 /// Arguments of `explain`.
 #[derive(Args, Clone, Debug)]
 #[command(
-    group(ArgGroup::new("target").required(true).multiple(false).args(["expr", "cell", "decisions", "event", "actor"])),
+    group(ArgGroup::new("target").required(true).multiple(false).args(["expr", "cell", "decisions", "event", "actor", "why", "postings"])),
     group(ArgGroup::new("scoped").multiple(false).args(["expr", "event"]))
 )]
 pub struct ExplainArgs {
@@ -79,6 +85,14 @@ pub struct ExplainArgs {
     /// tick in which the actor decided.
     #[arg(long, value_name = "[TABLE=]SLOT")]
     pub actor: Option<String>,
+    /// Explain what the value of this cell is made of, `TABLE:ROW:COLUMN`, as
+    /// the game works it out.
+    #[arg(long, value_name = "TABLE:ROW:COLUMN")]
+    pub why: Option<String>,
+    /// List what came into and left this balance, `TABLE:ROW:COLUMN`, in the
+    /// month of the state, with the other side and the reason of each entry.
+    #[arg(long, value_name = "TABLE:ROW:COLUMN")]
+    pub postings: Option<String>,
 }
 
 /// A node of an explanation tree.
@@ -155,7 +169,7 @@ pub struct WriterOut {
     pub subscriber: Option<u32>,
 }
 
-fn writer_out(sim: &Sim, tick: u64, writer: &Writer) -> WriterOut {
+pub(super) fn writer_out(sim: &Sim, tick: u64, writer: &Writer) -> WriterOut {
     let mut out = WriterOut {
         tick,
         kind: String::new(),
@@ -380,6 +394,10 @@ pub enum Explanation {
     Event(Box<EventStandingOut>),
     /// What was decided for one actor in one tick.
     Actor(Box<ActorOut>),
+    /// What the value of a cell is made of.
+    Why(Box<WhyOut>),
+    /// The entries of a balance in one month.
+    Postings(Box<PostingsOut>),
 }
 
 /// Result of `explain`.
@@ -485,6 +503,8 @@ impl Render for ExplainResult {
                 text
             }
             Explanation::Actor(actor) => actor.text(),
+            Explanation::Why(why) => why.text(self.state.tick),
+            Explanation::Postings(postings) => postings.text(self.state.tick),
             Explanation::Event(standing) => {
                 let mut text = String::new();
                 standing.render(&mut text);
@@ -510,20 +530,37 @@ fn execute(game: &dyn Game, args: &ExplainArgs) -> Result<ExplainResult, CliErro
         .transpose()?;
     let actor = args.actor.as_deref().map(ActorSpec::parse).transpose()?;
     let asks_actor = actor.is_some();
+    let why = args
+        .why
+        .as_deref()
+        .map(|cell| CellSpec::parse("--why", cell))
+        .transpose()?;
+    let journal = args
+        .postings
+        .as_deref()
+        .map(|cell| CellSpec::parse("--postings", cell))
+        .transpose()?;
     let observers = Observers {
         actor,
+        journal,
         attribution: args.cell.is_some(),
         causality: args.decisions,
         events: (args.decisions || watched.is_some())
             .then(|| watched.as_ref().map(|(watch, _)| watch.clone())),
     };
     let state = State::load(game, &args.state, observers)?;
-    let explanation = match (&args.expr, &args.cell, &watched) {
-        _ if asks_actor => Explanation::Actor(Box::new(explain_actor::explain(&state)?)),
-        (Some(source), _, _) => explain_expression(&state, source, &args.scopes)?,
-        (None, Some(cell), _) => explain_cell(&state, cell)?,
-        (None, None, Some((watch, table))) => explain_event(&state, watch, table)?,
-        (None, None, None) => explain_decisions(&state)?,
+    let explanation = if let Some(cell) = &why {
+        explain_why::why(game, &args.state, &state, cell)?
+    } else if args.postings.is_some() {
+        explain_why::postings(&state)?
+    } else {
+        match (&args.expr, &args.cell, &watched) {
+            _ if asks_actor => Explanation::Actor(Box::new(explain_actor::explain(&state)?)),
+            (Some(source), _, _) => explain_expression(&state, source, &args.scopes)?,
+            (None, Some(cell), _) => explain_cell(&state, cell)?,
+            (None, None, Some((watch, table))) => explain_event(&state, watch, table)?,
+            (None, None, None) => explain_decisions(&state)?,
+        }
     };
     Ok(ExplainResult {
         state: state.info(),
@@ -548,7 +585,7 @@ fn watched_row(event: &str, scopes: &[String]) -> Result<(Watch, String), CliErr
 }
 
 /// The tick whose decisions a replayed state explains: the last one played.
-fn decided_tick(state: &State, sim: &Sim) -> Result<u64, CliError> {
+pub(super) fn decided_tick(state: &State, sim: &Sim) -> Result<u64, CliError> {
     let Some(decided_tick) = sim.tick().checked_sub(1) else {
         return Err(CliError::new(
             codes::STATE_TICK_RANGE,
@@ -680,54 +717,17 @@ fn explain_cell(state: &State, cell: &str) -> Result<Explanation, CliError> {
     let Some(sim) = state.sim() else {
         return Err(needs_replay(state, "--cell"));
     };
-    let usage = || {
-        CliError::new(
-            codes::USAGE_INVALID,
-            format!("--cell `{cell}` is not TABLE:ROW:COLUMN"),
-        )
-    };
-    let mut parts = cell.splitn(3, ':');
-    let (table_name, row, column) = match (parts.next(), parts.next(), parts.next()) {
-        (Some(table), Some(row), Some(column)) if !column.is_empty() => (table, row, column),
-        _ => return Err(usage()),
-    };
-    let row: u32 = row.parse().map_err(|_| usage())?;
-
-    let world = state.world();
-    let table = world
-        .any_table(table_name)
-        .ok_or_else(|| rejected(&parva_sim::QueryError::UnknownTable(table_name.to_owned())))?;
-    let column_meta = table.meta().column(column).ok_or_else(|| {
-        rejected(&parva_sim::QueryError::UnknownColumn {
-            table: table_name.to_owned(),
-            column: column.to_owned(),
-        })
-    })?;
-    let (generation, live) = table.slot_info(row).unwrap_or((0, false));
-    if !live {
-        return Err(CliError::new(
-            codes::QUERY_REJECTED,
-            format!("row {row} of `{table_name}` is not a live row"),
-        ));
-    }
-    let value = table
-        .column_by_name(column)
-        .and_then(|cells| cells.cell_value(row as usize))
-        .ok_or_else(|| {
-            CliError::new(
-                codes::QUERY_REJECTED,
-                format!("column `{column}` of `{table_name}` has no cell at row {row}"),
-            )
-        })?;
+    let spec = CellSpec::parse("--cell", cell)?;
+    let found = explain_why::find_cell(state.world(), &spec)?;
     let writer = sim
-        .last_writer(table_name, row, column_meta.name)
+        .last_writer(&spec.table, spec.row, found.column)
         .map(|(tick, writer)| writer_out(sim, tick, &writer));
     Ok(Explanation::Cell {
-        table: table_name.to_owned(),
-        row,
-        generation,
-        column: column.to_owned(),
-        value: CellOut::of(&value),
+        table: spec.table,
+        row: spec.row,
+        generation: found.generation,
+        column: spec.column,
+        value: found.value,
         writer,
         attribution_since: sim.attribution_since(),
         attribution_truncated: sim.attribution_truncated(),

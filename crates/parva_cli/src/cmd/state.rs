@@ -24,6 +24,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::explain_actor::{ActorSpec, Watched};
+use super::explain_why::{CellSpec, Journal};
 use super::playback::Player;
 use super::replay::prepare;
 use super::run::MAX_TICKS;
@@ -47,10 +48,11 @@ pub struct StateArgs {
     /// default its end). A save is at the one tick it was written at.
     #[arg(long, value_name = "TICK")]
     pub tick: Option<u64>,
-    /// Content layers a replay is built from.
+    /// Content layers a replay (or, for `explain --why`, a save) is built from.
     #[command(flatten)]
     pub content: ContentArgs,
-    /// Play a replay even when it was recorded with other content or another map.
+    /// Play a replay (or, for `explain --why`, load a save) even when it was
+    /// made with other content or another map.
     #[arg(long)]
     pub ignore_identity: bool,
 }
@@ -89,6 +91,8 @@ pub(crate) struct Observers {
     /// the decision, and the replay is played past it far enough to see what
     /// became of its orders.
     pub(crate) actor: Option<ActorSpec>,
+    /// Gather the postings of this balance in the month of the last tick played.
+    pub(super) journal: Option<CellSpec>,
 }
 
 /// What a state holds: the world of a save, or the simulation a replay was played in.
@@ -112,6 +116,8 @@ pub(crate) struct State {
     tracer: Option<Arc<EventTracer>>,
     /// The actor watched while a replay was played.
     watched: Option<Watched>,
+    /// The entries gathered while a replay was played.
+    journal: Option<Journal>,
 }
 
 /// The magic of a save file.
@@ -162,6 +168,11 @@ impl State {
     /// The actor the replay was played to explain, if it was asked for.
     pub(crate) fn watched(&self) -> Option<&Watched> {
         self.watched.as_ref()
+    }
+
+    /// The entries of the balance the replay was played to list, if asked for.
+    pub(crate) fn journal(&self) -> Option<&Journal> {
+        self.journal.as_ref()
     }
 
     /// The tick of the state.
@@ -254,6 +265,7 @@ impl State {
             game_id: save.header.game_id,
             tracer: None,
             watched: None,
+            journal: None,
         })
     }
 
@@ -333,6 +345,10 @@ impl State {
                 watched.note(&player.sim);
             }
         }
+        let journal = observers
+            .journal
+            .map(|cell| Journal::play(&mut player, cell, target))
+            .transpose()?;
         player.play_to(target)?;
         // The last decision of the actor was asked for and the ring let go of it:
         // play again, to that tick. With a tick given this does not happen again.
@@ -358,6 +374,7 @@ impl State {
             game_id: game.id().to_owned(),
             tracer,
             watched,
+            journal,
         })
     }
 
