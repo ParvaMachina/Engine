@@ -7,6 +7,11 @@
 //! of contributions, every one naming its source, with the contributions whose
 //! condition was false listed as inactive so "why not" can be answered too.
 //!
+//! Building the explanation costs several times the evaluation, so a caller that
+//! only needs the number (a system on the tick's hot path) asks
+//! [`ModifierSet::total_in`] instead. It applies the same stacking and returns
+//! exactly the total of the breakdown.
+//!
 //! # Stacking
 //!
 //! Every contribution sits in one [`Layer`], and the layers apply in a fixed
@@ -258,6 +263,19 @@ impl Modifier {
     pub fn source(&self) -> ModifierSource {
         self.source
     }
+
+    /// What the contribution adds or multiplies by when its condition holds,
+    /// `None` when it does not; nothing is recorded for an explanation.
+    fn evaluate(&self, ctx: &Ctx<'_>) -> Option<Fx> {
+        let holds = self
+            .condition
+            .as_ref()
+            .is_none_or(|program| program.eval_bool(ctx));
+        holds.then(|| match &self.amount {
+            Amount::Fixed(amount) => *amount,
+            Amount::Computed(program) => program.eval_fx(ctx),
+        })
+    }
 }
 
 /// All modifiers of a simulation, grouped by target row and key.
@@ -440,13 +458,120 @@ impl ModifierSet {
         target_scope: usize,
         ctx: &Ctx<'_>,
     ) -> Result<Breakdown, ModifierError> {
-        let decl = schema
-            .modifier_key_decl(key)
-            .ok_or(ModifierError::UnknownKey(key))?;
-        if decl.target != target.table {
-            return Err(ModifierError::WrongTarget(key));
+        let stacking = declared_stacking(schema, target, key)?;
+        Ok(self.breakdown_stacked(target, key, base, stacking, target_scope, ctx))
+    }
+
+    /// The `total` of [`breakdown_stacked`](ModifierSet::breakdown_stacked) with
+    /// the same arguments, computed without building any explanation.
+    pub fn total_stacked(
+        &self,
+        target: ModifierTarget,
+        key: ModifierKey,
+        base: Fx,
+        stacking: Stacking,
+        target_scope: usize,
+        ctx: &Ctx<'_>,
+    ) -> Fx {
+        let Some(list) = self.entries.get(&(target, key)) else {
+            return stacking.clamp(base);
+        };
+        // The scopes are copied only when the target row is not bound already.
+        let rebound;
+        let scopes = if ctx.scope(target_scope) == Some(target.row) {
+            ctx.bindings()
+        } else {
+            rebound = ctx.bindings_with(target_scope, target.row);
+            &rebound
+        };
+        let ctx = &Ctx::new(ctx.source(), scopes);
+        let mut sums = Sums::default();
+        for modifier in list.iter().filter(|m| m.layer != Layer::Multiply) {
+            if let Some(amount) = modifier.evaluate(ctx) {
+                sums.add(modifier.layer, amount);
+            }
         }
-        Ok(self.breakdown_stacked(target, key, base, decl.stacking, target_scope, ctx))
+        let multipliers = list
+            .iter()
+            .filter(|m| m.layer == Layer::Multiply)
+            .filter_map(|m| m.evaluate(ctx));
+        sums.stages(base, multipliers, stacking).capped
+    }
+
+    /// The `total` of [`breakdown_in`](ModifierSet::breakdown_in) with the same
+    /// arguments, computed without building any explanation: what a system uses
+    /// when it needs the number and not the reasons.
+    ///
+    /// # Errors
+    ///
+    /// As [`breakdown_in`](ModifierSet::breakdown_in).
+    pub fn total_in(
+        &self,
+        schema: &Schema,
+        target: ModifierTarget,
+        key: ModifierKey,
+        base: Fx,
+        target_scope: usize,
+        ctx: &Ctx<'_>,
+    ) -> Result<Fx, ModifierError> {
+        let stacking = declared_stacking(schema, target, key)?;
+        Ok(self.total_stacked(target, key, base, stacking, target_scope, ctx))
+    }
+}
+
+/// The caps the schema declares for `key`, checked against the table of `target`.
+fn declared_stacking(
+    schema: &Schema,
+    target: ModifierTarget,
+    key: ModifierKey,
+) -> Result<Stacking, ModifierError> {
+    let decl = schema
+        .modifier_key_decl(key)
+        .ok_or(ModifierError::UnknownKey(key))?;
+    if decl.target != target.table {
+        return Err(ModifierError::WrongTarget(key));
+    }
+    Ok(decl.stacking)
+}
+
+/// The sums of the active flat and increase contributions, accumulated in item
+/// order (saturating). The one place the stacking order is written down, shared
+/// by [`Breakdown::stages`] and [`ModifierSet::total_stacked`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Sums {
+    flat: Fx,
+    increase: Fx,
+}
+
+impl Sums {
+    /// Adds an active contribution; multipliers are not summed, they go to
+    /// [`stages`](Sums::stages).
+    fn add(&mut self, layer: Layer, amount: Fx) {
+        match layer {
+            Layer::Flat => self.flat += amount,
+            Layer::Increase => self.increase += amount,
+            Layer::Multiply => {}
+        }
+    }
+
+    /// Stacks the sums on `base`, then the active `multipliers` in item order,
+    /// then the caps.
+    fn stages(self, base: Fx, multipliers: impl Iterator<Item = Fx>, stacking: Stacking) -> Stages {
+        let flat = base + self.flat;
+        let factor = Fx::ONE + self.increase;
+        let increased = if self.increase == Fx::ZERO {
+            flat
+        } else {
+            flat * factor
+        };
+        let multiplied = multipliers.fold(increased, |value, amount| value * amount);
+        Stages {
+            flat,
+            factor,
+            increased,
+            multiplied,
+            capped: stacking.clamp(multiplied),
+        }
     }
 }
 
@@ -527,26 +652,14 @@ impl Breakdown {
     /// the items and the caps.
     pub fn stages(&self) -> Stages {
         let active = || self.items.iter().filter(|item| item.active);
-        let flat = self.base + self.items_sum();
-        let increase = active()
-            .filter(|item| item.layer == Layer::Increase)
-            .fold(Fx::ZERO, |sum, item| sum + item.amount);
-        let factor = Fx::ONE + increase;
-        let increased = if increase == Fx::ZERO {
-            flat
-        } else {
-            flat * factor
-        };
-        let multiplied = active()
-            .filter(|item| item.layer == Layer::Multiply)
-            .fold(increased, |value, item| value * item.amount);
-        Stages {
-            flat,
-            factor,
-            increased,
-            multiplied,
-            capped: self.stacking.clamp(multiplied),
+        let mut sums = Sums::default();
+        for item in active() {
+            sums.add(item.layer, item.amount);
         }
+        let multipliers = active()
+            .filter(|item| item.layer == Layer::Multiply)
+            .map(|item| item.amount);
+        sums.stages(self.base, multipliers, self.stacking)
     }
 
     /// Whether the itemisation accounts for the total: the total is what

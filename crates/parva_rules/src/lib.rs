@@ -30,7 +30,8 @@
 //!   trigger held or not and why a write was planned; [`modifier`] stacks
 //!   modifier contributions (flat, increase, multiplier, caps) into a
 //!   [`Breakdown`] that names the source of every item (ADR-021). Explanations
-//!   are recomputed, never stored.
+//!   are recomputed, never stored; a caller that needs only the number takes
+//!   [`ModifierSet::total_in`], which builds none.
 //! - **Knowing.** A rule an actor decides by reads through [`known::KnownData`],
 //!   which has only what the actor knows (ADR-031).
 //! - **Declared.** The columns content may write and the modifier keys it may

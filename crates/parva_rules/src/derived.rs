@@ -413,9 +413,7 @@ impl Attribute {
         match self.key {
             None => base,
             Some((key, stacking)) => {
-                modifiers
-                    .breakdown_stacked(self.target(row), key, base, stacking, self.scope, &ctx)
-                    .total
+                modifiers.total_stacked(self.target(row), key, base, stacking, self.scope, &ctx)
             }
         }
     }

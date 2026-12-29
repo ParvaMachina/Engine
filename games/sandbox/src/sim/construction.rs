@@ -51,7 +51,7 @@ pub fn work_per_day<V: View + Resources + ?Sized>(
     scopes[runtime.actor_scope] = Some(country.index());
     let speed = runtime
         .modifiers
-        .breakdown_in(
+        .total_in(
             &runtime.schema,
             ModifierTarget {
                 table: "country",
@@ -62,8 +62,7 @@ pub fn work_per_day<V: View + Resources + ?Sized>(
             runtime.actor_scope,
             &Ctx::new(&data, &scopes),
         )
-        .map_err(|error| SystemError::Failed(format!("construction speed: {error}")))?
-        .total;
+        .map_err(|error| SystemError::Failed(format!("construction speed: {error}")))?;
     Ok(BUILD_WORK_PER_DAY * speed)
 }
 

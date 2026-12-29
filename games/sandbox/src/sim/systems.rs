@@ -427,7 +427,7 @@ pub fn economy(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
         let mut scopes = vec![None; runtime.actor_scope + 1];
         scopes[runtime.actor_scope] = Some(id.index());
         let rules_ctx = Ctx::new(&data, &scopes);
-        let efficiency = efficiency_breakdown(runtime, id, &rules_ctx)?.total;
+        let efficiency = efficiency_total(runtime, id, &rules_ctx)?;
         let tax_base: Fx = provinces
             .by_owner(id)
             .iter()
@@ -463,27 +463,36 @@ pub fn economy(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
     Ok(())
 }
 
-/// The tax efficiency of `country` with the caps of the key. It fails only on a
-/// bug in the content module (a key the schema does not declare for countries).
-fn efficiency_breakdown(
+/// The tax efficiency of `country` with the caps of the key, as the economy
+/// needs it: the number alone. It fails only on a bug in the content module (a key
+/// the schema does not declare for countries).
+fn efficiency_total(
     runtime: &Runtime,
     country: CountryId,
     rules_ctx: &Ctx<'_>,
-) -> Result<parva_rules::Breakdown, SystemError> {
+) -> Result<Fx, SystemError> {
     runtime
         .modifiers
-        .breakdown_in(
+        .total_in(
             &runtime.schema,
-            ModifierTarget {
-                table: "country",
-                row: country.index(),
-            },
+            efficiency_target(country),
             TAX_EFFICIENCY,
             Fx::ZERO,
             runtime.actor_scope,
             rules_ctx,
         )
-        .map_err(|error| SystemError::Failed(format!("tax efficiency: {error}")))
+        .map_err(efficiency_error)
+}
+
+fn efficiency_target(country: CountryId) -> ModifierTarget {
+    ModifierTarget {
+        table: "country",
+        row: country.index(),
+    }
+}
+
+fn efficiency_error(error: parva_rules::ModifierError) -> SystemError {
+    SystemError::Failed(format!("tax efficiency: {error}"))
 }
 
 /// The tax efficiency of one country itemised: the base and what every modifier
@@ -503,7 +512,17 @@ pub fn tax_efficiency(
     let mut scopes = vec![None; runtime.actor_scope + 1];
     scopes[runtime.actor_scope] = Some(country.index());
     let rules_ctx = Ctx::new(&data, &scopes);
-    efficiency_breakdown(runtime, country, &rules_ctx).ok()
+    runtime
+        .modifiers
+        .breakdown_in(
+            &runtime.schema,
+            efficiency_target(country),
+            TAX_EFFICIENCY,
+            Fx::ZERO,
+            runtime.actor_scope,
+            &rules_ctx,
+        )
+        .ok()
 }
 
 // --- invariants -----------------------------------------------------------------
