@@ -29,6 +29,7 @@ use crate::calendar::{Date, TickInfo};
 use crate::causality::{AiDecision, DecisionNote};
 use crate::command::{Command, DynCommand, Issuer};
 use crate::events::{EventAccessError, EventHandle, EventHandlers, EventKind};
+use crate::ledger::Posting;
 use crate::notify::{Notes, Notification};
 use crate::resource::{Resource, ResourceError};
 use crate::system::{Access, AccessMode, RowFailure, SystemError, SystemKey, TableAccessError};
@@ -409,6 +410,9 @@ pub struct ApplyCtx<'a> {
     /// How many times [`ApplyCtx::rng`] was called: an observation (the action
     /// preview reports it), never state.
     rng_calls: Cell<u32>,
+    /// Where the ledger writes what it posted, when a development tool keeps
+    /// it: an observation, never state.
+    journal: Option<&'a mut Vec<Vec<Posting>>>,
 }
 
 impl<'a> ApplyCtx<'a> {
@@ -435,7 +439,22 @@ impl<'a> ApplyCtx<'a> {
             event_seq: origin.event_seq,
             probe: outputs.probe,
             rng_calls: Cell::new(0),
+            journal: None,
         }
+    }
+
+    /// Keeps the legs of what this context posts in `journal`.
+    pub(crate) fn with_journal(
+        mut self,
+        journal: Option<&'a mut Vec<Vec<Posting>>>,
+    ) -> ApplyCtx<'a> {
+        self.journal = journal;
+        self
+    }
+
+    /// Where the ledger writes what it posted, when something keeps it.
+    pub(crate) fn journal(&mut self) -> Option<&mut Vec<Vec<Posting>>> {
+        self.journal.as_deref_mut()
     }
 
     /// The table of type `T`, for reading.

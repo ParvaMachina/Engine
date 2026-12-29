@@ -1,0 +1,5 @@
+error: a `#[balance]` column holds a `parva_det::Fx`
+ --> tests/ui/balance_not_fx.rs:7:15
+  |
+7 |     treasury: u32,
+  |               ^^^

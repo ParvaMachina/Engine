@@ -62,6 +62,9 @@
 //!   scheduled completion that is planned again when the rate changes) and
 //!   cooldowns (`cooldown` pair table);
 //! - [`group`]: entity groups (`group` table, `group_member` pair table);
+//! - [`ledger`]: balances, `#[balance]` columns that change only by a posting
+//!   ([`ledger::post`]), with an external account, monthly lines and a
+//!   conservation invariant (`ledger_external` and `ledger_line` tables);
 //! - [`template`]: where a row came from (`template_origin` pair table);
 //! - [`preview`]: [`Sim::preview`], what a command would do, run on a copy of the
 //!   world and reported as a diff;
@@ -108,6 +111,7 @@ pub mod history;
 pub mod id;
 pub mod invariant;
 pub mod knowledge;
+pub mod ledger;
 pub mod log;
 pub mod notify;
 pub mod observe;
@@ -147,7 +151,7 @@ pub use calendar::{
 pub use causality::{
     AiDecision, AiOrder, AiOutcome, AiRecord, CausalityLog, ChosenOption, CommandDecision,
     DEFAULT_CAUSALITY_CAPACITY, Decision, DecisionNote, DecisionOutcome, DecisionRecord,
-    EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY,
+    EventDecision, EventFiring, MAX_CAUSALITY_CAPACITY, PostingRecord,
 };
 pub use column::{
     AnyColumn, Cell, Column, ColumnWriter, DEFAULT_CHUNK_SHIFT, MAX_CHUNK_SHIFT, MIN_CHUNK_SHIFT,
@@ -172,11 +176,19 @@ pub use history::{
     HistoryEvery, HistorySampler, HistoryTable, MAX_HISTORY_LEN, Ring, history_systems,
 };
 pub use id::RowId;
-pub use invariant::{Invariant, InvariantFn, InvariantRegistry, InvariantViolation};
+pub use invariant::{
+    Invariant, InvariantFn, InvariantRegistry, InvariantViolation, LEDGER_CONSERVATION,
+    LEDGER_LINES,
+};
 pub use knowledge::{
     ActorView, ColumnKey, FRAME_COUNT, FRAME_INTERVAL, FromCellValue, KnowledgeError,
     KnowledgePolicy, KnowledgeView, Known, Observed, ObservedColumn, Observer, PlayerView,
     RelationKey, Source, TruthView, ViewCell, ensure_frames, knowledge_system,
+};
+pub use ledger::{
+    ApportionError, BalanceCell, BalanceMeta, BalanceTable, Batch, Ledger, LedgerError,
+    LedgerExternal, LedgerExternalId, LedgerExternalTable, LedgerKey, LedgerLine, LedgerLineId,
+    LedgerLineTable, Line, Party, Posting, Reason, Unit, UnitMember, apportion,
 };
 pub use log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 pub use notify::{AnyRowId, Notification, NotificationBatch};

@@ -91,6 +91,7 @@ use crate::effect::{
 };
 use crate::events::{EventError, EventHandler, EventHandlers, EventKind, event_identity};
 use crate::invariant::{Invariant, InvariantRegistry, InvariantViolation};
+use crate::ledger::{self, Ledger, Posting};
 use crate::log::{CommandLog, CommandOutcome, CommandRecord, CommandSource, TickHash, TickHashLog};
 use crate::notify::{Notes, Notification, NotificationBatch};
 use crate::observe::{
@@ -200,6 +201,14 @@ pub enum SimError {
         owner: &'static str,
         /// The missing table.
         table: &'static str,
+    },
+    /// Two units or two columns of the ledger are stored under the same key.
+    #[error("the ledger names `{first}` and `{second}` hash alike: rename one")]
+    LedgerNameClash {
+        /// One name.
+        first: String,
+        /// The other.
+        second: String,
     },
     /// The world's event queue holds a kind without a handler.
     #[error("the world queues an event of kind {0:?}, which has no handler")]
@@ -492,6 +501,16 @@ impl SimBuilder {
         Ok(self)
     }
 
+    /// Keeps the books of `ledger`: its invariants (`ledger.conservation` and
+    /// `ledger.lines`, see [`crate::ledger`]) are checked like the registered
+    /// ones, every [`SimConfig::invariant_interval`] ticks. The tables of a
+    /// second call join those of the first. [`build`](SimBuilder::build) fails
+    /// when the world lacks one of them.
+    pub fn add_ledger(&mut self, ledger: Ledger) -> &mut SimBuilder {
+        self.invariants.add_ledger(ledger);
+        self
+    }
+
     /// Builds the simulation around `world`, resuming at the world's tick.
     /// Fails when a declared table is missing from the world or a queued event
     /// has no handler.
@@ -518,6 +537,23 @@ impl SimBuilder {
             {
                 return Err(SimError::UnknownResource { owner, resource });
             }
+        }
+        if let Some(table) = self
+            .invariants
+            .ledger()
+            .and_then(|ledger| ledger.missing_table(&world))
+        {
+            return Err(SimError::UnknownTable {
+                owner: "ledger",
+                table,
+            });
+        }
+        if let Some((first, second)) = self
+            .invariants
+            .ledger()
+            .and_then(|ledger| ledger.name_clash(&world))
+        {
+            return Err(SimError::LedgerNameClash { first, second });
         }
         // Internal-lane commands waiting in a loaded world are not events a
         // handler runs.
@@ -1217,6 +1253,10 @@ impl Sim {
         };
 
         self.observers.tick(tick, Boundary::Begin);
+        // The month of the ledger's lines ends before anything of the new one.
+        if info.date.day == 1 {
+            ledger::close_period(&mut self.world, self.invariants.ledger());
+        }
         self.attribution.mark(&self.world, tick, Writer::Engine);
         self.observers.phase(TickPhase::Commands, Boundary::Begin);
         self.run_commands(&info, &mut report)?;
@@ -1381,6 +1421,7 @@ impl Sim {
                 // A panic is let through, but only once the command is on
                 // record: a replay has to feed it to reach the same panic.
                 let applied = catch_unwind(AssertUnwindSafe(|| {
+                    let journal = journal_of(&mut self.causality);
                     let mut ctx = ApplyCtx::new(
                         &mut self.world,
                         None,
@@ -1393,7 +1434,8 @@ impl Sim {
                         },
                         self.config.seed,
                         origin,
-                    );
+                    )
+                    .with_journal(journal);
                     let result = command.dyn_apply(&mut ctx);
                     draws = ctx.rng_calls();
                     result
@@ -1421,7 +1463,13 @@ impl Sim {
                     }
                     Err(denial) => {
                         match backup {
-                            Some(backup) => self.world = backup,
+                            Some(backup) => {
+                                self.world = backup;
+                                // Its postings went with what it wrote.
+                                if let Some(log) = self.causality.as_mut() {
+                                    log.pending.clear();
+                                }
+                            }
                             // What it wrote stays and the tick fails, once the
                             // command is on record: a replay of the run has to
                             // feed it to reach the same refusal.
@@ -1448,19 +1496,20 @@ impl Sim {
                 }
             }
         };
+        let writer = Writer::Command {
+            issuer: key.issuer,
+            seq: key.seq,
+            kind: command.dyn_kind(),
+            source,
+        };
+        // What a command that broke its promise posted stays, as what it wrote.
+        if let Some(log) = self.causality.as_mut() {
+            log.commit_postings(info.tick, writer);
+        }
         match outcome {
             CommandOutcome::Applied => {
                 report.commands_applied += 1;
-                self.attribution.mark(
-                    &self.world,
-                    info.tick,
-                    Writer::Command {
-                        issuer: key.issuer,
-                        seq: key.seq,
-                        kind: command.dyn_kind(),
-                        source,
-                    },
-                );
+                self.attribution.mark(&self.world, info.tick, writer);
             }
             CommandOutcome::Rejected { .. } => {
                 report.commands_rejected += 1;
@@ -1583,7 +1632,8 @@ impl Sim {
                     },
                     self.config.seed,
                     origin,
-                );
+                )
+                .with_journal(journal_of(&mut self.causality));
                 if let Some(filter) = handler.filter
                     && !filter(&ctx, &payload)
                 {
@@ -1602,15 +1652,15 @@ impl Sim {
                     source,
                 })?;
                 let draws = ctx.rng_calls();
-                self.attribution.mark(
-                    &self.world,
-                    info.tick,
-                    Writer::Event {
-                        kind,
-                        seq: handle.seq,
-                        subscriber: u32::try_from(index).unwrap_or(u32::MAX),
-                    },
-                );
+                let writer = Writer::Event {
+                    kind,
+                    seq: handle.seq,
+                    subscriber: u32::try_from(index).unwrap_or(u32::MAX),
+                };
+                self.attribution.mark(&self.world, info.tick, writer);
+                if let Some(log) = self.causality.as_mut() {
+                    log.commit_postings(info.tick, writer);
+                }
                 if let Some(log) = self.causality.as_mut() {
                     let fired = history_before
                         .map(|before| new_history_rows(&self.world, before))
@@ -1783,9 +1833,10 @@ impl Sim {
                 history_capacity: self.config.event_history_capacity,
                 probe: self.probe.as_ref(),
             };
+            let journal = journal_of(&mut self.causality);
             let applied = match entities.as_mut() {
-                Some(rng) => stage.apply_shuffled(&mut self.world, outputs, run, rng),
-                None => stage.apply(&mut self.world, outputs, run),
+                Some(rng) => stage.apply_shuffled(&mut self.world, outputs, journal, run, rng),
+                None => stage.apply(&mut self.world, outputs, journal, run),
             };
             self.observers
                 .system(id, name, Stage::Effects, Boundary::End);
@@ -1793,8 +1844,11 @@ impl Sim {
             report.effects_applied = report
                 .effects_applied
                 .saturating_add(u32::try_from(run.len()).unwrap_or(u32::MAX));
-            self.attribution
-                .mark(&self.world, info.tick, Writer::Effects { system: id });
+            let writer = Writer::Effects { system: id };
+            self.attribution.mark(&self.world, info.tick, writer);
+            if let Some(log) = self.causality.as_mut() {
+                log.commit_postings(info.tick, writer);
+            }
             check_event_access(&mut queue_mark, &self.world, &self.systems, id, info.tick)?;
         }
         self.observers.phase(TickPhase::Apply, Boundary::End);
@@ -1830,7 +1884,8 @@ impl Sim {
                 },
                 self.config.seed,
                 Origin::system(system.key()),
-            );
+            )
+            .with_journal(journal_of(&mut self.causality));
             self.observers.system(
                 system.id(),
                 system.name(),
@@ -1844,13 +1899,13 @@ impl Sim {
                 name: system.name(),
                 source,
             })?;
-            self.attribution.mark(
-                &self.world,
-                info.tick,
-                Writer::Exclusive {
-                    system: system.id(),
-                },
-            );
+            let writer = Writer::Exclusive {
+                system: system.id(),
+            };
+            self.attribution.mark(&self.world, info.tick, writer);
+            if let Some(log) = self.causality.as_mut() {
+                log.commit_postings(info.tick, writer);
+            }
             check_event_access(
                 &mut queue_mark,
                 &self.world,
@@ -1932,6 +1987,11 @@ struct DecideJob<'a> {
     run: DecideRun,
     slice: Slice,
     span: Option<Box<dyn SystemSpan>>,
+}
+
+/// Where the ledger's postings go while the causality log is on.
+fn journal_of(causality: &mut Option<CausalityLog>) -> Option<&mut Vec<Vec<Posting>>> {
+    causality.as_mut().map(|log| &mut log.pending)
 }
 
 /// The counters of the system with registration index `id`.
@@ -2065,6 +2125,7 @@ impl EffectStage<'_> {
         &self,
         world: &mut World,
         outputs: Outputs<'_>,
+        mut journal: Option<&mut Vec<Vec<Posting>>>,
         effects: &[PendingEffect],
     ) -> Result<(), SystemError> {
         for effect in effects {
@@ -2080,7 +2141,8 @@ impl EffectStage<'_> {
                 },
                 self.config.seed,
                 Origin::system(self.system.key()),
-            );
+            )
+            .with_journal(journal.as_deref_mut());
             effect.effect.apply(&mut ctx)?;
         }
         Ok(())
@@ -2093,12 +2155,13 @@ impl EffectStage<'_> {
         &self,
         world: &mut World,
         outputs: Outputs<'_>,
+        mut journal: Option<&mut Vec<Vec<Posting>>>,
         run: &[PendingEffect],
         rng: &mut RngStream,
     ) -> Result<(), SystemError> {
         let blocks: Vec<&[PendingEffect]> = run.chunk_by(|a, b| a.entity == b.entity).collect();
         if blocks.len() < 2 {
-            return self.apply(world, outputs, run);
+            return self.apply(world, outputs, journal, run);
         }
         let taken = self.trial(world, &blocks);
 
@@ -2129,6 +2192,7 @@ impl EffectStage<'_> {
                     history_capacity: outputs.history_capacity,
                     probe: outputs.probe,
                 },
+                journal.as_deref_mut(),
                 blocks[block],
             );
             if result.is_err() {
@@ -2156,7 +2220,7 @@ impl EffectStage<'_> {
                 probe: None,
             };
             // A failing effect ends the trial: the real run reports it.
-            if self.apply(&mut trial, outputs, block).is_err() {
+            if self.apply(&mut trial, outputs, None, block).is_err() {
                 break;
             }
             taken.events = trial.events().next_seq().wrapping_sub(events);

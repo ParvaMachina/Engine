@@ -56,6 +56,14 @@
 //! (`BY_OWNER`). Knowledge views read cells through them, without handing out
 //! the table.
 //!
+//! Balances: `#[balance(unit = "..")]` or `#[balance(unit_by = "column")]` on an
+//! `Fx` column, with `overdraft` and `lines` as options, makes it a balance of
+//! the ledger (`parva_sim::ledger`): no setter and no `<column>_column_mut` are
+//! generated, `<column>_cell(id)` names it for a posting, and the table
+//! implements `parva_sim::ledger::BalanceTable`. `upsert` of a pair table leaves
+//! the balances of an existing row alone. `#[balance(sealed)]` is for the
+//! ledger's own tables: a column only the ledger writes.
+//!
 //! Fields of type `usize`, `isize`, `f32` or `f64` are rejected at compile time
 //! (ADR-010). The crate root enforces the determinism rules of ADR-010 on its
 //! own code too.
@@ -70,7 +78,10 @@ use syn::{DeriveInput, parse_macro_input};
 
 /// Derives a column table, its id type and its reflection metadata.
 /// See the [crate docs](crate).
-#[proc_macro_derive(Table, attributes(table, relation, save, derived, history, observed))]
+#[proc_macro_derive(
+    Table,
+    attributes(table, relation, save, derived, history, observed, balance)
+)]
 pub fn derive_table(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match parse::parse(&input) {

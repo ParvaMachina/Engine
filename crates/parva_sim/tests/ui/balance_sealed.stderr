@@ -1,0 +1,25 @@
+error[E0599]: no method named `set_amount` found for struct `LedgerExternalTable` in the current scope
+ --> tests/ui/balance_sealed.rs:6:14
+  |
+6 |     external.set_amount(LedgerExternalId::NONE, Fx::ONE);
+  |              ^^^^^^^^^^
+  |
+help: there is a method `get_amount` with a similar name, but with different arguments
+ --> src/ledger.rs
+  |
+  | #[derive(Table)]
+  |          ^^^^^
+  = note: this error originates in the derive macro `Table` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/balance_sealed.rs:7:35
+  |
+7 |     external.write_sealed_amount(&LedgerKey(()), 0, Fx::ONE);
+  |                                   ^^^^^^^^^
+  |
+  = note: a struct named `LedgerKey` exists in another namespace
+note: constructor is not visible here due to private fields
+ --> src/ledger.rs
+  |
+  | pub struct LedgerKey(());
+  |                      ^^ private field
