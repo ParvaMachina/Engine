@@ -248,7 +248,15 @@ pub(crate) fn prepare(
                     save.resume.seed,
                     SimStart::Loaded { world: save.world },
                 )
-                .map_err(|error| setup_error(&error))?;
+                // A game refuses the size of a table as the loader does: the
+                // file is at fault, not the game.
+                .map_err(|error| match error.downcast_ref::<SaveError>() {
+                    Some(error @ SaveError::RowCount { .. }) => CliError::new(
+                        codes::SAVE_INVALID,
+                        format!("{}: the embedded save: {error}", file.display()),
+                    ),
+                    _ => setup_error(&error),
+                })?;
             save.resume.apply_to(&mut sim);
             sim
         }

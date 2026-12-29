@@ -187,6 +187,19 @@ pub enum SaveError {
         /// Why.
         reason: String,
     },
+    /// A table whose size the game fixes ([`TableRegistry::set_row_count`]) has
+    /// another number of rows (slots).
+    ///
+    /// [`TableRegistry::set_row_count`]: crate::TableRegistry::set_row_count
+    #[error("table `{table}` has {actual} rows where the game has {expected}")]
+    RowCount {
+        /// The table.
+        table: String,
+        /// Rows the game has.
+        expected: u64,
+        /// Rows the file (or the world being written) has.
+        actual: u64,
+    },
     /// The save holds a table the registry does not know, or the registry
     /// knows a table the save lacks.
     #[error("table `{0}` does not match the registered tables")]

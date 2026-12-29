@@ -63,7 +63,8 @@ use crate::error::SaveError;
 use crate::header::{ContainerKind, Header};
 use crate::limits::Limits;
 use crate::migrate::{
-    Fingerprints, MigrationReport, accepted_fingerprints, migrate_container, provided_content_ids,
+    Fingerprints, MigrationOp, MigrationReport, MigrationStep, accepted_fingerprints,
+    migrate_container, provided_content_ids,
 };
 use crate::registry::{
     FREE_HEAD_SCALAR, GENERATIONS_COLUMN, LINKS_COLUMN, LIVE_SCALAR, TableEntry, TableRegistry,
@@ -257,6 +258,7 @@ pub fn encode_snapshot(
         // a save that could not be loaded must never replace one that can.
         let table = DocTable::collect(entry.meta, |visitor| (entry.visit)(snapshot, visitor))?;
         check_references(&table, registry)?;
+        registry.check_row_count(name, table.slots())?;
         sections.extend(table.sections(codec, &options.limits)?);
     }
 
@@ -399,6 +401,10 @@ pub fn load_container(
     check_versions(container, registry)?;
     let plan = registry.migration_plan(header.save_schema)?;
     let fingerprints = resolve_fingerprints(container, registry, expect, &plan)?;
+    // After the fingerprints, so that a save of another map says that rather
+    // than how many rows it has, and before the migrating route reads every
+    // column of the file.
+    check_row_counts(container, registry, &plan)?;
     let provided = provided_content_ids(&plan)?;
     let remap = ContentRemap::build(
         container,
@@ -427,6 +433,41 @@ pub fn load_container(
     }
     let migrated = migrate_container(container, registry, &plan, &remap, &fingerprints)?;
     restore_container(&migrated.container, registry, Some(migrated.report))
+}
+
+/// Holds the tables with a rule for their rows ([`TableRegistry::set_row_count`],
+/// [`TableRegistry::set_max_row_count`]) to it, by their column declarations
+/// alone: nothing their rows would take is allocated
+/// for a file that is refused. A table a step of `plan` adds is not the file's to
+/// answer for, and one the file lacks is reported where tables are matched.
+fn check_row_counts(
+    container: &Container,
+    registry: &TableRegistry,
+    plan: &[&MigrationStep],
+) -> Result<(), SaveError> {
+    let reader = container.reader();
+    let limits = container.limits();
+    for table in registry.sized_tables() {
+        let added = plan.iter().flat_map(|step| &step.ops).any(
+            |op| matches!(op, MigrationOp::AddTable { table: added } if added.name() == table),
+        );
+        let meta = names::table_meta(table);
+        if added || !container.has_section(&meta) {
+            continue;
+        }
+        let payload: TableMetaPayload = reader.postcard(
+            &meta,
+            limits.max_meta_len,
+            Some(Count {
+                max: u64::from(limits.max_sections),
+                dump_values_each: VALUES_PER_COLUMN,
+            }),
+        )?;
+        for column in &payload.columns {
+            registry.check_row_count(table, column.rows)?;
+        }
+    }
+    Ok(())
 }
 
 /// Section schema versions and the game's save schema must be ones this build
@@ -467,6 +508,10 @@ fn restore_container(
     let header = container.header();
     let limits = container.limits();
     let reader = container.reader();
+
+    // Again on the container being restored, which a migration may have written,
+    // and before the first column of any table is read.
+    check_row_counts(container, registry, &[])?;
 
     // The tables the file holds must be exactly the registered ones.
     let in_file: BTreeSet<&str> = header
@@ -606,7 +651,7 @@ fn resolve_fingerprints(
     container: &Container,
     registry: &TableRegistry,
     expect: &Expect,
-    plan: &[&crate::migrate::MigrationStep],
+    plan: &[&MigrationStep],
 ) -> Result<Fingerprints, SaveError> {
     let header = container.header();
     let (accepted_content, accepted_map) = accepted_fingerprints(plan);

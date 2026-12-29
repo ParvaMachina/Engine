@@ -141,6 +141,10 @@ pub struct TableRegistry {
     row_columns: Vec<RowColumn>,
     event_kinds: BTreeSet<String>,
     row_refs: Vec<RowRefColumn>,
+    /// Table -> the rows (slots) it has in every world of the game.
+    row_counts: BTreeMap<String, u64>,
+    /// Table -> the most rows (slots) of it that are read.
+    row_ceilings: BTreeMap<String, u64>,
     /// Set by [`TableRegistry::for_inspection`]: saves are read as written.
     inspection: bool,
 }
@@ -161,6 +165,8 @@ impl Default for TableRegistry {
             row_columns: Vec::new(),
             event_kinds: BTreeSet::new(),
             row_refs: Vec::new(),
+            row_counts: BTreeMap::new(),
+            row_ceilings: BTreeMap::new(),
             inspection: false,
         }
     }
@@ -193,6 +199,88 @@ impl TableRegistry {
             },
         );
         Ok(self)
+    }
+
+    /// Says that `table` has exactly `rows` rows (slots, free ones included)
+    /// in every world of the game, as a table with one row per province of a
+    /// fixed map does. A later call replaces the number.
+    ///
+    /// A save whose table has another number of them is refused
+    /// ([`SaveError::RowCount`]) from the table's column declarations, before
+    /// any of its rows is read, so whatever a game builds per row after a load
+    /// stays as small as the game's own world. No such save is written either.
+    /// A table a migration step adds is checked as the step made it. Register
+    /// the table first.
+    ///
+    /// A registry made [for inspection](Self::for_inspection) does not hold a
+    /// save to this: a save is looked at as it was written, also one of a world
+    /// of another size, and looking at it builds nothing per row. Bound what
+    /// looking may read with [`set_max_row_count`](Self::set_max_row_count).
+    pub fn set_row_count(
+        &mut self,
+        table: &str,
+        rows: u64,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        self.check_sized(table)?;
+        self.row_counts.insert(table.to_owned(), rows);
+        Ok(self)
+    }
+
+    /// Says that no more than `rows` rows (slots, free ones included) of
+    /// `table` are read. A save with more is refused as above a limit
+    /// ([`SaveError::LimitExceeded`]), before any of them is read, and is not
+    /// written; one with fewer is not refused. It is a ceiling of the reader,
+    /// so it holds for a registry made [for inspection](Self::for_inspection)
+    /// too, and stands beside an exact count
+    /// ([`set_row_count`](Self::set_row_count)) of the same table. A later call
+    /// replaces the number. Register the table first.
+    pub fn set_max_row_count(
+        &mut self,
+        table: &str,
+        rows: u64,
+    ) -> Result<&mut TableRegistry, SaveError> {
+        self.check_sized(table)?;
+        self.row_ceilings.insert(table.to_owned(), rows);
+        Ok(self)
+    }
+
+    fn check_sized(&self, table: &str) -> Result<(), SaveError> {
+        if !self.entries.contains_key(table) {
+            return Err(SaveError::Registry(format!(
+                "`{table}` has a row count but is not a registered table"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The tables whose rows are held to a count or a ceiling, each once, in
+    /// ascending order.
+    pub(crate) fn sized_tables(&self) -> impl Iterator<Item = &str> + '_ {
+        let tables: BTreeSet<&str> = self
+            .row_counts
+            .keys()
+            .chain(self.row_ceilings.keys())
+            .map(String::as_str)
+            .collect();
+        tables.into_iter()
+    }
+
+    /// Refuses `rows` rows of `table` when they are above its ceiling or, unless
+    /// the save is only looked at, not its count.
+    pub(crate) fn check_row_count(&self, table: &str, rows: u64) -> Result<(), SaveError> {
+        if let Some(&limit) = self.row_ceilings.get(table)
+            && rows > limit
+        {
+            return Err(SaveError::limit(format!("rows of `{table}`"), limit, rows));
+        }
+        match self.row_counts.get(table) {
+            Some(&expected) if expected != rows && !self.inspection => Err(SaveError::RowCount {
+                table: table.to_owned(),
+                expected,
+                actual: rows,
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// Names of the registered tables, in ascending order.

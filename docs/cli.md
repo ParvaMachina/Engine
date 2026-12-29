@@ -207,7 +207,7 @@ Describes what a world is made of: its tables with their columns (type, relation
 | `--table <NAME>` | Describe only this table; an unknown name is `query.rejected`. `memory` still covers the whole world. |
 | `--content <DIR>`, `--ignore-identity` | As for `replay`: a replay is built from content; a save needs none. |
 
-A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings.
+A save is read as it was written, with the game's table registry and checked against the game's id only: no content is compiled, so a save of other content, or one that refers to content that is gone, can be looked at. A save of a world of another size (another number of provinces than the map has) can be looked at too, though it cannot be resumed. A replay is held to the identity checks `replay` makes. Every file is read under the container ceilings, and a sandbox save with more than 65536 `province` rows or 4096 `country` rows is refused as above a limit (`save.invalid`).
 
 ### `sandbox query <FILE> --table <NAME>`
 

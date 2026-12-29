@@ -163,5 +163,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command that halts the simulation by refusing or panicking in `apply` is written to the command log, so the replay of its crash bundle reaches the same failure.
 - Open choices and applied command marks follow their issuers when a load moves rows.
 - A row that panics on a worker thread no longer writes to stderr with `--threads` above `1`.
+- A small save with far more provinces than the map, or countries than the content, could make a load of the sandbox take gigabytes for the knowledge frames of those rows. It is now refused as `save.invalid` when it is loaded to be played (`save.identity_mismatch` when another map is the reason), and so is one of the stress world with other counts than its profile; a game fixes the size of a table with `TableRegistry::set_row_count` (`SaveError::RowCount`) or bounds it with `set_max_row_count`. `inspect`, `query`, `diff` and `explain` still read a save of another size; the sandbox reads at most 65536 province rows and 4096 country rows.
 
 [Unreleased]: https://github.com/ParvaMachina/Engine/commits/main

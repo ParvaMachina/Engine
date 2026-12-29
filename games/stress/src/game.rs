@@ -196,6 +196,15 @@ impl Game for StressGame {
             .register::<ActorTable>()?
             .register::<ArmyTable>()?
             .register::<CohortTable>()?;
+        // The profile says how many provinces and actors a world has, and their
+        // frames take many times the memory of the rows: a save with another
+        // number is refused before its rows are read.
+        if let Some(scenario) = &self.scenario {
+            let shape = scenario.shape();
+            registry
+                .set_row_count("province", u64::from(shape.provinces))?
+                .set_row_count("actor", u64::from(shape.actors))?;
+        }
         // A pulse names a province row, and province rows never move.
         registry.declare_plain_events(&[EVENT_PULSE.0]);
         let mut commands = CommandRegistry::new();

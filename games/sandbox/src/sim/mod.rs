@@ -194,7 +194,10 @@ fn profiles(content: &ContentDb) -> Result<Profiles, BoxError> {
 }
 
 /// Every country of a saved world is one the content defines: the rows carry
-/// their content id as a tag, not an index a load could follow.
+/// their content id as a tag, not an index a load could follow. And there are no
+/// more rows than countries in the content: a country is never removed, and the
+/// frames take many times the memory of the slots they are laid out for. (The
+/// loader has already refused far too many, [`MAX_COUNTRY_ROWS_READ`].)
 fn check_countries(content: &ContentDb, world: &World) -> Result<(), BoxError> {
     let defined = content.kind(content::KIND_COUNTRY);
     let countries = world
@@ -209,6 +212,14 @@ fn check_countries(content: &ContentDb, world: &World) -> Result<(), BoxError> {
                 id,
             }));
         }
+    }
+    let defined = defined.map_or(0, |kind| kind.iter().count());
+    if countries.slot_count() > defined {
+        return Err(Box::new(SaveError::RowCount {
+            table: "country".to_owned(),
+            expected: u64::try_from(defined)?,
+            actual: u64::try_from(countries.slot_count())?,
+        }));
     }
     Ok(())
 }
@@ -246,7 +257,7 @@ fn configure(content: &ContentDb, seed: u64) -> Result<SimBuilder, BoxError> {
 
 /// The tables of a save and the steps that bring an older save to them; `m1` is
 /// the step from the saves of M1 and `ai_step` the step to the AI tables.
-fn save_tables(m1: MigrationStep, ai_step: MigrationStep) -> Result<TableRegistry, SaveError> {
+fn save_tables(m1: MigrationStep, ai_step: MigrationStep) -> Result<TableRegistry, BoxError> {
     let mut registry = TableRegistry::new();
     registry
         .register::<tables::ProvinceTable>()?
@@ -269,6 +280,16 @@ fn save_tables(m1: MigrationStep, ai_step: MigrationStep) -> Result<TableRegistr
         .add_migration(m1)?
         .add_migration(migration::m2_to_m3b())?
         .add_migration(ai_step)?;
+    // One row per province of the map, which is part of the game. A save with
+    // another number is not loaded to be played, and is refused before its rows
+    // are read: the frames take many times the memory of the rows. Looking at a
+    // save takes one of another size, so what it may read is bounded as well: a
+    // small file can hold rows by the million, and a migration step gives every
+    // country a treasury history, however little the file holds of it.
+    registry
+        .set_row_count("province", u64::try_from(map::graph()?.provinces().len())?)?
+        .set_max_row_count("province", u64::try_from(MAX_PROVINCE_ROWS_READ)?)?
+        .set_max_row_count("country", u64::try_from(MAX_COUNTRY_ROWS_READ)?)?;
     Ok(registry)
 }
 
@@ -387,6 +408,16 @@ fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), Bo
     Ok(())
 }
 
+/// The most province rows a save is read with, far above any map of the game: a
+/// save of another map can still be looked at.
+const MAX_PROVINCE_ROWS_READ: usize = 1 << 16;
+
+/// The most country rows a save is read with (a load into content that defines
+/// more countries reads that many): a save with more is refused before any of
+/// them is read. It is far above the content on purpose, so that a save of
+/// content that lost countries is read, and refused by the id it misses.
+const MAX_COUNTRY_ROWS_READ: usize = 4096;
+
 /// The sandbox as a game of the engine's command line.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SandboxGame;
@@ -428,6 +459,13 @@ impl Game for SandboxGame {
         let mut ai_step = migration::m3b_to_ai()?;
         ai_step.ops.extend(migration::ai_content_ids());
         let mut registry = save_tables(step, ai_step)?;
+        let countries = content
+            .kind(content::KIND_COUNTRY)
+            .map_or(0, |kind| kind.len());
+        registry.set_max_row_count(
+            "country",
+            u64::try_from(countries.max(MAX_COUNTRY_ROWS_READ))?,
+        )?;
         // The sandbox makes no groups and no templates: their id tables are
         // empty, and the columns are declared so that the engine can tell.
         registry

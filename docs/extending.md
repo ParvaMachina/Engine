@@ -263,7 +263,7 @@ Only a `kind = Static` table can have observed columns. The sandbox observes six
    pub development: Fx,
    ```
 
-2. **Give the world the frames.** Call `ensure_frames::<ProvinceTable>(&mut world)` when a world is created, after its rows (`sim/setup.rs`), and after a load (`complete_loaded` in `sim/mod.rs`). Frames that are there are kept.
+2. **Give the world the frames.** Call `ensure_frames::<ProvinceTable>(&mut world)` when a world is created, after its rows (`sim/setup.rs`), and after a load (`complete_loaded` in `sim/mod.rs`). Frames that are there are kept. A load builds them for as many rows as the save has, at many times the memory of the rows, so hold the table to the size the game gives it: `TableRegistry::set_row_count` for a fixed one (`province`, one per map province), `set_max_row_count` for an upper bound, and a check of your own before `ensure_frames` where the loader cannot know the exact size (`check_countries`).
 3. **Save them.** `.register::<tables::ProvinceFrameTable>()?` in the save registry.
 4. **Sample them.** `builder.add_system(knowledge_system::<ProvinceTable>())?`, registered after every system that writes the table, so that a frame holds the end of its tick.
 5. **Declare access.** A system that reads knowledge declares the table and its frames: `.read::<ProvinceTable>().read::<ProvinceFrameTable>()`. A system that reads rules through `KnownData` must declare the frames tables of every observed table.
