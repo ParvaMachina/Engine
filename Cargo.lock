@@ -2349,6 +2349,7 @@ version = "0.0.0"
 dependencies = [
  "parva_det",
  "parva_econ",
+ "parva_map",
  "parva_rules",
  "parva_sim",
  "proptest",
