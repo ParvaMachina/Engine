@@ -53,11 +53,13 @@ Three more loads run only with `--with`, so that a profile computes what it alwa
 |---|---|
 | `ai` | every actor is played by `parva_ai`: each quarter it takes the actors that hold land next to its own as goals, and each month it gives up to five orders (develop a province it holds, claim one next to them), scored by its `ai_profile` ([content/base/ai.jsonc](content/base/ai.jsonc)). The turns are spread over the month from its second day |
 | `knowledge` | the past of six columns is sampled (`owner`, `development` and `pulses` of the provinces; `focus`, `orders` and `route_cost` of the actors; with `economy` also `population` of the census and `price` of the market goods), and an actor of the `ai` load reads what it does not hold as news, as old as the way to its capital |
-| `economy` | once a month, from its second day, every market runs a cycle: work, production, consumption, wages, tax and upkeep, births and deaths, moves of the destitute, prices, trade with the neighbouring markets. Every transfer of money, goods and people is a posting of the ledger |
+| `economy` | once a quarter every market runs a cycle: work, production, consumption, wages, tax and upkeep, births and deaths, moves of the destitute, prices, trade with the neighbouring markets. Every transfer of money, goods and people is a posting of the ledger |
 
 ### The economy
 
-A market is the passable land of one leaf region of the map. It is built on the primitives of `parva_econ` (recipes, baskets, clearing, demography, prices, tax), `parva_map::flow` (trade) and `parva_sim::ledger` (balances). The `market` system decides the month of a market as one effect; its exports are a second one, applied after every market of the day has booked its month. The rates are constants of [src/economy.rs](src/economy.rs): the load models nothing.
+A market is the passable land of one leaf region of the map. It is built on the primitives of `parva_econ` (recipes, baskets, clearing, demography, prices, tax), `parva_map::flow` (trade) and `parva_sim::ledger` (balances). The `market` system decides the turn of a market as one effect; its exports are a second one, applied after every market of the day has booked its turn. The rates are constants of [src/economy.rs](src/economy.rs): the load models nothing.
+
+A market takes one turn every three months (`CYCLE_MONTHS`), on the same day of the month, from the second day on. The markets of one day are shared out among the three months, so every tick carries about the same number of them: a third of what a monthly turn of every market would put on it. The rates are those of a month, and a turn applies all the months it covers: what flows (needs, production, births, deaths, moves, the capacity of trade) three times over, and a share of what is there (the wages out of the till, spoilage, the treasury's spending, the step of a price) as if taken month by month.
 
 | Profile | Pops | Workplaces |
 |---|---|---|

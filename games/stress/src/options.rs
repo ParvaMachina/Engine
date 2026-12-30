@@ -115,8 +115,8 @@ pub enum Load {
     /// The recent past of the observed columns is kept, so that actors can know the world as
     /// old news: six of them, and two more with `economy`.
     Knowledge,
-    /// Markets produce, consume, pay, tax, move people and set prices once a month, and every
-    /// transfer goes through the ledger.
+    /// Markets produce, consume, pay, tax, move people and set prices once a quarter, and
+    /// every transfer goes through the ledger.
     Economy,
 }
 

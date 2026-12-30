@@ -1,13 +1,16 @@
-//! The `economy` load: once a month every market runs a cycle of work, production,
+//! The `economy` load: once a quarter every market runs a cycle of work, production,
 //! consumption, pay, tax, births, deaths, moves, prices and trade with its neighbours. It
 //! models nothing; it exists to make the engine do what a game's economy does, with the
 //! primitives of `parva_econ` and `parva_map::flow` and every transfer in the ledger.
 //!
-//! - A market is the passable land of one leaf region. The markets take their turns spread
-//!   over the month, from its second day on.
+//! - A market is the passable land of one leaf region. A turn of a market covers
+//!   `CYCLE_MONTHS` months. The turns are spread over the months of a cycle and over the
+//!   days of a month, from its second day on, so the ticks carry about the same work.
+//! - The rates are those of a month. A turn applies an amount that flows once for each
+//!   month it covers, and takes a share of what is there as if that month by month.
 //! - A market's turn is decided by the `market` system and applied as one effect: a batch of
 //!   postings and the columns that are not balances. Its exports are a second effect, applied
-//!   after every market of the day has booked its month.
+//!   after every market of the day has booked its turn.
 //! - The pop rows are never walked over goods: a basket is priced once for each stratum.
 //! - The money goes round: pops buy from the market, the market pays wages to those at work,
 //!   the owner of a province levies them and spends the levy back into the market.
@@ -28,8 +31,8 @@ use parva_map::{FlowBudget, FlowEdge, FlowNetwork, Shipment, allocate};
 use parva_rules::{ColumnRef, Ctx, DataSource, ModifierTarget, Value};
 use parva_sim::ledger::{self, Batch, Ledger, Party, Reason, Unit, post_batch, post_up_to};
 use parva_sim::{
-    Access, ApplyCtx, DecideCtx, Effect, EffectSink, Resource, Schedule, SimBuilder, SystemError,
-    SystemSpec, WorkBudget,
+    Access, ApplyCtx, Date, DecideCtx, Effect, EffectSink, Resource, Schedule, SimBuilder, Slice,
+    SystemError, SystemSpec, WorkBudget,
 };
 
 use crate::content::{PRICE_KEY, Prices};
@@ -45,6 +48,8 @@ pub const GOODS: usize = 8;
 const RAW_GOODS: usize = 4;
 /// Kinds of pops, each with its own basket.
 pub const STRATA: usize = 3;
+/// Months one turn of a market covers: a market takes one turn in that many months.
+const CYCLE_MONTHS: i64 = 3;
 /// Head count one unit of a basket is for, and workers one run of a recipe takes.
 const UNIT_HEADS: Fx = Fx::from_int(1_000);
 /// Share of its money a market pays out as wages each month.
@@ -113,6 +118,27 @@ fn baskets() -> Result<Vec<Basket>, BoxError> {
         Basket::new(vec![item(0, 8), item(2, 5), item(5, 3), item(6, 2)])?,
         Basket::new(vec![item(1, 5), item(3, 5), item(6, 4), item(7, 3)])?,
     ])
+}
+
+/// What an amount of one month comes to over a turn.
+fn over_cycle(monthly: Fx) -> Fx {
+    monthly * Fx::from_int(CYCLE_MONTHS)
+}
+
+/// The share of what is there that a share taken each month comes to over a turn.
+fn share_over_cycle(monthly: Fx) -> Fx {
+    let left = (0..CYCLE_MONTHS).fold(Fx::ONE, |left, _| left * (Fx::ONE - monthly));
+    Fx::ONE - left
+}
+
+/// Whether the market of row `row` takes its turn in the month of `date`. Its day is that
+/// of its slice; the months of a cycle are shared out in turn among the markets of each
+/// day, starting at a different month from one day to the next.
+fn takes_turn(row: u32, slice: Slice, date: Date) -> bool {
+    let cycle = CYCLE_MONTHS.unsigned_abs();
+    let phase = (u64::from(row) / slice.count() + slice.index()) % cycle;
+    let month = i64::from(date.year) * 12 + i64::from(date.month) - 1;
+    month.rem_euclid(CYCLE_MONTHS).unsigned_abs() == phase
 }
 
 /// Recipe `good` makes `good`; the made goods take one unit of two raw ones.
@@ -196,7 +222,7 @@ impl Economy {
                 .map(|&(from, to)| FlowEdge {
                     from,
                     to,
-                    capacity: EDGE_CAPACITY,
+                    capacity: over_cycle(EDGE_CAPACITY),
                     cost: 1,
                 })
                 .collect(),
@@ -266,7 +292,7 @@ fn failed(error: impl std::fmt::Display) -> SystemError {
     SystemError::Failed(error.to_string())
 }
 
-/// What a price reads of its own row: what the market offered and asked for this month.
+/// What a price reads of its own row: what the market offered and asked for in this turn.
 struct Offered {
     supply: Fx,
     demand: Fx,
@@ -283,7 +309,7 @@ impl DataSource for Offered {
 }
 
 /// The new columns of a `market_good` row.
-struct GoodMonth {
+struct GoodTurn {
     id: MarketGoodId,
     price_before: Fx,
     price: Fx,
@@ -292,18 +318,18 @@ struct GoodMonth {
     traded: Fx,
 }
 
-/// A month of one market: its postings and the columns that are not balances.
-struct Month {
+/// A turn of one market: its postings and the columns that are not balances.
+struct Turn {
     batch: Batch,
     /// Needs met and employed of each pop.
     pops: Vec<(PopId, Fx, Fx)>,
     /// Workers and units made of each workplace.
     workplaces: Vec<(WorkplaceId, Fx, Fx)>,
-    goods: Vec<GoodMonth>,
+    goods: Vec<GoodTurn>,
     census: Vec<(CensusId, Fx)>,
 }
 
-impl Effect for Month {
+impl Effect for Turn {
     fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
         post_batch(ctx, &self.batch)?;
         let pops = ctx.table_mut::<PopTable>()?;
@@ -340,7 +366,7 @@ struct Export {
     price: Fx,
 }
 
-/// The exports of one market. Other markets book their month in the same tick, so every leg
+/// The exports of one market. Other markets book their turn in the same tick, so every leg
 /// takes only what is there.
 struct Exports {
     from: u32,
@@ -376,7 +402,7 @@ impl Effect for Exports {
     }
 }
 
-/// The pops and workplaces of a market as they stand at the start of the month.
+/// The pops and workplaces of a market as they stand at the start of its turn.
 #[derive(Default)]
 struct Residents {
     pops: Vec<PopId>,
@@ -432,7 +458,8 @@ impl Residents {
     }
 }
 
-/// One turn of the market of row `row`.
+/// The `market` system, for the market of row `row`: its turn, if this month is one of
+/// its own.
 #[allow(clippy::too_many_lines)]
 fn run_market(
     ctx: &DecideCtx<'_>,
@@ -440,6 +467,9 @@ fn run_market(
     _work: &mut WorkBudget,
     out: &mut EffectSink,
 ) -> Result<(), SystemError> {
+    if !takes_turn(row, ctx.slice(), ctx.date()) {
+        return Ok(());
+    }
     let economy = ctx.resource::<Economy>()?;
     let provinces = ctx.table::<ProvinceTable>()?;
     let goods = ctx.table::<MarketGoodTable>()?;
@@ -468,7 +498,7 @@ fn run_market(
     }
 
     // Work, and what the workplaces make of it. The stock is what the ledger holds plus what
-    // this month makes, less what it takes.
+    // this turn makes, less what it takes.
     let mut employed = Vec::with_capacity(count);
     let mut workplaces = Vec::with_capacity(here.workplaces.len());
     let mut used = [Fx::ZERO; GOODS];
@@ -487,7 +517,7 @@ fn run_market(
         let yield_of = Fx::ONE + development / Fx::from_int(1_000);
         for (at, filled) in (work_start..work_end).zip(&work.filled) {
             let recipe = &economy.recipes[here.recipes[at]];
-            let wanted = *filled * yield_of / UNIT_HEADS;
+            let wanted = over_cycle(*filled) * yield_of / UNIT_HEADS;
             let run = recipe.run(wanted, &stock).map_err(failed)?;
             for input in run.used() {
                 stock[input.good] -= input.amount;
@@ -514,7 +544,7 @@ fn run_market(
     let mut units = [Fx::ZERO; STRATA];
     for at in 0..count {
         let stratum = here.stratum[at];
-        let wanted = here.size[at] / UNIT_HEADS;
+        let wanted = over_cycle(here.size[at]) / UNIT_HEADS;
         let order = afford(wanted, here.wealth[at], cost[stratum]).map_err(failed)?;
         units[stratum] += order.units;
         orders.push(order);
@@ -547,7 +577,9 @@ fn run_market(
         paid.push(payment);
         met.push(order.share * served.met);
     }
-    let lost = portions_at(&stock, SPOILAGE).map_err(failed)?.parts;
+    let lost = portions_at(&stock, share_over_cycle(SPOILAGE))
+        .map_err(failed)?
+        .parts;
     for good in 0..GOODS {
         stock[good] -= lost[good];
     }
@@ -556,7 +588,7 @@ fn run_market(
     // owner spends back into the market.
     let at_work: Fx = employed.iter().copied().sum();
     let payroll = if at_work > Fx::ZERO {
-        (cash_now + sales) * PAID_OUT
+        (cash_now + sales) * share_over_cycle(PAID_OUT)
     } else {
         Fx::ZERO
     };
@@ -579,14 +611,16 @@ fn run_market(
         let held = treasuries
             .get_held(TreasuryId::new(owner, 0))
             .unwrap_or(Fx::ZERO);
-        *spent = *levied * UPKEEP + held.max(Fx::ZERO) * RELEASE;
+        *spent = *levied * UPKEEP + held.max(Fx::ZERO) * share_over_cycle(RELEASE);
     }
 
     // Births and deaths by how well a pop was served.
-    let births: Vec<Fx> = met.iter().map(|met| Fx::from_raw(20) * *met).collect();
+    let born_rate = over_cycle(Fx::from_raw(20));
+    let (died_rate, died_unmet) = (over_cycle(Fx::from_raw(10)), over_cycle(Fx::from_raw(40)));
+    let births: Vec<Fx> = met.iter().map(|met| born_rate * *met).collect();
     let deaths: Vec<Fx> = met
         .iter()
-        .map(|met| Fx::from_raw(10) + Fx::from_raw(40) * (Fx::ONE - *met))
+        .map(|met| died_rate + died_unmet * (Fx::ONE - *met))
         .collect();
     let step = change(&here.size, &births, &deaths).map_err(failed)?;
     let after: Vec<Fx> = (0..count)
@@ -594,10 +628,10 @@ fn run_market(
         .collect();
     // Some of the destitute move within the market, taking their share of the money, to the
     // best served pop at work of each stratum. Few leave and there are few places to go, so
-    // moves stay a small part of the postings of a month.
+    // moves stay a small part of the postings of a turn.
     let leaving: Vec<Fx> = met
         .iter()
-        .map(|met| (DESTITUTE - *met).max(Fx::ZERO) / Fx::from_int(10))
+        .map(|met| over_cycle((DESTITUTE - *met).max(Fx::ZERO)) / Fx::from_int(10))
         .collect();
     let mut havens: [Option<usize>; STRATA] = [None; STRATA];
     for at in 0..count {
@@ -630,7 +664,7 @@ fn run_market(
         vec![Fx::ZERO; count]
     };
 
-    // The books of the month.
+    // The books of the turn.
     let mut batch = Batch::new();
     let till = MarketTable::cash_cell(market);
     batch.give(till, sales, BOUGHT);
@@ -725,7 +759,7 @@ fn run_market(
         key: PRICE_KEY,
         scope: economy.prices.scope,
     };
-    let mut months = Vec::with_capacity(GOODS);
+    let mut good_turns = Vec::with_capacity(GOODS);
     let mut next = [Fx::ZERO; GOODS];
     for good in 0..GOODS {
         let target = ModifierTarget {
@@ -735,7 +769,7 @@ fn run_market(
         let inputs = PriceInputs {
             previous: price[good],
             base: base_price(good),
-            share: PRICE_SHARE,
+            share: share_over_cycle(PRICE_SHARE),
         };
         let offered = Offered {
             supply: supply[good],
@@ -746,7 +780,7 @@ fn run_market(
             .price(target, inputs, &Ctx::new(&offered, &bound))
             .map_err(failed)?
             .value;
-        months.push(GoodMonth {
+        good_turns.push(GoodTurn {
             id: good_id(row, good),
             price_before: price[good],
             price: next[good],
@@ -756,8 +790,8 @@ fn run_market(
         });
     }
 
-    // Trade: what is left beyond a month's demand goes to the neighbours that pay more than
-    // the way costs.
+    // Trade: what is left beyond the demand of a turn goes to the neighbours that pay more
+    // than the way costs.
     let mut shipments = Vec::new();
     let mut cargo = Vec::new();
     for good in 0..GOODS {
@@ -801,18 +835,74 @@ fn run_market(
 
     out.emit(
         u64::from(row),
-        Month {
+        Turn {
             batch,
             pops,
             workplaces,
-            goods: months,
+            goods: good_turns,
             census,
         },
     );
     if !legs.is_empty() {
-        // Sorted after the month of every market of the tick.
-        let after_months = u64::try_from(economy.markets()).unwrap_or(u64::MAX);
-        out.emit(after_months + u64::from(row), Exports { from: row, legs });
+        // Sorted after the turn of every market of the tick.
+        let after_turns = u64::try_from(economy.markets()).unwrap_or(u64::MAX);
+        out.emit(after_turns + u64::from(row), Exports { from: row, legs });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markets_take_one_turn_a_cycle_and_the_days_share_them_evenly() {
+        // As many markets as the `s30k` profile has, over the days of a staggered month.
+        let (markets, days) = (409u32, 27u64);
+        let turns = |day: u64, month: u8| {
+            let slice = Slice::new(day, days);
+            let date = Date {
+                year: 1,
+                month,
+                day: 1,
+            };
+            (0..markets)
+                .filter(|&row| slice.contains(u64::from(row)) && takes_turn(row, slice, date))
+                .count()
+        };
+        for row in 0..markets {
+            let slice = Slice::new(u64::from(row), days);
+            let taken: Vec<u8> = (1..=12)
+                .filter(|&month| {
+                    takes_turn(
+                        row,
+                        slice,
+                        Date {
+                            year: 1,
+                            month,
+                            day: 1,
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(taken.len(), 4, "market {row}: {taken:?}");
+            assert!(taken.windows(2).all(|pair| pair[1] - pair[0] == 3));
+        }
+        let loads: Vec<usize> = (1..=12)
+            .flat_map(|month| (0..days).map(move |day| (day, month)))
+            .map(|(day, month)| turns(day, month))
+            .collect();
+        assert_eq!(
+            (loads.iter().min(), loads.iter().max()),
+            (Some(&5), Some(&6))
+        );
+    }
+
+    #[test]
+    fn a_turn_applies_the_rates_of_every_month_it_covers() {
+        assert_eq!(over_cycle(Fx::from_int(200)), Fx::from_int(600));
+        // 1 - 0.95^3 and 1 - 0.75^3, to the four places of `Fx`.
+        assert_eq!(share_over_cycle(SPOILAGE), Fx::from_raw(1_427));
+        assert_eq!(share_over_cycle(PRICE_SHARE), Fx::from_raw(5_782));
+    }
 }

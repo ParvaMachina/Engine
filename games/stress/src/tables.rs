@@ -147,11 +147,11 @@ pub struct MarketGood {
     pub price: Fx,
     /// The price before the last step.
     pub price_before: Fx,
-    /// What was on offer in the last month.
+    /// What was on offer in the last turn of its market.
     pub supply: Fx,
-    /// What was asked for in the last month.
+    /// What was asked for in the last turn of its market.
     pub demand: Fx,
-    /// What changed hands in the last month.
+    /// What changed hands in the last turn of its market.
     pub traded: Fx,
 }
 
@@ -170,9 +170,9 @@ pub struct Pop {
     /// Money.
     #[balance(unit = "coin")]
     pub wealth: Fx,
-    /// The share of its needs met in the last month.
+    /// The share of its needs met in the last turn of its market.
     pub needs_met: Fx,
-    /// Its members at work in the last month.
+    /// Its members at work in the last turn of its market.
     pub employed: Fx,
 }
 
@@ -187,9 +187,9 @@ pub struct Workplace {
     pub recipe: u32,
     /// Workers it has room for.
     pub capacity: Fx,
-    /// Workers it had in the last month.
+    /// Workers it had in the last turn of its market.
     pub workers: Fx,
-    /// Units it made in the last month.
+    /// Units it made in the last turn of its market.
     pub output: Fx,
 }
 
