@@ -1063,7 +1063,119 @@ fn a_rewind_takes_back_the_postings_of_its_ticks() {
     assert_eq!(ticks(&sim), vec![0, 0, 1, 1, 2, 2, 3, 3]);
 }
 
+// --- the order of the legs ----------------------------------------------------
+
+#[test]
+fn a_refused_batch_names_the_first_account_in_cell_order() {
+    // Two accounts are short. The one named comes first by table, column and
+    // row, not by leg, and its legs add up although others came between them.
+    let short = Op::Batch(vec![
+        leg(Side::Money(2), 60, true),
+        leg(Side::Money(1), 30, true),
+        leg(Side::Size(0), 10, true),
+        leg(Side::Money(0), 10, true),
+        leg(Side::Money(1), 30, true),
+        leg(Side::Treasury(0), 130, false),
+        BatchLeg {
+            side: Side::External,
+            unit: Unit::named("people"),
+            amount: fx(10),
+            take: false,
+            reason: TRADE,
+        },
+    ]);
+    let (mut sim, script) = sim_with(vec![vec![short]]);
+    let before = table_hashes(&sim);
+    sim.step().unwrap();
+    assert_eq!(table_hashes(&sim), before);
+    assert_eq!(
+        results(&script)[0],
+        Err(LedgerError::Insufficient {
+            cell: PurseTable::money_cell(PurseId::new(1, 0)),
+            balance: fx(50),
+            amount: fx(60),
+        })
+    );
+}
+
+/// The legs of some transfers of coins, and the same legs in another order.
+fn two_orders() -> impl Strategy<Value = (Vec<BatchLeg>, Vec<BatchLeg>)> {
+    let account = prop_oneof![
+        (0..STATES).prop_map(Side::Treasury),
+        (0..PURSES).prop_map(Side::Money),
+        Just(Side::External),
+    ];
+    prop::collection::vec((account.clone(), account, 0i64..30), 1..20).prop_flat_map(|transfers| {
+        let legs: Vec<BatchLeg> = transfers
+            .into_iter()
+            .flat_map(|(from, to, amount)| [leg(from, amount, true), leg(to, amount, false)])
+            .collect();
+        (Just(legs.clone()), Just(legs).prop_shuffle())
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn a_batch_does_the_same_in_whatever_order_its_legs_come(
+        (legs, shuffled) in two_orders(),
+    ) {
+        let run = |legs: Vec<BatchLeg>| {
+            let (mut sim, script) = sim_with(vec![vec![Op::Batch(legs)]]);
+            sim.step().unwrap();
+            (results(&script), table_hashes(&sim))
+        };
+        prop_assert_eq!(run(legs), run(shuffled));
+    }
+}
+
 // --- apportion ----------------------------------------------------------------
+
+/// [`apportion`] in the plainest form: every share in 128 bits, the remainders
+/// sorted in full.
+fn split_by_sorting(total: i64, weights: &[i64]) -> Vec<i64> {
+    let whole: i128 = weights.iter().map(|w| i128::from(*w)).sum();
+    let magnitude = i128::from(total).abs();
+    let mut parts: Vec<i128> = weights
+        .iter()
+        .map(|w| magnitude * i128::from(*w) / whole)
+        .collect();
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by_key(|&at| {
+        let remainder = magnitude * i128::from(weights[at]) % whole;
+        (std::cmp::Reverse(remainder), at)
+    });
+    let left = magnitude - parts.iter().sum::<i128>();
+    for &at in order.iter().take(usize::try_from(left).unwrap()) {
+        parts[at] += 1;
+    }
+    let sign: i128 = if total < 0 { -1 } else { 1 };
+    parts
+        .into_iter()
+        .map(|part| i64::try_from(sign * part).unwrap())
+        .collect()
+}
+
+proptest! {
+    /// Short and long lists, products below and above 64 bits.
+    #[test]
+    fn apportion_splits_as_sorting_the_remainders_does(
+        total in prop_oneof![
+            Just(i64::MIN),
+            Just(i64::MAX),
+            any::<i64>(),
+            -100_000i64..100_000,
+        ],
+        weights in prop::collection::vec(prop_oneof![0i64..7, 0i64..i64::MAX], 1..40),
+    ) {
+        prop_assume!(weights.iter().any(|w| *w > 0));
+        let given: Vec<Fx> = weights.iter().map(|w| Fx::from_raw(*w)).collect();
+        let parts = apportion(Fx::from_raw(total), &given).unwrap();
+        let parts: Vec<i64> = parts.into_iter().map(Fx::raw).collect();
+        prop_assert_eq!(parts, split_by_sorting(total, &weights));
+    }
+}
 
 #[test]
 fn apportion_gives_the_left_units_to_the_largest_remainders() {

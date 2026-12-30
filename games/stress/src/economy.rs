@@ -398,14 +398,23 @@ impl Residents {
     ) -> Result<Residents, SystemError> {
         let dead = || SystemError::Failed("a row of the index is not live".to_owned());
         let mut found = Residents::default();
+        // The reverse index holds live rows only, so the cells are read by slot:
+        // three of each pop would otherwise ask whether it lives.
+        let (strata, sizes, wealth) = (
+            pops.stratum_column(),
+            pops.size_column(),
+            pops.wealth_column(),
+        );
         for &row in rows {
             let province = ProvinceId::new(row, 0);
             for &id in pops.by_home(province) {
-                let stratum = pops.get_stratum(id).ok_or_else(dead)?;
+                let at = id.index() as usize;
                 found.pops.push(id);
-                found.stratum.push(stratum as usize % STRATA);
-                found.size.push(pops.get_size(id).ok_or_else(dead)?);
-                found.wealth.push(pops.get_wealth(id).ok_or_else(dead)?);
+                found
+                    .stratum
+                    .push(*strata.get(at).ok_or_else(dead)? as usize % STRATA);
+                found.size.push(*sizes.get(at).ok_or_else(dead)?);
+                found.wealth.push(*wealth.get(at).ok_or_else(dead)?);
             }
             for &id in workplaces.by_province(province) {
                 let recipe = workplaces.get_recipe(id).ok_or_else(dead)?;

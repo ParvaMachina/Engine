@@ -115,6 +115,9 @@ pub fn portions_at(values: &[Fx], rate: Fx) -> Result<Portions, Error> {
 /// The rates are not negative.
 fn portions_by(values: &[Fx], rate: impl Fn(usize) -> Fx) -> Result<Portions, Error> {
     let scale = i128::from(SCALE);
+    // A division of 64 bits is much cheaper than one of 128, and the usual
+    // products fit.
+    let narrow = SCALE.unsigned_abs();
     let mut parts = Vec::with_capacity(values.len());
     let mut remainders = Vec::with_capacity(values.len());
     let mut exact = 0i128;
@@ -122,20 +125,34 @@ fn portions_by(values: &[Fx], rate: impl Fn(usize) -> Fx) -> Result<Portions, Er
     for (at, value) in values.iter().enumerate() {
         non_negative("value", at, *value)?;
         // Scale 10^8; both factors fit in 63 bits, so the product fits.
-        let product = i128::from(value.raw()) * i128::from(rate(at).raw());
+        let rate = rate(at);
+        let product = i128::from(value.raw()) * i128::from(rate.raw());
         exact = exact.checked_add(product).ok_or(Error::Overflow)?;
-        whole += product / scale;
-        parts.push(product / scale);
-        remainders.push((product % scale, at));
+        // Neither factor is negative.
+        let small = value
+            .raw()
+            .unsigned_abs()
+            .checked_mul(rate.raw().unsigned_abs());
+        let (part, remainder) = small.map_or_else(
+            || (product / scale, product % scale),
+            |product| (i128::from(product / narrow), i128::from(product % narrow)),
+        );
+        whole += part;
+        parts.push(part);
+        remainders.push((remainder, at));
     }
-    let total = exact / scale;
+    let total =
+        u64::try_from(exact).map_or_else(|_| exact / scale, |exact| i128::from(exact / narrow));
     // Fewer units are left than there are parts with a remainder.
     let left = usize::try_from(total - whole).map_err(|_| Error::Overflow)?;
-    if left > 0 {
-        remainders.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, at) in remainders.into_iter().take(left) {
-            parts[at] += 1;
-        }
+    let left = left.min(remainders.len());
+    // Which parts get a unit matters, not the order they get it in, so the
+    // rest need not be sorted.
+    if left > 0 && left < remainders.len() {
+        remainders.select_nth_unstable_by(left - 1, |a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
+    for &(_, at) in &remainders[..left] {
+        parts[at] += 1;
     }
     Ok(Portions {
         parts: parts.into_iter().map(fit).collect::<Result<_, _>>()?,
