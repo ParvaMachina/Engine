@@ -24,8 +24,9 @@ const HASH: u64 = 0x6c33_a200_5df8_3533;
 /// (scale 10^4): 3867192.
 const POPULATION_RAW: i64 = 38_671_920_000;
 /// The world hash one year (365 ticks) after the save, in this build. M3b's was
-/// `0x79aa43399f8319eb`; the economy of M4a moved it.
-const CONTINUED_HASH: &str = "0x6480163469b1d28e";
+/// `0x79aa43399f8319eb`; the economy of M4a moved it, first with its tables
+/// (`0x6480163469b1d28e`), then with its cycle.
+const CONTINUED_HASH: &str = "0x6370a8402c266e5c";
 
 #[test]
 fn the_save_of_m3b_holds_its_state_and_pending_ai_orders() {

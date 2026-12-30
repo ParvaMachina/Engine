@@ -745,10 +745,6 @@ fn a_province_an_army_stands_in_is_known_as_it_is() {
         .table::<CountryTable>()
         .and_then(|countries| countries.get_capital(far.country))
         .expect("a capital");
-    let people = start
-        .table::<ProvinceTable>()
-        .and_then(|provinces| provinces.get_population(far.capital))
-        .expect("a population");
     let script = Script(vec![
         (THERE, Deed::Post(army, far.capital)),
         (OFF, Deed::SetOut(army, home)),
@@ -758,6 +754,11 @@ fn a_province_an_army_stands_in_is_known_as_it_is() {
 
     sim.run_until(THERE + 1).expect("the run");
     let snapshot = sim.snapshot();
+    // The people are born and die with the turns of their market.
+    let people = snapshot
+        .table::<ProvinceTable>()
+        .and_then(|provinces| provinces.get_population(far.capital))
+        .expect("a population");
     let there = of_capital(&snapshot, far, far.country);
     assert_eq!(there.owner_age, Some(0));
     assert_eq!(there.population, Some(people));

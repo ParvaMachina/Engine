@@ -8,9 +8,11 @@
 //! - `march` (daily): armies walk their routes, a leg at a time;
 //! - `combat` (daily): armies of countries at war that stand in one province fight;
 //! - `siege` (daily): an army standing in an enemy or ownerless province takes it;
-//! - `economy` (monthly, staggered by country): taxes, upkeep paid to the people
-//!   of the capital (of the whole country when nobody lives there), stability,
-//!   growth;
+//! - `economy` (monthly, staggered by country): upkeep paid to the people of the
+//!   capital (of the whole country when nobody lives there), what the country
+//!   spends at its markets, stability, growth; without the `market` feature also
+//!   the taxes, on development (with it they are levied on what people earn, in
+//!   the `market` system);
 //! - `summaries` (daily, exclusive): the army strength of every country and the
 //!   garrison and population of every province, columns that news of them can
 //!   carry.
@@ -30,8 +32,9 @@ use parva_sim::{
 use super::commands::start_leg;
 use super::content::{Runtime, TAX_EFFICIENCY, runtime_of};
 use super::diplomacy::shift_opinion;
+use super::econ;
 use super::econ::tables::CohortTable;
-use super::econ::{GOLD, TAX, UPKEEP, pay_wages};
+use super::econ::{GOLD, MARKET, TAX, UPKEEP, pay_wages};
 use super::map::MapRoutes;
 use super::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::WorldData;
@@ -419,9 +422,11 @@ impl Effect for Settle {
         // to the country's other people when the capital stands empty.
         let cell = CountryTable::treasury_cell(self.country);
         let mut books = Batch::new();
-        books
-            .take_external(GOLD, self.income, TAX)
-            .give(cell, self.income, TAX);
+        if self.income != Fx::ZERO {
+            books
+                .take_external(GOLD, self.income, TAX)
+                .give(cell, self.income, TAX);
+        }
         pay_wages(
             &mut books,
             ctx.table::<CohortTable>()?,
@@ -433,6 +438,7 @@ impl Effect for Settle {
         )
         .map_err(|error| SystemError::Failed(format!("upkeep: {error}")))?;
         ledger::post_batch(ctx, &books)?;
+        econ::spend(ctx, self.country, &owned)?;
 
         let countries = ctx.table_mut::<CountryTable>()?;
         let treasury = countries.get_treasury(self.country).unwrap_or_default();
@@ -466,8 +472,8 @@ impl Effect for Settle {
     }
 }
 
-/// Monthly, spread over the month by country: works out each country's income,
-/// upkeep and where its stability is heading.
+/// Monthly, spread over the month by country: works out each country's upkeep,
+/// where its stability is heading and, without the market, its income.
 ///
 /// The tax efficiency is the sandbox's modifier key: the content's modifiers add
 /// to it, and [`tax_efficiency`] itemises it for the interface.
@@ -476,7 +482,6 @@ pub fn economy(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
     let countries = ctx.table::<CountryTable>()?;
     let provinces = ctx.table::<ProvinceTable>()?;
     let armies = ctx.table::<ArmyTable>()?;
-    let data = WorldData(ctx);
     for id in countries.ids() {
         if !ctx.owns(u64::from(id.index())) {
             continue;
@@ -484,17 +489,19 @@ pub fn economy(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
         let Some(country) = countries.get(id) else {
             continue;
         };
-        let mut scopes = vec![None; runtime.actor_scope + 1];
-        scopes[runtime.actor_scope] = Some(id.index());
-        let rules_ctx = Ctx::new(&data, &scopes);
-        let efficiency = efficiency_total(runtime, id, &rules_ctx)?;
-        let tax_base: Fx = provinces
-            .by_owner(id)
-            .iter()
-            .filter_map(|province| provinces.get_development(*province))
-            .sum();
-        let income =
-            tax_base * country.tax_rate * (Fx::ONE + efficiency).max(Fx::ZERO) * MONTHLY_TAX_FACTOR;
+        // With the market the taxes are levied on what people earn, by the
+        // `market` system.
+        let income = if MARKET {
+            Fx::ZERO
+        } else {
+            let efficiency = efficiency_of(ctx, runtime, id)?;
+            let tax_base: Fx = provinces
+                .by_owner(id)
+                .iter()
+                .filter_map(|province| provinces.get_development(*province))
+                .sum();
+            tax_base * country.tax_rate * (Fx::ONE + efficiency).max(Fx::ZERO) * MONTHLY_TAX_FACTOR
+        };
         let strength: Fx = armies
             .by_owner(id)
             .iter()
@@ -523,14 +530,18 @@ pub fn economy(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemEr
     Ok(())
 }
 
-/// The tax efficiency of `country` with the caps of the key, as the economy
-/// needs it: the number alone. It fails only on a bug in the content module (a key
-/// the schema does not declare for countries).
-fn efficiency_total(
+/// The tax efficiency of `country` with the caps of the key, as the taxes need
+/// it: the number alone. It fails only on a bug in the content module (a key the
+/// schema does not declare for countries).
+pub(super) fn efficiency_of(
+    ctx: &DecideCtx<'_>,
     runtime: &Runtime,
     country: CountryId,
-    rules_ctx: &Ctx<'_>,
 ) -> Result<Fx, SystemError> {
+    let data = WorldData(ctx);
+    let mut scopes = vec![None; runtime.actor_scope + 1];
+    scopes[runtime.actor_scope] = Some(country.index());
+    let rules_ctx = Ctx::new(&data, &scopes);
     runtime
         .modifiers
         .total_in(
@@ -539,7 +550,7 @@ fn efficiency_total(
             TAX_EFFICIENCY,
             Fx::ZERO,
             runtime.actor_scope,
-            rules_ctx,
+            &rules_ctx,
         )
         .map_err(efficiency_error)
 }

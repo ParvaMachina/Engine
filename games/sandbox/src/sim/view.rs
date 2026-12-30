@@ -10,6 +10,7 @@ use parva_sim::{
 };
 
 use super::calendar::date_of;
+use super::econ::tables::{MarketGoodTable, MarketTable};
 use super::resources::Resources;
 use super::tables::{CountryTable, ProvinceTable};
 
@@ -108,6 +109,14 @@ impl<V: View + Resources + ?Sized> DataSource for WorldData<'_, V> {
                 .0
                 .table::<ProvinceTable>()
                 .map(|table| slots(table.ids(), limit)),
+            "market" => self
+                .0
+                .table::<MarketTable>()
+                .map(|table| slots(table.ids(), limit)),
+            "market_good" => self
+                .0
+                .table::<MarketGoodTable>()
+                .map(|table| slots(table.ids(), limit)),
             _ => return Vec::new(),
         }
         .unwrap_or_default()
@@ -148,6 +157,31 @@ impl<V: View + Resources + ?Sized> DataSource for WorldData<'_, V> {
                     "enemy" => table.enemy_column().get(row).map(|id| row_of(*id)),
                     "truce_until" => table.truce_until_column().get(row).map(|v| number(*v)),
                     "army_strength" => table.army_strength_column().get(row).map(|v| Value::Fx(*v)),
+                    _ => None,
+                }
+            }
+            "market" => {
+                let table = self.0.table::<MarketTable>().ok()?;
+                match column.column {
+                    "region" => table
+                        .region_column()
+                        .get(row)
+                        .map(|v| number(u64::from(*v))),
+                    "cash" => table.cash_column().get(row).map(|v| Value::Fx(*v)),
+                    _ => None,
+                }
+            }
+            "market_good" => {
+                let table = self.0.table::<MarketGoodTable>().ok()?;
+                match column.column {
+                    "market" => table.market_column().get(row).map(|id| row_of(*id)),
+                    "good" => table.good_column().get(row).map(|v| number(u64::from(*v))),
+                    "stock" => table.stock_column().get(row).map(|v| Value::Fx(*v)),
+                    "price" => table.price_column().get(row).map(|v| Value::Fx(*v)),
+                    "price_before" => table.price_before_column().get(row).map(|v| Value::Fx(*v)),
+                    "supply" => table.supply_column().get(row).map(|v| Value::Fx(*v)),
+                    "demand" => table.demand_column().get(row).map(|v| Value::Fx(*v)),
+                    "traded" => table.traded_column().get(row).map(|v| Value::Fx(*v)),
                     _ => None,
                 }
             }

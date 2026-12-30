@@ -9,10 +9,27 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["client"]
+default = ["client", "economy"]
 # Headless configuration marker. The simulation module and the command line are always
 # built, so `--no-default-features` is the headless build; `sim` names it explicitly.
 sim = []
+# The modules of the economy (ADR-024). A build leaves a module out by not naming
+# it; what needs it goes with it: `trade` needs `market`, which needs
+# `production`. `economy` is all of them, which is the game and its golden hashes:
+# a headless build of it is `--no-default-features --features economy`. A save of
+# a build that leaves one out is refused by a build that has it.
+economy = ["population", "production", "market", "trade"]
+population = ["parva_econ/population"]
+# `employ`, the allocation of work, is part of `parva_econ/population`.
+production = ["parva_econ/population", "parva_econ/recipe", "parva_econ/share"]
+market = [
+    "production",
+    "parva_econ/basket",
+    "parva_econ/market",
+    "parva_econ/price",
+    "parva_econ/tax",
+]
+trade = ["market"]
 # The build `cargo xtask package` makes: the game reads its files beside the executable.
 packaged = []
 # Windowed client; pulls in every presentation crate.
@@ -29,9 +46,16 @@ client = [
     "dep:tracing-subscriber",
 ]
 
+# The golden hashes are those of the game with all of its economy: a run that
+# names the target without it is an error, not a run of no tests.
+[[test]]
+name = "golden"
+required-features = ["economy"]
+
 [dependencies]
 parva_ai.workspace = true
 parva_det.workspace = true
+parva_econ.workspace = true
 parva_table_derive.workspace = true
 parva_sim.workspace = true
 parva_rules.workspace = true

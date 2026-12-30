@@ -59,8 +59,17 @@ cargo xtask check-headless -p sandbox
 ```
 
 ```bash
-cargo test --release -p sandbox --no-default-features --test golden
+cargo test --release -p sandbox --no-default-features --features economy --test golden
 ```
+
+The `features` CI job leaves each module of the sandbox's economy out in turn (`population`, `production`, `market`, `trade`, with what needs it), and for each set of features runs:
+
+```bash
+cargo clippy -p sandbox --no-default-features --features sim,population,production -- -D warnings
+cargo run -p sandbox --no-default-features --features sim,population,production -- run --headless --years 1 --seed 1
+```
+
+It also checks that the build with the whole economy refuses the saves those builds write.
 
 ```bash
 cargo run --release -p sandbox -- --smoke-offscreen --frames 240

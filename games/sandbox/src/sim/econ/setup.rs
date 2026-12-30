@@ -2,9 +2,9 @@
 //! the markets, cohorts and workplaces made of them and of the provinces, for a
 //! new game and for a save of before the economy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use parva_content::ContentDb;
+use parva_content::{ContentDb, Definition};
 use parva_det::Fx;
 use parva_sim::ledger::apportion;
 use parva_sim::{Table, World};
@@ -13,11 +13,10 @@ use super::tables::{
     Cohort, CohortTable, Market, MarketGood, MarketGoodTable, MarketId, MarketTable, Workplace,
     WorkplaceTable,
 };
-use super::{books, tables::MarketGoodFrameTable};
-use crate::sim::KIND_LAND;
+use super::{HEADS_PER_LOT, books, markets, tables::MarketGoodFrameTable};
 use crate::sim::content::{
-    ContentSetupError, GoodDef, KIND_GOOD, KIND_RECIPE, KIND_STRATUM, Placement, RecipeDef,
-    StratumDef,
+    ContentSetupError, GoodDef, GoodQuantity, KIND_GOOD, KIND_RECIPE, KIND_STRATUM, Placement,
+    RecipeDef, StratumDef,
 };
 use crate::sim::map::baked_map;
 use crate::sim::setup::SetupError;
@@ -34,23 +33,37 @@ const WHOLE_PERMILLE: u32 = 1000;
 
 /// A good as a new market starts with it.
 #[derive(Clone, Copy, Debug)]
-struct GoodStart {
-    price: Fx,
-    stock: Fx,
+pub struct GoodStart {
+    /// The base price: what a new market sets and what the price rule starts
+    /// from.
+    pub price: Fx,
+    /// Units a new market holds.
+    pub stock: Fx,
 }
 
-/// A recipe as the setup of workplaces reads it.
-#[derive(Clone, Copy, Debug)]
-struct RecipeStart {
-    placement: Placement,
-    posts_per_development: Fx,
+/// A recipe: what a lot of workers uses and makes in a month, and where its
+/// workplaces stand.
+#[derive(Clone, Debug)]
+pub struct RecipeStart {
+    /// Where its workplaces stand.
+    pub placement: Placement,
+    /// Room for workers per point of development, in thousands.
+    pub posts_per_development: Fx,
+    /// Used, as `(good index, units)`.
+    pub inputs: Vec<(u32, Fx)>,
+    /// Made, as `(good index, units)`.
+    pub outputs: Vec<(u32, Fx)>,
 }
 
-/// A stratum as the setup of cohorts reads it.
-#[derive(Clone, Copy, Debug)]
-struct StratumStart {
-    share: Fx,
-    wealth: Fx,
+/// A stratum: what its people are and ask for.
+#[derive(Clone, Debug)]
+pub struct StratumStart {
+    /// Its share of a province's population.
+    pub share: Fx,
+    /// Gold a lot of its people hold at the start.
+    pub wealth: Fx,
+    /// What a lot of its people ask for in a month, as `(good index, units)`.
+    pub needs: Vec<(u32, Fx)>,
 }
 
 /// The goods, recipes and strata of the content, each by its content index.
@@ -66,11 +79,11 @@ fn permille(value: u32) -> Fx {
 }
 
 /// The definitions of `kind`, parsed, in content order.
-fn parsed<T: serde::de::DeserializeOwned>(
-    db: &ContentDb,
+fn parsed<'a, T: serde::de::DeserializeOwned>(
+    db: &'a ContentDb,
     kind: &'static str,
     most: usize,
-) -> Result<Vec<(String, T)>, ContentSetupError> {
+) -> Result<Vec<(&'a Definition, T)>, ContentSetupError> {
     let table = db.kind(kind).ok_or(ContentSetupError::MissingKind(kind))?;
     let mut found = Vec::with_capacity(table.len());
     for definition in table.iter() {
@@ -84,12 +97,35 @@ fn parsed<T: serde::de::DeserializeOwned>(
         }
         let value = definition
             .parse()
-            .map_err(|source| ContentSetupError::Parse {
-                kind,
-                id: id.clone(),
-                source,
-            })?;
-        found.push((id, value));
+            .map_err(|source| ContentSetupError::Parse { kind, id, source })?;
+        found.push((definition, value));
+    }
+    Ok(found)
+}
+
+/// The goods a definition lists under `field`, by their content index; each
+/// good may be named once.
+fn quantities(
+    definition: &Definition,
+    kind: &'static str,
+    field: &str,
+    listed: &[GoodQuantity],
+) -> Result<Vec<(u32, Fx)>, ContentSetupError> {
+    let refused = |reason: String| ContentSetupError::Economy {
+        kind,
+        id: definition.id().to_owned(),
+        reason,
+    };
+    let mut found: Vec<(u32, Fx)> = Vec::with_capacity(listed.len());
+    for (at, quantity) in listed.iter().enumerate() {
+        let good = definition
+            .reference(&format!("/{field}/{at}/good"))
+            .ok_or_else(|| refused(format!("`{field}` {at} names no good")))?
+            .index;
+        if found.iter().any(|(other, _)| *other == good) {
+            return Err(refused(format!("`{field}` names a good twice")));
+        }
+        found.push((good, permille(quantity.amount_permille)));
     }
     Ok(found)
 }
@@ -100,7 +136,8 @@ impl Definitions {
     /// # Errors
     ///
     /// A definition that does not parse, more definitions than the sandbox
-    /// takes, or strata whose shares do not add up to the whole.
+    /// takes, a list that names a good twice or strata whose shares do not add
+    /// up to the whole.
     pub fn read(db: &ContentDb) -> Result<Definitions, ContentSetupError> {
         let goods = parsed::<GoodDef>(db, KIND_GOOD, MAX_GOODS)?;
         let recipes = parsed::<RecipeDef>(db, KIND_RECIPE, MAX_RECIPES)?;
@@ -115,12 +152,33 @@ impl Definitions {
         if total != u64::from(WHOLE_PERMILLE) {
             return Err(ContentSetupError::Economy {
                 kind: KIND_STRATUM,
-                id: last.clone(),
+                id: last.id().to_owned(),
                 reason: format!(
                     "the `share_permille` of the strata add up to {total}, not {WHOLE_PERMILLE}"
                 ),
             });
         }
+        let recipes = recipes
+            .iter()
+            .map(|(definition, recipe)| {
+                Ok(RecipeStart {
+                    placement: recipe.placement,
+                    posts_per_development: permille(recipe.posts_permille_per_development),
+                    inputs: quantities(definition, KIND_RECIPE, "inputs", &recipe.inputs)?,
+                    outputs: quantities(definition, KIND_RECIPE, "outputs", &recipe.outputs)?,
+                })
+            })
+            .collect::<Result<_, ContentSetupError>>()?;
+        let strata = strata
+            .iter()
+            .map(|(definition, stratum)| {
+                Ok(StratumStart {
+                    share: permille(stratum.share_permille),
+                    wealth: permille(stratum.opening_wealth_permille),
+                    needs: quantities(definition, KIND_STRATUM, "needs", &stratum.needs)?,
+                })
+            })
+            .collect::<Result<_, ContentSetupError>>()?;
         Ok(Definitions {
             goods: goods
                 .iter()
@@ -129,21 +187,24 @@ impl Definitions {
                     stock: Fx::from_int(i64::from(good.opening_stock)),
                 })
                 .collect(),
-            recipes: recipes
-                .iter()
-                .map(|(_, recipe)| RecipeStart {
-                    placement: recipe.placement,
-                    posts_per_development: permille(recipe.posts_permille_per_development),
-                })
-                .collect(),
-            strata: strata
-                .iter()
-                .map(|(_, stratum)| StratumStart {
-                    share: permille(stratum.share_permille),
-                    wealth: permille(stratum.opening_wealth_permille),
-                })
-                .collect(),
+            recipes,
+            strata,
         })
+    }
+
+    /// The goods, by content index.
+    pub fn goods(&self) -> &[GoodStart] {
+        &self.goods
+    }
+
+    /// The recipes, by content index.
+    pub fn recipes(&self) -> &[RecipeStart] {
+        &self.recipes
+    }
+
+    /// The strata, by content index.
+    pub fn strata(&self) -> &[StratumStart] {
+        &self.strata
     }
 }
 
@@ -163,29 +224,31 @@ struct Homes {
 }
 
 fn homes(world: &World) -> Result<Homes, SetupError> {
-    let map = baked_map()?;
-    let geography = map.geography();
     let provinces = world
         .table::<ProvinceTable>()
         .ok_or(SetupError::MissingTable("province"))?;
-    let mut markets: BTreeMap<u16, Vec<Home>> = BTreeMap::new();
-    let mut outside = Vec::new();
-    for (row, info) in (0u32..).zip(map.graph().provinces()) {
+    let home = |row: u32| {
         let id = ProvinceId::new(row, 0);
-        let home = Home {
+        Home {
             row,
             population: provinces.get_population(id).unwrap_or_default(),
             development: provinces.get_development(id).unwrap_or_default(),
-        };
-        let region = geography.region_of(info.id);
-        match region {
-            Some(region) if provinces.get_kind(id) == Some(KIND_LAND) => {
-                markets.entry(region.0).or_default().push(home);
-            }
-            _ if home.population > Fx::ZERO => outside.push(home),
-            _ => {}
         }
-    }
+    };
+    let mut in_a_market = BTreeSet::new();
+    let markets = markets::regions()?
+        .into_iter()
+        .map(|(region, rows)| {
+            in_a_market.extend(rows.iter().copied());
+            (region, rows.into_iter().map(home).collect())
+        })
+        .collect();
+    let outside = (0u32..)
+        .zip(baked_map()?.graph().provinces())
+        .filter(|(row, _)| !in_a_market.contains(row))
+        .map(|(row, _)| home(row))
+        .filter(|home| home.population > Fx::ZERO)
+        .collect();
     Ok(Homes { markets, outside })
 }
 
@@ -222,7 +285,7 @@ fn add_cohorts(
                 home: ProvinceId::new(home.row, 0),
                 stratum: index,
                 size,
-                wealth: size * stratum.wealth,
+                wealth: size * stratum.wealth / HEADS_PER_LOT,
                 needs_met: Fx::ONE,
                 employed: Fx::ZERO,
             })

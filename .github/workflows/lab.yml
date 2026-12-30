@@ -36,7 +36,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: Build the sandbox
         run: |
-          cargo build --release -p sandbox --no-default-features
+          cargo build --release -p sandbox --no-default-features --features economy
       # The metrics of the nightly experiment on 4 seeds of 5 years. Its expectations are written
       # for year 150, so a broken one only warns here: it is the nightly run that judges the
       # balance. The one on the mean stability is left out, which at year 5 is still below its
@@ -100,7 +100,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: Build the sandbox
         run: |
-          cargo build --release -p sandbox --no-default-features
+          cargo build --release -p sandbox --no-default-features --features economy
       # `lab report` exits with an error on a broken expectation or a failed seed.
       - name: Balance experiment
         run: |

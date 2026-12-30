@@ -1,5 +1,6 @@
-// What the workplaces make. Amounts are what a thousand workers use and make in a
-// month, in thousandths of a unit. A recipe of `every_province` has a workplace
+// What the workplaces make. Amounts are what a million workers use and make in a
+// month, in thousandths of a unit, in a province of no development (each point of
+// development adds a fiftieth). A recipe of `every_province` has a workplace
 // in every land province; the `rotating` ones take turns over the provinces of a
 // market, one to a province. A province has room for
 // `posts_permille_per_development` thousandths of a thousand workers per point
@@ -9,16 +10,16 @@
     { "kind": "recipe", "id": "grain_farm",
       "data": {
         "name": "recipe.grain_farm.name",
-        "outputs": [{ "good": "grain", "amount_permille": 2000 }],
+        "outputs": [{ "good": "grain", "amount_permille": 2500 }],
         "placement": "every_province",
-        "posts_permille_per_development": 30000,
+        "posts_permille_per_development": 9000000,
       } },
     { "kind": "recipe", "id": "logging_camp",
       "data": {
         "name": "recipe.logging_camp.name",
-        "outputs": [{ "good": "timber", "amount_permille": 1000 }],
+        "outputs": [{ "good": "timber", "amount_permille": 2500 }],
         "placement": "rotating",
-        "posts_permille_per_development": 10000,
+        "posts_permille_per_development": 3000000,
       } },
     { "kind": "recipe", "id": "iron_mine",
       "data": {
@@ -26,7 +27,7 @@
         "inputs": [{ "good": "timber", "amount_permille": 200 }],
         "outputs": [{ "good": "iron", "amount_permille": 500 }],
         "placement": "rotating",
-        "posts_permille_per_development": 10000,
+        "posts_permille_per_development": 3000000,
       } },
     { "kind": "recipe", "id": "smithy",
       "data": {
@@ -35,23 +36,23 @@
           { "good": "iron", "amount_permille": 500 },
           { "good": "timber", "amount_permille": 300 },
         ],
-        "outputs": [{ "good": "tools", "amount_permille": 400 }],
+        "outputs": [{ "good": "tools", "amount_permille": 800 }],
         "placement": "rotating",
-        "posts_permille_per_development": 8000,
+        "posts_permille_per_development": 3000000,
       } },
     { "kind": "recipe", "id": "weaving_shed",
       "data": {
         "name": "recipe.weaving_shed.name",
-        "outputs": [{ "good": "cloth", "amount_permille": 800 }],
+        "outputs": [{ "good": "cloth", "amount_permille": 6000 }],
         "placement": "rotating",
-        "posts_permille_per_development": 10000,
+        "posts_permille_per_development": 3000000,
       } },
     { "kind": "recipe", "id": "vineyard",
       "data": {
         "name": "recipe.vineyard.name",
-        "outputs": [{ "good": "wine", "amount_permille": 600 }],
+        "outputs": [{ "good": "wine", "amount_permille": 1200 }],
         "placement": "rotating",
-        "posts_permille_per_development": 10000,
+        "posts_permille_per_development": 3000000,
       } },
   ],
 }

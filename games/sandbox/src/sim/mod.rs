@@ -2,6 +2,9 @@
 //! events, construction, diplomacy, the economy, the save migration and the game
 //! that ties them to the engine's command line.
 //!
+//! The economy is [`econ`]: what is made, bought, paid and levied, market by
+//! market, once a quarter.
+//!
 //! [`SandboxGame`] implements [`parva_cli::Game`], so the same code runs under
 //! `sandbox run --headless`, in the tests, and (later) in the windowed client.
 //! [`assemble`] is the one place a simulation is put together; a test that needs
@@ -20,14 +23,15 @@ use parva_cli::game::{SetupFinding, set_content_ids};
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::Fx;
+use parva_rules::ExplainNode;
 use parva_rules::event::EventRuntime;
 use parva_save::{MigrationStep, SaveError, TableRegistry};
 use parva_sim::ledger::{self, LedgerExternalTable, LedgerLineTable};
 use parva_sim::{
     Access, ContentSwap, CooldownTable, EventHistoryTable, FRAME_COUNT, GroupMemberTable,
-    GroupTable, PendingChoiceTable, ProcessTable, Schedule, Sim, SimBuilder, SimConfig, SystemSpec,
-    TemplateOriginTable, World, cooldown_sweep, ensure_frames, history_systems, knowledge_system,
-    register_processes,
+    GroupTable, PendingChoiceTable, ProcessTable, Schedule, Sim, SimBuilder, SimConfig, Snapshot,
+    SystemSpec, TemplateOriginTable, World, cooldown_sweep, ensure_frames, history_systems,
+    knowledge_system, register_processes,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -50,6 +54,7 @@ pub mod tables;
 pub mod view;
 
 use content::Runtime;
+use econ::markets::MarketMap;
 use econ::setup::Definitions;
 use econ::tables::{
     CohortTable, MarketGoodFrameTable, MarketGoodTable, MarketTable, WorkplaceTable,
@@ -340,7 +345,9 @@ fn save_tables(
         .register::<WorkplaceTable>()?
         .register::<MarketGoodFrameTable>()?
         .register::<LedgerExternalTable>()?
-        .register::<LedgerLineTable>()?
+        .register::<LedgerLineTable>()?;
+    econ::register_markers(&mut registry)?;
+    registry
         .declare_row_refs(&parva_ai::row_ref_columns())?
         .declare_row_refs(&ledger::row_ref_columns())?
         .set_save_schema(migration::SAVE_SCHEMA)?
@@ -438,7 +445,9 @@ fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), Bo
                     .write::<CountryTable>()
                     .write::<ProvinceTable>()
                     .write::<ArmyTable>()
-                    .write::<CohortTable>(),
+                    .write::<CohortTable>()
+                    .write::<MarketTable>()
+                    .resource::<MarketMap>(),
             ),
             systems::economy,
         ))?
@@ -459,6 +468,8 @@ fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), Bo
                 .write::<OpinionTable>(),
             diplomacy::drift,
         ))?;
+    // After `economy`, whose postings its turn counts on.
+    econ::add_systems(builder)?;
     events.install(builder)?;
     builder
         .add_system(SystemSpec::decide_each::<CountryTable>(
@@ -595,6 +606,16 @@ impl Game for SandboxGame {
 
     fn map_fingerprint(&self) -> [u8; 32] {
         map::map_fingerprint()
+    }
+
+    fn derivation(
+        &self,
+        snapshot: &Snapshot,
+        table: &str,
+        column: &str,
+        row: u32,
+    ) -> Option<ExplainNode> {
+        econ::derivation(snapshot, table, column, row)
     }
 
     fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {

@@ -54,6 +54,15 @@
 //! cohorts. That moved every value below, on purpose. The values until then,
 //! after a hundred years: seed 1 `0xadb5_49b0_2d76_901d`, seed 2
 //! `0xb9eb_8f36_85da_58b4`.
+//!
+//! **M4a, phase 10:** every market runs its cycle once a quarter (ADR-023,
+//! ADR-024): work and production, consumption, pay, a tax on what is earned,
+//! births, deaths and moves, the step of the prices and trade between markets.
+//! A country no longer collects taxes on development and spends a share of its
+//! treasury at its markets, and the content of goods, recipes and strata
+//! changed with the price modifiers. That moved every value below, on purpose.
+//! The values until then, after a hundred years: seed 1
+//! `0xd6cf_cbf4_f287_75ec`, seed 2 `0x065d_97d4_83e1_db99`.
 
 mod common;
 
@@ -63,26 +72,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0xd6cf_cbf4_f287_75ec;
+const GOLDEN_SEED_1: u64 = 0xb569_d5b0_084f_4e96;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0x065d_97d4_83e1_db99;
+const GOLDEN_SEED_2: u64 = 0xa043_395d_2400_3397;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0xa14a_cae6_4688_157e),
-    (10, 0x2d7c_7f75_0f01_34e0),
-    (50, 0x70c9_f7d7_496c_21a1),
-    (100, 0xd6cf_cbf4_f287_75ec),
+    (1, 0x9084_5d77_6e3a_e54c),
+    (10, 0xbaad_e42b_f889_1f59),
+    (50, 0xb15b_44af_fcf1_facc),
+    (100, 0xb569_d5b0_084f_4e96),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x8413_6694_21ef_de06),
-    (10, 0xa10b_4e2e_3a3a_9254),
-    (50, 0x8076_edeb_80d1_ecac),
-    (100, 0x065d_97d4_83e1_db99),
+    (1, 0x1f38_29a0_cc9a_68ad),
+    (10, 0x7695_d392_b6b7_7ca9),
+    (50, 0x3d45_813c_e3a5_bc86),
+    (100, 0xa043_395d_2400_3397),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {

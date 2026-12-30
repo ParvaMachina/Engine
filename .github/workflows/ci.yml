@@ -96,6 +96,49 @@ jobs:
         run: |
           cargo test --all-targets --no-fail-fast
 
+  # The sandbox with each module of its economy left out in turn (ADR-024), and
+  # with what needs it: it builds without a warning and runs a year. A save of
+  # such a build is refused by the build with the whole economy.
+  features:
+    name: features
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          components: clippy
+      - name: Build and run a year with each module left out
+        run: |
+          set -eu
+          for features in \
+            sim,production,market,trade \
+            sim,population \
+            sim,population,production \
+            sim,population,production,market
+          do
+            echo "::group::$features"
+            cargo clippy -p sandbox --no-default-features --features "$features" -- -D warnings
+            cargo run -q -p sandbox --no-default-features --features "$features" -- \
+              run --headless --years 1 --seed 1 --save-out "$RUNNER_TEMP/$features.prvs"
+            echo "::endgroup::"
+          done
+      - name: The whole game refuses their saves
+        run: |
+          set -eu
+          cargo build -q -p sandbox --no-default-features --features economy
+          for save in "$RUNNER_TEMP"/sim,*.prvs; do
+            status=0
+            result="$(target/debug/sandbox run --headless --from-save "$save" --ticks 1 --format json)" || status=$?
+            echo "$result"
+            [ "$status" != 0 ]
+            echo "$result" | jq -e '.error.code == "save.invalid"'
+          done
+
   # The sandbox simulation without any presentation crate, and the golden hashes
   # of its century-long run: the same world hash on every operating system
   # (ADR-010, ADR-022). The hash constants live in games/sandbox/tests/golden.rs.
@@ -121,7 +164,7 @@ jobs:
       # The debug build of the golden test runs in `test` and `test-os` already.
       - name: Golden hashes (release)
         run: |
-          cargo test --release -p sandbox --no-default-features --test golden
+          cargo test --release -p sandbox --no-default-features --features economy --test golden
       # The windowed client without a window: the whole frame loop drawn offscreen on a software
       # rasteriser (lavapipe), driven by a script that checks the map, the UI, a tax command, the
       # explanation tooltip and save and load. Linux only: the other runners have no software

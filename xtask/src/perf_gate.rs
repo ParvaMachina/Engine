@@ -373,6 +373,7 @@ fn build(target: &Path) -> Result<PathBuf, String> {
     command
         .args(["build", "--release", "--locked", "-p", GAME])
         .arg("--no-default-features")
+        .args(["--features", "economy"])
         .current_dir(workspace_root())
         .env("CARGO_TARGET_DIR", target);
     for (name, _) in std::env::vars_os() {

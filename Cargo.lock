@@ -3048,6 +3048,7 @@ dependencies = [
  "parva_content",
  "parva_det",
  "parva_devtools",
+ "parva_econ",
  "parva_gfx",
  "parva_host",
  "parva_l10n",

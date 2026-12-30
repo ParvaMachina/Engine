@@ -30,6 +30,8 @@ modifier-administrative_reform-name = Administrative reform
 modifier-builders_guild-name = Builders' guild
 modifier-orderly_works-name = Orderly works
 modifier-war_footing-name = War footing
+price_modifier-shortage-name = Shortage
+price_modifier-glut-name = Glut
 
 ## Goods
 good-grain-name = Grain

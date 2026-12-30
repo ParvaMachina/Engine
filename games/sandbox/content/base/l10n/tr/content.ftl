@@ -30,6 +30,8 @@ modifier-administrative_reform-name = İdari reform
 modifier-builders_guild-name = Yapı loncası
 modifier-orderly_works-name = Düzenli işler
 modifier-war_footing-name = Savaş düzeni
+price_modifier-shortage-name = Kıtlık
+price_modifier-glut-name = Bolluk
 
 ## Mallar
 good-grain-name = Tahıl

@@ -13,15 +13,15 @@ use parva_cli::{Game, SimStart};
 use parva_content::ContentDb;
 use parva_det::Fx;
 use parva_save::{Expect, Limits, SaveError, SaveIdentity, SaveOptions, encode_sim, load_save};
-use parva_sim::ledger::{self, Line};
-use parva_sim::{ROW_FAILED_NOTIFICATION, Sim, Table, World};
+use parva_sim::ledger::{self, Line, Reason};
+use parva_sim::{Party, ROW_FAILED_NOTIFICATION, Sim, Table, World};
 use sandbox::SandboxGame;
 use sandbox::sim::commands::{Build, issuer_of};
 use sandbox::sim::content::{KIND_GOOD, KIND_STRATUM};
 use sandbox::sim::econ::tables::{
     CohortTable, MarketGoodTable, MarketId, MarketTable, WorkplaceTable,
 };
-use sandbox::sim::econ::{self, CONSTRUCTION, EVENT, GOLD, PERSON, UPKEEP};
+use sandbox::sim::econ::{self, BORN, CONSTRUCTION, DIED, EVENT, GOLD, PERSON, UPKEEP};
 use sandbox::sim::tables::{CountryTable, ProvinceId, ProvinceTable};
 use sandbox::sim::{KIND_LAND, MAX_PROVINCE_POPULATION, MAX_TREASURY, assemble};
 
@@ -48,11 +48,6 @@ fn all_people(world: &World) -> Fx {
         .ids()
         .filter_map(|id| provinces.get_population(id))
         .sum()
-}
-
-fn all_wealth(world: &World) -> Fx {
-    let cohorts = world.table::<CohortTable>().expect("the cohorts");
-    cohorts.ids().filter_map(|id| cohorts.get_wealth(id)).sum()
 }
 
 #[test]
@@ -84,11 +79,22 @@ fn a_new_world_has_markets_and_every_person_in_a_cohort() {
     econ::books().check(world).expect("the books balance");
 }
 
+/// What the cohorts gained under `reason` in the postings the run kept.
+fn paid_to_cohorts(sim: &Sim, reason: Reason) -> Fx {
+    let log = sim.causality().expect("it is on");
+    assert_eq!(log.postings_dropped(), 0);
+    log.postings()
+        .filter(|record| record.reason == reason)
+        .filter(|record| matches!(record.party, Party::Cell(cell) if cell.table() == "cohort"))
+        .map(|record| record.delta)
+        .sum()
+}
+
 #[test]
 fn upkeep_and_construction_are_paid_to_the_people() {
     let db = base_db();
     let mut sim = new_sim(&db, SEED);
-    let before = all_wealth(sim.world());
+    sim.set_causality(Some(1_000_000));
     let ita = country(&sim.snapshot(), "ita");
     let capital = sim
         .world()
@@ -111,7 +117,8 @@ fn upkeep_and_construction_are_paid_to_the_people() {
     let (upkeep, construction) = (paid(UPKEEP), paid(CONSTRUCTION));
     assert!(upkeep < Fx::ZERO, "{upkeep}");
     assert!(construction <= Fx::from_int(-60), "{construction}");
-    assert_eq!(all_wealth(world) - before, Fx::ZERO - upkeep - construction);
+    let received = paid_to_cohorts(&sim, UPKEEP) + paid_to_cohorts(&sim, CONSTRUCTION);
+    assert_eq!(received, Fx::ZERO - upkeep - construction);
     econ::books().check(world).expect("the books balance");
 }
 
@@ -174,6 +181,7 @@ fn levy_layer() -> PathBuf {
 fn events_move_people_and_money_under_their_own_account() {
     let db = build_db(&[base_layer(), levy_layer()]);
     let mut sim = new_sim(&db, SEED);
+    // Births and deaths are under accounts of their own.
     let people = all_people(sim.world());
     // The recurring actions run on day 5 and their writes on the next one.
     sim.run_until(8).expect("the run");
@@ -182,7 +190,9 @@ fn events_move_people_and_money_under_their_own_account() {
     let count = i64::try_from(countries.len()).expect("few countries");
     let left = ledger::external(world, PERSON, EVENT);
     assert_eq!(left, Fx::from_int(20 * count));
-    assert_eq!(people - all_people(world), left);
+    // What came into the world is negative in its account.
+    let others = ledger::external(world, PERSON, BORN) + ledger::external(world, PERSON, DIED);
+    assert_eq!(people - all_people(world), left + others);
     for id in land(world) {
         assert_eq!(
             world
@@ -237,12 +247,12 @@ fn wages_of_an_empty_province_go_to_the_country_s_other_people() {
         .and_then(|countries| countries.get_capital(ita))
         .expect("a capital");
     assert_eq!(people_in(sim.world(), capital), Fx::ZERO);
-    let before = all_wealth(sim.world());
+    sim.set_causality(Some(4_000_000));
     sim.submit(issuer_of(ita), 1, Build { province: capital })
         .expect("Italy can pay");
     sim.run_until(45).expect("the run");
     let world = sim.world();
-    assert!(all_wealth(world) - before >= Fx::from_int(60));
+    assert!(paid_to_cohorts(&sim, CONSTRUCTION) >= Fx::from_int(60));
     assert_eq!(ledger::external(world, GOLD, UPKEEP), Fx::ZERO);
     assert_eq!(ledger::external(world, GOLD, CONSTRUCTION), Fx::ZERO);
     econ::books().check(world).expect("the books balance");
@@ -267,7 +277,15 @@ fn an_event_cannot_fill_an_account_up_to_what_it_holds() {
         let treasury = countries.get_treasury(id).expect("a treasury");
         assert!(treasury <= most, "{treasury}");
         let capital = countries.get_capital(id).expect("a capital");
-        assert_eq!(people_in(world, capital), MAX_PROVINCE_POPULATION);
+        // The event holds them at the ceiling; from there the cycle moves them:
+        // a few are born, and those with nothing to eat die or leave.
+        let people = people_in(world, capital);
+        assert!(
+            people >= MAX_PROVINCE_POPULATION / Fx::from_int(2),
+            "{people}"
+        );
+        let most_born = MAX_PROVINCE_POPULATION / Fx::from_int(100);
+        assert!(people <= MAX_PROVINCE_POPULATION + most_born, "{people}");
     }
     econ::books().check(world).expect("the books balance");
 }

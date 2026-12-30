@@ -38,13 +38,16 @@ const M1_HASH: u64 = 0x81b1_d755_8a76_294d;
 /// those of the economy (`0x36a7_5045_42ff_b596` before).
 const MIGRATED_HASH: u64 = 0xb475_c714_95fe_6028;
 /// The same world as the game resumes it: its economy made, its army summaries
-/// worked out and its frames filled, none of which a migration step can say.
-const RESUMED_HASH: u64 = 0xa41b_8356_48e0_f9ea;
+/// worked out and its frames filled, none of which a migration step can say. It
+/// moved with the content of the economy's cycle
+/// (`0xa41b_8356_48e0_f9ea` before).
+const RESUMED_HASH: u64 = 0x07ce_738c_618e_f1c4;
 /// The world hash after two more years of the migrated save. It moved with the
 /// system keys of M3b (`0xc98f_a750_a12c_db96` before), with its AI
 /// (`0xb65b_ae0b_58bf_9ab9` before) and with the economy of M4a
-/// (`0x47ed_c10b_3e3e_ad92` before).
-const CONTINUED_HASH: u64 = 0xc0c7_6568_985c_543e;
+/// (`0x47ed_c10b_3e3e_ad92` before its tables, `0xc0c7_6568_985c_543e` before
+/// its cycle).
+const CONTINUED_HASH: u64 = 0xe453_83c4_8574_ca3e;
 /// The stable hash of the ids and keys of the provinces of M1's map.
 const M1_PROVINCE_KEYS_HASH: u64 = 0x9280_7d17_4785_611e;
 
