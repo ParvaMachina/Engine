@@ -6,8 +6,8 @@
 //!   map's shortest path and walked a leg at a time by the `march` system;
 //! - [`DeclareWar`]: a country declares war on another, and the war ends by a
 //!   scheduled event;
-//! - [`Build`]: a country pays to develop one of its provinces, which takes
-//!   months (see [`super::construction`]);
+//! - [`Build`]: a country pays the people of one of its provinces to develop it,
+//!   which takes months (see [`super::construction`]);
 //! - [`SetController`]: a country is handed to a player, or back to the AI.
 //!
 //! An applied command tells the AI so ([`parva_ai::confirm`]): an order the AI
@@ -28,6 +28,7 @@
 //! for, so a save with orders waiting in its queue loads into changed content.
 
 use parva_det::Fx;
+use parva_sim::ledger::{self, Batch};
 use parva_sim::{
     ApplyCtx, ByteReader, CanonWriter, Command, CooldownTable, DecodeError, Denial, DenialValue,
     FieldKind, Issuer, PayloadLayout, PayloadSchema, PendingChoiceId, PendingChoiceTable,
@@ -39,6 +40,8 @@ use super::ai::{BUILD, DECLARE_WAR, LOWER_TAX, MARCH, RAISE_TAX, RETURN_HOME};
 use super::construction::{province_ref, under_way, work_per_day};
 use super::content::Runtime;
 use super::diplomacy::shift_opinion;
+use super::econ::tables::CohortTable;
+use super::econ::{CONSTRUCTION, pay_wages};
 use super::events::{EVENT_PEACE, encode_peace};
 use super::map::{Hop, MapRoutes};
 use super::resources::Resources;
@@ -556,8 +559,11 @@ impl Act for Build {
             return Err(denied("build.unowned"));
         };
         let rate = build_rate(&*ctx, owner)?;
-        // The only step that can still fail goes first, so a failure leaves the
-        // world as it was.
+        // The process goes first: it is the one step that can still be refused,
+        // so a refusal leaves the world as it was. The wages after it cannot
+        // fail: no head count is negative (a cohort has no overdraft), the
+        // treasury may go below zero, and no content write brings an account
+        // near what it holds. A failure there is a bug and halts the simulation.
         ctx.start_process(ProcessSpec::new(
             province_ref(self.province),
             PROCESS_BUILD,
@@ -565,10 +571,21 @@ impl Act for Build {
             rate,
         ))
         .map_err(|error| cannot_start(error.to_string()))?;
-        let countries = ctx.table_mut::<CountryTable>().map_err(table_denial)?;
-        if let Some(gold) = countries.get_treasury(owner) {
-            countries.set_treasury(owner, gold - BUILD_COST);
-        }
+        // The price goes to the people of the province that is being built on,
+        // or to the owner's other people when nobody lives there.
+        let provinces = ctx.table::<ProvinceTable>().map_err(table_denial)?;
+        let mut wages = Batch::new();
+        pay_wages(
+            &mut wages,
+            ctx.table::<CohortTable>().map_err(table_denial)?,
+            self.province,
+            provinces.by_owner(owner),
+            CountryTable::treasury_cell(owner),
+            BUILD_COST,
+            CONSTRUCTION,
+        )
+        .map_err(|error| cannot_start(error.to_string()))?;
+        ledger::post_batch(ctx, &wages).map_err(|error| cannot_start(error.to_string()))?;
         let target = Some(province_ref(self.province));
         confirm_order(ctx, owner, &[BUILD], target)
     }

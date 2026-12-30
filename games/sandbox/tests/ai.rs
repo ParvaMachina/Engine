@@ -768,10 +768,11 @@ fn a_province_an_army_stands_in_is_known_as_it_is() {
     let other = of_capital(&snapshot, far, far.taker);
     assert_eq!((other.population, other.besieger), (None, None));
 
-    // On the march it stands nowhere: what is not observed closes at once.
+    // On the march it stands nowhere: what is not observed closes at once. The
+    // people of the province are observed, and it has only just left them.
     sim.run_until(OFF + 1).expect("the run");
     let off = of_capital(&sim.snapshot(), far, far.country);
-    assert_eq!((off.population, off.besieger), (None, None));
+    assert_eq!((off.population, off.besieger), (Some(people), None));
 
     // Gone, the province is news again, as old as it takes to reach the capital.
     sim.run_until(HOME + 1).expect("the run");
@@ -807,7 +808,7 @@ fn capital_counting_layer() -> PathBuf {
 }
 
 /// `explain --actor` reads a province an army stands in as the turn it explains
-/// did: live, with the value of that day.
+/// did: live, with the value of that day. From home it is news of it.
 #[test]
 fn the_explanation_reads_a_province_an_army_stands_in_as_the_turn_did() {
     let layer = capital_counting_layer();
@@ -827,7 +828,8 @@ fn the_explanation_reads_a_province_an_army_stands_in_as_the_turn_did() {
     };
 
     let (value, source, age) = read(Script(Vec::new()), "counted_from_home");
-    assert_eq!((source.as_str(), age), ("unknown", 0), "{value}");
+    assert_eq!(source.as_str(), "report", "{value}");
+    assert!(age > 0, "{value}");
 
     let posted = Script(vec![(review - 1, Deed::Post(army, far.capital))]);
     let mut sim = meddled_sim(&db, posted.clone());

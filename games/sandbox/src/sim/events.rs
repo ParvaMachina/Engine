@@ -2,9 +2,11 @@
 //! sandbox.
 //!
 //! Events are plain data in the world's queue, so a save needs no code for them.
-//! The sandbox has two kinds of its own:
+//! The sandbox has four kinds of its own:
 //!
 //! - [`EVENT_PEACE`]: a war ends;
+//! - [`EVENT_TREASURY_WRITE`] and [`EVENT_POPULATION_WRITE`]: the effects of a
+//!   content event change a balance, which only a posting can;
 //! - [`EVENT_M1_CONTENT`]: the effects of a content event drawn by an M1 game
 //!   that were still waiting when it was saved. Nothing schedules it any more; its
 //!   handler starts the engine's event of the same id.
@@ -14,24 +16,32 @@
 //! who owns a row and which owners the AI answers for.
 
 use parva_content::ContentDb;
-use parva_rules::DataSource;
+use parva_det::Fx;
 use parva_rules::event::{EventBinding, EventRuntime};
+use parva_rules::{DataSource, PlannedWrite, WriteOp};
 use parva_save::SaveError;
+use parva_sim::ledger::{self, Batch, LedgerError, Party, apportion};
 use parva_sim::{
     Access, ApplyCtx, ByteReader, CanonWriter, DecideCtx, EventHandler, EventKind, FieldKind,
     Issuer, KeyHalf, PayloadLayout, RowId, RowTable, SystemError, World,
 };
 
-use super::TRUCE_DAYS;
 use super::commands::{controller_issuer, id_from_raw, is_ai_issuer};
 use super::content::{KIND_EVENT, apply_writes};
+use super::econ::tables::CohortTable;
+use super::econ::{EVENT, PERSON};
 use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::WorldData;
+use super::{MAX_PROVINCE_POPULATION, MAX_TREASURY, TRUCE_DAYS};
 
 /// A war ends in a white peace.
 pub const EVENT_PEACE: EventKind = EventKind(1);
 /// The effects of a content event of an M1 save are due.
 pub const EVENT_M1_CONTENT: EventKind = EventKind(2);
+/// A content event changes a treasury.
+pub const EVENT_TREASURY_WRITE: EventKind = EventKind(3);
+/// A content event changes the population of a province.
+pub const EVENT_POPULATION_WRITE: EventKind = EventKind(4);
 
 /// The ids of the events of M1, in the order M1 numbered them: the payload of an
 /// [`EVENT_M1_CONTENT`] event names an event by this index.
@@ -166,9 +176,192 @@ fn m1_content_layout() -> PayloadLayout {
     .with_order_key(KeyHalf::Plain, KeyHalf::Row("country"))
 }
 
+// --- writes of balances ---------------------------------------------------------
+
+/// A write of a balance waiting in the queue: the row, whether the value
+/// replaces the balance or is added to it, and the value.
+struct BalanceWrite {
+    row: u64,
+    set: bool,
+    value: Fx,
+}
+
+impl BalanceWrite {
+    /// What the balance becomes when it is `current`.
+    fn next(&self, current: Fx) -> Fx {
+        if self.set {
+            self.value
+        } else {
+            current + self.value
+        }
+    }
+
+    fn encode(row: u64, write: &PlannedWrite) -> Vec<u8> {
+        let mut out = CanonWriter::new_vec();
+        out.write_u64(row)
+            .write_bool(write.op == WriteOp::Set)
+            .write_fx(write.value.fx());
+        out.into_inner()
+    }
+
+    fn decode(payload: &[u8]) -> Result<BalanceWrite, SystemError> {
+        let mut input = ByteReader::new(payload);
+        let failed = |error: parva_sim::DecodeError| {
+            SystemError::Failed(format!("balance write payload: {error}"))
+        };
+        let write = BalanceWrite {
+            row: input.read_u64().map_err(failed)?,
+            set: input.read_bool().map_err(failed)?,
+            value: input.read_fx().map_err(failed)?,
+        };
+        if !input.is_empty() {
+            return Err(SystemError::Failed(
+                "balance write payload has trailing bytes".to_owned(),
+            ));
+        }
+        Ok(write)
+    }
+}
+
+/// Publishes a write of a treasury. The order key is `0`, so that it is made
+/// before what else is due: writes of one row are made in the order published.
+pub(crate) fn publish_treasury_write(
+    ctx: &mut ApplyCtx<'_>,
+    write: &PlannedWrite,
+) -> Result<(), SystemError> {
+    let country = CountryId::new(write.row, 0).to_raw();
+    let payload = BalanceWrite::encode(country, write);
+    ctx.publish(EVENT_TREASURY_WRITE, 0, payload)?;
+    Ok(())
+}
+
+/// Publishes a write of a province's population, as [`publish_treasury_write`].
+pub(crate) fn publish_population_write(
+    ctx: &mut ApplyCtx<'_>,
+    write: &PlannedWrite,
+) -> Result<(), SystemError> {
+    let province = ProvinceId::new(write.row, 0).to_raw();
+    let payload = BalanceWrite::encode(province, write);
+    ctx.publish(EVENT_POPULATION_WRITE, 0, payload)?;
+    Ok(())
+}
+
+/// The writes are held to a range an account takes, but the account of the other
+/// world adds up those of every row: a posting it cannot hold is dropped. Any
+/// other refusal is a bug.
+fn made(posted: Result<(), LedgerError>) -> Result<bool, SystemError> {
+    match posted {
+        Ok(()) => Ok(true),
+        Err(LedgerError::Overflow(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Posts the change of a treasury against the other world.
+fn write_treasury(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
+    let write = BalanceWrite::decode(payload)?;
+    let id: CountryId = id_from_raw(write.row);
+    let Some(current) = ctx.table::<CountryTable>()?.get_treasury(id) else {
+        return Ok(());
+    };
+    let next = write
+        .next(current)
+        .max(Fx::ZERO - MAX_TREASURY)
+        .min(MAX_TREASURY);
+    let delta = next - current;
+    let cell = Party::Cell(CountryTable::treasury_cell(id));
+    let posted = if delta >= Fx::ZERO {
+        ledger::post(ctx, Party::External, cell, delta, EVENT)
+    } else {
+        ledger::post(ctx, cell, Party::External, Fx::ZERO - delta, EVENT)
+    };
+    made(posted)?;
+    Ok(())
+}
+
+/// Posts the change of a province's population to its cohorts, in proportion to
+/// their numbers: those who arrive come from the other world and those who go
+/// leave for it. A province nobody lives in takes nobody in.
+fn write_population(ctx: &mut ApplyCtx<'_>, payload: &[u8]) -> Result<(), SystemError> {
+    let write = BalanceWrite::decode(payload)?;
+    let province: ProvinceId = id_from_raw(write.row);
+    let cohorts = ctx.table::<CohortTable>()?;
+    let ids = cohorts.by_home(province).to_vec();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut sizes: Vec<Fx> = ids
+        .iter()
+        .map(|id| cohorts.get_size(*id).unwrap_or_default())
+        .collect();
+    let current: Fx = sizes.iter().copied().sum();
+    let next = write
+        .next(current)
+        .max(Fx::ZERO)
+        .min(MAX_PROVINCE_POPULATION);
+    let grows = next >= current;
+    let change = if grows {
+        next - current
+    } else {
+        current - next
+    };
+    // A province whose cohorts are all empty fills them alike.
+    if current == Fx::ZERO {
+        sizes.fill(Fx::ONE);
+    }
+    let parts = apportion(change, &sizes)
+        .map_err(|error| SystemError::Failed(format!("population: {error}")))?;
+    let mut batch = Batch::new();
+    for (id, part) in ids.iter().zip(parts) {
+        let cell = CohortTable::size_cell(*id);
+        if grows {
+            batch.give(cell, part, EVENT);
+        } else {
+            batch.take(cell, part, EVENT);
+        }
+    }
+    if grows {
+        batch.take_external(PERSON, change, EVENT);
+    } else {
+        batch.give_external(PERSON, change, EVENT);
+    }
+    if made(ledger::post_batch(ctx, &batch))? {
+        ctx.table_mut::<ProvinceTable>()?
+            .set_population(province, next);
+    }
+    Ok(())
+}
+
+/// What a balance write refers to: its row.
+fn write_layout(table: &'static str) -> PayloadLayout {
+    PayloadLayout::plain(vec![
+        FieldKind::RowRaw(RowTable::Fixed(table)),
+        FieldKind::Bool,
+        FieldKind::Fx,
+    ])
+}
+
 /// The handlers of the sandbox's own event kinds.
-pub fn handlers() -> [EventHandler; 2] {
+pub fn handlers() -> [EventHandler; 4] {
     [
+        EventHandler::new(
+            EVENT_TREASURY_WRITE,
+            "write_treasury",
+            ledger::access(Access::new().write::<CountryTable>()),
+            write_treasury,
+        )
+        .with_payload(write_layout("country")),
+        EventHandler::new(
+            EVENT_POPULATION_WRITE,
+            "write_population",
+            ledger::access(
+                Access::new()
+                    .write::<ProvinceTable>()
+                    .write::<CohortTable>(),
+            ),
+            write_population,
+        )
+        .with_payload(write_layout("province")),
         EventHandler::new(
             EVENT_PEACE,
             "make_peace",

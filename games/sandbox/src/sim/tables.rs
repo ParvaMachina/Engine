@@ -8,7 +8,8 @@
 //! The engine's own tables sit next to them: the framework tables (`process`,
 //! `cooldown`, `group`, `group_member`, `template_origin`; see
 //! [`parva_sim::add_framework_tables`]) and the event tables (`event_history`,
-//! `pending_choice`).
+//! `pending_choice`). The markets, cohorts and workplaces are in
+//! [`super::econ`].
 //!
 //! The `#[observed]` columns are what an actor can learn about a row that is not
 //! its own: the derive keeps their recent past in `province_frames` and
@@ -29,7 +30,10 @@ pub struct Province {
     /// How developed the province is; its monthly tax base.
     #[observed]
     pub development: Fx,
-    /// Inhabitants, in thousands.
+    /// Inhabitants, in thousands: a summary of the province's cohorts
+    /// ([`super::econ`]), kept by the `summaries` system so that news can carry
+    /// it.
+    #[observed]
     pub population: Fx,
     /// The country whose army is besieging the province, or none.
     #[relation]
@@ -52,7 +56,9 @@ pub struct Country {
     #[relation]
     pub capital: ProvinceId,
     /// Gold in the treasury; may go negative. The last two years of monthly
-    /// values are kept in `treasury_history`.
+    /// values are kept in `treasury_history`. A balance: it changes only by a
+    /// posting, and the month's postings are added up by reason.
+    #[balance(unit = "gold", overdraft, lines)]
     #[history(len = 24, every = "monthly")]
     #[observed]
     pub treasury: Fx,

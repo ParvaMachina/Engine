@@ -1,13 +1,20 @@
 //! The M3b archive (`fixtures/m3b`) holds what its README says. The first two
 //! tests check only what the files themselves record, so no later change of the
-//! simulation or of the save schema can move them. The last one checks that this
-//! build still behaves as M3b did: the change that moves the simulation or the
-//! save schema replaces it with checks of the migration.
+//! simulation or of the save schema can move them. The others check what a later
+//! build makes of them: the save migrates into the economy of M4a with its
+//! people in cohorts and runs on, the replay no longer reproduces.
 
 mod common;
 
 use common::*;
-use parva_save::{Limits, SystemNaming, dump_json, read_replay_file, read_save_header};
+use parva_cli::{Game, SimStart};
+use parva_save::{
+    Expect, Limits, SystemNaming, dump_json, load_save_file, read_replay_file, read_save_header,
+};
+use sandbox::SandboxGame;
+use sandbox::sim::econ::tables::CohortTable;
+use sandbox::sim::tables::ProvinceTable;
+use sandbox::sim::{assemble, econ};
 
 /// The tick the archive ends at.
 const TICK: u64 = 4065;
@@ -16,8 +23,9 @@ const HASH: u64 = 0x6c33_a200_5df8_3533;
 /// The population of all provinces at that tick, as the raw value of an `Fx`
 /// (scale 10^4): 3867192.
 const POPULATION_RAW: i64 = 38_671_920_000;
-/// The world hash one year (365 ticks) after the save, with the M3b simulation.
-const CONTINUED_HASH: &str = "0x79aa43399f8319eb";
+/// The world hash one year (365 ticks) after the save, in this build. M3b's was
+/// `0x79aa43399f8319eb`; the economy of M4a moved it.
+const CONTINUED_HASH: &str = "0x6480163469b1d28e";
 
 #[test]
 fn the_save_of_m3b_holds_its_state_and_pending_ai_orders() {
@@ -78,15 +86,77 @@ fn the_replay_of_m3b_ends_at_the_hash_of_its_save() {
 }
 
 #[test]
-fn this_build_reproduces_the_replay_and_runs_the_save_of_m3b_on() {
+fn the_save_of_m3b_migrates_with_its_people_in_cohorts() {
+    let db = base_db();
+    let fixture = manifest_dir().join("tests/fixtures/m3b/seed1.prvs");
+    let registry = SandboxGame
+        .content_registry(&db)
+        .expect("the registry builds");
+    let expect = Expect {
+        game_id: Some("sandbox".to_owned()),
+        content_fingerprint: Some(*db.fingerprint().as_bytes()),
+        map_fingerprint: Some(SandboxGame.map_fingerprint()),
+    };
+    let loaded =
+        load_save_file(&fixture, &registry, &expect, &Limits::default()).expect("the save loads");
+    let report = loaded.migration.expect("an M3b save is migrated");
+    assert_eq!((report.from_schema, report.to_schema), (4, 5));
+    assert!(report.content_fingerprint_accepted);
+    assert_eq!(report.unlisted_changes(), Vec::<(String, String)>::new());
+
+    let (builder, world) = assemble(
+        &db,
+        SEED,
+        SimStart::Loaded {
+            world: loaded.world,
+        },
+    )
+    .expect("the world goes on");
+    let provinces = world.table::<ProvinceTable>().expect("the provinces");
+    let total: i64 = provinces
+        .ids()
+        .filter_map(|id| provinces.get_population(id))
+        .map(|population| population.raw())
+        .sum();
+    assert_eq!(total, POPULATION_RAW);
+    let cohorts = world.table::<CohortTable>().expect("the cohorts");
+    for id in provinces.ids() {
+        let held: i64 = cohorts
+            .by_home(id)
+            .iter()
+            .filter_map(|cohort| cohorts.get_size(*cohort))
+            .map(|size| size.raw())
+            .sum();
+        assert_eq!(
+            Some(held),
+            provinces.get_population(id).map(|people| people.raw()),
+            "province {}",
+            id.index()
+        );
+    }
+    econ::books().check(&world).expect("the books balance");
+    let sim = builder.build(world).expect("the simulation builds");
+    assert_eq!(sim.world().tick(), TICK);
+}
+
+#[test]
+fn the_save_of_m3b_runs_on_and_its_replay_diverges() {
     let dir = scratch("m3b_archive");
     let replay = manifest_dir().join("tests/fixtures/m3b/seed1.prvr");
     let out = sandbox(&["replay", text(&replay), "--format", "json"]);
-    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
+    assert_eq!(document(&out)["error"]["code"], "save.identity_mismatch");
+    let out = sandbox(&[
+        "replay",
+        text(&replay),
+        "--ignore-identity",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, parva_cli::exit::DIVERGED, "{}", out.stdout);
     let value = document(&out);
-    assert_eq!(value["result"]["verified"], true, "{value}");
-    assert_eq!(value["result"]["hashes_checked"], TICK, "{value}");
-    assert_eq!(value["result"]["final_hash"], format!("0x{HASH:016x}"));
+    assert_eq!(value["error"]["code"], "replay.diverged", "{value}");
+    assert_eq!(value["result"]["divergence"]["tick"], 0, "{value}");
 
     let save = manifest_dir().join("tests/fixtures/m3b/seed1.prvs");
     let out = sandbox(&[

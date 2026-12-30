@@ -31,6 +31,27 @@ modifier-builders_guild-name = Builders' guild
 modifier-orderly_works-name = Orderly works
 modifier-war_footing-name = War footing
 
+## Goods
+good-grain-name = Grain
+good-timber-name = Timber
+good-iron-name = Iron
+good-tools-name = Tools
+good-cloth-name = Cloth
+good-wine-name = Wine
+
+## Recipes
+recipe-grain_farm-name = Grain farm
+recipe-logging_camp-name = Logging camp
+recipe-iron_mine-name = Iron mine
+recipe-smithy-name = Smithy
+recipe-weaving_shed-name = Weaving shed
+recipe-vineyard-name = Vineyard
+
+## Strata
+stratum-peasants-name = Peasants
+stratum-artisans-name = Artisans
+stratum-burghers-name = Burghers
+
 ## Events
 event-harvest_failure-title = Harvest failure
 event-harvest_failure-body = The harvest has failed in { $country }. The treasury pays and the realm grumbles.

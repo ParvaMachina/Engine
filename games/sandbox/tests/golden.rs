@@ -44,6 +44,16 @@
 //! AI tables. That moved every value below, on purpose. The values until then,
 //! after a hundred years: seed 1 `0xdf1b_9101_25b9_2755`, seed 2
 //! `0x6ee9_3291_9f04_c78a`.
+//!
+//! **M4a, phase 09:** the world holds the economy (ADR-024): the tables of
+//! markets, their goods, cohorts, workplaces and the ledger, the new content of
+//! goods, recipes and strata, and the frames of prices. The treasury is a
+//! balance that changes by postings, upkeep and construction are paid to the
+//! people, what an event writes to a treasury or a population is posted by a
+//! handler, and the population of a province is observed and summed from its
+//! cohorts. That moved every value below, on purpose. The values until then,
+//! after a hundred years: seed 1 `0xadb5_49b0_2d76_901d`, seed 2
+//! `0xb9eb_8f36_85da_58b4`.
 
 mod common;
 
@@ -53,26 +63,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0xadb5_49b0_2d76_901d;
+const GOLDEN_SEED_1: u64 = 0xd6cf_cbf4_f287_75ec;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0xb9eb_8f36_85da_58b4;
+const GOLDEN_SEED_2: u64 = 0x065d_97d4_83e1_db99;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0xcd1b_fef4_62d1_54d6),
-    (10, 0x9f8a_0621_af68_f2bb),
-    (50, 0x5378_9f06_5a60_bd8a),
-    (100, 0xadb5_49b0_2d76_901d),
+    (1, 0xa14a_cae6_4688_157e),
+    (10, 0x2d7c_7f75_0f01_34e0),
+    (50, 0x70c9_f7d7_496c_21a1),
+    (100, 0xd6cf_cbf4_f287_75ec),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x066d_9773_8966_61e5),
-    (10, 0x4ee1_b7c0_9be9_8633),
-    (50, 0xcb33_d8a1_7cbc_6197),
-    (100, 0xb9eb_8f36_85da_58b4),
+    (1, 0x8413_6694_21ef_de06),
+    (10, 0xa10b_4e2e_3a3a_9254),
+    (50, 0x8076_edeb_80d1_ecac),
+    (100, 0x065d_97d4_83e1_db99),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {
@@ -227,18 +237,25 @@ fn table_hashes_are_stable_between_runs() {
             "ai_goal",
             "ai_memory",
             "army",
+            "cohort",
             "cooldown",
             "country",
             "country_frames",
             "event_history",
             "group",
             "group_member",
+            "ledger_external",
+            "ledger_line",
+            "market",
+            "market_good",
+            "market_good_frames",
             "opinion",
             "pending_choice",
             "process",
             "province",
             "province_frames",
-            "template_origin"
+            "template_origin",
+            "workplace"
         ]
     );
 }

@@ -34,15 +34,17 @@ use sandbox::sim::tables::{ArmyTable, CountryId, CountryTable, ProvinceId};
 /// The world hash of the M1 save, as its header records it.
 const M1_HASH: u64 = 0x81b1_d755_8a76_294d;
 /// The world hash of the M1 save brought to the current schema. It moved with
-/// the columns and tables of M3b's AI (`0x3afd_a9bb_6f10_799f` before).
-const MIGRATED_HASH: u64 = 0x36a7_5045_42ff_b596;
-/// The same world as the game resumes it: its army summaries worked out and its
-/// frames filled, neither of which a migration step can say.
-const RESUMED_HASH: u64 = 0x5145_f7fc_4384_e3fe;
+/// the columns and tables of M3b's AI (`0x3afd_a9bb_6f10_799f` before) and with
+/// those of the economy (`0x36a7_5045_42ff_b596` before).
+const MIGRATED_HASH: u64 = 0xb475_c714_95fe_6028;
+/// The same world as the game resumes it: its economy made, its army summaries
+/// worked out and its frames filled, none of which a migration step can say.
+const RESUMED_HASH: u64 = 0xa41b_8356_48e0_f9ea;
 /// The world hash after two more years of the migrated save. It moved with the
-/// system keys of M3b (`0xc98f_a750_a12c_db96` before) and with its AI
-/// (`0xb65b_ae0b_58bf_9ab9` before).
-const CONTINUED_HASH: u64 = 0x47ed_c10b_3e3e_ad92;
+/// system keys of M3b (`0xc98f_a750_a12c_db96` before), with its AI
+/// (`0xb65b_ae0b_58bf_9ab9` before) and with the economy of M4a
+/// (`0x47ed_c10b_3e3e_ad92` before).
+const CONTINUED_HASH: u64 = 0xc0c7_6568_985c_543e;
 /// The stable hash of the ids and keys of the provinces of M1's map.
 const M1_PROVINCE_KEYS_HASH: u64 = 0x9280_7d17_4785_611e;
 
@@ -87,7 +89,7 @@ fn the_migration_changes_what_it_lists_and_carries_the_rest() {
 
     let loaded = load(&fixture(), &db);
     let report = loaded.migration.expect("an M1 save is migrated");
-    assert_eq!((report.from_schema, report.to_schema), (1, 4));
+    assert_eq!((report.from_schema, report.to_schema), (1, 5));
     assert_eq!(report.source_hash, M1_HASH);
     assert_eq!(report.migrated_hash, loaded.world.hash());
     assert_eq!(report.migrated_hash, MIGRATED_HASH, "the migrated world");
@@ -109,6 +111,10 @@ fn the_migration_changes_what_it_lists_and_carries_the_rest() {
             table: "country".to_owned(),
             column: "army_strength".to_owned(),
         },
+        ManifestEntry::ColumnAdded {
+            table: "province_frames".to_owned(),
+            column: "population".to_owned(),
+        },
     ];
     for table in [
         "opinion",
@@ -123,6 +129,13 @@ fn the_migration_changes_what_it_lists_and_carries_the_rest() {
         "ai_memory",
         "province_frames",
         "country_frames",
+        "market",
+        "market_good",
+        "cohort",
+        "workplace",
+        "market_good_frames",
+        "ledger_external",
+        "ledger_line",
     ] {
         expected.push(ManifestEntry::TableAdded(table.to_owned()));
     }
@@ -211,7 +224,7 @@ fn a_save_of_a_later_schema_is_refused() {
     let db = base_db();
     let sim = new_sim(&db, SEED);
     let mut registry = SandboxGame.table_registry().expect("the registry builds");
-    registry.set_save_schema(5).expect("a later schema");
+    registry.set_save_schema(6).expect("a later schema");
     let identity = SaveIdentity {
         game_id: "sandbox".to_owned(),
         game_version: SandboxGame.version().to_owned(),
@@ -421,11 +434,11 @@ fn registry_that_turns_the_countries(db: &ContentDb, world: &World) -> TableRegi
         .content_registry(db)
         .expect("the registry builds");
     registry
-        .set_save_schema(5)
+        .set_save_schema(6)
         .expect("a later schema")
         .add_migration(MigrationStep {
-            from: 4,
-            to: 5,
+            from: 5,
+            to: 6,
             ops: vec![MigrationOp::RemapRows {
                 table: "country".to_owned(),
                 key_column: "tag".to_owned(),
@@ -446,7 +459,7 @@ fn the_pending_orders_of_m3a_name_their_system_by_key() {
         assert_eq!(envelope.system, SystemKey::of("ai").0);
     }
     let report = loaded.migration.expect("an M3a save is migrated");
-    assert_eq!((report.from_schema, report.to_schema), (2, 4));
+    assert_eq!((report.from_schema, report.to_schema), (2, 5));
     assert_eq!(report.migrated_hash, loaded.world.hash());
     assert!(
         report
@@ -584,6 +597,25 @@ fn the_pending_orders_of_m3a_go_to_the_right_rows_of_changed_content() {
             }
         }
     }
+}
+
+#[test]
+fn an_m3a_save_runs_for_a_year() {
+    let dir = scratch("compat_m3a_year");
+    let fixture = m3a_fixture();
+    let out = sandbox(&[
+        "run",
+        "--headless",
+        "--from-save",
+        text(&fixture),
+        "--years",
+        "1",
+        "--data-dir",
+        text(&dir),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
 }
 
 #[test]

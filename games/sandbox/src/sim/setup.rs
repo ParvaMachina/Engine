@@ -1,6 +1,7 @@
 //! A new world: the map's provinces, the content's countries and their armies,
-//! the summaries and first frames of what can be known of them, and the empty
-//! tables the engine's events and processes and the AI need.
+//! the economy made of them, the summaries and first frames of what can be known
+//! of them, and the empty tables the engine's events and processes and the AI
+//! need.
 
 use parva_ai::ProfileError;
 use parva_cli::DEFAULT_SCENARIO;
@@ -8,19 +9,23 @@ use parva_cli::game::SetupFinding;
 use parva_content::{ContentDb, Definition, KindTable};
 use parva_det::Fx;
 use parva_map::{MapGraph, ProvinceKind};
+use parva_sim::ledger::{ApportionError, LedgerError};
 use parva_sim::{
     EventHistoryTable, KnowledgeError, PendingChoiceTable, World, WorldError, add_framework_tables,
     ensure_frames,
 };
 
-use super::content::{CountryDef, KIND_COUNTRY, Runtime, event_runtime, rules_schema};
+use super::content::{
+    ContentSetupError, CountryDef, KIND_COUNTRY, Runtime, event_runtime, rules_schema,
+};
+use super::econ::tables::MarketGoodTable;
 use super::map::{MapError, graph};
 use super::systems::summarise_world;
 use super::tables::{
     Army, ArmyTable, Country, CountryId, CountryTable, OpinionTable, Province, ProvinceId,
     ProvinceTable,
 };
-use super::{KIND_IMPASSABLE, KIND_LAND, KIND_WATER, START_STABILITY, ai};
+use super::{KIND_IMPASSABLE, KIND_LAND, KIND_WATER, START_STABILITY, ai, econ};
 
 /// Why a world could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +77,21 @@ pub enum SetupError {
     /// The frames of an observed table could not be made.
     #[error(transparent)]
     Knowledge(#[from] KnowledgeError),
+    /// The content cannot make an economy.
+    #[error(transparent)]
+    Content(#[from] ContentSetupError),
+    /// A world lacks a table the setup fills.
+    #[error("the world has no `{0}` table")]
+    MissingTable(&'static str),
+    /// Something to share out had no share to go by.
+    #[error(transparent)]
+    Apportion(#[from] ApportionError),
+    /// The opening balances could not be booked.
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    /// A row of the markets' goods has no place of its own.
+    #[error("a row of `market_good` names no market, or a good its market holds already")]
+    StrayMarketGood,
 }
 
 /// The tag of a country id: up to four ASCII letters packed big-endian.
@@ -303,9 +323,12 @@ pub fn build_world(content: &ContentDb, scenario: &str) -> Result<World, SetupEr
     world.insert(EventHistoryTable::new())?;
     world.insert(PendingChoiceTable::new())?;
     add_framework_tables(&mut world)?;
+    econ::add_tables(&mut world)?;
+    econ::setup::populate(&mut world, &econ::setup::Definitions::read(content)?)?;
     summarise_world(&mut world);
     ensure_frames::<ProvinceTable>(&mut world)?;
     ensure_frames::<CountryTable>(&mut world)?;
+    ensure_frames::<MarketGoodTable>(&mut world)?;
     parva_ai::add_tables(&mut world)?;
     Ok(world)
 }

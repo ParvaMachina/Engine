@@ -1,0 +1,19 @@
+// What is traded. A new market starts with `opening_stock` units of each good at
+// `base_price_permille` (thousandths of gold per unit). The order of the list is
+// the order of the goods of a market.
+{
+  "definitions": [
+    { "kind": "good", "id": "grain",
+      "data": { "name": "good.grain.name", "base_price_permille": 1000, "opening_stock": 600 } },
+    { "kind": "good", "id": "timber",
+      "data": { "name": "good.timber.name", "base_price_permille": 1200, "opening_stock": 200 } },
+    { "kind": "good", "id": "iron",
+      "data": { "name": "good.iron.name", "base_price_permille": 2000, "opening_stock": 100 } },
+    { "kind": "good", "id": "tools",
+      "data": { "name": "good.tools.name", "base_price_permille": 4000, "opening_stock": 60 } },
+    { "kind": "good", "id": "cloth",
+      "data": { "name": "good.cloth.name", "base_price_permille": 3000, "opening_stock": 120 } },
+    { "kind": "good", "id": "wine",
+      "data": { "name": "good.wine.name", "base_price_permille": 3500, "opening_stock": 80 } },
+  ],
+}

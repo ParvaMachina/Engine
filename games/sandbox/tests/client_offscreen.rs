@@ -2683,7 +2683,9 @@ fn the_players_siege_abroad_names_the_besieger() {
     );
     let (panels, texts, _) = panel_at(&db, &host, ita, border.index());
     let details = panels.details().expect("a province");
-    assert_eq!((&details.besieger, details.population), (&None, None));
+    // The people of a province on the border are seen; its siege is not.
+    assert_eq!(details.besieger, None);
+    assert!(details.population.is_some(), "{details:?}");
     assert!(texts.contains("Siege: ?"), "{texts}");
 
     let besieger = |host: &Host| {

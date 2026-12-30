@@ -1,0 +1,42 @@
+// The groups people live in. `share_permille` is the share of a province's
+// population that is of the stratum (the shares add up to a thousand),
+// `opening_wealth_permille` the gold a thousand of its people hold at the start,
+// in thousandths, and `needs` what a thousand of its people ask for in a month,
+// in thousandths of a unit.
+{
+  "definitions": [
+    { "kind": "stratum", "id": "peasants",
+      "data": {
+        "name": "stratum.peasants.name",
+        "share_permille": 750,
+        "opening_wealth_permille": 200,
+        "needs": [
+          { "good": "grain", "amount_permille": 1000 },
+          { "good": "cloth", "amount_permille": 100 },
+        ],
+      } },
+    { "kind": "stratum", "id": "artisans",
+      "data": {
+        "name": "stratum.artisans.name",
+        "share_permille": 200,
+        "opening_wealth_permille": 600,
+        "needs": [
+          { "good": "grain", "amount_permille": 900 },
+          { "good": "cloth", "amount_permille": 250 },
+          { "good": "timber", "amount_permille": 200 },
+          { "good": "tools", "amount_permille": 100 },
+        ],
+      } },
+    { "kind": "stratum", "id": "burghers",
+      "data": {
+        "name": "stratum.burghers.name",
+        "share_permille": 50,
+        "opening_wealth_permille": 2000,
+        "needs": [
+          { "good": "grain", "amount_permille": 1000 },
+          { "good": "cloth", "amount_permille": 400 },
+          { "good": "wine", "amount_permille": 500 },
+        ],
+      } },
+  ],
+}

@@ -8,9 +8,12 @@
 //! - `march` (daily): armies walk their routes, a leg at a time;
 //! - `combat` (daily): armies of countries at war that stand in one province fight;
 //! - `siege` (daily): an army standing in an enemy or ownerless province takes it;
-//! - `economy` (monthly, staggered by country): taxes, upkeep, stability, growth;
+//! - `economy` (monthly, staggered by country): taxes, upkeep paid to the people
+//!   of the capital (of the whole country when nobody lives there), stability,
+//!   growth;
 //! - `summaries` (daily, exclusive): the army strength of every country and the
-//!   garrison of every province, columns that news of them can carry.
+//!   garrison and population of every province, columns that news of them can
+//!   carry.
 //!
 //! Construction, diplomacy, the sandbox's own scheduled events and the AI have
 //! their own modules; the content events are the engine's.
@@ -19,13 +22,16 @@ use std::collections::BTreeMap;
 
 use parva_det::Fx;
 use parva_rules::{Ctx, ModifierTarget};
+use parva_sim::ledger::{self, Batch};
 use parva_sim::{
-    ApplyCtx, Column, DecideCtx, Effect, EffectSink, Invariant, RowId, SystemError, World,
+    ApplyCtx, Column, DecideCtx, Effect, EffectSink, Invariant, RowId, SystemError, Table, World,
 };
 
 use super::commands::start_leg;
 use super::content::{Runtime, TAX_EFFICIENCY, runtime_of};
 use super::diplomacy::shift_opinion;
+use super::econ::tables::CohortTable;
+use super::econ::{GOLD, TAX, UPKEEP, pay_wages};
 use super::map::MapRoutes;
 use super::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 use super::view::WorldData;
@@ -103,6 +109,31 @@ fn changed(held: &Column<Fx>, totals: &[Fx]) -> Vec<(u32, Fx)> {
     found
 }
 
+/// The people living in every province, by row slot, as the cohorts say.
+fn population_totals(cohorts: &CohortTable, provinces: usize) -> Vec<Fx> {
+    let mut totals = vec![Fx::ZERO; provinces];
+    // Chunk by chunk, as this runs every day: a free slot holds no people.
+    for (homes, sizes) in cohorts
+        .home_column()
+        .chunks()
+        .zip(cohorts.size_column().chunks())
+    {
+        for (home, size) in homes.iter().zip(sizes) {
+            if let Some(total) = totals.get_mut(home.index() as usize) {
+                *total += *size;
+            }
+        }
+    }
+    totals
+}
+
+/// As [`store_garrisons`], for the provinces' population.
+fn store_population(provinces: &mut ProvinceTable, totals: &[Fx]) {
+    for (row, total) in changed(provinces.population_column(), totals) {
+        provinces.set_population(ProvinceId::new(row, 0), total);
+    }
+}
+
 /// Provinces are never removed, so a row's slot is its id.
 fn store_garrisons(provinces: &mut ProvinceTable, garrisons: &[Fx]) {
     for (row, total) in changed(provinces.garrison_strength_column(), garrisons) {
@@ -117,13 +148,15 @@ fn store_strengths(countries: &mut CountryTable, strengths: &[Fx]) {
     }
 }
 
-/// Daily, after everything that moves, raises or loses armies: the summaries of
-/// the army table.
+/// Daily, after everything that moves, raises or loses armies or people: the
+/// summaries of the army and cohort tables.
 pub fn summaries(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
     let provinces = ctx.table::<ProvinceTable>()?.slot_count();
     let countries = ctx.table::<CountryTable>()?.slot_count();
     let (garrisons, strengths) = army_totals(ctx.table::<ArmyTable>()?, provinces, countries);
+    let population = population_totals(ctx.table::<CohortTable>()?, provinces);
     store_garrisons(ctx.table_mut::<ProvinceTable>()?, &garrisons);
+    store_population(ctx.table_mut::<ProvinceTable>()?, &population);
     store_strengths(ctx.table_mut::<CountryTable>()?, &strengths);
     Ok(())
 }
@@ -141,8 +174,16 @@ pub fn summarise_world(world: &mut World) {
     };
     let (garrisons, strengths) =
         army_totals(armies, provinces.slot_count(), countries.slot_count());
+    // A world whose people are not in cohorts keeps the population it has.
+    let population = world
+        .table::<CohortTable>()
+        .filter(|cohorts| cohorts.row_count() > 0)
+        .map(|cohorts| population_totals(cohorts, provinces.slot_count()));
     if let Some(provinces) = world.table_mut::<ProvinceTable>() {
         store_garrisons(provinces, &garrisons);
+        if let Some(population) = population {
+            store_population(provinces, &population);
+        }
     }
     if let Some(countries) = world.table_mut::<CountryTable>() {
         store_strengths(countries, &strengths);
@@ -367,18 +408,37 @@ impl Effect for Settle {
             .to_vec();
         let garrison: Vec<ArmyId> = ctx.table::<ArmyTable>()?.by_owner(self.country).to_vec();
 
-        let countries = ctx.table_mut::<CountryTable>()?;
-        let (Some(treasury), Some(stability)) = (
-            countries.get_treasury(self.country),
+        let countries = ctx.table::<CountryTable>()?;
+        let (Some(capital), Some(stability)) = (
+            countries.get_capital(self.country),
             countries.get_stability(self.country),
         ) else {
             return Ok(());
         };
-        let treasury = treasury + self.income - self.upkeep;
+        // The taxes come in and the upkeep goes to the people of the capital, or
+        // to the country's other people when the capital stands empty.
+        let cell = CountryTable::treasury_cell(self.country);
+        let mut books = Batch::new();
+        books
+            .take_external(GOLD, self.income, TAX)
+            .give(cell, self.income, TAX);
+        pay_wages(
+            &mut books,
+            ctx.table::<CohortTable>()?,
+            capital,
+            &owned,
+            cell,
+            self.upkeep,
+            UPKEEP,
+        )
+        .map_err(|error| SystemError::Failed(format!("upkeep: {error}")))?;
+        ledger::post_batch(ctx, &books)?;
+
+        let countries = ctx.table_mut::<CountryTable>()?;
+        let treasury = countries.get_treasury(self.country).unwrap_or_default();
         let stability = (stability + (self.stability_target - stability) * STABILITY_SMOOTHING)
             .max(Fx::ZERO)
             .min(MAX_STABILITY);
-        countries.set_treasury(self.country, treasury);
         countries.set_stability(self.country, stability);
 
         // An orderly country develops; development stops at a ceiling.
