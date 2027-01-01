@@ -18,13 +18,21 @@
 //! - `ai` (monthly, spread by country) acts: it changes the tax rate
 //!   (`raise_tax`, `lower_tax`), declares war on the rival of a goal
 //!   (`declare_war`), marches idle armies on the enemy (`march`) or back to the
-//!   capital (`return_home`) and develops a province (`build`).
+//!   capital (`return_home`), develops a province (`build`) and gives a workplace
+//!   room for more workers (`invest`).
 //!
 //! Expressions of a profile may read `actor` (the country), `sense` (the numbers
 //! below) and the target of the goal or action: `rival` (a country) or `site` (a
-//! province). Candidates that the rules of the game would refuse are not
-//! offered; everything else, how often and how eagerly included, is the
-//! profile's.
+//! province). `invest` is offered for one workplace of each good in each market
+//! the country has land in, in its most developed province that can take it, with
+//! the price and the shortage of the good there as the country knows them; the
+//! `site` is the province of the workplace. Candidates that the rules of the game
+//! would refuse are not offered; everything else, how often and how eagerly
+//! included, is the profile's.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use parva_ai::{
     ActionKind, ActionOffer, ActionOffers, Budget, Choice, Confirm, FeatureTable, Goal, GoalKind,
@@ -37,8 +45,14 @@ use parva_sim::{
     RowId, SystemError, TableTag, TaggedRow, WorkBudget,
 };
 
-use super::commands::{Build, DeclareWar, MoveArmy, SetTaxRate, controller_issuer, id_from_raw};
+use super::commands::{
+    Build, DeclareWar, Invest, MoveArmy, SetTaxRate, controller_issuer, id_from_raw,
+};
+use super::construction::grown_capacity;
 use super::content::Runtime;
+use super::econ::MARKET;
+use super::econ::markets::{MarketMap, NO_MARKET};
+use super::econ::tables::{MarketGoodTable, MarketId, WorkplaceId, WorkplaceTable};
 use super::knowledge::{Books, CountryKnowledge};
 use super::map::{MapRoutes, borders, center_distance_squared, graph};
 use super::tables::{
@@ -46,14 +60,16 @@ use super::tables::{
 };
 use super::view::WorldData;
 use super::{
-    BUILD_DEVELOPMENT_GAIN, COOLDOWN_BUILD, GROWTH_PER_MONTH, KIND_LAND, MAX_DEVELOPMENT,
-    MAX_TAX_RATE, PROCESS_BUILD,
+    BUILD_DEVELOPMENT_GAIN, COOLDOWN_BUILD, COOLDOWN_INVEST, GROWTH_PER_MONTH, INVEST_COST,
+    KIND_LAND, MAX_DEVELOPMENT, MAX_TAX_RATE, PROCESS_BUILD, PROCESS_INVEST,
 };
 
 /// Random-stream purpose of the war dice.
 const PURPOSE_WAR: u32 = 2;
 /// Random-stream purpose of the construction dice.
 const PURPOSE_BUILD: u32 = 3;
+/// Random-stream purpose of the investment dice.
+const PURPOSE_INVEST: u32 = 4;
 
 /// The tax steps offered, in hundredths.
 const TAX_STEPS: i64 = 5;
@@ -74,8 +90,8 @@ const LIMITS: Limits = Limits {
 #[derive(parva_sim::Table)]
 #[table(name = "sense", id = SenseId, kind = Static)]
 pub struct Sense {
-    /// A throw of `0..=99`, one for the wars and one for the constructions of a
-    /// turn: `sense.roll < 17` is about one turn in six.
+    /// A throw of `0..=99`, one for the wars, one for the constructions and one
+    /// for the investments of a turn: `sense.roll < 17` is about one turn in six.
     pub roll: Fx,
     /// A little chance of `0..=4` in weighing a war.
     pub noise: Fx,
@@ -91,6 +107,14 @@ pub struct Sense {
     pub step: Fx,
     /// The tax rate after the change.
     pub rate: Fx,
+    /// The price of the good a workplace makes, in its market, as a multiple of
+    /// the good's base price: `1` is the base.
+    pub price: Fx,
+    /// The share of what was asked for of that good in its market that was not
+    /// on offer in the last turn of the market, `0..=1`.
+    pub shortage: Fx,
+    /// Investments under way in the actor's workplaces.
+    pub investing: Fx,
 }
 
 /// Index of the goal `conquer`.
@@ -108,6 +132,8 @@ pub const MARCH: u32 = 3;
 pub const RETURN_HOME: u32 = 4;
 /// Index of the action `build`.
 pub const BUILD: u32 = 5;
+/// Index of the action `invest`.
+pub const INVEST: u32 = 6;
 
 const fn ordered(name: &'static str, target: Option<&'static str>) -> ActionKind {
     ActionKind {
@@ -135,6 +161,7 @@ pub const VOCABULARY: Vocabulary = Vocabulary {
         ordered("march", Some("site")),
         ordered("return_home", Some("site")),
         ordered("build", Some("site")),
+        ordered("invest", Some("site")),
     ],
     notes: &[],
 };
@@ -149,6 +176,9 @@ const KEY_TAX: u64 = 1 << KEY_KIND_SHIFT;
 const KEY_WAR: u64 = 2 << KEY_KIND_SHIFT;
 const KEY_BUILD: u64 = 3 << KEY_KIND_SHIFT;
 const KEY_ARMY: u64 = 4 << KEY_KIND_SHIFT;
+/// As a tax key, it holds what the order needs, the number of the workplace:
+/// [`Government::invested`] declines all but one.
+const KEY_INVEST: u64 = 5 << KEY_KIND_SHIFT;
 const KEY_VALUE: u64 = (1 << KEY_KIND_SHIFT) - 1;
 
 fn country_of(row: TaggedRow) -> CountryId {
@@ -176,6 +206,39 @@ fn opinion_of(turn: &Turn<'_>, me: CountryId, other: CountryId) -> Result<Fx, Sy
         }
     }
     Ok(Fx::ZERO)
+}
+
+/// The owner rows of the actor's processes of `kind`.
+fn own_processes(turn: &Turn<'_>, kind: u32) -> Result<Vec<u64>, SystemError> {
+    let view = turn.view();
+    let mut owners = Vec::new();
+    for process in view.owned::<ProcessTable>()? {
+        if view.read(ProcessTable::KIND, process)? == Some(kind)
+            && let Some(owner) = view.read(ProcessTable::OWNER, process)?
+        {
+            owners.push(owner);
+        }
+    }
+    Ok(owners)
+}
+
+/// The owner rows of the actor's cooldowns of `key` (the key and the tag of the
+/// owner's table) that have not run out.
+fn own_resting(turn: &Turn<'_>, key: RawRef) -> Result<Vec<u64>, SystemError> {
+    let view = turn.view();
+    let now = turn.now();
+    let mut owners = Vec::new();
+    for cooldown in view.owned::<CooldownTable>()? {
+        if view.read(CooldownTable::TAGGED_KEY, cooldown)? == Some(key)
+            && view
+                .read(CooldownTable::READY, cooldown)?
+                .is_some_and(|ready| ready > now)
+            && let Some(owner) = view.read(CooldownTable::OWNER, cooldown)?
+        {
+            owners.push(owner.raw());
+        }
+    }
+    Ok(owners)
 }
 
 /// Offers the goals a country could have: conquering a neighbour.
@@ -211,6 +274,11 @@ struct Government {
     armies: Vec<ArmyId>,
     /// Whether the tax rate was already ordered changed.
     taxed: bool,
+    /// The workplaces offered an investment, by the number in their exclusive
+    /// key.
+    workplaces: Vec<WorkplaceId>,
+    /// Whether an investment was already ordered.
+    invested: bool,
 }
 
 impl Government {
@@ -219,6 +287,8 @@ impl Government {
             me,
             armies: Vec::new(),
             taxed: false,
+            workplaces: Vec::new(),
+            invested: false,
         }
     }
 
@@ -408,28 +478,9 @@ impl Government {
             return Ok(());
         }
         let view = turn.view();
-        let now = turn.now();
         let province_tag = TableTag::of_table::<ProvinceTable>();
-        let mut building = Vec::new();
-        for process in view.owned::<ProcessTable>()? {
-            if view.read(ProcessTable::KIND, process)? == Some(PROCESS_BUILD)
-                && let Some(owner) = view.read(ProcessTable::OWNER, process)?
-            {
-                building.push(owner);
-            }
-        }
-        let ready_key = RawRef::tagged(COOLDOWN_BUILD, province_tag);
-        let mut resting = Vec::new();
-        for cooldown in view.owned::<CooldownTable>()? {
-            if view.read(CooldownTable::TAGGED_KEY, cooldown)? == Some(ready_key)
-                && view
-                    .read(CooldownTable::READY, cooldown)?
-                    .is_some_and(|ready| ready > now)
-                && let Some(owner) = view.read(CooldownTable::OWNER, cooldown)?
-            {
-                resting.push(owner.raw());
-            }
-        }
+        let building = own_processes(turn, PROCESS_BUILD)?;
+        let resting = own_resting(turn, RawRef::tagged(COOLDOWN_BUILD, province_tag))?;
         let (roll, _) = roll(turn, PURPOSE_BUILD);
         let under_way = whole(u64::try_from(building.len()).unwrap_or(u64::MAX));
         for province in view.owned_by(ProvinceTable::BY_OWNER, self.me)? {
@@ -458,6 +509,140 @@ impl Government {
         }
         Ok(())
     }
+
+    /// The workplaces an investment could go to: for every good made in a market
+    /// the country has land in, the one in its most developed province that can
+    /// take it. None for a treasury that cannot pay: the command would refuse.
+    fn offer_investments(
+        &mut self,
+        turn: &Turn<'_>,
+        offers: &mut ActionOffers<'_>,
+    ) -> Result<(), SystemError> {
+        // Without a market no price or shortage says where to invest.
+        if !MARKET || !offers.wants(INVEST) {
+            return Ok(());
+        }
+        let view = turn.view();
+        if view
+            .read(CountryTable::TREASURY, self.me)?
+            .is_none_or(|gold| gold < INVEST_COST)
+        {
+            return Ok(());
+        }
+        let workplace_tag = TableTag::of_table::<WorkplaceTable>();
+        let investing = own_processes(turn, PROCESS_INVEST)?;
+        let resting = own_resting(turn, RawRef::tagged(COOLDOWN_INVEST, workplace_tag))?;
+        let runtime = view.resource::<Runtime>()?;
+        let map = view.resource::<MarketMap>()?;
+        // Its provinces market by market, the most developed first; the sort is
+        // stable, so equal ones stay in the order of their rows.
+        let mut sites = Vec::new();
+        for province in view.owned_by(ProvinceTable::BY_OWNER, self.me)? {
+            let market = map.market_of.get(province.index() as usize).copied();
+            let (Some(market), Some(development)) = (
+                market.filter(|market| *market != NO_MARKET),
+                view.read(ProvinceTable::DEVELOPMENT, province)?,
+            ) else {
+                continue;
+            };
+            sites.push((market, Reverse(development), province));
+        }
+        sites.sort_by_key(|&(market, development, _)| (market, development));
+
+        // The first workplace of each market and recipe that can take it. Once
+        // a market has one of every recipe, the rest of it is not read.
+        let mut best: BTreeMap<(u32, u32), (ProvinceId, WorkplaceId)> = BTreeMap::new();
+        let (mut current, mut found) = (NO_MARKET, 0);
+        'sites: for (market, Reverse(development), province) in sites {
+            if market != current {
+                (current, found) = (market, 0);
+            }
+            if found >= runtime.economy.recipes_count {
+                continue;
+            }
+            for workplace in view.owned_by(WorkplaceTable::BY_PROVINCE, province)? {
+                if !offers.budget().node(1) {
+                    break 'sites;
+                }
+                let raw = workplace.to_raw();
+                if investing.contains(&raw) || resting.contains(&raw) {
+                    continue;
+                }
+                let Some(recipe) = view.read(WorkplaceTable::RECIPE, workplace)? else {
+                    continue;
+                };
+                let Entry::Vacant(slot) = best.entry((market, recipe)) else {
+                    continue;
+                };
+                if view
+                    .read(WorkplaceTable::CAPACITY, workplace)?
+                    .is_some_and(|capacity| grown_capacity(capacity, development).is_some())
+                {
+                    slot.insert((province, workplace));
+                    found += 1;
+                }
+            }
+        }
+
+        let (roll, _) = roll(turn, PURPOSE_INVEST);
+        let under_way = whole(u64::try_from(investing.len()).unwrap_or(u64::MAX));
+        for ((market, recipe), (province, workplace)) in best {
+            let Some(&good) = usize::try_from(recipe)
+                .ok()
+                .and_then(|recipe| runtime.economy.outputs.get(recipe))
+            else {
+                continue;
+            };
+            let Some((price, shortage)) = quote(turn, MarketId::new(market, 0), good)? else {
+                continue;
+            };
+            let base = usize::try_from(good)
+                .ok()
+                .and_then(|good| runtime.economy.base_prices.get(good))
+                .filter(|base| **base > Fx::ZERO);
+            let Some(&base) = base else {
+                continue;
+            };
+            let number = u64::try_from(self.workplaces.len()).unwrap_or(KEY_VALUE);
+            self.workplaces.push(workplace);
+            let offer = ActionOffer::new(INVEST)
+                .at(TaggedRow::of(province))
+                .exclusive(KEY_INVEST | number)
+                .feature("roll", roll)
+                .feature("price", price / base)
+                .feature("shortage", shortage)
+                .feature("investing", under_way);
+            if !offers.offer(offer)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The price of `good` in `market` and the share of its demand that was not on
+/// offer, as the country knows them.
+fn quote(turn: &Turn<'_>, market: MarketId, good: u32) -> Result<Option<(Fx, Fx)>, SystemError> {
+    let view = turn.view();
+    for row in view.owned_by(MarketGoodTable::BY_MARKET, market)? {
+        if view.read(MarketGoodTable::GOOD, row)? != Some(good) {
+            continue;
+        }
+        let (Some(price), Some(supply), Some(demand)) = (
+            view.read(MarketGoodTable::PRICE, row)?,
+            view.read(MarketGoodTable::SUPPLY, row)?,
+            view.read(MarketGoodTable::DEMAND, row)?,
+        ) else {
+            return Ok(None);
+        };
+        let shortage = if demand > supply {
+            (demand - supply) / demand
+        } else {
+            Fx::ZERO
+        };
+        return Ok(Some((price, shortage)));
+    }
+    Ok(None)
 }
 
 impl Operator for Government {
@@ -487,6 +672,9 @@ impl Operator for Government {
         self.offer_taxes(turn, offers)?;
         self.offer_wars(turn, goals, offers)?;
         self.offer_marches(turn, offers)?;
+        // Before the constructions: these are a few, one per market and good,
+        // and a large country has more provinces than a turn has candidates.
+        self.offer_investments(turn, offers)?;
         self.offer_constructions(turn, offers)
     }
 
@@ -561,6 +749,16 @@ impl Operator for Government {
                     },
                 );
             }
+            (INVEST, Some(_)) => {
+                let workplace = value
+                    .and_then(|number| usize::try_from(number).ok())
+                    .and_then(|number| self.workplaces.get(number).copied());
+                let (false, Some(workplace)) = (self.invested, workplace) else {
+                    return Ok(false);
+                };
+                self.invested = true;
+                out.command(issuer, Invest { workplace });
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -599,7 +797,12 @@ fn turn_of(
         processes: ctx.table::<ProcessTable>()?,
         cooldowns: ctx.table::<CooldownTable>()?,
     };
-    let knowledge = CountryKnowledge::new(id, adjacent, ctx.resource::<MapRoutes>()?, books);
+    let knowledge = CountryKnowledge::new(id, adjacent, ctx.resource::<MapRoutes>()?, books)
+        .with_economy(
+            ctx.resource::<MarketMap>()?,
+            ctx.table::<MarketGoodTable>()?,
+            ctx.table::<WorkplaceTable>()?,
+        );
     let view = ActorView::new(ctx, Observer::new::<CountryTable>(id), &knowledge);
     let truth = WorldData(ctx);
     let turn = Turn::new(ctx, &view, &truth, profile)?.with_limits(LIMITS);

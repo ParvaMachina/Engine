@@ -812,6 +812,10 @@ struct ExplainArguments {
     scopes: Option<Vec<String>>,
     /// A cell, `table:row:column`: what wrote it last.
     cell: Option<String>,
+    /// A cell, `table:row:column`: what its value is made of.
+    why: Option<String>,
+    /// A balance, `table:row:column`: what came into and left it in the month.
+    postings: Option<String>,
     /// What the commands and events of the tick decided.
     decisions: Option<bool>,
     /// Why this content event did or did not happen.
@@ -821,9 +825,11 @@ struct ExplainArguments {
     /// For a replay: the tick to play to (default its end); with `actor`, the
     /// tick of the decision (default the last one it decided in).
     tick: Option<u64>,
-    /// Content layer directories a replay is built from.
+    /// Content layer directories a replay (or, with `why`, a save) is built
+    /// from.
     content: Option<Vec<String>>,
-    /// Play a replay recorded with other content or another map.
+    /// Play a replay (or, with `why`, load a save) made with other content or
+    /// another map.
     ignore_identity: Option<bool>,
 }
 
@@ -1064,6 +1070,8 @@ fn explain(
         call.value("--scope", scope);
     }
     call.text("--cell", arguments.cell);
+    call.text("--why", arguments.why);
+    call.text("--postings", arguments.postings);
     call.switch("--decisions", arguments.decisions);
     call.text("--event", arguments.event);
     call.text("--actor", arguments.actor);
@@ -1281,8 +1289,8 @@ pub fn server(arguments: &McpArgs, launcher: Launcher) -> Result<Server, CliErro
         (
             "explain_state",
             read,
-            "Explain an expression, a cell, the decisions of a tick or of an actor, or an event \
-             of a save or a replay.",
+            "Explain an expression, a cell, what a cell is made of, the postings of a balance, \
+             the decisions of a tick or of an actor, or an event of a save or a replay.",
         ),
         explain,
     )?;

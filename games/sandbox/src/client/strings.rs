@@ -16,7 +16,10 @@ use parva_rules::ModifierSource;
 
 use super::numbers::{province_title, sentence};
 use crate::sim::calendar::date_of;
-use crate::sim::content::{KIND_COUNTRY, KIND_EVENT, KIND_MODIFIER, SOURCE_CONTENT_MODIFIER};
+use crate::sim::content::{
+    KIND_COUNTRY, KIND_EVENT, KIND_GOOD, KIND_MODIFIER, KIND_PRICE_MODIFIER, KIND_STRATUM,
+    SOURCE_CONTENT_MODIFIER, SOURCE_PRICE_MODIFIER,
+};
 use crate::sim::setup::unpack_tag;
 
 /// The locales the sandbox ships, the base one first.
@@ -115,22 +118,50 @@ pub fn province_name(l10n: &Localization, key: &str) -> String {
     }
 }
 
-/// The name of whatever contributed to a modifier breakdown.
-pub fn modifier_name(l10n: &Localization, db: &ContentDb, source: ModifierSource) -> String {
-    if source.kind == SOURCE_CONTENT_MODIFIER
-        && let Some(kind) = db.kind(KIND_MODIFIER)
-        && let Some(definition) = kind
-            .iter()
-            .nth(usize::try_from(source.id).unwrap_or(usize::MAX))
-    {
-        return definition
+/// The name of the definition at `index` of `kind`: the message it declares as `name`, else its
+/// id as a sentence; `None` when there is no such definition.
+fn indexed_name(l10n: &Localization, db: &ContentDb, kind: &str, index: u32) -> Option<String> {
+    let definition = db.kind(kind)?.iter().nth(usize::try_from(index).ok()?)?;
+    Some(
+        definition
             .data()
             .get("name")
             .and_then(|key| key.as_str())
             .filter(|key| l10n.has_message(key))
-            .map_or_else(|| sentence(definition.id()), |key| text(l10n, key));
+            .map_or_else(|| sentence(definition.id()), |key| text(l10n, key)),
+    )
+}
+
+/// The name of whatever contributed to a modifier breakdown: a modifier of a country or of a
+/// price.
+pub fn modifier_name(l10n: &Localization, db: &ContentDb, source: ModifierSource) -> String {
+    let kind = match source.kind {
+        SOURCE_CONTENT_MODIFIER => Some(KIND_MODIFIER),
+        SOURCE_PRICE_MODIFIER => Some(KIND_PRICE_MODIFIER),
+        _ => None,
+    };
+    kind.and_then(|kind| indexed_name(l10n, db, kind, source.id))
+        .unwrap_or_else(|| format!("{}:{}", source.kind, source.id))
+}
+
+/// The name of the good at `index` of the content.
+pub fn good_name(l10n: &Localization, db: &ContentDb, index: u32) -> String {
+    indexed_name(l10n, db, KIND_GOOD, index).unwrap_or_else(|| UNKNOWN_MARK.to_owned())
+}
+
+/// The name of the stratum at `index` of the content.
+pub fn stratum_name(l10n: &Localization, db: &ContentDb, index: u32) -> String {
+    indexed_name(l10n, db, KIND_STRATUM, index).unwrap_or_else(|| UNKNOWN_MARK.to_owned())
+}
+
+/// The name of the map region with the key `key`.
+pub fn region_name(l10n: &Localization, key: &str) -> String {
+    let message = format!("region-{key}");
+    if l10n.has_message(&message) {
+        text(l10n, &message)
+    } else {
+        sentence(key)
     }
-    format!("{}:{}", source.kind, source.id)
 }
 
 /// A text of an event definition.

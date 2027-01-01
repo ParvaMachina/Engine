@@ -23,6 +23,11 @@
 //! captures them as they are worked out (ADR-021). What became of an order is in
 //! the command records of the next tick, under the same system key and issuer.
 //!
+//! Each leg of a [ledger](crate::ledger) posting is a [`PostingRecord`] in a
+//! **third ring** ([`CausalityLog::postings`]), with the command, system or event
+//! that posted it. The legs of one posting share an id, so the other side of an
+//! entry is at hand; a posting leaves the ring as a whole.
+//!
 //! The record is compact on purpose. What it does not keep is the derivation (the
 //! rule tree, the modifier breakdown) behind a refusal or a firing: the language is
 //! pure and the simulation deterministic, so that tree is **recomputed** when it is
@@ -49,9 +54,11 @@ use std::collections::VecDeque;
 
 use parva_det::Fx;
 
+use crate::attribution::Writer;
 use crate::command::{Denial, Issuer};
 use crate::effect::RngCoord;
 use crate::events::EventKind;
+use crate::ledger::{Party, Posting, Reason, Unit};
 use crate::log::CommandSource;
 use crate::system::{RowFailure, SystemKey};
 use crate::tag::TaggedRow;
@@ -226,6 +233,25 @@ pub struct AiRecord {
     pub decision: AiDecision,
 }
 
+/// One leg of a ledger posting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostingRecord {
+    /// The posting; its legs share it. The rings share the numbers.
+    pub id: u64,
+    /// The tick it was posted in.
+    pub tick: u64,
+    /// The command, system or event that posted it.
+    pub source: Writer,
+    /// The account.
+    pub party: Party,
+    /// What moved.
+    pub unit: Unit,
+    /// What the account gained; negative for what left it.
+    pub delta: Fx,
+    /// Why.
+    pub reason: Reason,
+}
+
 /// One decision of the tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -255,6 +281,10 @@ pub struct CausalityLog {
     dropped: u64,
     ai: VecDeque<AiRecord>,
     ai_dropped: u64,
+    postings: VecDeque<PostingRecord>,
+    postings_dropped: u64,
+    /// The postings of what is running now, until it is known to stand.
+    pub(crate) pending: Vec<Vec<Posting>>,
 }
 
 impl CausalityLog {
@@ -267,6 +297,9 @@ impl CausalityLog {
             dropped: 0,
             ai: VecDeque::new(),
             ai_dropped: 0,
+            postings: VecDeque::new(),
+            postings_dropped: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -289,6 +322,41 @@ impl CausalityLog {
         self.ai.push_back(AiRecord { id, tick, decision });
     }
 
+    /// Keeps the pending postings as those of `source`.
+    pub(crate) fn commit_postings(&mut self, tick: u64, source: Writer) {
+        for legs in std::mem::take(&mut self.pending) {
+            // A posting larger than the ring would leave half of itself.
+            if legs.len() > self.capacity {
+                self.postings_dropped = self.postings_dropped.saturating_add(legs.len() as u64);
+                continue;
+            }
+            while self.postings.len() + legs.len() > self.capacity {
+                let Some(oldest) = self.postings.front().map(|record| record.id) else {
+                    break;
+                };
+                while self
+                    .postings
+                    .front()
+                    .is_some_and(|record| record.id == oldest)
+                {
+                    self.postings.pop_front();
+                    self.postings_dropped = self.postings_dropped.saturating_add(1);
+                }
+            }
+            let id = self.take_id();
+            self.postings
+                .extend(legs.into_iter().map(|leg| PostingRecord {
+                    id,
+                    tick,
+                    source,
+                    party: leg.party,
+                    unit: leg.unit,
+                    delta: leg.delta,
+                    reason: leg.reason,
+                }));
+        }
+    }
+
     fn take_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -307,9 +375,17 @@ impl CausalityLog {
         while self.ai.back().is_some_and(|record| record.tick >= tick) {
             self.ai.pop_back();
         }
+        while self
+            .postings
+            .back()
+            .is_some_and(|record| record.tick >= tick)
+        {
+            self.postings.pop_back();
+        }
+        self.pending.clear();
     }
 
-    /// The most records each of the two rings keeps.
+    /// The most records each ring keeps.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -339,6 +415,16 @@ impl CausalityLog {
         self.records
             .iter()
             .filter(move |record| record.tick == tick)
+    }
+
+    /// The legs of the ledger postings kept, oldest first.
+    pub fn postings(&self) -> impl DoubleEndedIterator<Item = &PostingRecord> + '_ {
+        self.postings.iter()
+    }
+
+    /// Legs the ring of the postings pushed out.
+    pub fn postings_dropped(&self) -> u64 {
+        self.postings_dropped
     }
 
     /// The records of the row systems kept, oldest first.

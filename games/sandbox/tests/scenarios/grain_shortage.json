@@ -1,0 +1,11 @@
+{
+  "description": "Grain is no longer grown in a market: within months its price climbs well above the base price, and the explanation of the price lists the shortage, while a market that still grows its grain stays cheap.",
+  "seed": 1,
+  "setup": [{ "do": "idle_workplaces", "market": 9, "good": "grain" }],
+  "steps": [
+    { "do": "run", "days": 180 },
+    { "do": "expect_market_good", "market": 9, "good": "grain", "values": { "price": { "at_least": "0.45" } } },
+    { "do": "expect_shortage", "market": 9, "good": "grain" },
+    { "do": "expect_market_good", "market": 5, "good": "grain", "values": { "price": { "at_most": "0.35" } } }
+  ]
+}

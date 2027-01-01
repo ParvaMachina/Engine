@@ -1,17 +1,26 @@
 //! The content of the stress world: one `tuning` definition that says how hard the loads
 //! push, and the `ai_profile` definitions of the `ai` load. How many rows there are is not
 //! content; it is the profile.
+//!
+//! The price rule of the `economy` load is not content: it is compiled from the expressions
+//! here, so that the content and its fingerprint are those of a world without the load.
 
 use parva_ai::{Profiles, register_profiles};
 use parva_cli::BoxError;
 use parva_content::{ContentCompiler, ContentDb, KindRegistry};
-use parva_rules::Schema;
+use parva_det::Fx;
+use parva_rules::{
+    Layer, Modifier, ModifierKey, ModifierKeyDecl, ModifierSet, ModifierSource, ModifierTarget,
+    Schema, Stacking, compile, compile_condition,
+};
 use parva_sim::{Reflect, Resource};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::ai::{SenseTable, VOCABULARY};
-use crate::tables::{ActorTable, ArmyTable, CohortTable, ProvinceTable};
+use crate::tables::{
+    ActorTable, ArmyTable, CohortTable, MarketGoodTable, MarketTable, ProvinceTable,
+};
 
 /// The kind of tuning definitions.
 pub const KIND_TUNING: &str = "tuning";
@@ -108,4 +117,71 @@ fn rules_schema() -> Result<Schema, BoxError> {
 /// An expression of a profile reads a scope nothing is bound to where it stands.
 pub fn profiles(content: &ContentDb) -> Result<Profiles, BoxError> {
     Ok(Profiles::compile(content, &VOCABULARY, &rules_schema()?)?)
+}
+
+/// The modifier key of a price.
+pub const PRICE_KEY: ModifierKey = ModifierKey(0);
+/// The name of the scope the price expressions read their own row by.
+const PRICE_SCOPE: &str = "market_good";
+
+/// The price rule of the `economy` load: the schema its expressions are checked against and
+/// the modifiers of the price of every row of `market_good`.
+///
+/// A price reads only what its own row was offered and asked for.
+#[derive(Debug)]
+pub struct Prices {
+    /// The schema of the price expressions.
+    pub schema: Schema,
+    /// The contributions of the price of every row.
+    pub modifiers: ModifierSet,
+    /// The index of the scope bound to the row.
+    pub scope: usize,
+}
+
+impl Prices {
+    /// The rule of `rows` rows of `market_good`: a shortage raises the price by the share of
+    /// the demand that is not on offer, and more than twice the demand lowers it.
+    ///
+    /// # Errors
+    ///
+    /// An expression does not compile (a bug in this crate).
+    pub fn build(rows: u32) -> Result<Prices, BoxError> {
+        // The market table is what `market_good.market` points at.
+        let schema = Schema::new(&[MarketTable::table_meta(), MarketGoodTable::table_meta()])?
+            .with_scope(PRICE_SCOPE, "market_good")?
+            .modifier_key(ModifierKeyDecl {
+                name: "price",
+                target: "market_good",
+                stacking: Stacking::capped(Fx::from_ratio(1, 10), Fx::from_int(100)),
+            })?;
+        let scope = schema
+            .scope_index(PRICE_SCOPE)
+            .ok_or("the price schema has no scope")?;
+        let shortage = compile(
+            "market_good.demand / max(market_good.supply, 1) - 1",
+            &schema,
+        )?;
+        let short = compile_condition("market_good.demand > market_good.supply", &schema)?;
+        let glutted = compile_condition("market_good.supply > market_good.demand * 2", &schema)?;
+        let shortage = Modifier::computed(ModifierSource { kind: 1, id: 0 }, shortage)?
+            .in_layer(Layer::Increase)
+            .when(short)?;
+        let glut = Modifier::fixed(ModifierSource { kind: 1, id: 1 }, Fx::from_ratio(-3, 10))
+            .in_layer(Layer::Increase)
+            .when(glutted)?;
+        let mut modifiers = ModifierSet::new();
+        for row in 0..rows {
+            let target = ModifierTarget {
+                table: "market_good",
+                row,
+            };
+            modifiers.add(target, PRICE_KEY, shortage.clone());
+            modifiers.add(target, PRICE_KEY, glut.clone());
+        }
+        Ok(Prices {
+            schema,
+            modifiers,
+            scope,
+        })
+    }
 }

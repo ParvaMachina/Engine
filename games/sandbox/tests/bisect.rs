@@ -3,7 +3,8 @@
 //!
 //! The reference build is the sandbox as it is. The faulty build is the same game
 //! with one extra system that changes a single cell of the province table on one
-//! tick, standing in for a bug that makes a build behave differently.
+//! tick, standing in for a bug that makes a build behave differently. The cell is
+//! one the game does not work out again from other tables, so the fault stays.
 
 mod common;
 
@@ -25,8 +26,8 @@ fn fault(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
     if ctx.tick() == FAULT_TICK {
         let provinces = ctx.table_mut::<ProvinceTable>()?;
         let id = ProvinceId::new(FAULT_ROW, 0);
-        let population = provinces.get_population(id).unwrap_or_default();
-        provinces.set_population(id, population + parva_det::Fx::ONE);
+        let development = provinces.get_development(id).unwrap_or_default();
+        provinces.set_development(id, development + parva_det::Fx::ONE);
     }
     Ok(())
 }
@@ -139,7 +140,7 @@ fn bisect_names_the_first_diverging_tick_and_the_table() {
     let columns = result["columns"].as_array().expect("a column list");
     assert_eq!(columns.len(), 1, "{columns:#?}");
     assert_eq!(columns[0]["table"], "province");
-    assert_eq!(columns[0]["column"], "population");
+    assert_eq!(columns[0]["column"], "development");
     let chunks = columns[0]["chunks"].as_array().expect("a chunk list");
     assert_eq!(chunks.len(), 1, "{chunks:#?}");
     let (first, end) = (

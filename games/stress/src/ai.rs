@@ -31,7 +31,8 @@ use parva_sim::{
 use crate::commands::{ClaimProvince, DevelopProvince, issuer_of};
 use crate::map::Atlas;
 use crate::tables::{
-    ActorFrameTable, ActorId, ActorTable, ProvinceFrameTable, ProvinceId, ProvinceTable,
+    ActorFrameTable, ActorId, ActorTable, CensusFrameTable, MarketGoodFrameTable,
+    ProvinceFrameTable, ProvinceId, ProvinceTable,
 };
 
 /// The numbers the game works out for a candidate, read as `sense.<name>`. It is in the rule
@@ -87,15 +88,26 @@ const PURPOSE_OPERATION: u32 = 7;
 
 /// Adds the two systems of the load. With `informed`, actors know the world through the
 /// frames of the `knowledge` load, which has to be on.
-pub(crate) fn add_systems(builder: &mut SimBuilder, informed: bool) -> Result<(), BoxError> {
+pub(crate) fn add_systems(
+    builder: &mut SimBuilder,
+    informed: bool,
+    economy: bool,
+) -> Result<(), BoxError> {
     let reads = || {
         let base = Access::new()
             .resource::<Atlas>()
             .resource::<Profiles>()
             .read::<ProvinceTable>()
             .read::<ActorTable>();
-        access(if informed {
+        let base = if informed {
             base.read::<ProvinceFrameTable>().read::<ActorFrameTable>()
+        } else {
+            base
+        };
+        // A view asks for the frames of every observed table of the world.
+        access(if informed && economy {
+            base.read::<CensusFrameTable>()
+                .read::<MarketGoodFrameTable>()
         } else {
             base
         })

@@ -1,0 +1,38 @@
+[package]
+name = "parva_econ"
+description = "Economic primitives: sharing out, recipes, baskets, population change, clearing, price steps and levies, with no game mechanics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# One feature per module (ADR-024). A game turns off what it does not use; the workspace
+# dependency has `default-features = false`, so a game names the modules it wants.
+[features]
+default = ["basket", "market", "population", "price", "recipe", "share", "tax"]
+basket = []
+market = ["share"]
+population = ["share"]
+price = []
+recipe = []
+share = []
+tax = ["share"]
+
+[dependencies]
+parva_det.workspace = true
+parva_sim.workspace = true
+parva_rules.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Itself, with no feature added: until a game depends on the crate, this is the one user of the
+# workspace dependency, and cargo warns about one without a user.
+parva_econ.workspace = true
+# For the rationing test: a game joins the primitives with the flow over a network.
+parva_map.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

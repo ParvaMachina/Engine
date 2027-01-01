@@ -22,6 +22,8 @@ parva_sim = { path = "crates/parva_sim" }
 parva_rules = { path = "crates/parva_rules" }
 parva_map = { path = "crates/parva_map" }
 parva_ai = { path = "crates/parva_ai" }
+# A game names the modules it uses as features (ADR-024).
+parva_econ = { path = "crates/parva_econ", default-features = false }
 parva_content = { path = "crates/parva_content" }
 parva_save = { path = "crates/parva_save" }
 parva_host = { path = "crates/parva_host" }

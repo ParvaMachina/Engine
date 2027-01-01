@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use parva_content::{ContentCompiler, ContentDb, Location};
+use parva_rules::ExplainNode;
 use parva_save::{SaveError, TableRegistry};
-use parva_sim::{ContentSwap, Sim, World};
+use parva_sim::{ContentSwap, Sim, Snapshot, World};
 
 /// A boxed error, for the game's own failures.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -223,6 +224,28 @@ pub trait Game: Send + Sync {
     fn bind_content(&self, content: &ContentDb) -> Result<ContentSwap, BoxError> {
         let _ = content;
         Err("this game does not bind content for swaps".into())
+    }
+
+    /// How the value of the cell at slot `row` of `column` in `table` comes
+    /// about, item by item: what `explain --why` prints. The caller has checked
+    /// that the row is live.
+    ///
+    /// The root of the tree is the value of the cell, worked out again from what
+    /// `snapshot` holds: its tables and the resources bound from the content. A
+    /// derivation therefore reads only what keeps its value between the tick
+    /// that wrote the cell and the tick asked about.
+    ///
+    /// `None` for a cell the game does not explain, which is every cell by
+    /// default.
+    fn derivation(
+        &self,
+        snapshot: &Snapshot,
+        table: &str,
+        column: &str,
+        row: u32,
+    ) -> Option<ExplainNode> {
+        let _ = (snapshot, table, column, row);
+        None
     }
 
     /// Builds a simulation: the world from `content` (or the loaded world) with

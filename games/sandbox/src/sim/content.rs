@@ -4,24 +4,33 @@
 //! Each kind is a Rust type deriving `Deserialize` and `JsonSchema` (ADR-016);
 //! its JSON Schema is generated from the type, so the two cannot drift apart.
 //!
-//! Five kinds exist (ADR-016, ADR-017, ADR-032):
+//! Nine kinds exist (ADR-016, ADR-017, ADR-032):
 //!
 //! - `country`: a country and where it starts;
 //! - `modifier`: a contribution to a modifier key of every country (its tax
 //!   efficiency or its construction speed), in one layer of the stacking order,
 //!   with an optional condition;
+//! - `price_modifier`: the same for the price of every good of every market;
 //! - `event`: something that happens to a country, drawn or started by another
 //!   event, with immediate effects and optionally a choice
 //!   ([`parva_content::EventContent`]);
 //! - `recurring_action`: effects run every so many days
 //!   ([`parva_content::RecurringContent`]);
 //! - `ai_profile`: what the goals and actions of [`super::ai`] are worth to a
-//!   country the computer plays ([`parva_ai`]); a country definition names one.
+//!   country the computer plays ([`parva_ai`]); a country definition names one;
+//! - `good`, `recipe` and `stratum`: what is traded, what turns goods into
+//!   goods and the groups people live in ([`super::econ`]).
 //!
 //! The rule schema has the scopes a profile's expressions name besides `actor`:
 //! `rival`, `site` and `sense`. Nothing binds them elsewhere, so a modifier, an
 //! event or a recurring action that names one is refused: in an expression, a
 //! trigger, an effect or as the scope it fires for.
+//!
+//! A price modifier reads through the scope `market_good`, and only what
+//! its row keeps between two turns of its market (`supply`, `demand`, `traded`,
+//! `good`, `market`), so that the price can be explained at any tick with the
+//! value it has. Anything else it reads is refused, as is a modifier of a
+//! country that reads the markets.
 //!
 //! Which columns content may write is a declaration of the rule schema
 //! ([`Schema::writable`]), so a definition that writes another one is a
@@ -39,8 +48,8 @@ use std::collections::BTreeMap;
 
 use parva_ai::{AiProfileKind, register_profiles};
 use parva_content::{
-    ConditionExpr, ContentCompiler, ContentDb, EffectList, EventContent, EventKinds, KindRegistry,
-    NumberExpr, RecurringContent, Ref, TextKey, TriggerDef,
+    ConditionExpr, ContentCompiler, ContentDb, Definition, EffectList, EventContent, EventKinds,
+    KindName, KindRegistry, NumberExpr, RecurringContent, Ref, TextKey, TriggerDef,
 };
 use parva_det::Fx;
 use parva_rules::event::{EventConfig, EventRuntime, RuntimeError};
@@ -54,7 +63,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ai::{SenseTable, VOCABULARY};
+use super::econ::Economy;
+use super::econ::markets;
+use super::econ::setup::Definitions;
+use super::econ::tables::{MarketGoodTable, MarketTable};
 use super::events;
+use super::map::MapError;
 use super::resources::Resources;
 use super::setup::pack_tag;
 use super::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
@@ -64,20 +78,40 @@ use super::{MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE};
 pub const KIND_COUNTRY: &str = "country";
 /// The kind of modifier definitions.
 pub const KIND_MODIFIER: &str = "modifier";
+/// The kind of price modifier definitions.
+pub const KIND_PRICE_MODIFIER: &str = "price_modifier";
 /// The kind of event definitions.
 pub const KIND_EVENT: &str = "event";
 /// The kind of recurring action definitions.
 pub const KIND_RECURRING: &str = "recurring_action";
+/// The kind of good definitions.
+pub const KIND_GOOD: &str = "good";
+/// The kind of recipe definitions.
+pub const KIND_RECIPE: &str = "recipe";
+/// The kind of stratum definitions.
+pub const KIND_STRATUM: &str = "stratum";
 
 /// The share added to what a country's tax base yields, `0.1` meaning ten
 /// percent more. Its base is `0`.
 pub const TAX_EFFICIENCY: ModifierKey = ModifierKey(0);
 /// How fast a country builds, `1` being the normal speed. Its base is `1`.
 pub const CONSTRUCTION_SPEED: ModifierKey = ModifierKey(1);
+/// Where the price of a good in a market is heading, what the content's price
+/// modifiers change. Its base is the good's base price.
+pub const PRICE: ModifierKey = ModifierKey(2);
+
+/// The scope a price expression names its row of `market_good` by.
+const PRICE_SCOPE: &str = "market_good";
+/// The columns of `market_good` a price may read: what keeps its value between
+/// two turns of the market.
+const PRICE_READS: [&str; 5] = ["market", "good", "supply", "demand", "traded"];
 
 /// [`ModifierSource::kind`] of a modifier defined in content; its `id` is the
 /// definition's dense index.
 pub const SOURCE_CONTENT_MODIFIER: u32 = 1;
+/// [`ModifierSource::kind`] of a price modifier; its `id` is the definition's
+/// dense index among the price modifiers.
+pub const SOURCE_PRICE_MODIFIER: u32 = 2;
 
 /// A country definition (kind `country`).
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -173,9 +207,109 @@ pub struct ModifierDef {
     pub when: Option<ConditionExpr>,
 }
 
+/// A contribution to the price of every good (kind `price_modifier`).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PriceModifierDef {
+    /// Localisation key of the name.
+    pub name: TextKey,
+    /// How it stacks; added to the base price, when absent.
+    #[serde(default)]
+    pub layer: ModifierLayer,
+    /// What it contributes to the price it applies to.
+    pub amount: NumberExpr,
+    /// When it applies; always, when absent.
+    #[serde(default)]
+    #[schemars(with = "ConditionExpr", transform = drop_default)]
+    pub when: Option<ConditionExpr>,
+}
+
 /// Removes the `default` keyword from a field schema.
 fn drop_default(schema: &mut schemars::Schema) {
     schema.remove("default");
+}
+
+/// Names the kind `good` for references to it.
+#[derive(Debug)]
+pub struct GoodKind;
+
+impl KindName for GoodKind {
+    const NAME: &'static str = KIND_GOOD;
+}
+
+/// A good (kind `good`).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoodDef {
+    /// Localisation key of the name.
+    pub name: TextKey,
+    /// The price a new market sets, in thousandths of gold per unit.
+    #[schemars(range(min = 1, max = 1_000_000))]
+    pub base_price_permille: u32,
+    /// Units a new market holds.
+    #[schemars(range(min = 0, max = 1_000_000))]
+    pub opening_stock: u32,
+}
+
+/// So much of a good.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoodQuantity {
+    /// Which good.
+    pub good: Ref<GoodKind>,
+    /// How much, in thousandths of a unit.
+    #[schemars(range(min = 1, max = 1_000_000_000))]
+    pub amount_permille: u32,
+}
+
+/// Where the workplaces of a recipe stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// In every land province.
+    EveryProvince,
+    /// In some of them: the recipes that rotate take turns over the provinces
+    /// of a market, one each.
+    Rotating,
+}
+
+/// What a workplace makes of what (kind `recipe`).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeDef {
+    /// Localisation key of the name.
+    pub name: TextKey,
+    /// What a million workers use in a month.
+    #[serde(default)]
+    #[schemars(length(max = 8))]
+    pub inputs: Vec<GoodQuantity>,
+    /// What a million workers make in a month.
+    #[schemars(length(min = 1, max = 8))]
+    pub outputs: Vec<GoodQuantity>,
+    /// Where its workplaces stand.
+    pub placement: Placement,
+    /// Room for workers a province has per point of development, in
+    /// thousandths of a thousand workers.
+    #[schemars(range(min = 1, max = 10_000_000))]
+    pub posts_permille_per_development: u32,
+}
+
+/// A group people live in (kind `stratum`).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StratumDef {
+    /// Localisation key of the name.
+    pub name: TextKey,
+    /// The share of a province's population that is of this stratum, in
+    /// thousandths; the shares of all strata add up to a thousand.
+    #[schemars(range(min = 0, max = 1000))]
+    pub share_permille: u32,
+    /// Gold a million of its people hold at the start, in thousandths.
+    #[schemars(range(min = 0, max = 100_000_000))]
+    pub opening_wealth_permille: u32,
+    /// What a million of its people ask for in a month.
+    #[schemars(length(max = 16))]
+    pub needs: Vec<GoodQuantity>,
 }
 
 /// The kinds of the sandbox, in the order their definitions are numbered.
@@ -187,8 +321,12 @@ pub fn kinds() -> Result<KindRegistry, Box<dyn std::error::Error + Send + Sync>>
     let kinds = KindRegistry::new()
         .register::<CountryDef>(KIND_COUNTRY)?
         .register::<ModifierDef>(KIND_MODIFIER)?
+        .register::<PriceModifierDef>(KIND_PRICE_MODIFIER)?
         .register::<EventContent>(KIND_EVENT)?
-        .register::<RecurringContent>(KIND_RECURRING)?;
+        .register::<RecurringContent>(KIND_RECURRING)?
+        .register::<GoodDef>(KIND_GOOD)?
+        .register::<RecipeDef>(KIND_RECIPE)?
+        .register::<StratumDef>(KIND_STRATUM)?;
     Ok(register_profiles(kinds, &VOCABULARY)?)
 }
 
@@ -241,6 +379,47 @@ impl ActorOnly<'_> {
             .map(drop)
             .map_err(|error| foreign_scope(self.kind, self.id, pointer, Some(&error)))
     }
+}
+
+/// Refuses a price modifier that reads anything but the columns of its own row
+/// that keep their value between two turns ([`PRICE_READS`]): the explanation
+/// of a price works it out again, at any tick.
+fn check_price(definition: &Definition, scope: Option<usize>) -> Result<(), ContentSetupError> {
+    for pointer in definition.compiled_pointers() {
+        let Some(program) = definition.expr(pointer) else {
+            continue;
+        };
+        let refused = |reason: String| ContentSetupError::PriceRead {
+            id: definition.id().to_owned(),
+            pointer: pointer.to_owned(),
+            reason,
+        };
+        if program
+            .scopes_used()
+            .into_iter()
+            .any(|used| Some(used) != scope)
+        {
+            return Err(refused(format!(
+                "is of a price and may read `{PRICE_SCOPE}` only"
+            )));
+        }
+        if let Some(column) = program
+            .read_set()
+            .iter()
+            .find(|column| column.table != "market_good" || !PRICE_READS.contains(&column.column))
+        {
+            return Err(refused(format!(
+                "reads `{column}`; a price may read {} of its own `{PRICE_SCOPE}` row",
+                PRICE_READS.join(", ")
+            )));
+        }
+        if program.uses_clock() || !program.event_ids().is_empty() {
+            return Err(refused(
+                "is of a price and may read neither the date nor the events".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses whatever of a modifier, event or recurring action names another scope
@@ -327,12 +506,20 @@ pub fn rules_schema() -> Result<Schema, RulesSchemaError> {
             ProvinceTable::table_meta(),
             CountryTable::table_meta(),
             SenseTable::table_meta(),
+            MarketTable::table_meta(),
+            MarketGoodTable::table_meta(),
         ])?
         .with_scope("actor", "country")?
         .with_scope("rival", "country")?
         .with_scope("site", "province")?
-        .with_scope("sense", "sense")?,
-    )
+        .with_scope("sense", "sense")?
+        .with_scope(PRICE_SCOPE, "market_good")?,
+    )?
+    .modifier_key(ModifierKeyDecl {
+        name: "price",
+        target: "market_good",
+        stacking: Stacking::capped(Fx::from_ratio(1, 100), Fx::from_int(10_000)),
+    })
 }
 
 /// The rule schema of everything but the AI profiles: `actor` alone.
@@ -414,9 +601,35 @@ pub enum ContentSetupError {
         /// empty when the pointer says it all.
         reason: String,
     },
+    /// A price reads something that does not keep its value.
+    #[error("price_modifier `{id}`: `{pointer}` {reason}")]
+    PriceRead {
+        /// The price modifier.
+        id: String,
+        /// Where in the definition it is.
+        pointer: String,
+        /// What it may not read.
+        reason: String,
+    },
+    /// An amount or a list of goods is not one the primitives take.
+    #[error("the economy of the content: {0}")]
+    Primitive(#[from] parva_econ::Error),
+    /// The baked map does not decode (a bug in the game).
+    #[error(transparent)]
+    Map(#[from] MapError),
     /// The content has no kind the simulation needs (the content is not the sandbox's).
     #[error("the content has no `{0}` kind")]
     MissingKind(&'static str),
+    /// The goods, recipes or strata cannot make an economy.
+    #[error("{kind} `{id}`: {reason}")]
+    Economy {
+        /// The content kind.
+        kind: &'static str,
+        /// The definition.
+        id: String,
+        /// What is wrong.
+        reason: String,
+    },
     /// The events could not be made a runtime (a bug in this module).
     #[error("the events cannot run: {0}")]
     Events(#[from] RuntimeError),
@@ -431,11 +644,15 @@ impl ContentSetupError {
         match self {
             ContentSetupError::Parse { kind, id, .. }
             | ContentSetupError::MissingProgram { kind, id, .. }
-            | ContentSetupError::ForeignScope { kind, id, .. } => Some((kind, id)),
+            | ContentSetupError::ForeignScope { kind, id, .. }
+            | ContentSetupError::Economy { kind, id, .. } => Some((kind, id)),
+            ContentSetupError::PriceRead { id, .. } => Some((KIND_PRICE_MODIFIER, id)),
             ContentSetupError::Modifier { id, .. } => Some((KIND_MODIFIER, id)),
             ContentSetupError::MissingKind(_)
             | ContentSetupError::Events(_)
-            | ContentSetupError::Schema(_) => None,
+            | ContentSetupError::Schema(_)
+            | ContentSetupError::Primitive(_)
+            | ContentSetupError::Map(_) => None,
         }
     }
 }
@@ -443,12 +660,19 @@ impl ContentSetupError {
 /// What the systems need of the content, ready to use.
 #[derive(Debug)]
 pub struct Runtime {
-    /// Modifiers of every country.
+    /// Modifiers of every country and of every price.
     pub modifiers: ModifierSet,
     /// The rule schema, which holds the caps of the modifier keys.
     pub schema: Schema,
     /// Index of the `actor` scope in the rule schema.
     pub actor_scope: usize,
+    /// Index of the `market_good` scope in the rule schema.
+    pub price_scope: usize,
+    /// The goods, recipes and strata of the content, compiled.
+    pub economy: Economy,
+    /// The id of every price modifier, by its dense index: the
+    /// [`ModifierSource::id`] of its contributions.
+    pub price_modifier_ids: Vec<String>,
     /// The dense index of the AI profile of every country, by its tag.
     profiles: BTreeMap<u32, u32>,
     /// Fingerprint of the content it was compiled from.
@@ -484,52 +708,31 @@ impl Runtime {
             .ok_or(ContentSetupError::MissingKind(KIND_COUNTRY))?;
         let country_count = u32::try_from(countries.len()).unwrap_or(u32::MAX);
         check_actor_only(db)?;
+        if let Some(kind) = db.kind(KIND_PRICE_MODIFIER) {
+            let scope = schema.scope_index(PRICE_SCOPE);
+            for definition in kind.iter() {
+                check_price(definition, scope)?;
+            }
+        }
+        let price_scope = schema
+            .scope_index(PRICE_SCOPE)
+            .ok_or(ContentSetupError::MissingKind(KIND_GOOD))?;
+        // The economy is made when a world is set up: what keeps it from being
+        // made is said here, with everything else.
+        let economy = Economy::compile(&Definitions::read(db)?)?;
+        // The rows of `market_good`: the goods of every market of the map.
+        let good_rows =
+            u32::try_from(markets::count()? * economy.base_prices.len()).unwrap_or(u32::MAX);
 
         let mut modifiers = ModifierSet::new();
         if let Some(kind) = db.kind(KIND_MODIFIER) {
             for (index, definition) in kind.iter().enumerate() {
-                let id = definition.id().to_owned();
-                let parsed: ModifierDef =
-                    definition
-                        .parse()
-                        .map_err(|source| ContentSetupError::Parse {
-                            kind: KIND_MODIFIER,
-                            id: id.clone(),
-                            source,
-                        })?;
-                let amount = definition.expr("/amount").cloned().ok_or_else(|| {
-                    ContentSetupError::MissingProgram {
-                        kind: KIND_MODIFIER,
-                        id: id.clone(),
-                        pointer: "/amount",
-                    }
-                })?;
+                let parsed: ModifierDef = parse(definition, KIND_MODIFIER)?;
                 let source = ModifierSource {
                     kind: SOURCE_CONTENT_MODIFIER,
                     id: u32::try_from(index).unwrap_or(u32::MAX),
                 };
-                let mut modifier = Modifier::computed(source, amount)
-                    .map_err(|source| ContentSetupError::Modifier {
-                        id: id.clone(),
-                        source,
-                    })?
-                    .in_layer(parsed.layer.layer());
-                if parsed.when.is_some() {
-                    let condition = definition.expr("/when").cloned().ok_or_else(|| {
-                        ContentSetupError::MissingProgram {
-                            kind: KIND_MODIFIER,
-                            id: id.clone(),
-                            pointer: "/when",
-                        }
-                    })?;
-                    modifier =
-                        modifier
-                            .when(condition)
-                            .map_err(|source| ContentSetupError::Modifier {
-                                id: id.clone(),
-                                source,
-                            })?;
-                }
+                let modifier = modifier_of(definition, source, parsed.layer, &parsed.when)?;
                 for row in 0..country_count {
                     modifiers.add(
                         ModifierTarget {
@@ -537,6 +740,28 @@ impl Runtime {
                             row,
                         },
                         parsed.key.key(),
+                        modifier.clone(),
+                    );
+                }
+            }
+        }
+        let mut price_modifier_ids = Vec::new();
+        if let Some(kind) = db.kind(KIND_PRICE_MODIFIER) {
+            for (index, definition) in kind.iter().enumerate() {
+                price_modifier_ids.push(definition.id().to_owned());
+                let parsed: PriceModifierDef = parse(definition, KIND_PRICE_MODIFIER)?;
+                let source = ModifierSource {
+                    kind: SOURCE_PRICE_MODIFIER,
+                    id: u32::try_from(index).unwrap_or(u32::MAX),
+                };
+                let modifier = modifier_of(definition, source, parsed.layer, &parsed.when)?;
+                for row in 0..good_rows {
+                    modifiers.add(
+                        ModifierTarget {
+                            table: "market_good",
+                            row,
+                        },
+                        PRICE,
                         modifier.clone(),
                     );
                 }
@@ -557,10 +782,62 @@ impl Runtime {
             modifiers,
             schema,
             actor_scope,
+            price_scope,
+            economy,
+            price_modifier_ids,
             profiles,
             fingerprint: *db.fingerprint().as_bytes(),
         })
     }
+}
+
+/// `definition` of `kind`, parsed.
+fn parse<T: serde::de::DeserializeOwned>(
+    definition: &Definition,
+    kind: &'static str,
+) -> Result<T, ContentSetupError> {
+    definition
+        .parse()
+        .map_err(|source| ContentSetupError::Parse {
+            kind,
+            id: definition.id().to_owned(),
+            source,
+        })
+}
+
+/// The modifier a definition with an `amount` and an optional `when` describes.
+fn modifier_of(
+    definition: &Definition,
+    source: ModifierSource,
+    layer: ModifierLayer,
+    when: &Option<ConditionExpr>,
+) -> Result<Modifier, ContentSetupError> {
+    let kind = if source.kind == SOURCE_PRICE_MODIFIER {
+        KIND_PRICE_MODIFIER
+    } else {
+        KIND_MODIFIER
+    };
+    let program = |pointer: &'static str| {
+        definition
+            .expr(pointer)
+            .cloned()
+            .ok_or_else(|| ContentSetupError::MissingProgram {
+                kind,
+                id: definition.id().to_owned(),
+                pointer,
+            })
+    };
+    let failed = |source| ContentSetupError::Modifier {
+        id: definition.id().to_owned(),
+        source,
+    };
+    let mut modifier = Modifier::computed(source, program("/amount")?)
+        .map_err(failed)?
+        .in_layer(layer.layer());
+    if when.is_some() {
+        modifier = modifier.when(program("/when")?).map_err(failed)?;
+    }
+    Ok(modifier)
 }
 
 /// The events of `db` as the engine's runtime, bound to the sandbox's tables.
@@ -589,6 +866,12 @@ pub fn event_runtime(db: &ContentDb) -> Result<EventRuntime, ContentSetupError> 
 /// Applies the writes an effect list planned, clamping what a rule could push out
 /// of its range.
 ///
+/// The treasury and the population are balances: they change only by a posting,
+/// which the handlers that run effects have no access to make. So a write of one
+/// of them is published as an event ([`events::EVENT_TREASURY_WRITE`],
+/// [`events::EVENT_POPULATION_WRITE`]) whose handler posts it under the reason
+/// `event`; it takes effect when the event queue is next drained.
+///
 /// # Errors
 ///
 /// Fails when a write names a column content may not write (the rule schema
@@ -610,15 +893,12 @@ fn combine(op: WriteOp, current: Fx, value: Value) -> Fx {
 
 fn apply_write(ctx: &mut ApplyCtx<'_>, write: &PlannedWrite) -> Result<(), SystemError> {
     match (write.column.table, write.column.column) {
-        ("country", column @ ("treasury" | "tax_rate" | "stability")) => {
+        ("country", "treasury") => events::publish_treasury_write(ctx, write),
+        ("province", "population") => events::publish_population_write(ctx, write),
+        ("country", column @ ("tax_rate" | "stability")) => {
             let id = CountryId::new(write.row, 0);
             let countries = ctx.table_mut::<CountryTable>()?;
             match column {
-                "treasury" => {
-                    if let Some(current) = countries.get_treasury(id) {
-                        countries.set_treasury(id, combine(write.op, current, write.value));
-                    }
-                }
                 "tax_rate" => {
                     if let Some(current) = countries.get_tax_rate(id) {
                         let next = combine(write.op, current, write.value)
@@ -638,19 +918,14 @@ fn apply_write(ctx: &mut ApplyCtx<'_>, write: &PlannedWrite) -> Result<(), Syste
             }
             Ok(())
         }
-        ("province", column @ ("development" | "population")) => {
+        ("province", "development") => {
             let id = ProvinceId::new(write.row, 0);
             let provinces = ctx.table_mut::<ProvinceTable>()?;
-            if column == "development" {
-                if let Some(current) = provinces.get_development(id) {
-                    let next = combine(write.op, current, write.value)
-                        .max(Fx::ZERO)
-                        .min(MAX_DEVELOPMENT);
-                    provinces.set_development(id, next);
-                }
-            } else if let Some(current) = provinces.get_population(id) {
-                let next = combine(write.op, current, write.value).max(Fx::ZERO);
-                provinces.set_population(id, next);
+            if let Some(current) = provinces.get_development(id) {
+                let next = combine(write.op, current, write.value)
+                    .max(Fx::ZERO)
+                    .min(MAX_DEVELOPMENT);
+                provinces.set_development(id, next);
             }
             Ok(())
         }
@@ -677,7 +952,7 @@ mod tests {
     use schemars::generate::SchemaSettings;
     use serde_json::Value as Json;
 
-    use super::{CountryDef, ModifierDef};
+    use super::{CountryDef, GoodDef, ModifierDef, PriceModifierDef, RecipeDef, StratumDef};
 
     fn schema_of<T: JsonSchema>() -> Json {
         SchemaSettings::draft2020_12()
@@ -720,6 +995,14 @@ mod tests {
         let mut found = Vec::new();
         contradictory_defaults(&schema_of::<CountryDef>(), "country", &mut found);
         contradictory_defaults(&schema_of::<ModifierDef>(), "modifier", &mut found);
+        contradictory_defaults(
+            &schema_of::<PriceModifierDef>(),
+            "price_modifier",
+            &mut found,
+        );
+        contradictory_defaults(&schema_of::<GoodDef>(), "good", &mut found);
+        contradictory_defaults(&schema_of::<RecipeDef>(), "recipe", &mut found);
+        contradictory_defaults(&schema_of::<StratumDef>(), "stratum", &mut found);
         assert!(
             found.is_empty(),
             "null default on a non-null type: {found:?}"

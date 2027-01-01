@@ -1,6 +1,9 @@
 //! The simulation of the sandbox: tables, calendar, systems, commands, AI,
-//! events, construction, diplomacy, the save migration and the game that ties
-//! them to the engine's command line.
+//! events, construction, diplomacy, the economy, the save migration and the game
+//! that ties them to the engine's command line.
+//!
+//! The economy is [`econ`]: what is made, bought, paid and levied, market by
+//! market, once a quarter.
 //!
 //! [`SandboxGame`] implements [`parva_cli::Game`], so the same code runs under
 //! `sandbox run --headless`, in the tests, and (later) in the windowed client.
@@ -20,13 +23,15 @@ use parva_cli::game::{SetupFinding, set_content_ids};
 use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::Fx;
+use parva_rules::ExplainNode;
 use parva_rules::event::EventRuntime;
 use parva_save::{MigrationStep, SaveError, TableRegistry};
+use parva_sim::ledger::{self, LedgerExternalTable, LedgerLineTable};
 use parva_sim::{
-    Access, ContentSwap, CooldownTable, EventHistoryTable, GroupMemberTable, GroupTable,
-    PendingChoiceTable, ProcessTable, Schedule, Sim, SimBuilder, SimConfig, SystemSpec,
-    TemplateOriginTable, World, cooldown_sweep, ensure_frames, history_systems, knowledge_system,
-    register_processes,
+    Access, ContentSwap, CooldownTable, EventHistoryTable, FRAME_COUNT, GroupMemberTable,
+    GroupTable, PendingChoiceTable, ProcessTable, Schedule, Sim, SimBuilder, SimConfig, Snapshot,
+    SystemSpec, TemplateOriginTable, World, cooldown_sweep, ensure_frames, history_systems,
+    knowledge_system, register_processes,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,6 +42,7 @@ pub mod commands;
 pub mod construction;
 pub mod content;
 pub mod diplomacy;
+pub mod econ;
 pub mod events;
 pub mod knowledge;
 pub mod map;
@@ -48,9 +54,15 @@ pub mod tables;
 pub mod view;
 
 use content::Runtime;
+use econ::markets::MarketMap;
+use econ::setup::Definitions;
+use econ::tables::{
+    CohortTable, MarketGoodFrameTable, MarketGoodTable, MarketTable, WorkplaceTable,
+};
 use map::MapRoutes;
 use tables::{
-    ArmyTable, CountryFrameTable, CountryTable, OpinionTable, ProvinceFrameTable, ProvinceTable,
+    ArmyTable, CountryFrameTable, CountryTable, OpinionTable, ProvinceFrameTable, ProvinceId,
+    ProvinceTable,
 };
 
 /// [`tables::Province::kind`] of a land province.
@@ -66,6 +78,12 @@ pub const MAX_TAX_RATE: Fx = Fx::from_ratio(6, 10);
 pub const MAX_STABILITY: Fx = Fx::from_int(100);
 /// A province cannot be developed past this.
 pub const MAX_DEVELOPMENT: Fx = Fx::from_int(15);
+/// The most gold, in credit or in debt, a content event can leave a treasury
+/// with: far below what an account holds, so that the postings of later ticks
+/// still fit.
+pub const MAX_TREASURY: Fx = Fx::from_int(1_000_000_000_000);
+/// The most people, in thousands, a content event can put in a province.
+pub const MAX_PROVINCE_POPULATION: Fx = Fx::from_int(1_000_000_000);
 /// Stability of a country at the start.
 pub const START_STABILITY: Fx = Fx::from_int(60);
 /// Stability a country settles at with the neutral tax rate, in peace and in credit.
@@ -121,6 +139,21 @@ pub const PROCESS_BUILD: u32 = 1;
 /// The cooldown key of a province that was just developed.
 pub const COOLDOWN_BUILD: u32 = 1;
 
+/// Gold an investment in a workplace costs.
+pub const INVEST_COST: Fx = Fx::from_int(40);
+/// Room for workers an investment adds to a workplace per point of development
+/// of its province, in thousands.
+pub const INVEST_POSTS_PER_DEVELOPMENT: Fx = Fx::from_int(1_500);
+/// Room for workers per point of development of its province past which a
+/// workplace takes no more investment, in thousands.
+pub const MAX_POSTS_PER_DEVELOPMENT: Fx = Fx::from_int(18_000);
+/// Days after an investment before the workplace takes another.
+pub const INVEST_COOLDOWN_DAYS: u64 = 730;
+/// The `kind` of an investment in the `process` table.
+pub const PROCESS_INVEST: u32 = 2;
+/// The cooldown key of a workplace that was just invested in.
+pub const COOLDOWN_INVEST: u32 = 2;
+
 /// The best opinion a country can have of another.
 pub const MAX_OPINION: Fx = Fx::from_int(100);
 /// The worst opinion a country can have of another.
@@ -161,22 +194,62 @@ pub fn assemble(
         SimStart::Loaded { mut world } => {
             check_countries(content, &world)?;
             events::check_m1_events(content, &world)?;
-            complete_loaded(&mut world)?;
+            complete_loaded(content, &mut world)?;
             world
         }
     };
     Ok((builder, world))
 }
 
-/// What a save of before M3b's AI does not hold: the summaries of its armies
-/// and the frames of the observed tables, filled with the state it loads with.
-/// A save that has them is left as it is.
-fn complete_loaded(world: &mut World) -> Result<(), BoxError> {
+/// What a save of an earlier build does not hold: the economy (of before M4a),
+/// the summaries of its armies and the frames of the observed tables, filled
+/// with the state it loads with. A save that has them is left as it is, but for
+/// the rows of the markets' goods, which follow the order of the content.
+fn complete_loaded(content: &ContentDb, world: &mut World) -> Result<(), BoxError> {
+    let definitions = Definitions::read(content)?;
+    let without_economy = econ::setup::is_unpopulated(world);
+    if without_economy {
+        econ::setup::populate(world, &definitions)?;
+    } else {
+        econ::setup::align_goods(world, &definitions)?;
+    }
     systems::summarise_world(world);
     ensure_frames::<ProvinceTable>(world)?;
     ensure_frames::<CountryTable>(world)?;
+    ensure_frames::<MarketGoodTable>(world)?;
+    if without_economy {
+        frame_population(world);
+    }
     parva_ai::add_tables(world)?;
     Ok(())
+}
+
+/// Puts the population of today into every frame of the provinces: a save of
+/// before the economy kept none, so its news of it look fresher than they are.
+fn frame_population(world: &mut World) {
+    let Some(provinces) = world.table::<ProvinceTable>() else {
+        return;
+    };
+    let population: Vec<Fx> = (0..provinces.slot_count())
+        .map(|row| {
+            u32::try_from(row)
+                .ok()
+                .and_then(|row| provinces.get_population(ProvinceId::new(row, 0)))
+                .unwrap_or_default()
+        })
+        .collect();
+    let Some(frames) = world.table_mut::<ProvinceFrameTable>() else {
+        return;
+    };
+    let ids: Vec<_> = frames.ids().collect();
+    let stride = ids.len() / FRAME_COUNT as usize;
+    for (at, id) in ids.into_iter().enumerate() {
+        if frames.get_recorded(id) == Some(true)
+            && let Some(value) = at.checked_rem(stride).and_then(|row| population.get(row))
+        {
+            frames.set_population(id, *value);
+        }
+    }
 }
 
 /// The AI profiles of `content`.
@@ -248,16 +321,23 @@ fn configure(content: &ContentDb, seed: u64) -> Result<SimBuilder, BoxError> {
         .register_command::<commands::MoveArmy>()?
         .register_command::<commands::DeclareWar>()?
         .register_command::<commands::Build>()?
+        .register_command::<commands::Invest>()?
         .register_command::<commands::SetController>()?;
     for invariant in systems::invariants() {
         builder.add_invariant(invariant)?;
     }
+    builder.add_ledger(econ::books());
     Ok(builder)
 }
 
 /// The tables of a save and the steps that bring an older save to them; `m1` is
-/// the step from the saves of M1 and `ai_step` the step to the AI tables.
-fn save_tables(m1: MigrationStep, ai_step: MigrationStep) -> Result<TableRegistry, BoxError> {
+/// the step from the saves of M1, `ai_step` the step to the AI tables and
+/// `economy_step` the step to the economy.
+fn save_tables(
+    m1: MigrationStep,
+    ai_step: MigrationStep,
+    economy_step: MigrationStep,
+) -> Result<TableRegistry, BoxError> {
     let mut registry = TableRegistry::new();
     registry
         .register::<tables::ProvinceTable>()?
@@ -275,11 +355,22 @@ fn save_tables(m1: MigrationStep, ai_step: MigrationStep) -> Result<TableRegistr
         .register::<CountryFrameTable>()?
         .register::<AiGoalTable>()?
         .register::<AiMemoryTable>()?
+        .register::<MarketTable>()?
+        .register::<MarketGoodTable>()?
+        .register::<CohortTable>()?
+        .register::<WorkplaceTable>()?
+        .register::<MarketGoodFrameTable>()?
+        .register::<LedgerExternalTable>()?
+        .register::<LedgerLineTable>()?;
+    econ::register_markers(&mut registry)?;
+    registry
         .declare_row_refs(&parva_ai::row_ref_columns())?
+        .declare_row_refs(&ledger::row_ref_columns())?
         .set_save_schema(migration::SAVE_SCHEMA)?
         .add_migration(m1)?
         .add_migration(migration::m2_to_m3b())?
-        .add_migration(ai_step)?;
+        .add_migration(ai_step)?
+        .add_migration(economy_step)?;
     // One row per province of the map, which is part of the game. A save with
     // another number is not loaded to be played, and is refused before its rows
     // are read: the frames take many times the memory of the rows. Looking at a
@@ -290,6 +381,20 @@ fn save_tables(m1: MigrationStep, ai_step: MigrationStep) -> Result<TableRegistr
         .set_row_count("province", u64::try_from(map::graph()?.provinces().len())?)?
         .set_max_row_count("province", u64::try_from(MAX_PROVINCE_ROWS_READ)?)?
         .set_max_row_count("country", u64::try_from(MAX_COUNTRY_ROWS_READ)?)?;
+    // The content holds the rows of the economy well below these, and a file
+    // that says it has more is refused before they are read.
+    let frame_rows = u64::from(FRAME_COUNT) * 2 * u64::try_from(econ::MAX_MARKET_GOOD_ROWS_READ)?;
+    registry.set_max_row_count("market_good_frames", frame_rows)?;
+    for (table, rows) in [
+        ("market", econ::MAX_MARKET_ROWS_READ),
+        ("market_good", econ::MAX_MARKET_GOOD_ROWS_READ),
+        ("cohort", econ::MAX_COHORT_ROWS_READ),
+        ("workplace", econ::MAX_WORKPLACE_ROWS_READ),
+        ("ledger_external", econ::MAX_EXTERNAL_ROWS_READ),
+        ("ledger_line", econ::MAX_LINE_ROWS_READ),
+    ] {
+        registry.set_max_row_count(table, u64::try_from(rows)?)?;
+    }
     Ok(registry)
 }
 
@@ -303,7 +408,8 @@ fn rules_access(access: Access) -> Access {
 }
 
 /// What the AI reads: what a country knows is made of these, and the framework
-/// keeps its goals and memory.
+/// keeps its goals and memory. Every observed table and its frames are among
+/// them: a knowledge view reads them all.
 fn ai_access() -> Access {
     parva_ai::access(
         rules_access(Access::new())
@@ -316,7 +422,11 @@ fn ai_access() -> Access {
             .read::<ProcessTable>()
             .read::<CooldownTable>()
             .read::<ProvinceFrameTable>()
-            .read::<CountryFrameTable>(),
+            .read::<CountryFrameTable>()
+            .read::<MarketGoodTable>()
+            .read::<MarketGoodFrameTable>()
+            .read::<WorkplaceTable>()
+            .resource::<MarketMap>(),
     )
 }
 
@@ -348,10 +458,15 @@ fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), Bo
         .add_system(SystemSpec::decide(
             "economy",
             Schedule::monthly().staggered(),
-            rules_access(Access::new())
-                .write::<CountryTable>()
-                .write::<ProvinceTable>()
-                .write::<ArmyTable>(),
+            ledger::access(
+                rules_access(Access::new())
+                    .write::<CountryTable>()
+                    .write::<ProvinceTable>()
+                    .write::<ArmyTable>()
+                    .write::<CohortTable>()
+                    .write::<MarketTable>()
+                    .resource::<MarketMap>(),
+            ),
             systems::economy,
         ))?
         .add_system(SystemSpec::decide(
@@ -371,6 +486,8 @@ fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), Bo
                 .write::<OpinionTable>(),
             diplomacy::drift,
         ))?;
+    // After `economy`, whose postings its turn counts on.
+    econ::add_systems(builder)?;
     events.install(builder)?;
     builder
         .add_system(SystemSpec::decide_each::<CountryTable>(
@@ -395,12 +512,14 @@ fn add_systems(builder: &mut SimBuilder, events: &EventRuntime) -> Result<(), Bo
             Schedule::daily(),
             Access::new()
                 .read::<ArmyTable>()
+                .read::<CohortTable>()
                 .write::<ProvinceTable>()
                 .write::<CountryTable>(),
             systems::summaries,
         ))?
         .add_system(knowledge_system::<ProvinceTable>())?
-        .add_system(knowledge_system::<CountryTable>())?;
+        .add_system(knowledge_system::<CountryTable>())?
+        .add_system(knowledge_system::<MarketGoodTable>())?;
     for sampler in history_systems::<CountryTable>() {
         builder.add_system(sampler)?;
     }
@@ -443,9 +562,18 @@ impl Game for SandboxGame {
     }
 
     fn table_registry(&self) -> Result<TableRegistry, BoxError> {
-        let mut registry = save_tables(migration::m1_to_m2()?, migration::m3b_to_ai()?)?;
+        let mut registry = save_tables(
+            migration::m1_to_m2()?,
+            migration::m3b_to_ai()?,
+            migration::m3b_to_m4a()?,
+        )?;
         // Queued events of these kinds hold only row ids no migration step moves.
-        registry.declare_plain_events(&[events::EVENT_PEACE.0, events::EVENT_M1_CONTENT.0]);
+        registry.declare_plain_events(&[
+            events::EVENT_PEACE.0,
+            events::EVENT_M1_CONTENT.0,
+            events::EVENT_TREASURY_WRITE.0,
+            events::EVENT_POPULATION_WRITE.0,
+        ]);
         Ok(registry)
     }
 
@@ -458,7 +586,9 @@ impl Game for SandboxGame {
         step.ops.extend(migration::m1_content_ids());
         let mut ai_step = migration::m3b_to_ai()?;
         ai_step.ops.extend(migration::ai_content_ids());
-        let mut registry = save_tables(step, ai_step)?;
+        let mut economy_step = migration::m3b_to_m4a()?;
+        economy_step.ops.extend(migration::economy_content_ids());
+        let mut registry = save_tables(step, ai_step, economy_step)?;
         let countries = content
             .kind(content::KIND_COUNTRY)
             .map_or(0, |kind| kind.len());
@@ -470,7 +600,11 @@ impl Game for SandboxGame {
         // empty, and the columns are declared so that the engine can tell.
         registry
             .declare_content_ref("group", "def", "group")?
-            .declare_content_ref("template_origin", "template", "template")?;
+            .declare_content_ref("template_origin", "template", "template")?
+            .declare_content_ref("market_good", "good", content::KIND_GOOD)?
+            .declare_content_ref("ledger_external", "unit_member", content::KIND_GOOD)?
+            .declare_content_ref("cohort", "stratum", content::KIND_STRATUM)?
+            .declare_content_ref("workplace", "recipe", content::KIND_RECIPE)?;
         let declared = configure(content, 0)?;
         registry
             .declare_event_payloads(declared.event_handlers())?
@@ -490,6 +624,16 @@ impl Game for SandboxGame {
 
     fn map_fingerprint(&self) -> [u8; 32] {
         map::map_fingerprint()
+    }
+
+    fn derivation(
+        &self,
+        snapshot: &Snapshot,
+        table: &str,
+        column: &str,
+        row: u32,
+    ) -> Option<ExplainNode> {
+        econ::derivation(snapshot, table, column, row)
     }
 
     fn check_setup(&self, content: &ContentDb) -> Vec<SetupFinding> {

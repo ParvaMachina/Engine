@@ -63,6 +63,8 @@ const EXCLUDED_BY_NEED: &[(&str, &str, &str)] = &[
     ("explain", "scopes", "actor"),
     ("explain", "scopes", "cell"),
     ("explain", "scopes", "decisions"),
+    ("explain", "scopes", "why"),
+    ("explain", "scopes", "postings"),
 ];
 
 /// What the command does with the files an argument names, as

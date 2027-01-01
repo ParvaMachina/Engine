@@ -10,8 +10,12 @@
 //! | `description` | what the scenario shows |
 //! | `seed` | world seed |
 //! | `content` | content layers, base first, relative to `games/sandbox` (default: the base game) |
+//! | `setup` | what is changed in the world before the first tick (see [`Setup`]) |
 //! | `players` | country tags handed to a player before the first step (the AI plays the rest) |
 //! | `steps` | what happens, in order (see [`Step`]) |
+//!
+//! The markets are named by their row (the order of the map's regions), the goods by their
+//! content id. The economy steps need the economy features, which are on by default.
 //!
 //! An order is given in the name of its own country unless `by` names another. `refused` is the
 //! denial key the order is expected to be refused with; without it the order has to be accepted
@@ -26,14 +30,26 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use common::{build_db, country, manifest_dir};
+use parva_cli::{Game, SimStart};
 use parva_content::ContentDb;
 use parva_det::Fx;
+use parva_rules::{ExplainKind, Value};
+use parva_sim::ledger::Reason;
 use parva_sim::{
-    ChooseOption, Command, CommandOutcome, CommandSource, EventHistoryTable, PendingChoiceTable,
-    RowId, Sim, SubmitError,
+    ChooseOption, Command, CommandOutcome, CommandSource, EventHistoryTable, Party,
+    PendingChoiceTable, RowId, Sim, SubmitError, World,
 };
+use sandbox::SandboxGame;
+use sandbox::sim::assemble;
 use sandbox::sim::commands::{Build, DeclareWar, MoveArmy, SetController, SetTaxRate, issuer_of};
+use sandbox::sim::content::KIND_GOOD;
+use sandbox::sim::econ::markets::MarketMap;
+use sandbox::sim::econ::setup::Definitions;
+use sandbox::sim::econ::tables::{
+    CohortTable, MarketGoodId, MarketGoodTable, WorkplaceId, WorkplaceTable,
+};
 use sandbox::sim::map::graph;
+use sandbox::sim::setup::pack_tag;
 use sandbox::sim::tables::{ArmyId, ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 use serde::Deserialize;
 
@@ -45,8 +61,20 @@ struct Scenario {
     #[serde(default)]
     content: Vec<String>,
     #[serde(default)]
+    setup: Vec<Setup>,
+    #[serde(default)]
     players: Vec<String>,
     steps: Vec<Step>,
+}
+
+/// A change of the world before the first tick: what no command can do, named by its `do` field.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
+enum Setup {
+    /// The workplaces of a market that make `good` lose their room for workers.
+    IdleWorkplaces { market: usize, good: String },
+    /// Every province of a market goes to a country, so that a war can close its passages.
+    GiveMarket { market: usize, country: String },
 }
 
 /// One step of a scenario, named by its `do` field.
@@ -116,6 +144,20 @@ enum Step {
     },
     /// How many choices wait for `country`.
     ExpectChoices { country: String, waiting: u64 },
+    /// Columns of a good of a market: `price`, `stock`, `supply`, `demand`, `traded`.
+    ExpectMarketGood {
+        market: u32,
+        good: String,
+        values: BTreeMap<String, Expected>,
+    },
+    /// The explanation of the price of a good of a market adds up to it and lists a shortage
+    /// that raises it.
+    ExpectShortage { market: u32, good: String },
+    /// The share of their needs met by the people of a country, weighted by head count.
+    ExpectNeeds { country: String, met: Expected },
+    /// Whether goods went from one of the two markets to the other since the last such step (or
+    /// since the start).
+    ExpectTrade { markets: [u32; 2], traded: bool },
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +238,10 @@ struct Play {
     waiting: usize,
     /// Records of the command log that were already looked at.
     seen_records: usize,
+    /// The tick the exports are looked at from.
+    trade_from: u64,
+    /// The goods of the content, in their order.
+    goods: usize,
 }
 
 fn province_row(key: &str) -> Result<ProvinceId, String> {
@@ -219,7 +265,178 @@ fn province_key(id: ProvinceId) -> String {
         .map_or_else(|| format!("row {}", id.index()), |info| info.key.clone())
 }
 
+/// The content index of the good `good`.
+fn good_index(db: &ContentDb, good: &str) -> Result<u32, String> {
+    db.kind(KIND_GOOD)
+        .and_then(|goods| goods.index_of(good))
+        .ok_or_else(|| format!("the content has no good `{good}`"))
+}
+
+/// Makes the change `setup` in a world that has not run yet.
+fn apply(setup: &Setup, db: &ContentDb, world: &mut World) -> Result<(), String> {
+    let map = MarketMap::new().map_err(|error| error.to_string())?;
+    let provinces_of = |market: usize| {
+        map.provinces
+            .get(market)
+            .ok_or_else(|| format!("there is no market {market}"))
+    };
+    match setup {
+        Setup::IdleWorkplaces { market, good } => {
+            let good = good_index(db, good)?;
+            let definitions = Definitions::read(db).map_err(|error| error.to_string())?;
+            let makes = |recipe: u32| {
+                usize::try_from(recipe)
+                    .ok()
+                    .and_then(|recipe| definitions.recipes().get(recipe))
+                    .is_some_and(|recipe| recipe.outputs.iter().any(|(made, _)| *made == good))
+            };
+            let workplaces = world
+                .table::<WorkplaceTable>()
+                .ok_or("no workplace table")?;
+            let posts: Vec<WorkplaceId> = provinces_of(*market)?
+                .iter()
+                .flat_map(|row| workplaces.by_province(ProvinceId::new(*row, 0)))
+                .copied()
+                .filter(|id| workplaces.get_recipe(*id).is_some_and(makes))
+                .collect();
+            if posts.is_empty() {
+                return Err(format!("market {market} has no workplace of that good"));
+            }
+            let workplaces = world
+                .table_mut::<WorkplaceTable>()
+                .ok_or("no workplace table")?;
+            for post in posts {
+                workplaces.set_capacity(post, Fx::ZERO);
+            }
+        }
+        Setup::GiveMarket { market, country } => {
+            let tag = pack_tag(country).ok_or_else(|| format!("`{country}` is not a tag"))?;
+            let countries = world.table::<CountryTable>().ok_or("no country table")?;
+            let owner = countries
+                .ids()
+                .find(|id| countries.get_tag(*id) == Some(tag))
+                .ok_or_else(|| format!("no country `{country}`"))?;
+            let rows = provinces_of(*market)?;
+            let provinces = world
+                .table_mut::<ProvinceTable>()
+                .ok_or("no province table")?;
+            for row in rows {
+                provinces.set_owner(ProvinceId::new(*row, 0), owner);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Play {
+    /// The row of `good` in `market`.
+    fn good_row(&self, market: u32, good: &str) -> Result<MarketGoodId, String> {
+        let good = good_index(&self.db, good)?;
+        let snapshot = self.sim.snapshot();
+        let goods = snapshot
+            .table::<MarketGoodTable>()
+            .ok_or("no market_good table")?;
+        goods
+            .ids()
+            .find(|id| {
+                goods.get_good(*id) == Some(good)
+                    && goods.get_market(*id).is_some_and(|of| of.index() == market)
+            })
+            .ok_or_else(|| format!("market {market} has no such good"))
+    }
+
+    fn market_good_value(&self, id: MarketGoodId, column: &str) -> Result<String, String> {
+        let snapshot = self.sim.snapshot();
+        let goods = snapshot
+            .table::<MarketGoodTable>()
+            .ok_or("no market_good table")?;
+        let value = match column {
+            "price" => goods.get_price(id),
+            "stock" => goods.get_stock(id),
+            "supply" => goods.get_supply(id),
+            "demand" => goods.get_demand(id),
+            "traded" => goods.get_traded(id),
+            _ => return Err(format!("unknown market_good column `{column}`")),
+        };
+        value
+            .map(|value| value.to_string())
+            .ok_or_else(|| format!("no `{column}`"))
+    }
+
+    fn shortage(&self, market: u32, good: &str) -> Result<(), String> {
+        let id = self.good_row(market, good)?;
+        let snapshot = self.sim.snapshot();
+        let price = snapshot
+            .table::<MarketGoodTable>()
+            .and_then(|goods| goods.get_price(id))
+            .ok_or("no price")?;
+        let tree = SandboxGame
+            .derivation(&snapshot, "market_good", "price", id.index())
+            .ok_or("the price is not explained")?;
+        if tree.value != Value::Fx(price) {
+            return Err(format!("the explanation does not add up to {price}"));
+        }
+        let mut open = vec![&tree];
+        while let Some(node) = open.pop() {
+            if node.text.starts_with("shortage: ")
+                && matches!(node.kind, ExplainKind::Contribution(_))
+                && node.value.fx() > Fx::ZERO
+            {
+                return Ok(());
+            }
+            open.extend(&node.children);
+        }
+        Err(format!("no shortage raises the price: {tree:?}"))
+    }
+
+    /// The share of the needs met by the people of `tag`, weighted by head count.
+    fn needs_met(&self, tag: &str) -> Result<Fx, String> {
+        let owner = self.country(tag);
+        let snapshot = self.sim.snapshot();
+        let provinces = snapshot
+            .table::<ProvinceTable>()
+            .ok_or("no province table")?;
+        let cohorts = snapshot.table::<CohortTable>().ok_or("no cohort table")?;
+        // In millions, so that the products stay in range.
+        let (mut people, mut served) = (Fx::ZERO, Fx::ZERO);
+        for province in provinces.by_owner(owner) {
+            for cohort in cohorts.by_home(*province) {
+                let size = cohorts.get_size(*cohort).unwrap_or_default() / Fx::from_int(1_000);
+                people += size;
+                served += size * cohorts.get_needs_met(*cohort).unwrap_or_default();
+            }
+        }
+        (people > Fx::ZERO)
+            .then(|| served / people)
+            .ok_or_else(|| format!("`{tag}` has no people"))
+    }
+
+    /// Whether goods went between the two markets since `trade_from`.
+    fn traded(&mut self, markets: [u32; 2]) -> Result<bool, String> {
+        let log = self.sim.causality().ok_or("postings are not recorded")?;
+        if log.postings_dropped() > 0 {
+            return Err("the record of postings overflowed".to_owned());
+        }
+        // The two legs of one transfer of stock share their number.
+        let mut legs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let goods = u64::try_from(self.goods).map_err(|error| error.to_string())?;
+        for record in log.postings() {
+            if record.tick >= self.trade_from
+                && record.reason == Reason::new("exported")
+                && let Party::Cell(cell) = record.party
+                && cell.table() == "market_good"
+            {
+                let row = cell.row() & u64::from(u32::MAX);
+                legs.entry(record.id).or_default().push(row / goods);
+            }
+        }
+        let [first, second] = markets.map(u64::from);
+        self.trade_from = self.sim.tick();
+        Ok(legs
+            .values()
+            .any(|sides| sides.contains(&first) && sides.contains(&second)))
+    }
+
     fn country(&self, tag: &str) -> CountryId {
         country(&self.sim.snapshot(), tag)
     }
@@ -479,6 +696,30 @@ impl Play {
                         }
                     }),
             ),
+            Step::ExpectMarketGood {
+                market,
+                good,
+                values,
+            } => match self.good_row(*market, good) {
+                Ok(id) => compare(&format!("market {market} {good}"), values, |column| {
+                    self.market_good_value(id, column)
+                }),
+                Err(error) => vec![error],
+            },
+            Step::ExpectShortage { market, good } => done(self.shortage(*market, good)),
+            Step::ExpectNeeds { country, met } => {
+                done(self.needs_met(country).and_then(|actual| {
+                    mismatch(met, &actual.to_string())
+                        .map_or(Ok(()), |why| Err(format!("{country}.needs_met {why}")))
+                }))
+            }
+            Step::ExpectTrade { markets, traded } => {
+                done(self.traded(*markets).and_then(|actual| {
+                    (actual == *traded).then_some(()).ok_or_else(|| {
+                        format!("goods went between {markets:?}: {actual}, expected {traded}")
+                    })
+                }))
+            }
             Step::ExpectChoices { country, waiting } => {
                 let scope = self.country(country).to_raw();
                 let snapshot = self.sim.snapshot();
@@ -525,13 +766,36 @@ fn play(scenario: &Scenario) -> Vec<String> {
             .collect()
     };
     let db = build_db(&layers);
-    let sim = common::new_sim(&db, scenario.seed);
+    let mut sim = if scenario.setup.is_empty() {
+        common::new_sim(&db, scenario.seed)
+    } else {
+        let start = SimStart::New {
+            scenario: parva_cli::DEFAULT_SCENARIO,
+        };
+        let (builder, mut world) = assemble(&db, scenario.seed, start).expect("the world is built");
+        for setup in &scenario.setup {
+            if let Err(error) = apply(setup, &db, &mut world) {
+                return vec![format!("{setup:?}: {error}")];
+            }
+        }
+        builder.build(world).expect("the simulation builds")
+    };
+    if scenario
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::ExpectTrade { .. }))
+    {
+        sim.set_causality(Some(4_000_000));
+    }
+    let goods = db.kind(KIND_GOOD).map_or(0, |goods| goods.len());
     let mut play = Play {
         db,
         sim,
         seq: 0,
         waiting: 0,
         seen_records: 0,
+        trade_from: 0,
+        goods,
     };
     for tag in &scenario.players {
         let command = SetController {
@@ -603,8 +867,8 @@ fn every_scenario_ends_as_it_expects() {
 }
 
 /// The runner reports what does not hold: a wrong value, a wrong range, a range without bounds,
-/// a refusal that did not come, one that was not expected, an event that did not fire, and an
-/// order that no day passed for.
+/// a refusal that did not come, one that was not expected, an event that did not fire, a price, a
+/// shortage, needs or a trade that are not there, and an order that no day passed for.
 #[test]
 fn a_wrong_expectation_is_reported() {
     let scenario: Scenario = serde_json::from_str(
@@ -615,6 +879,11 @@ fn a_wrong_expectation_is_reported() {
           { "do": "expect_country", "country": "ita",
             "values": { "stability": {}, "tax_rate": "0.25", "treasury": { "at_most": "1" } } },
           { "do": "expect_event", "country": "ita", "event": "plague", "times": 1 },
+          { "do": "expect_market_good", "market": 0, "good": "grain",
+            "values": { "price": { "at_most": "0.1" } } },
+          { "do": "expect_shortage", "market": 0, "good": "grain" },
+          { "do": "expect_needs", "country": "ita", "met": { "at_least": "2" } },
+          { "do": "expect_trade", "markets": [0, 5], "traded": true },
           { "do": "set_tax_rate", "country": "ita", "rate": "0.3" }
         ] }"#,
     )
@@ -627,6 +896,10 @@ fn a_wrong_expectation_is_reported() {
         "ita.tax_rate is 0.3, not 0.25",
         "above 1",
         "fired 0 time(s), expected 1",
+        "market 0 grain.price is 0.3, above 0.1",
+        "no shortage raises the price",
+        "ita.needs_met is 1, below 2",
+        "goods went between [0, 5]: false, expected true",
         "1 order(s) were never applied",
     ];
     assert_eq!(failures.len(), expected.len(), "{failures:#?}");

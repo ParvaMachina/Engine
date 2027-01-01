@@ -47,8 +47,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use parva_sim::{
-    ByteReader, CanonWriter, ColumnParts, EventHandle, EventKind, EventQueue, Issuer, Sim,
-    Snapshot, TableParts, World,
+    ByteReader, CanonWriter, ColumnParts, EventHandle, EventKind, EventQueue, Issuer, LedgerLineId,
+    RawRef, RowId, Sim, Snapshot, TableParts, TableTag, World, ledger,
 };
 use serde::{Deserialize, Serialize};
 
@@ -557,6 +557,10 @@ fn restore_container(
         return Err(SaveError::UnknownSection(unknown.name.clone()));
     }
     check_relations(&states)?;
+    // Looking at a save runs no tick and is how a damaged one is looked into.
+    if !registry.is_for_inspection() {
+        check_ledger_lines(&states)?;
+    }
     check_content_refs(&states, registry, container)?;
     for (name, state) in &states {
         check_option_cells(name, registry, |column| state_cells(state, column))?;
@@ -959,6 +963,66 @@ fn check_relations(states: &BTreeMap<&'static str, TableState>) -> Result<(), Sa
                     });
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Every line of the ledger must name an account: a table of the game (its
+/// `table` tag), a slot that table has (`owner`) and one of its columns
+/// (`entry`). These are packed numbers, which no relation declares, and the
+/// tick sums the lines by them. Free slots are held to it too, as the sums read
+/// every slot; a line of a removed row stays within the slots.
+fn check_ledger_lines(states: &BTreeMap<&'static str, TableState>) -> Result<(), SaveError> {
+    let name = <LedgerLineId as RowId>::TABLE;
+    let Some(lines) = states.get(name) else {
+        return Ok(());
+    };
+    let mismatch = |column: &str, reason: String| SaveError::ColumnMismatch {
+        table: name.to_owned(),
+        column: column.to_owned(),
+        reason,
+    };
+    // `tag -> (table, slots, the keys of its columns)`.
+    let accounts: BTreeMap<u32, (&str, u64, BTreeSet<u32>)> = states
+        .iter()
+        .map(|(table, state)| {
+            let keys = state
+                .parts
+                .columns
+                .iter()
+                .map(|column| ledger::column_key(table, &column.name))
+                .collect();
+            (TableTag::of(table).0, (*table, state.slots, keys))
+        })
+        .collect();
+    let owners = state_cells(lines, "owner")?.as_chunks::<8>().0;
+    let entries = state_cells(lines, "entry")?.as_chunks::<8>().0;
+    let tags = state_cells(lines, "table")?.as_chunks::<4>().0;
+    for (row, ((owner, entry), tag)) in owners.iter().zip(entries).zip(tags).enumerate() {
+        let owner = RawRef::from_raw(u64::from_le_bytes(*owner));
+        if owner == RawRef::NONE {
+            continue;
+        }
+        let tag = u32::from_le_bytes(*tag);
+        let Some((table, slots, keys)) = accounts.get(&tag) else {
+            let reason = format!("row {row}: no table of the game has the tag {tag:#010x}");
+            return Err(mismatch("table", reason));
+        };
+        if u64::from(owner.index()) >= *slots {
+            return Err(SaveError::IdOutOfRange {
+                table: name.to_owned(),
+                column: "owner".to_owned(),
+                row: row as u64,
+                index: owner.index(),
+                target: (*table).to_owned(),
+                slots: *slots,
+            });
+        }
+        let key = RawRef::from_raw(u64::from_le_bytes(*entry)).generation();
+        if !keys.contains(&key) {
+            let reason = format!("row {row}: `{table}` has no column with the key {key:#010x}");
+            return Err(mismatch("entry", reason));
         }
     }
     Ok(())

@@ -2,15 +2,17 @@
 //!
 //! `parva_app` owns the window, the GPU, the map renderer, the UI and the simulation session;
 //! this module is the game on top of it ([`SandboxClient`], a `GameModule`): political,
-//! development, news age and debug map modes, the data-driven panels of `content/ui` ([`panels`]) with the
-//! province panel and the owner's tax commands, a country table, the explanation of the tax
-//! efficiency as nested tooltips, the events that wait for a choice and the notifications, the
+//! development, news age, price, population and debug map modes, the data-driven panels of
+//! `content/ui` ([`panels`]) with the province panel and the owner's tax commands, the country,
+//! market, population and budget panels ([`economy`]), the explanation of the tax efficiency
+//! and of a price as nested tooltips, the events that wait for a choice and the notifications, the
 //! speed control, English and Turkish, save and load, the world hash on screen, and in
 //! development builds hot reload of the content, the UI definition, the translations and the
 //! shaders ([`reload`]).
 //!
 //! The panels show what the player's country knows of the world, not the world as it is
-//! (ADR-031, [`view`]); the map itself shows the world, and has no fog of war yet.
+//! (ADR-031, [`view`]), and so do the news age, price and population maps; the political and
+//! development maps show the world, which has no fog of war yet.
 //!
 //! The client never writes the world. It reads published snapshots and sends commands
 //! (`HostView::submit`), which the host validates against the newest snapshot and the simulation
@@ -34,6 +36,7 @@
 pub mod bench;
 pub mod commands;
 pub mod devtools;
+pub mod economy;
 pub mod event_pause;
 pub mod explain;
 pub mod map_labels;
@@ -77,7 +80,7 @@ use self::commands::{
 };
 use self::event_pause::{AfterAnswer, EventPause};
 use self::map_labels::ClientLabels;
-use self::map_modes::{DEBUG_COLUMNS, FactsCache, IMPASSABLE_COLOR, ModeKind};
+use self::map_modes::{DEBUG_COLUMNS, EconomyLayer, FactsCache, IMPASSABLE_COLOR, ModeKind};
 use self::notices::{NoticeKind, NoticeLog, Problem, Tone};
 use self::panels::{
     ACTION_LANGUAGE, ACTION_LOAD, ACTION_MAP_MODE, ACTION_PLAY_AS, ACTION_SAVE, ACTION_SET_TAX,
@@ -963,14 +966,18 @@ impl SandboxClient {
             .is_some_and(devtools::SharedStrings::window_open)
     }
 
-    /// Shows the map in `mode`; choosing the debug mode again moves to the next column. The debug
-    /// mode paints the world as it is, so it is refused while the developer tools are closed.
+    /// Shows the map in `mode`; choosing the price mode again moves to the next good and the
+    /// debug mode to the next column. The debug mode paints the world as it is, so it is refused
+    /// while the developer tools are closed.
     pub fn set_mode(&mut self, cx: &mut FrameCx<'_>, mode: ModeKind) {
         if mode == ModeKind::Debug && !self.tools_open() {
             return;
         }
         if mode == ModeKind::Debug && self.mode == ModeKind::Debug {
             self.debug_column = (self.debug_column + 1) % DEBUG_COLUMNS.len();
+        }
+        if mode == ModeKind::Price && self.mode == ModeKind::Price {
+            self.panels.next_price_good(&self.db);
         }
         if self.mode != mode
             && let Some(facts) = &mut self.facts
@@ -1272,6 +1279,8 @@ impl SandboxClient {
                             1 => ModeKind::Development,
                             2 => ModeKind::Debug,
                             3 => ModeKind::NewsAge,
+                            4 => ModeKind::Price,
+                            5 => ModeKind::Population,
                             _ => ModeKind::Political,
                         };
                         self.set_mode(cx, mode);
@@ -1427,6 +1436,23 @@ impl SandboxClient {
                 facts.refresh_knowledge(snapshot, cx.map, request, published.sequence)
             {
                 tracing::error!(%error, "the knowledge map could not be applied");
+            }
+            return;
+        }
+        // The price and population maps, painted from what the player knows.
+        let layer = match self.mode {
+            ModeKind::Price => Some(EconomyLayer::Price(
+                usize::try_from(self.panels.price_good()).unwrap_or(usize::MAX),
+            )),
+            ModeKind::Population => Some(EconomyLayer::Population),
+            _ => None,
+        };
+        if let Some(layer) = layer {
+            let observer = self.player.map(|player| player.index());
+            if let Err(error) =
+                facts.refresh_economy(snapshot, cx.map, observer, layer, published.sequence)
+            {
+                tracing::error!(%error, "the economy map could not be applied");
             }
             return;
         }

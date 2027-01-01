@@ -8,6 +8,7 @@ use parva_cli::game::{SetupFinding, set_content_ids};
 use parva_cli::{BoxError, ContentLayer, DEFAULT_SCENARIO, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_save::TableRegistry;
+use parva_sim::ledger::{self, LedgerExternalTable, LedgerLineTable};
 use parva_sim::{
     Access, Calendar, CommandRegistry, Date, Day, DayCalendar, EventHandler, Schedule, Sim,
     SimBuilder, SimConfig, SystemSpec, World, ensure_frames, knowledge_system,
@@ -16,12 +17,15 @@ use parva_sim::{
 use crate::ai::{self, VOCABULARY};
 use crate::commands::{ClaimProvince, DevelopProvince, SetFocus, remap_issuer};
 use crate::content::{self, Tuning};
+use crate::economy::{self, GOODS, market_provinces};
 use crate::map::{Atlas, StressMap};
 use crate::options::{Load, Scenario};
 use crate::setup::build_world;
 use crate::systems::{self, EVENT_PULSE};
 use crate::tables::{
-    ActorFrameTable, ActorTable, ArmyTable, CohortTable, ProvinceFrameTable, ProvinceTable,
+    ActorFrameTable, ActorTable, ArmyTable, CensusFrameTable, CensusTable, CohortTable,
+    MarketGoodFrameTable, MarketGoodTable, MarketTable, PopTable, ProvinceFrameTable,
+    ProvinceTable, TreasuryTable, WorkplaceTable,
 };
 
 /// The year the simulation starts in.
@@ -77,6 +81,7 @@ fn configure(
     });
     let budget =
         usize::try_from(u64::from(values.route_cache_mib) * 1024 * 1024).unwrap_or(usize::MAX);
+    let map_for_economy = Arc::clone(&map);
     builder
         .resource(Arc::new(tuning))?
         .resource(Arc::new(Atlas::new(map, budget)))?;
@@ -125,16 +130,28 @@ fn configure(
     }
     if let Some(profiles) = profiles {
         builder.resource(Arc::new(profiles))?;
-        ai::add_systems(&mut builder, scenario.runs(Load::Knowledge))?;
+        ai::add_systems(
+            &mut builder,
+            scenario.runs(Load::Knowledge),
+            scenario.runs(Load::Economy),
+        )?;
         builder
             .register_command::<DevelopProvince>()?
             .register_command::<ClaimProvince>()?;
+    }
+    if scenario.runs(Load::Economy) {
+        economy::add_systems(&mut builder, &map_for_economy)?;
     }
     // After everything that writes the observed columns: a frame holds the end of its tick.
     if scenario.runs(Load::Knowledge) {
         builder
             .add_system(knowledge_system::<ProvinceTable>())?
             .add_system(knowledge_system::<ActorTable>())?;
+        if scenario.runs(Load::Economy) {
+            builder
+                .add_system(knowledge_system::<CensusTable>())?
+                .add_system(knowledge_system::<MarketGoodTable>())?;
+        }
     }
     builder.add_event_handler(EventHandler::new(
         EVENT_PULSE,
@@ -154,6 +171,12 @@ fn add_load_tables(scenario: &Scenario, world: &mut World) -> Result<(), BoxErro
     if scenario.runs(Load::Knowledge) {
         ensure_frames::<ProvinceTable>(world)?;
         ensure_frames::<ActorTable>(world)?;
+        // A save holds the tables of the loads it was made with, so those of the economy
+        // are there for a loaded world as for a new one.
+        if scenario.runs(Load::Economy) {
+            ensure_frames::<CensusTable>(world)?;
+            ensure_frames::<MarketGoodTable>(world)?;
+        }
     }
     if scenario.runs(Load::Ai) {
         parva_ai::add_tables(world)?;
@@ -220,10 +243,40 @@ impl Game for StressGame {
                 registry.declare_content_ref(table, column, kind)?;
             }
         }
+        if self.runs(Load::Economy) {
+            registry
+                .register::<MarketTable>()?
+                .register::<MarketGoodTable>()?
+                .register::<PopTable>()?
+                .register::<WorkplaceTable>()?
+                .register::<CensusTable>()?
+                .register::<TreasuryTable>()?
+                .register::<LedgerExternalTable>()?
+                .register::<LedgerLineTable>()?
+                .declare_row_refs(&ledger::row_ref_columns())?;
+            // The rows of these tables are reached by number.
+            if let Some(scenario) = &self.scenario {
+                let shape = scenario.shape();
+                registry
+                    .set_row_count("census", u64::from(shape.provinces))?
+                    .set_row_count("treasury", u64::from(shape.actors))?;
+            }
+            if let Some(map) = &self.map {
+                let markets = market_provinces(map).len() as u64;
+                registry
+                    .set_row_count("market", markets)?
+                    .set_row_count("market_good", markets * GOODS as u64)?;
+            }
+        }
         if self.runs(Load::Knowledge) {
             registry
                 .register::<ProvinceFrameTable>()?
                 .register::<ActorFrameTable>()?;
+            if self.runs(Load::Economy) {
+                registry
+                    .register::<CensusFrameTable>()?
+                    .register::<MarketGoodFrameTable>()?;
+            }
         }
         registry.declare_command_payloads(&commands, remap_issuer)?;
         Ok(registry)

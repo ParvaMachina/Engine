@@ -1,6 +1,6 @@
 # parva_map
 
-The baked map reader: province graph, pathfinding, wrap-aware coordinates and the CPU picking raster.
+The baked map reader: province graph, pathfinding, wrap-aware coordinates, the CPU picking raster, and shipment allocation over a capacitated network.
 
 - **Layer:** 1, core
 - **Workspace dependencies:** `parva_det`
@@ -14,6 +14,7 @@ The baked map reader: province graph, pathfinding, wrap-aware coordinates and th
 - `path_cache`: `PathCache`, a least-recently-used cache of shortest path trees per origin, bounded in bytes (`with_budget`, `DEFAULT_BUDGET` of 64 MiB; a tree larger than the budget is returned but not kept), keyed by digests of the map, profile, passability and overrides. It returns exactly what a fresh search returns.
 - `analysis`: questions about many provinces at once: `distance_field` (from several sources, with a cost limit), `components` (connected pieces that share a key), `within_hops` and `within_box`.
 - `travel`: `TravelMatrix`, the travel cost between every two leaf regions (at most 4096) as `u16` steps of a chosen unit, built once when the map is loaded; `None` for what cannot be reached within the limit. On a map without regions every province is its own.
+- `flow`: `allocate`, which moves a list of shipments over a directed network of numbered nodes (they need not be provinces) with a capacity and a cost per edge. Shipments are served in order, each over the cheapest route with capacity left, splitting over further routes when an edge fills; among equal costs the lowest edge number wins. A shipment may cap its route cost. The budget counts visited nodes; when it runs out the plan is `truncated` and reports what was not moved. A pure function: the game writes the result to its own state. It is not a minimum-cost flow.
 - `axis`: `region_axes`, the lines labels are written along, one polyline with per-point clearance for each connected piece of a set of provinces.
 - `coord`: wrap-aware map coordinates (`MapSize`, `MapPos`).
 - `raster`: the province id raster and CPU picking (`IdRaster`).

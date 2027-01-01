@@ -15,6 +15,7 @@
 pub mod ai;
 pub mod commands;
 pub mod content;
+pub mod economy;
 pub mod game;
 pub mod map;
 pub mod options;

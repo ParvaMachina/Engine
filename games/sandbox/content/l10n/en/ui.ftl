@@ -31,6 +31,11 @@ speed-resume = Resume
 mode-political = Political
 mode-development = Development
 mode-news = News age
+mode-price = Price: { $good }
+mode-population = Population
+map-legend = { $legend }
+legend-price = Price of { $good } on the map, as far as the news goes: brighter is dearer, the top is twice its base price or more; dark blue is unknown. Press the button again for the next good.
+legend-population = People per province on the map, as far as the news goes: brighter is more, the top is { $top }k or more; dark blue is unknown.
 news-legend = News age on the map: blue is current, yellow is { $days } days old or more, or unknown.
 mode-debug = Debug: { $column }
 
@@ -52,7 +57,7 @@ province-line = { $kind ->
    *[2] Impassable
   } | development { $development } | population { $population ->
     [unknown] ?
-   *[other] { $population }k
+   *[other] { $population }
   }
 province-besieged = { $name ->
     [unknown] Siege: ?
@@ -89,6 +94,88 @@ war-no = no
 news-now = now
 news-days = { $days } d
 
+## Side panels: the country table, the market, the population and the budget
+plain-text = { $text }
+tab-countries = Countries
+tab-market = Market
+tab-population = Population
+tab-budget = Budget
+population-thousands = { $value }k
+
+## Market panel
+market-title = Market of { $region }
+market-none = No market here
+market-news-now = Prices are current.
+market-news-old = Prices are { $days } { $days ->
+    [one] day
+   *[other] days
+  } old.
+market-news-unknown = Prices: ?
+market-note = Supply and demand: the last quarterly turn. Hover a row to see why its price is what it is.
+market-note-abroad = Supply, demand and what makes a price are known only of your own markets.
+col-good = Good
+col-price = Price
+col-supply = Supply
+col-demand = Demand
+region-alps = the Alps
+region-balkans = the Balkans
+region-central_europe = Central Europe
+region-east = the East
+region-france = France
+region-germany = Germany
+region-iberia = Iberia
+region-isles = the Isles
+region-italy = Italy
+region-low_countries = the Low Countries
+region-north = the North
+
+## Population panel
+population-title = { $country }: { $people }
+population-work = At work: { $work }k, { $share } of the people
+population-work-unknown = At work: ?
+col-province = Province
+col-people = People
+col-at-work = Work
+col-class = Class
+col-needs = Needs
+col-wealth = Gold
+population-note = Needs: the share met in the last quarterly turn.
+
+## Budget panel
+budget-title = { $country }
+budget-note = Tax comes in when a market takes its quarterly turn. Spending and upkeep go out every month.
+budget-lines-title = Income and expenses
+col-this-month = This month
+col-last-month = Last month
+budget-line-opening = Opening
+budget-line-tax = Tax
+budget-line-upkeep = Upkeep
+budget-line-spending = Spending
+budget-line-construction = Construction
+budget-line-event = Events
+col-item = Item
+col-value = Value
+budget-treasury = Treasury
+budget-tax-rate = Tax rate
+budget-efficiency = Tax efficiency
+budget-stability = Stability
+budget-army = Army strength
+budget-war = At war
+budget-provinces = Provinces
+
+## Price tooltip: the items of `explain --why` on a price
+price-tooltip-title = Price of { $good }
+price-tooltip-body = { $value } now; { $previous } before the last turn of the market.
+price-tooltip-base = Base price: { $value }
+price-tooltip-inactive = { $name }: inactive
+price-stage-flat = Flat: base plus flat sources = { $value }
+price-stage-change = Changes: times { $factor } = { $value }
+price-tooltip-change = { $name }: { $amount } (change)
+price-tooltip-target = Target: { $value }
+price-tooltip-share = Share of the way to the target: { $value }
+price-tooltip-result = Price: { $value }
+price-tooltip-unknown = What makes the price in another market is not news: ?
+
 ## News: what is shown of another country is as old as it takes to reach the capital
 value-number = { $value }
 value-aged = { $value } (~{ $days } { $days ->
@@ -123,6 +210,11 @@ rule-actor-tax_rate = Tax rate
 rule-actor-at_war = At war
 rule-actor-capital-development = Capital development
 rule-actor-capital-population = Capital population
+rule-market_good-supply = Supply
+rule-market_good-demand = Demand
+rule-market_good-traded = Traded
+rule-market_good-good = Good
+rule-market_good-market = Market
 tooltip-condition = Condition
 tooltip-amount = Amount
 
@@ -195,6 +287,13 @@ build-fully_developed = The province is fully developed
 build-already_building = Something is already being built there
 build-cooldown = Building there again is possible after { $until }
 build-cannot_start = Construction could not start
+invest-unknown_workplace = There is no such workplace
+invest-unowned = Nobody owns that workplace
+invest-no_funds = Investing costs { $cost }
+invest-fully_grown = The workplace cannot grow further
+invest-already_investing = An investment is already under way there
+invest-cooldown = Investing there again is possible after { $until }
+invest-cannot_start = The investment could not start
 controller-unknown_country = There is no such country
 choice-unavailable = There is nothing to choose
 choice-unknown = That choice no longer waits for an answer

@@ -128,18 +128,25 @@ fn the_state_commands_read_a_sandbox_world() {
             "ai_goal",
             "ai_memory",
             "army",
+            "cohort",
             "cooldown",
             "country",
             "country_frames",
             "event_history",
             "group",
             "group_member",
+            "ledger_external",
+            "ledger_line",
+            "market",
+            "market_good",
+            "market_good_frames",
             "opinion",
             "pending_choice",
             "process",
             "province",
             "province_frames",
-            "template_origin"
+            "template_origin",
+            "workplace"
         ]
     );
     let systems: Vec<&str> = result["systems"]

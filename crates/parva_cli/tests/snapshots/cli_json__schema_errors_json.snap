@@ -298,6 +298,11 @@ expression: value
           "summary": "a `--where`, `--expr` or `--scope` expression does not compile or cannot be evaluated; the details say where"
         },
         {
+          "code": "query.no_derivation",
+          "exit_code": 2,
+          "summary": "the game explains no derivation of the cell `explain --why` names; `explain --cell` says what wrote it"
+        },
+        {
           "code": "query.rejected",
           "exit_code": 2,
           "summary": "the world refused the question: an unknown table, column or row, a value of the wrong kind, or a limit out of range"

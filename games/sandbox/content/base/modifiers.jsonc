@@ -1,10 +1,15 @@
-// Contributions to the modifier keys of every country. `key` picks what a
-// modifier changes and `layer` how it stacks:
+// Contributions to the modifier keys of every country (`modifier`) and of every
+// price (`price_modifier`). Of a modifier, `key` picks what it changes; `layer`
+// says how it stacks:
 //
 // - `tax_efficiency` (the default), the share added to what the tax base yields,
 //   from 0 and held between -0.5 and 0.5;
 // - `construction_speed`, how fast a country builds, from 1 and held between
 //   0.25 and 2.
+//
+// A price modifier changes where the price of a good in a market is heading, from
+// the good's base price. It reads the row of the price (`market_good.supply`,
+// `.demand`, `.traded`, `.good`, `.market`) and nothing else.
 //
 // `flat` amounts (the default) are added to the base, `increase` amounts are
 // summed into one factor, `multiply` amounts are factors of their own.
@@ -28,5 +33,13 @@
       "data": { "name": "modifier.orderly_works.name", "key": "construction_speed", "layer": "increase", "amount": "0.25", "when": "actor.stability >= 70" } },
     { "kind": "modifier", "id": "war_footing",
       "data": { "name": "modifier.war_footing.name", "key": "construction_speed", "layer": "multiply", "amount": "0.5", "when": "actor.at_war" } },
+    { "kind": "price_modifier", "id": "shortage",
+      "data": { "name": "price_modifier.shortage.name", "layer": "increase",
+        "amount": "clamp(market_good.demand / max(market_good.supply, 0.1) - 1, 0, 2)",
+        "when": "market_good.demand > market_good.supply" } },
+    { "kind": "price_modifier", "id": "glut",
+      "data": { "name": "price_modifier.glut.name", "layer": "increase",
+        "amount": "(market_good.demand / max(market_good.supply, 0.1) - 1) / 2",
+        "when": "market_good.supply > market_good.demand" } },
   ],
 }

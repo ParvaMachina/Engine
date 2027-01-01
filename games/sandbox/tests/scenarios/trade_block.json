@@ -1,0 +1,18 @@
+{
+  "description": "Market 0 (North Africa) has one passage, to Iberia (market 7). With its cloth no longer woven it buys what it lacks there; when war between the countries that hold the two sides closes the passage, nothing crosses and the price of cloth on the two sides drifts apart: left open, the passage would keep cloth in market 0 below 2.",
+  "seed": 1,
+  "setup": [
+    { "do": "give_market", "market": 0, "country": "grc" },
+    { "do": "idle_workplaces", "market": 0, "good": "cloth" }
+  ],
+  "players": ["grc", "esp"],
+  "steps": [
+    { "do": "run", "days": 270 },
+    { "do": "expect_trade", "markets": [0, 7], "traded": true },
+    { "do": "declare_war", "country": "grc", "target": "esp" },
+    { "do": "run", "days": 200 },
+    { "do": "expect_trade", "markets": [0, 7], "traded": false },
+    { "do": "expect_market_good", "market": 0, "good": "cloth", "values": { "price": { "at_least": "2" } } },
+    { "do": "expect_market_good", "market": 7, "good": "cloth", "values": { "price": { "at_most": "0.8" } } }
+  ]
+}

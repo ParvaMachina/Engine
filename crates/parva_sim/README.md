@@ -31,6 +31,17 @@ The simulation core: table storage, the tick, systems, commands, scheduled event
 - `process` (timed work with lazy progress, and cooldowns), `group` (named sets of rows) and `template` (which content template a row came from) are engine tables a game adds with `add_framework_tables` and `register_processes`.
 - `Sim::preview` and `preview_on` run a command on a copy of the world and report what it would change.
 
+## Ledger
+
+`ledger` is the one way a balance changes. A game marks an `Fx` column `#[balance(unit = "..")]` (or `unit_by = "column"`, with `overdraft` and `lines` as options): the derive then generates no setter and no write access to the column, and `<column>_cell(id)` names it for a posting.
+
+- `ledger::post`, `post_up_to` and `post_batch` move amounts between balances and `Party::External`. They never saturate, and a refused posting writes nothing. `apportion` splits an amount into parts that add up to it exactly.
+- `ledger::add_tables` adds the engine tables `ledger_external` (by unit and reason) and `ledger_line` (this month and last, for balances with `lines`); `SimBuilder::add_ledger` takes the `Ledger` that lists the tables with balances.
+- The invariants `ledger.conservation` (every unit's balances and external account add up to zero) and `ledger.lines` halt a tick in which a balance changed outside the ledger.
+- Balances a world starts with are booked once with `Ledger::open`.
+- With the causality log on, `CausalityLog::postings` keeps every leg with the command, system or event that posted it. Postings are not state.
+- For saves, register the two tables, declare `ledger::row_ref_columns` and, when a `unit_by` column holds content indices, declare `ledger_external.unit_member` as a reference of that content kind.
+
 ## Development observers
 
 Write attribution (`Sim::last_writer`), the causality log (with one record per row of a row system, `ai_decisions`), order shuffling, cache verification and `Sim::rewind_to` sit around the simulation: the world, its hash and its saves are the same with each of them on or off.

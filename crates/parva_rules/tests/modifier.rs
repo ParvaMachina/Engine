@@ -727,3 +727,163 @@ proptest! {
         prop_assert_eq!(order(&forward), order(&rotated));
     }
 }
+
+// --- The total without the explanation -----------------------------------------------------
+
+#[test]
+fn total_in_refuses_what_breakdown_in_refuses() {
+    let schema = schema()
+        .modifier_key(ModifierKeyDecl {
+            name: "tax",
+            target: "province",
+            stacking: Stacking::capped(fx(0), fx(100)),
+        })
+        .unwrap();
+    let data = world();
+    let scopes = scopes();
+    let ctx = ctx(&data, &scopes);
+    let set = ModifierSet::new();
+    // No contribution at all: the base, still clamped into the declared caps.
+    assert_eq!(
+        set.total_in(
+            &schema,
+            PROVINCE_0,
+            ModifierKey(0),
+            fx(500),
+            PROVINCE_SCOPE,
+            &ctx
+        ),
+        Ok(fx(100))
+    );
+    assert_eq!(
+        set.total_in(
+            &schema,
+            PROVINCE_0,
+            ModifierKey(7),
+            fx(1),
+            PROVINCE_SCOPE,
+            &ctx
+        ),
+        Err(ModifierError::UnknownKey(ModifierKey(7)))
+    );
+    let country = ModifierTarget {
+        table: "country",
+        row: 0,
+    };
+    assert_eq!(
+        set.total_in(
+            &schema,
+            country,
+            ModifierKey(0),
+            fx(1),
+            PROVINCE_SCOPE,
+            &ctx
+        ),
+        Err(ModifierError::WrongTarget(ModifierKey(0)))
+    );
+}
+
+/// An amount of a generated contribution: large enough to saturate now and then,
+/// or read from the world.
+#[derive(Clone, Copy, Debug)]
+enum AmountSpec {
+    Hundredths(i64),
+    Raw(Fx),
+    Read(&'static str),
+}
+
+fn arbitrary_amount() -> impl Strategy<Value = AmountSpec> {
+    prop_oneof![
+        6 => (-300..300i64).prop_map(AmountSpec::Hundredths),
+        1 => prop_oneof![Just(Fx::MAX), Just(Fx::MIN)].prop_map(AmountSpec::Raw),
+        3 => prop_oneof![
+            Just("province.level / 10"),
+            Just("province.population * 0.01 - province.level"),
+            Just("if(province.coastal, 1.5, province.owner.stability / 7)"),
+        ]
+        .prop_map(AmountSpec::Read),
+    ]
+}
+
+fn arbitrary_condition() -> impl Strategy<Value = Option<&'static str>> {
+    prop_oneof![
+        Just(None),
+        Just(Some("province.coastal")),
+        Just(Some("province.level > 100")),
+        Just(Some("province.owner.is_player or actor.treasury > 100")),
+    ]
+}
+
+fn arbitrary_cap() -> impl Strategy<Value = Option<Fx>> {
+    proptest::option::of((-50_000..50_000i64).prop_map(|hundredths| fx_ratio(hundredths, 100)))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn total_in_equals_the_total_of_the_breakdown(
+        items in proptest::collection::vec(
+            (
+                0..4u32,
+                0..4u32,
+                arbitrary_layer(),
+                arbitrary_amount(),
+                arbitrary_condition(),
+            ),
+            0..10,
+        ),
+        base in -100_000..100_000i64,
+        (min, max) in (arbitrary_cap(), arbitrary_cap()),
+        // The row asked about, and the row the caller's context binds: equal to it,
+        // another one or none.
+        row in 0..2u32,
+        bound in proptest::option::of(0..2u32),
+    ) {
+        let data = world();
+        let schema = schema();
+        let target = ModifierTarget { table: "province", row };
+        let mut set = ModifierSet::new();
+        for (kind, id, layer, amount, condition) in items {
+            let source = source(kind, id);
+            let mut modifier = match amount {
+                AmountSpec::Hundredths(value) => Modifier::fixed(source, fx_ratio(value, 100)),
+                AmountSpec::Raw(value) => Modifier::fixed(source, value),
+                AmountSpec::Read(text) => {
+                    Modifier::computed(source, compile(text, &schema).unwrap()).unwrap()
+                }
+            }
+            .in_layer(layer);
+            if let Some(text) = condition {
+                modifier = modifier
+                    .when(compile_condition(text, &schema).unwrap())
+                    .unwrap();
+            }
+            set.add(target, ModifierKey(0), modifier);
+        }
+        // A schema refuses caps that cross, so put them in order.
+        let (min, max) = match (min, max) {
+            (Some(a), Some(b)) => (Some(a.min(b)), Some(a.max(b))),
+            caps => caps,
+        };
+        let schema = schema
+            .modifier_key(ModifierKeyDecl {
+                name: "tax",
+                target: "province",
+                stacking: Stacking { min, max },
+            })
+            .unwrap();
+        let mut scopes = scopes();
+        scopes[PROVINCE_SCOPE] = bound;
+        let ctx = ctx(&data, &scopes);
+        let base = fx_ratio(base, 100);
+        let breakdown = set
+            .breakdown_in(&schema, target, ModifierKey(0), base, PROVINCE_SCOPE, &ctx)
+            .unwrap();
+        let total = set
+            .total_in(&schema, target, ModifierKey(0), base, PROVINCE_SCOPE, &ctx)
+            .unwrap();
+        prop_assert_eq!(total, breakdown.total);
+        prop_assert!(breakdown.is_consistent());
+    }
+}

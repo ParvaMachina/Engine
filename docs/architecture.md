@@ -28,6 +28,8 @@ graph TD
   sim --> ai[parva_ai]
   rules --> ai
   content --> ai
+  sim --> econ[parva_econ]
+  rules --> econ
   sim --> host[parva_host]
   save --> host
   content --> host
@@ -62,7 +64,7 @@ graph TD
 |---|---|---|
 | 0, foundation | `parva_det`, `parva_table_derive` | `Fx`, random numbers, stable hash, canonical bytes; the `#[derive(Table)]` macro |
 | 1, core | `parva_sim`, `parva_rules`, `parva_map` | tables, tick, commands, events, knowledge; expression language and explain trees; baked map and pathfinding |
-| 2, data | `parva_content`, `parva_save`, `parva_ai` | layered content pipeline; save, replay and command-log formats; the AI framework (goals, memory, scoring by content) |
+| 2, data | `parva_content`, `parva_save`, `parva_ai`, `parva_econ` | layered content pipeline; save, replay and command-log formats; the AI framework (goals, memory, scoring by content); economic primitives |
 | 3, host | `parva_host` | simulation thread, command queue, speed control, snapshot publishing, headless runner |
 | presentation | `parva_platform`, `parva_gfx`, `parva_text`, `parva_map_render`, `parva_ui` | window and input; GPU; text; map drawing; retained UI |
 | 4, assembly and tools | `parva_app`, `parva_devtools`, `parva_cli`, `parva_mcp` | the client loop; developer tools overlay; the command line library; the Model Context Protocol server (no workspace dependencies) |
@@ -92,6 +94,7 @@ Applies to layers 0 to 3 and to the simulation code of a game.
 | Randomness is stateless | `rng_u64(seed, stream, counter)`; a stream is keyed by tick, system, entity and purpose, so no draw depends on how many came before it. A system is named by a hash of its name (`SystemKey`) and an event subscriber by its name, so adding one moves no other's draws |
 | Bytes are canonical | `CanonWriter` is the only way to turn state into bytes (little endian, lengths as `u64`); there is no `usize` writer |
 | Hashes are portable | `StableHasher` (XXH64, seed 0) is the only hash; it deliberately does not implement `core::hash::Hasher` |
+| Balances change only by a posting | a `#[balance]` column has no setter; the `ledger.conservation` invariant halts a tick in which a balance changed outside the ledger |
 | No `usize` or floats in state | `#[derive(Table)]` rejects `usize`, `isize`, `f32` and `f64` fields |
 | No `unsafe` | `unsafe_code = forbid` for the whole workspace |
 
@@ -116,6 +119,24 @@ Because columns are copy-on-write and chunked:
 - a **diff** of two worlds descends the same tree and reads only the cells of chunks that differ. Bisection and the action preview use it, and `World::query` reads tables by name through the same reflection.
 
 Data that systems read but never change, such as compiled content and map routes, is a **resource**: carried by the world and its snapshots, but in neither the hash nor a save.
+
+## Balances and the ledger
+
+Money, stocks and head counts are **balances**: `Fx` columns marked `#[balance(unit = "..")]`, or `unit_by = "column"` when the unit differs from row to row (the goods of a market). The derive gives such a column no setter and no write access, so the only way to change it is a posting of `parva_sim::ledger`, which moves an amount of one unit between two accounts. The other side of what comes into the world or leaves it (production, consumption, birth, death, an event) is the external account, kept by unit and reason in the `ledger_external` table. The sum of all balances of a unit and its external account is therefore zero, and the tick checks it (`ledger.conservation`). A balance marked `lines` is also added up by reason for this month and the last (`ledger_line`), which is what a budget is made of.
+
+A posting is checked completely before anything is written, never saturates and, in a batch, happens whole or not at all. Postings themselves are not state: with the causality log on they are kept in a ring, which is what [`explain --postings`](cli.md#--postings-the-entries-of-a-balance) reads from a replay.
+
+## Economic primitives and flows
+
+The engine has no economy of its own. It has the parts one is built from, and the game decides which tables exist, who trades what and when:
+
+- `parva_econ` (layer 2): pure functions from numbers to a plan (sharing out, recipes, baskets, population change, clearing, price steps, levies), one cargo feature per module. It holds no table and no system. See [its README](../crates/parva_econ/README.md).
+- `parva_map::flow`: `allocate` moves a list of shipments over a network with a capacity and a cost per edge. It writes nothing; the game books the plan.
+- `parva_sim::ledger`: where the outcome is written.
+
+The sandbox's economy (`games/sandbox/src/sim/econ`) is the worked example. A market is one leaf region of the map and takes one turn every three months: work, production, consumption, pay, tax, births, deaths and moves, the step of its prices and trade with its neighbours, decided as one effect from a snapshot, with its exports booked after it. Its stages are cargo features of the game, described in [extending.md](extending.md#turn-an-economy-module-off).
+
+A game can also say what a number is made of: `Game::derivation` returns the makeup of a cell as a tree, which [`explain --why`](cli.md#--why-what-a-value-is-made-of) prints. The sandbox explains the price of a good in a market item by item.
 
 ## Time and the tick
 
@@ -242,13 +263,14 @@ The sandbox map is derived from Natural Earth; see `games/sandbox/map/ATTRIBUTIO
 
 - Unit and property tests (`proptest`) in each crate; reference vectors for `parva_det`.
 - Snapshot tests (`insta`) for the JSON output of every command.
-- The sandbox's golden tests: a simulated century from two seeds must end in the pinned hash on Linux, macOS and Windows, with checkpoints along the way so a divergence can be placed in time.
+- The sandbox's golden tests: a simulated century from two seeds must end in the pinned hash on Linux, macOS and Windows, with checkpoints along the way so a divergence can be placed in time. They need the whole economy (`--features economy`).
+- The `features` CI job builds the sandbox with each module of its economy left out, runs a year and checks that the build with all of them refuses those saves.
 - Save, replay, bisect and command tests run against the real game.
 - Rule tests are content (`sandbox test-rules`), and scenario files play orders against the sandbox and check the results.
 - Fuzz targets cover the save container, replays, baked maps, content and rule expressions (`fuzz/`). CI runs them on a pinned nightly; `cargo test` replays the committed corpus on stable.
 - A visual test compares fixed frames of the sandbox client, drawn on a software Vulkan driver, with reference pictures.
-- The `Perf` CI job counts the instructions of the headless sandbox under Cachegrind (`cargo xtask perf-gate --gate`) and fails above the committed baseline plus 1%. It does not see cache or parallelism regressions, and it does not run the stress world.
-- The `Lab` CI workflow plays a small laboratory run on pushes and pull requests; the nightly run plays the whole balance experiment and two memory soaks (sandbox, and the stress world at 30000 provinces).
+- The `Perf` CI job counts the instructions of the headless sandbox under Cachegrind (`cargo xtask perf-gate --gate`) and fails above the committed baseline plus 1%. It does not see cache or parallelism regressions, and it does not run the stress world. The baseline is 49,210,587,404 instructions with the economy; before the economy it was 27,862,660,750 (the economy added 76.6%).
+- The `Lab` CI workflow plays a small laboratory run on pushes and pull requests; the nightly run plays the whole balance, economy and AI experiments and two memory soaks (sandbox, and the stress world at 30000 provinces).
 - The `API JSON` workflow uploads the rustdoc JSON of the library crates of layers 0 to 4 (`cargo xtask api-json`).
 - `cargo xtask package` and `package-smoke` check that the built game runs from its own files, without the checkout.
 - GPU tests render offscreen on a software rasteriser. They skip with a message when no adapter is found, unless `PARVA_REQUIRE_GPU=1` makes a missing adapter an error (CI sets it for the offscreen smoke run).
@@ -260,11 +282,20 @@ The client's limit is 8 ms of work per frame at 1920 by 1080, interface scale 1.
 
 ## Tick time at scale
 
-The tick budget of the engine at scale is **p50 at most 4 ms and p99 at most 8 ms**, on an Apple M4 Pro with one thread, for 30000 provinces, 1000 actors, 5000 armies, a population table of 100000 rows and 10000 queued events (the `s30k` profile of [the stress world](../games/stress/README.md)). The main point includes the AI and knowledge loads (`--with ai,knowledge`): all 1000 actors are played by `parva_ai`, with 5 orders per actor and month and at most 64 candidates per turn, and the past of six columns is sampled every 4 days. The Decide stage of the `ai` system has its own limit, **p50 at most 0.8 ms**. The budget applies to the tick on its own, without a snapshot held by a reader.
+The tick budget of the engine at scale is **p50 at most 4 ms and p99 at most 8 ms**, on an Apple M4 Pro with one thread, for 30000 provinces, 1000 actors, 5000 armies, a population table of 100000 rows and 10000 queued events (the `s30k` profile of [the stress world](../games/stress/README.md)). The main point is the stress world with its AI, knowledge and economy loads (`--with ai,knowledge,economy --without monthly --cohorts 0`): the artificial `monthly` load and its cohorts give way to an economy with 100,000 rows of population, whose total (what the p50 tick gains over the same world without it) has its own limit, **p50 at most 0.8 ms**. With the AI and knowledge loads all 1000 actors are played by `parva_ai`, with 5 orders per actor and month and at most 64 candidates per turn, and the past of eight columns (six without the economy) is sampled every 4 days. The Decide stage of the `ai` system has its own limit, **p50 at most 0.8 ms**. The budget applies to the tick on its own, without a snapshot held by a reader.
+
+| `s30k` with the economy, Apple M4 Pro, one thread | p50 | p99 |
+|---|---|---|
+| the main point (limits 4 ms and 8 ms) | 3.77 ms | 4.06 ms |
+| `economy total`, in the run above (limit 0.8 ms) | 0.72 ms | |
+
+These are medians of five runs at commit `9028032`, with the machine on mains power; the script warned about the load on the machine when it started. Each market of the load takes its turn once a quarter, so that every tick carries about a third of what a monthly turn of every market would put on it. Every transfer of money, goods and people is a posting of the ledger.
+
+The older measurement below is of the world **without** the economy. Its first row was the budget point before the economy load existed:
 
 | `s30k` on an Apple M4 Pro, one thread | p50 | p99 |
 |---|---|---|
-| with AI and knowledge (the budget) | 3.05 ms | 7.38 ms |
+| with AI and knowledge | 3.05 ms | 7.38 ms |
 | `ai` Decide stage, in the run above (limit 0.8 ms) | 0.69 ms | |
 | `ai.strategy` Decide stage, in the run above (no limit) | 0.10 ms | |
 | without the two loads | 1.94 ms | 7.20 ms |

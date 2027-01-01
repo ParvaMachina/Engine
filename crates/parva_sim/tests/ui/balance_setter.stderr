@@ -1,0 +1,30 @@
+error[E0599]: no method named `set_treasury` found for struct `CountryTable` in the current scope
+  --> tests/ui/balance_setter.rs:13:15
+   |
+ 3 | #[derive(Table)]
+   |          ----- method `set_treasury` not found for this struct
+...
+13 |     countries.set_treasury(CountryId::NONE, Fx::ONE);
+   |               ^^^^^^^^^^^^
+   |
+help: there is a method `get_treasury` with a similar name, but with different arguments
+  --> tests/ui/balance_setter.rs:3:10
+   |
+ 3 | #[derive(Table)]
+   |          ^^^^^
+   = note: this error originates in the derive macro `Table` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0599]: no method named `treasury_column_mut` found for struct `CountryTable` in the current scope
+  --> tests/ui/balance_setter.rs:14:15
+   |
+ 3 | #[derive(Table)]
+   |          ----- method `treasury_column_mut` not found for this struct
+...
+14 |     countries.treasury_column_mut().set(0, Fx::ONE);
+   |               ^^^^^^^^^^^^^^^^^^^
+   |
+help: there is a method `treasury_column` with a similar name
+   |
+14 -     countries.treasury_column_mut().set(0, Fx::ONE);
+14 +     countries.treasury_column().set(0, Fx::ONE);
+   |

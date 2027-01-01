@@ -2344,6 +2344,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "parva_econ"
+version = "0.0.0"
+dependencies = [
+ "parva_det",
+ "parva_econ",
+ "parva_map",
+ "parva_rules",
+ "parva_sim",
+ "proptest",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "parva_gfx"
 version = "0.0.0"
 dependencies = [
@@ -3035,6 +3048,7 @@ dependencies = [
  "parva_content",
  "parva_det",
  "parva_devtools",
+ "parva_econ",
  "parva_gfx",
  "parva_host",
  "parva_l10n",
@@ -3334,6 +3348,7 @@ dependencies = [
  "parva_cli",
  "parva_content",
  "parva_det",
+ "parva_econ",
  "parva_host",
  "parva_map",
  "parva_mapbake",

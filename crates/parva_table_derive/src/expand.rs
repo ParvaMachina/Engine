@@ -6,7 +6,9 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Type, parse_quote};
 
-use crate::parse::{Every, FieldInput, Kind, Origin, PairInput, RECORDED_COLUMN, TableInput};
+use crate::parse::{
+    BalanceAttr, Every, FieldInput, Kind, Origin, PairInput, RECORDED_COLUMN, TableInput, UnitAttr,
+};
 
 pub(crate) fn expand(input: &TableInput) -> TokenStream {
     let id_items = expand_id(input);
@@ -15,6 +17,7 @@ pub(crate) fn expand(input: &TableInput) -> TokenStream {
     let history_impl = expand_history_impl(input);
     let keys = expand_keys(input);
     let observed = expand_observed(input);
+    let balances = expand_balances(input);
     quote! {
         #id_items
         #table_items
@@ -22,6 +25,7 @@ pub(crate) fn expand(input: &TableInput) -> TokenStream {
         #history_impl
         #keys
         #observed
+        #balances
     }
 }
 
@@ -381,9 +385,17 @@ fn expand_pair_api(input: &TableInput, pair: &PairInput, insert_body: &TokenStre
         .filter(|f| f.is_declared())
         .map(|f| &f.ident)
         .collect();
+    // What `upsert` does not overwrite is bound all the same.
+    let kept = fields
+        .iter()
+        .filter(|f| f.balance.is_some())
+        .map(|f| &f.ident);
     let overwrite = fields
         .iter()
-        .filter(|f| f.is_declared() && f.ident != *first && f.ident != *second)
+        // A balance of an existing row changes only by the ledger.
+        .filter(|f| {
+            f.is_declared() && f.balance.is_none() && f.ident != *first && f.ident != *second
+        })
         .map(|f| {
             let set_fn = format_ident!("set_{}", f.ident);
             let ident = &f.ident;
@@ -469,6 +481,7 @@ fn expand_pair_api(input: &TableInput, pair: &PairInput, insert_body: &TokenStre
             #normalize
             if let ::core::option::Option::Some(__existing) = self.find(#first, #second) {
                 #(#overwrite)*
+                #(let _ = #kept;)*
                 return ::core::result::Result::Ok(__existing);
             }
             let (__first, __second) = (#first_id::to_raw(#first), #second_id::to_raw(#second));
@@ -561,6 +574,30 @@ fn expand_accessors(input: &TableInput, field: &FieldInput) -> TokenStream {
             self.#ident.get(id.index() as usize).cloned()
         }
     };
+
+    // A balance has no setter and no write access to its column: it changes by
+    // the ledger. A sealed column has one write method, which takes the
+    // ledger's key.
+    match field.balance {
+        Some(BalanceAttr::Account { .. }) => return getter,
+        Some(BalanceAttr::Sealed) => {
+            let write_fn = format_ident!("write_sealed_{}", ident);
+            return quote! {
+                #getter
+
+                #[doc(hidden)]
+                pub fn #write_fn(
+                    &mut self,
+                    _key: &::parva_sim::ledger::LedgerKey,
+                    row: usize,
+                    value: #ty,
+                ) -> bool {
+                    self.#ident.set(row, value)
+                }
+            };
+        }
+        None => {}
+    }
 
     // Only a declared column that is not a pair key is written through a setter:
     // a history ring changes by sampling, and a key by `upsert` and `remove`.
@@ -861,6 +898,153 @@ fn expand_trait_impls(input: &TableInput) -> TokenStream {
     }
 }
 
+/// `impl BalanceTable` and the `<column>_cell` methods of the `#[balance]`
+/// columns: what the ledger reads and writes.
+fn expand_balances(input: &TableInput) -> TokenStream {
+    let TableInput {
+        name,
+        id,
+        table,
+        fields,
+        ..
+    } = input;
+    let balances: Vec<_> = fields
+        .iter()
+        .filter_map(|field| match &field.balance {
+            Some(BalanceAttr::Account {
+                unit,
+                overdraft,
+                lines,
+            }) => Some((field, unit, *overdraft, *lines)),
+            _ => None,
+        })
+        .collect();
+    if balances.is_empty() {
+        return quote! {};
+    }
+
+    let cells = balances.iter().enumerate().map(|(position, (field, ..))| {
+        let at = proc_macro2::Literal::usize_unsuffixed(position);
+        let cell_fn = format_ident!("{}_cell", field.ident);
+        let doc = format!("The `{}` balance of row `id`, for the ledger.", field.ident);
+        quote! {
+            #[doc = #doc]
+            pub fn #cell_fn(id: #id) -> ::parva_sim::ledger::BalanceCell {
+                ::parva_sim::ledger::BalanceCell::new::<#table>(
+                    #at,
+                    ::parva_sim::RowId::to_raw(id),
+                )
+            }
+        }
+    });
+    let metas = balances.iter().map(|(field, unit, overdraft, lines)| {
+        let column = field.ident.to_string();
+        let unit_column = match unit {
+            UnitAttr::Named(_) => quote! { ::core::option::Option::None },
+            UnitAttr::By(by) => {
+                let by = by.to_string();
+                quote! { ::core::option::Option::Some(#by) }
+            }
+        };
+        quote! {
+            ::parva_sim::ledger::BalanceMeta {
+                column: #column,
+                unit_column: #unit_column,
+                overdraft: #overdraft,
+                lines: #lines,
+            }
+        }
+    });
+    let reads = balances
+        .iter()
+        .enumerate()
+        .map(|(position, (field, unit, ..))| {
+            let at = proc_macro2::Literal::usize_unsuffixed(position);
+            let ident = &field.ident;
+            let unit = match unit {
+                UnitAttr::Named(unit) => quote! { ::parva_sim::ledger::Unit::named(#unit) },
+                UnitAttr::By(by) => {
+                    let column = by.to_string();
+                    let ty = fields
+                        .iter()
+                        .find(|other| other.ident == *by)
+                        .map(|other| &other.ty);
+                    quote_spanned! {ty.span()=>
+                        ::parva_sim::ledger::Unit::member(
+                            #column,
+                            ::parva_sim::ledger::UnitMember::unit_member(*self.#by.get(row)?),
+                        )
+                    }
+                }
+            };
+            // Spanned at the type: a balance that is no `Fx` is reported there.
+            quote_spanned! {field.ty.span()=>
+                #at => {
+                    let amount: ::parva_sim::Fx = *self.#ident.get(row)?;
+                    ::core::option::Option::Some((amount, #unit))
+                }
+            }
+        });
+    let writes = balances.iter().enumerate().map(|(position, (field, ..))| {
+        let at = proc_macro2::Literal::usize_unsuffixed(position);
+        let ident = &field.ident;
+        quote_spanned! {field.ty.span()=> #at => self.#ident.set(row, value), }
+    });
+    let totals = balances.iter().map(|(field, unit, ..)| {
+        let ident = &field.ident;
+        match unit {
+            UnitAttr::Named(unit) => quote_spanned! {field.ty.span()=>
+                totals.add(#unit, &self.#ident);
+            },
+            UnitAttr::By(by) => {
+                let column = by.to_string();
+                quote_spanned! {field.ty.span()=>
+                    totals.add_by(#column, &self.#ident, &self.#by);
+                }
+            }
+        }
+    });
+
+    quote! {
+        impl #table {
+            #(#cells)*
+        }
+
+        impl ::parva_sim::ledger::BalanceTable for #table {
+            const TABLE: &'static str = #name;
+            const BALANCES: &'static [::parva_sim::ledger::BalanceMeta] = &[#(#metas),*];
+
+            fn balance_at(
+                &self,
+                balance: usize,
+                row: usize,
+            ) -> ::core::option::Option<(::parva_sim::Fx, ::parva_sim::ledger::Unit)> {
+                match balance {
+                    #(#reads)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+
+            fn write_balance(
+                &mut self,
+                _key: &::parva_sim::ledger::LedgerKey,
+                balance: usize,
+                row: usize,
+                value: ::parva_sim::Fx,
+            ) -> bool {
+                match balance {
+                    #(#writes)*
+                    _ => false,
+                }
+            }
+
+            fn add_totals(&self, totals: &mut ::parva_sim::ledger::Totals) {
+                #(#totals)*
+            }
+        }
+    }
+}
+
 /// The column keys of the table: associated constants that name a column and
 /// carry its type, for code that may read cells but not the table.
 fn expand_keys(input: &TableInput) -> TokenStream {
@@ -927,6 +1111,7 @@ fn expand_observed(input: &TableInput) -> TokenStream {
         derived: false,
         canonical: true,
         observed: false,
+        balance: None,
         origin: Origin::Declared { history: None },
     };
     // A relation column is framed as the raw id, without the relation: a save

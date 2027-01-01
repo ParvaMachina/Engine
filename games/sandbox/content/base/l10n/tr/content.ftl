@@ -30,6 +30,29 @@ modifier-administrative_reform-name = İdari reform
 modifier-builders_guild-name = Yapı loncası
 modifier-orderly_works-name = Düzenli işler
 modifier-war_footing-name = Savaş düzeni
+price_modifier-shortage-name = Kıtlık
+price_modifier-glut-name = Bolluk
+
+## Mallar
+good-grain-name = Tahıl
+good-timber-name = Kereste
+good-iron-name = Demir
+good-tools-name = Alet
+good-cloth-name = Kumaş
+good-wine-name = Şarap
+
+## Reçeteler
+recipe-grain_farm-name = Tahıl çiftliği
+recipe-logging_camp-name = Kereste ocağı
+recipe-iron_mine-name = Demir madeni
+recipe-smithy-name = Demirhane
+recipe-weaving_shed-name = Dokuma atölyesi
+recipe-vineyard-name = Bağ
+
+## Sınıflar
+stratum-peasants-name = Köylüler
+stratum-artisans-name = Zanaatkârlar
+stratum-burghers-name = Kentliler
 
 ## Olaylar
 event-harvest_failure-title = Hasat kaybı

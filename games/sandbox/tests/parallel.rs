@@ -220,6 +220,36 @@ fn every_tick_is_the_same_on_any_number_of_threads() {
     }
 }
 
+/// A hundred years on four and on eight threads, from two seeds, end in the
+/// world of one thread, with every invariant held at every tick (the books of the
+/// ledger among them) and no row of a system dropped.
+#[test]
+fn a_century_ends_the_same_on_one_four_and_eight_threads() {
+    let db = base_db();
+    let century = |seed: u64, threads: u32| {
+        let mut sim = new_sim(&db, seed);
+        sim.set_strict(true);
+        sim.set_threads(threads).expect("the threads start");
+        sim.set_dispatch_threshold(0);
+        sim.run_until(ticks_for_years(100)).expect("a century runs");
+        sim.world().hash()
+    };
+    std::thread::scope(|scope| {
+        for seed in [1, 2] {
+            scope.spawn(move || {
+                let one = century(seed, 1);
+                for threads in [4, 8] {
+                    assert_eq!(
+                        century(seed, threads),
+                        one,
+                        "seed {seed}, {threads} threads"
+                    );
+                }
+            });
+        }
+    });
+}
+
 /// The command line: ten years end in the same hash, plain and shuffled, and
 /// what a run on four threads recorded verifies on any number.
 #[test]

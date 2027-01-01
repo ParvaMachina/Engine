@@ -6,16 +6,24 @@
 //! (with the stacking layer of the ones that do not simply add up), then what each stacking stage
 //! came to, and a source that has a condition or a computed amount opens the explanation of it
 //! (the value of every sub-expression) as the next level.
+//!
+//! The price of a good of a market is itemised the same way ([`price_tooltip`]), from the
+//! derivation `sandbox explain --why market_good:<row>:price` prints: the price before, the base
+//! price, every price modifier, the stacking stages, the target, the share of the way and the
+//! price itself.
 
 use parva_content::ContentDb;
 use parva_det::Fx;
 use parva_l10n::{Arg, Localization};
-use parva_rules::{Breakdown, Contribution, ExplainNode, Layer, Value};
+use parva_rules::{
+    Breakdown, Contribution, ExplainKind, ExplainNode, Layer, ModifierSource, Value,
+};
 use parva_sim::Snapshot;
 use parva_ui::{TooltipContent, TooltipLine};
 
 use super::numbers::parse_fx;
-use super::strings::{modifier_name, number, signed_percent, text};
+use super::strings::{UNKNOWN_MARK, modifier_name, number, percent, signed_percent, text};
+use crate::sim::content::KIND_PRICE_MODIFIER;
 use crate::sim::systems::tax_efficiency;
 use crate::sim::tables::CountryId;
 
@@ -181,18 +189,16 @@ fn expression_lines(
 fn source_detail(
     l10n: &Localization,
     db: &ContentDb,
-    item: &Contribution,
+    source: ModifierSource,
+    condition: Option<&ExplainNode>,
+    amount: Option<&ExplainNode>,
 ) -> Option<TooltipContent> {
     // A fixed amount is on the source's own line already.
-    let amount = item
-        .amount_explain
-        .as_ref()
-        .filter(|node| !is_literal(node));
-    let condition = item.condition.as_ref();
+    let amount = amount.filter(|node| !is_literal(node));
     if condition.is_none() && amount.is_none() {
         return None;
     }
-    let mut content = TooltipContent::titled(modifier_name(l10n, db, item.source));
+    let mut content = TooltipContent::titled(modifier_name(l10n, db, source));
     let parts = [("tooltip-condition", condition), ("tooltip-amount", amount)];
     for (heading, node) in parts {
         let Some(node) = node else { continue };
@@ -226,7 +232,14 @@ pub fn breakdown_tooltip(
         ));
     for item in &breakdown.items {
         let line = contribution_line(l10n, db, item);
-        content = content.with_line(match source_detail(l10n, db, item) {
+        let detail = source_detail(
+            l10n,
+            db,
+            item.source,
+            item.condition.as_ref(),
+            item.amount_explain.as_ref(),
+        );
+        content = content.with_line(match detail {
             Some(detail) => TooltipLine::nested(line, detail),
             None => TooltipLine::plain(line),
         });
@@ -235,6 +248,161 @@ pub fn breakdown_tooltip(
         content = content.with_line(TooltipLine::plain(line));
     }
     content
+}
+
+/// How a price modifier stacks, as its definition says.
+fn price_layer(db: &ContentDb, source: ModifierSource) -> Layer {
+    let layer = db
+        .kind(KIND_PRICE_MODIFIER)
+        .and_then(|kind| {
+            kind.iter()
+                .nth(usize::try_from(source.id).unwrap_or(usize::MAX))
+        })
+        .and_then(|definition| definition.data().get("layer"))
+        .and_then(|layer| layer.as_str());
+    match layer {
+        Some("increase") => Layer::Increase,
+        Some("multiply") => Layer::Multiply,
+        _ => Layer::Flat,
+    }
+}
+
+/// An amount of gold as the price tooltip writes it.
+fn price_amount(l10n: &Localization, value: &Value) -> String {
+    readable_value(l10n, value)
+}
+
+/// One price modifier: its line and, behind it, its condition and amount.
+fn price_contribution(
+    l10n: &Localization,
+    db: &ContentDb,
+    node: &ExplainNode,
+    source: ModifierSource,
+    active: bool,
+) -> TooltipLine {
+    let name = modifier_name(l10n, db, source);
+    // The condition is the truth value below the contribution, the amount the number.
+    let condition = node
+        .children
+        .iter()
+        .find(|child| matches!(child.value, Value::Bool(_)));
+    let amount = node
+        .children
+        .iter()
+        .find(|child| matches!(child.value, Value::Fx(_)));
+    let layer = price_layer(db, source);
+    let line = if active {
+        let (key, written) = match (layer, &node.value) {
+            (Layer::Flat, value) => ("tooltip-line", price_amount(l10n, value)),
+            // A share of the price goes either way: a glut takes off, so it is no "increase".
+            (Layer::Increase, Value::Fx(share)) => {
+                ("price-tooltip-change", signed_percent(l10n, *share))
+            }
+            (Layer::Multiply, value) => ("tooltip-line-multiply", price_amount(l10n, value)),
+            (Layer::Increase, value) => ("price-tooltip-change", price_amount(l10n, value)),
+        };
+        l10n.format(
+            key,
+            &[("name", Arg::Text(name)), ("amount", Arg::Text(written))],
+        )
+    } else {
+        l10n.format("price-tooltip-inactive", &[("name", Arg::Text(name))])
+    };
+    match source_detail(l10n, db, source, condition, amount) {
+        Some(detail) => TooltipLine::nested(line, detail),
+        None => TooltipLine::plain(line),
+    }
+}
+
+/// A running value after a stacking stage of the price's target. The engine labels the stages
+/// in English; anything it labels otherwise is the limits of the price.
+fn price_stage(l10n: &Localization, node: &ExplainNode) -> String {
+    let value = ("value", Arg::Text(price_amount(l10n, &node.value)));
+    if node.text == "after flat" {
+        return l10n.format("price-stage-flat", &[value]);
+    }
+    if let Some(factor) = node
+        .text
+        .strip_prefix("after increases (x")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(parse_fx)
+    {
+        let factor = ("factor", Arg::Text(number(l10n, factor, 2)));
+        return l10n.format("price-stage-change", &[factor, value]);
+    }
+    if node.text == "after multipliers" {
+        return l10n.format("tooltip-stage-multiply", &[value]);
+    }
+    l10n.format("tooltip-stage-capped", &[value])
+}
+
+/// The tooltip of the price of `good`, from the derivation of its cell
+/// (`sim::econ::derivation`): one line for every item of it, in its order.
+pub fn price_tooltip(
+    l10n: &Localization,
+    db: &ContentDb,
+    good: &str,
+    tree: &ExplainNode,
+) -> TooltipContent {
+    let mut facts = tree
+        .children
+        .iter()
+        .filter(|node| node.kind == ExplainKind::Fact);
+    let (previous, share) = (facts.next(), facts.next());
+    let written = |node: Option<&ExplainNode>| {
+        node.map_or_else(
+            || UNKNOWN_MARK.to_owned(),
+            |node| price_amount(l10n, &node.value),
+        )
+    };
+    let value = price_amount(l10n, &tree.value);
+    let mut content = TooltipContent::titled(l10n.format(
+        "price-tooltip-title",
+        &[("good", Arg::Text(good.to_owned()))],
+    ))
+    .with_body(l10n.format(
+        "price-tooltip-body",
+        &[
+            ("value", Arg::Text(value.clone())),
+            ("previous", Arg::Text(written(previous))),
+        ],
+    ));
+    let line = |key: &str, value: String| {
+        TooltipLine::plain(l10n.format(key, &[("value", Arg::Text(value))]))
+    };
+    let target = tree
+        .children
+        .iter()
+        .find(|node| node.kind == ExplainKind::Total);
+    for node in target.into_iter().flat_map(|target| &target.children) {
+        content = content.with_line(match node.kind {
+            ExplainKind::Base => line("price-tooltip-base", price_amount(l10n, &node.value)),
+            ExplainKind::Contribution(source) => price_contribution(l10n, db, node, source, true),
+            ExplainKind::Inactive(source) => price_contribution(l10n, db, node, source, false),
+            _ => TooltipLine::plain(price_stage(l10n, node)),
+        });
+    }
+    let share = share.map_or_else(
+        || UNKNOWN_MARK.to_owned(),
+        |node| match &node.value {
+            Value::Fx(share) => percent(l10n, *share),
+            other => other.to_string(),
+        },
+    );
+    content
+        .with_line(line("price-tooltip-target", written(target)))
+        .with_line(line("price-tooltip-share", share))
+        .with_line(line("price-tooltip-result", value))
+}
+
+/// The tooltip of a price in a market the player's country has no land in: its makeup is not
+/// news.
+pub fn unknown_price_tooltip(l10n: &Localization, good: &str) -> TooltipContent {
+    TooltipContent::titled(l10n.format(
+        "price-tooltip-title",
+        &[("good", Arg::Text(good.to_owned()))],
+    ))
+    .with_body(text(l10n, "price-tooltip-unknown"))
 }
 
 /// The tax efficiency of `country` itemised, and its tooltip. `None` when the snapshot has no

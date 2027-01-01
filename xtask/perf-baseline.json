@@ -3,6 +3,6 @@
   "ticks": 36500,
   "target": "x86_64-linux",
   "rustc": "1.100.1",
-  "instructions": 27862660750,
+  "instructions": 49210587404,
   "max_increase_basis_points": 100
 }

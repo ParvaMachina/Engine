@@ -18,6 +18,15 @@
     { "kind": "ui_binding", "id": "efficiency_text", "data": { "expr": "ui.text_revision" } },
     { "kind": "ui_binding", "id": "owner_short_name", "data": { "expr": "ui.text_revision" } },
     { "kind": "ui_binding", "id": "news_days", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "price_good_name", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "legend_text", "data": { "expr": "ui.text_revision" } },
+    // The words above the tables of the market, population and budget panels.
+    { "kind": "ui_binding", "id": "market_title", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "market_news", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "market_note", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "population_title", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "population_work", "data": { "expr": "ui.text_revision" } },
+    { "kind": "ui_binding", "id": "budget_title", "data": { "expr": "ui.text_revision" } },
     // What the player knows of the selected province and its owner, with the age of the news or
     // "?", composed by the client.
     { "kind": "ui_binding", "id": "province_development", "data": { "expr": "ui.text_revision" } },
@@ -39,7 +48,16 @@
     { "kind": "ui_binding", "id": "wide_window", "data": { "expr": "not ui.narrow" } },
     { "kind": "ui_binding", "id": "narrow_window", "data": { "expr": "ui.narrow" } },
 
+    // The right side shows one panel: the countries (0), the market (1), the population (2)
+    // or the budget (3).
+    { "kind": "ui_binding", "id": "countries_wide", "data": { "expr": "ui.panel == 0 and not ui.narrow" } },
+    { "kind": "ui_binding", "id": "countries_narrow", "data": { "expr": "ui.panel == 0 and ui.narrow" } },
+    { "kind": "ui_binding", "id": "market_shown", "data": { "expr": "ui.panel == 1" } },
+    { "kind": "ui_binding", "id": "population_shown", "data": { "expr": "ui.panel == 2" } },
+    { "kind": "ui_binding", "id": "budget_shown", "data": { "expr": "ui.panel == 3" } },
+
     { "kind": "ui_binding", "id": "news_mode", "data": { "expr": "ui.news_mode" } },
+    { "kind": "ui_binding", "id": "economy_map", "data": { "expr": "ui.price_mode or ui.population_mode" } },
     { "kind": "ui_binding", "id": "tools_open", "data": { "expr": "ui.tools_open" } },
 
     // Expressions over `province` and `country` read what the player's country knows.

@@ -60,6 +60,27 @@ pub(crate) enum Origin {
     },
 }
 
+/// Which unit a balance counts.
+pub(crate) enum UnitAttr {
+    /// `unit = "name"`: the whole column counts one unit.
+    Named(LitStr),
+    /// `unit_by = "column"`: each row's unit is read from another column.
+    By(Ident),
+}
+
+/// `#[balance(..)]` on a column: it has no setter and changes only by the
+/// ledger.
+pub(crate) enum BalanceAttr {
+    /// A balance of the game.
+    Account {
+        unit: UnitAttr,
+        overdraft: bool,
+        lines: bool,
+    },
+    /// `sealed`: a column of the ledger's own tables.
+    Sealed,
+}
+
 pub(crate) struct FieldInput {
     pub ident: Ident,
     pub ty: Type,
@@ -69,6 +90,8 @@ pub(crate) struct FieldInput {
     pub canonical: bool,
     /// `#[observed]`: the column's recent past is kept in the frames table.
     pub observed: bool,
+    /// `#[balance(..)]`.
+    pub balance: Option<BalanceAttr>,
     pub origin: Origin,
 }
 
@@ -243,6 +266,7 @@ pub(crate) fn parse(input: &DeriveInput) -> Result<TableInput> {
 
     check_observed(kind, &fields)?;
     let pair = parse_pair(&input.ident, kind, key, symmetric, &fields)?;
+    check_balances(pair.as_ref(), &fields)?;
     add_history_rings(&mut fields)?;
 
     Ok(TableInput {
@@ -345,6 +369,42 @@ fn check_observed(kind: Kind, fields: &[FieldInput]) -> Result<()> {
     Ok(())
 }
 
+/// A balance is not a pair key, and the column its unit is read from is a saved
+/// column that is no balance itself.
+fn check_balances(pair: Option<&PairInput>, fields: &[FieldInput]) -> Result<()> {
+    for field in fields {
+        let Some(balance) = &field.balance else {
+            continue;
+        };
+        if pair.is_some_and(|pair| pair.first == field.ident || pair.second == field.ident) {
+            return Err(Error::new(
+                field.ident.span(),
+                "a pair key column cannot be a `#[balance]`",
+            ));
+        }
+        let BalanceAttr::Account {
+            unit: UnitAttr::By(column),
+            ..
+        } = balance
+        else {
+            continue;
+        };
+        let Some(unit) = fields.iter().find(|other| other.ident == *column) else {
+            return Err(Error::new(
+                column.span(),
+                format!("`{column}` is not a column of this table"),
+            ));
+        };
+        if !unit.canonical || unit.balance.is_some() {
+            return Err(Error::new(
+                column.span(),
+                "the `unit_by` column must be saved state and not a `#[balance]`",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Appends the `<column>_history` ring of every `#[history]` column.
 fn add_history_rings(fields: &mut Vec<FieldInput>) -> Result<()> {
     let mut rings = Vec::new();
@@ -375,6 +435,7 @@ fn add_history_rings(fields: &mut Vec<FieldInput>) -> Result<()> {
             derived: false,
             canonical: true,
             observed: false,
+            balance: None,
             origin: Origin::History {
                 source: field.ident.clone(),
                 value_ty,
@@ -409,6 +470,7 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
     let mut skip = false;
     let mut observed = false;
     let mut history: Option<HistoryAttr> = None;
+    let mut balance: Option<BalanceAttr> = None;
     for attr in &field.attrs {
         if attr.path().is_ident("relation") {
             attr.meta.require_path_only()?;
@@ -424,6 +486,11 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
                 return Err(Error::new(attr.span(), "duplicate `#[history]`"));
             }
             history = Some(parse_history(attr)?);
+        } else if attr.path().is_ident("balance") {
+            if balance.is_some() {
+                return Err(Error::new(attr.span(), "duplicate `#[balance]`"));
+            }
+            balance = Some(parse_balance(attr)?);
         } else if attr.path().is_ident("save") {
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("skip") {
@@ -453,6 +520,18 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
             "an `#[observed]` column must be authoritative state: framing a `#[derived]` or `#[save(skip)]` column would make the saved frames depend on a value that is not saved",
         ));
     }
+    if balance.is_some() && (relation || derived || skip) {
+        return Err(Error::new(
+            ident.span(),
+            "a `#[balance]` column must be saved state: not `#[relation]`, `#[derived]` or `#[save(skip)]`",
+        ));
+    }
+    if matches!(balance, Some(BalanceAttr::Account { .. })) && !is_fx(&field.ty) {
+        return Err(Error::new(
+            field.ty.span(),
+            "a `#[balance]` column holds a `parva_det::Fx`",
+        ));
+    }
     Ok(FieldInput {
         ident,
         ty: field.ty.clone(),
@@ -460,8 +539,74 @@ fn parse_field(ident: Ident, field: &syn::Field) -> Result<FieldInput> {
         derived,
         canonical: !(derived || skip),
         observed,
+        balance,
         origin: Origin::Declared { history },
     })
+}
+
+/// Whether `ty` is written as `Fx`, by whatever path.
+fn is_fx(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Fx"),
+        Type::Paren(paren) => is_fx(&paren.elem),
+        Type::Group(group) => is_fx(&group.elem),
+        _ => false,
+    }
+}
+
+fn parse_balance(attr: &syn::Attribute) -> Result<BalanceAttr> {
+    const OPTIONS: &str = "`#[balance(..)]` takes `unit = \"..\"` or `unit_by = \"..\"`, then `overdraft` and `lines`";
+    let mut units: Vec<UnitAttr> = Vec::new();
+    let mut overdraft = false;
+    let mut lines = false;
+    let mut sealed = false;
+    if matches!(attr.meta, syn::Meta::Path(_)) {
+        return Err(Error::new(attr.span(), OPTIONS));
+    }
+    attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("unit") {
+            let value: LitStr = meta.value()?.parse()?;
+            validate_name(&value)?;
+            units.push(UnitAttr::Named(value));
+        } else if meta.path.is_ident("unit_by") {
+            let value: LitStr = meta.value()?.parse()?;
+            units.push(UnitAttr::By(value.parse()?));
+        } else if meta.path.is_ident("overdraft") {
+            overdraft = true;
+        } else if meta.path.is_ident("lines") {
+            lines = true;
+        } else if meta.path.is_ident("sealed") {
+            sealed = true;
+        } else {
+            return Err(meta.error(OPTIONS));
+        }
+        Ok(())
+    })?;
+    if sealed {
+        if !units.is_empty() || overdraft || lines {
+            return Err(Error::new(
+                attr.span(),
+                "`sealed` takes no other `#[balance]` option",
+            ));
+        }
+        return Ok(BalanceAttr::Sealed);
+    }
+    let mut units = units.into_iter();
+    match (units.next(), units.next()) {
+        (Some(unit), None) => Ok(BalanceAttr::Account {
+            unit,
+            overdraft,
+            lines,
+        }),
+        _ => Err(Error::new(
+            attr.span(),
+            "`#[balance(..)]` needs exactly one of `unit` and `unit_by`",
+        )),
+    }
 }
 
 fn parse_history(attr: &syn::Attribute) -> Result<HistoryAttr> {

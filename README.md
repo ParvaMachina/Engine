@@ -19,6 +19,7 @@ What exists today:
 - **Maps:** an offline baker and a runtime reader with a province graph, regions, terrain and weighted pathfinding.
 - **Presentation:** a wgpu map renderer, a retained UI defined as data, Fluent localisation, hot reload in development, developer tools, behind a thin platform layer.
 - **Tooling for agents and scripts:** every command takes `--format json`, has a published output schema and documented exit codes; saves and replays can be inspected, queried, diffed and explained; a game can be served to an agent as a Model Context Protocol server (`sandbox mcp`).
+- **Economy primitives:** balances that change only by a ledger posting, flows over a network and economic functions (`parva_econ`); in the sandbox, population, production, markets, prices, taxes and trade.
 - **Balance laboratory and scale:** `sandbox lab` plays many seeds of an experiment and reports their distribution; a synthetic stress world (`games/stress`) measures the engine with up to 30000 provinces ([numbers](docs/architecture.md#tick-time-at-scale)).
 
 Not there yet: a 3D globe, multiplayer, audio, a `parva run` wrapper around a game, and a distributable build (a package lacks the licence texts of its dependencies).
@@ -32,12 +33,12 @@ git clone https://github.com/ParvaMachina/Engine.git
 cd Engine
 ```
 
-Run the reference game without a window (this builds no presentation code):
+Run the reference game without a window (this builds no presentation code; `economy` is the sandbox's economy, which is part of the game):
 
 ```bash
-cargo run -q -p sandbox --no-default-features -- run --headless --years 1
-cargo run -q -p sandbox --no-default-features -- validate
-cargo run -q -p sandbox --no-default-features -- schema errors --format json
+cargo run -q -p sandbox --no-default-features --features economy -- run --headless --years 1
+cargo run -q -p sandbox --no-default-features --features economy -- validate
+cargo run -q -p sandbox --no-default-features --features economy -- schema errors --format json
 ```
 
 The first command simulates one year and prints a world hash. The same seed, content and engine give the same hash on every machine. The `--format json` form prints one JSON document, which is what scripts and agents should read.
@@ -45,8 +46,8 @@ The first command simulates one year and prints a world hash. The same seed, con
 Record a run, replay it, and check that it reproduces:
 
 ```bash
-cargo run -q -p sandbox --no-default-features -- run --headless --years 2 --replay-out run.replay
-cargo run -q -p sandbox --no-default-features -- replay run.replay
+cargo run -q -p sandbox --no-default-features --features economy -- run --headless --years 2 --replay-out run.replay
+cargo run -q -p sandbox --no-default-features --features economy -- replay run.replay
 ```
 
 Play it in a window:
@@ -66,7 +67,7 @@ No GPU or display? `cargo run --release -p sandbox -- --smoke-offscreen --frames
 Prefer not to install Rust? The container in `tools/dev/` builds and tests with the network off: run `tools/dev/run.sh fetch` once, then prefix a command with `tools/dev/run.sh`. The container mounts the repository read-only and every `run.sh` call starts a fresh container, so a command that writes a file must write under `/tmp`, and the commands that share the file must run in one `sh -c`. The record-and-replay example becomes:
 
 ```bash
-tools/dev/run.sh sh -c 'cargo run -q -p sandbox --no-default-features -- run --headless --years 2 --replay-out /tmp/run.replay && cargo run -q -p sandbox --no-default-features -- replay /tmp/run.replay'
+tools/dev/run.sh sh -c 'cargo run -q -p sandbox --no-default-features --features economy -- run --headless --years 2 --replay-out /tmp/run.replay && cargo run -q -p sandbox --no-default-features --features economy -- replay /tmp/run.replay'
 ```
 
 Commands that only print (`run`, `validate`, `schema`) need no such care.

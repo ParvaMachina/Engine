@@ -1,0 +1,60 @@
+// What the workplaces make. Amounts are what a million workers use and make in a
+// month, in thousandths of a unit, in a province of no development (each point of
+// development adds a fiftieth). A recipe of `every_province` has a workplace
+// in every land province; the `rotating` ones take turns over the provinces of a
+// market, one to a province. A province has room for
+// `posts_permille_per_development` thousandths of a thousand workers per point
+// of development. Weaving is done in every province: every stratum needs cloth,
+// and a market of a few provinces that could not make it would have to buy it
+// from its neighbours with money it never earns back.
+{
+  "definitions": [
+    { "kind": "recipe", "id": "grain_farm",
+      "data": {
+        "name": "recipe.grain_farm.name",
+        "outputs": [{ "good": "grain", "amount_permille": 2500 }],
+        "placement": "every_province",
+        "posts_permille_per_development": 9000000,
+      } },
+    { "kind": "recipe", "id": "logging_camp",
+      "data": {
+        "name": "recipe.logging_camp.name",
+        "outputs": [{ "good": "timber", "amount_permille": 2500 }],
+        "placement": "rotating",
+        "posts_permille_per_development": 3000000,
+      } },
+    { "kind": "recipe", "id": "iron_mine",
+      "data": {
+        "name": "recipe.iron_mine.name",
+        "inputs": [{ "good": "timber", "amount_permille": 200 }],
+        "outputs": [{ "good": "iron", "amount_permille": 500 }],
+        "placement": "rotating",
+        "posts_permille_per_development": 3000000,
+      } },
+    { "kind": "recipe", "id": "smithy",
+      "data": {
+        "name": "recipe.smithy.name",
+        "inputs": [
+          { "good": "iron", "amount_permille": 500 },
+          { "good": "timber", "amount_permille": 300 },
+        ],
+        "outputs": [{ "good": "tools", "amount_permille": 800 }],
+        "placement": "rotating",
+        "posts_permille_per_development": 3000000,
+      } },
+    { "kind": "recipe", "id": "weaving_shed",
+      "data": {
+        "name": "recipe.weaving_shed.name",
+        "outputs": [{ "good": "cloth", "amount_permille": 6000 }],
+        "placement": "every_province",
+        "posts_permille_per_development": 750000,
+      } },
+    { "kind": "recipe", "id": "vineyard",
+      "data": {
+        "name": "recipe.vineyard.name",
+        "outputs": [{ "good": "wine", "amount_permille": 1200 }],
+        "placement": "rotating",
+        "posts_permille_per_development": 3000000,
+      } },
+  ],
+}

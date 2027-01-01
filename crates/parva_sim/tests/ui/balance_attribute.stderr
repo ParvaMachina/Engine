@@ -1,0 +1,29 @@
+error: `#[balance(..)]` needs exactly one of `unit` and `unit_by`
+ --> tests/ui/balance_attribute.rs:6:5
+  |
+6 |     #[balance(overdraft)]
+  |     ^
+
+error: `#[balance(..)]` needs exactly one of `unit` and `unit_by`
+  --> tests/ui/balance_attribute.rs:14:5
+   |
+14 |     #[balance(unit = "coin", unit_by = "good")]
+   |     ^
+
+error: `good` is not a column of this table
+  --> tests/ui/balance_attribute.rs:21:25
+   |
+21 |     #[balance(unit_by = "good")]
+   |                         ^^^^^^
+
+error: the `unit_by` column must be saved state and not a `#[balance]`
+  --> tests/ui/balance_attribute.rs:30:25
+   |
+30 |     #[balance(unit_by = "held")]
+   |                         ^^^^^^
+
+error: a `#[balance]` column must be saved state: not `#[relation]`, `#[derived]` or `#[save(skip)]`
+  --> tests/ui/balance_attribute.rs:39:5
+   |
+39 |     held: Fx,
+   |     ^^^^

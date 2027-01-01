@@ -17,6 +17,10 @@
   "metrics": [
     { "id": "armies", "table": "army", "fold": "count" },
     { "id": "population", "table": "province", "value": "province.population", "fold": "sum" },
+    { "id": "cohorts", "table": "cohort", "fold": "count" },
+    { "id": "workplaces", "table": "workplace", "fold": "count" },
+    { "id": "external-accounts", "table": "ledger_external", "fold": "count" },
+    { "id": "ledger-lines", "table": "ledger_line", "fold": "count" },
   ],
   "memory": { "warmup_years": 200, "max_bytes_per_century": 8388608 },
 }

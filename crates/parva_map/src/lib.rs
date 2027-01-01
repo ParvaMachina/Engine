@@ -15,6 +15,7 @@
 //! - [`analysis`]: questions about many provinces at once: [`distance_field`] from several
 //!   sources, connected [`components`], [`within_hops`] and [`within_box`].
 //! - [`travel`]: the cost between every two regions of a map ([`TravelMatrix`]).
+//! - [`mod@flow`]: capacitated shipments over any directed network ([`allocate`]).
 //! - [`axis`]: the lines labels are written along, one per connected piece of a set of
 //!   provinces ([`region_axes`]).
 //! - [`coord`]: wrap-aware map coordinates ([`MapSize`], [`MapPos`]).
@@ -31,6 +32,7 @@ pub mod axis;
 pub mod border;
 pub mod coord;
 pub mod feature;
+pub mod flow;
 pub mod format;
 pub mod geography;
 pub mod graph;
@@ -52,6 +54,9 @@ pub use border::{BorderError, BorderPolyline, Borders};
 pub use coord::{MAX_PIXELS, MapPos, MapSize};
 pub use feature::{
     EdgeKind, EdgeKindId, EdgeKindLink, Feature, FeatureId, FeatureKind, FeatureMember,
+};
+pub use flow::{
+    FlowBudget, FlowEdge, FlowError, FlowNetwork, FlowPlan, FlowRoute, Shipment, allocate,
 };
 pub use format::{BakedMap, FORMAT_VERSION, FormatError, MAGIC, OLDEST_READABLE_VERSION};
 pub use geography::{Geography, GeographyData, GeographyError};
