@@ -15,14 +15,18 @@ use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::{Fx, RngStream};
 use parva_save::{Expect, Limits, SaveIdentity, SaveOptions, TableRegistry, encode_sim, load_save};
-use parva_sim::ledger;
+use parva_sim::ledger::{self, LedgerLineTable};
 use parva_sim::{
-    Access, AiRecord, ApplyCtx, ByteReader, Command, CommandOutcome, CommandSource, ContentSwap,
-    CooldownTable, FRAME_INTERVAL, KnowledgePolicy, Observer, PlayerView, ProcessTable, Resource,
-    RowId, Schedule, Sim, Snapshot, Source, SystemError, SystemSpec,
+    Access, AiRecord, ApplyCtx, CommandOutcome, CommandSource, ContentSwap, CooldownTable,
+    FRAME_INTERVAL, KnowledgePolicy, Observer, PlayerView, ProcessTable, Resource, RowId, Schedule,
+    Sim, Snapshot, Source, SystemError, SystemSpec, TableTag,
 };
+#[cfg(feature = "market")]
+use parva_sim::{ByteReader, Command};
 use sandbox::SandboxGame;
-use sandbox::sim::commands::{Invest, SetController, id_from_raw, issuer_of};
+#[cfg(feature = "market")]
+use sandbox::sim::commands::id_from_raw;
+use sandbox::sim::commands::{Invest, SetController, issuer_of};
 use sandbox::sim::construction::{finished_capacity, grown_capacity, investment_under_way};
 use sandbox::sim::econ::CONSTRUCTION;
 use sandbox::sim::econ::markets::MarketMap;
@@ -802,6 +806,68 @@ fn a_province_an_army_stands_in_is_known_as_it_is() {
         gone.owner_age
     );
     assert_eq!((gone.population, gone.besieger), (None, None));
+}
+
+/// The lines of a treasury and the cohorts of a province are their own country's to read, and
+/// nobody else's: not a neighbour's, and not those of a province an army of its stands in. A
+/// view made without the accounts, as the AI's is, reads none of them.
+#[test]
+fn a_country_reads_its_own_lines_and_cohorts_and_no_others() {
+    // Past the first month, so that treasuries have lines.
+    const THERE: u64 = 40;
+    let db = base_db();
+    let (far, _, _) = watches(&db);
+    let army = an_army_of(&db, far.country);
+    let mut sim = meddled_sim(&db, Script(vec![(THERE, Deed::Post(army, far.capital))]));
+    sim.run_until(THERE + 1).expect("the run");
+    let snapshot = sim.snapshot();
+    let countries = snapshot.table::<CountryTable>().expect("countries");
+    let provinces = snapshot.table::<ProvinceTable>().expect("provinces");
+    let lines = snapshot.table::<LedgerLineTable>().expect("ledger lines");
+    let cohorts = snapshot.table::<CohortTable>().expect("cohorts");
+    let of_countries = TableTag::of_table::<CountryTable>().0;
+    let routes = MapRoutes::new();
+
+    // The army stands in a province of another country, whose people it does not open.
+    assert_ne!(provinces.get_owner(far.capital), Some(far.country));
+    assert!(!cohorts.by_home(far.capital).is_empty());
+
+    for country in countries.ids() {
+        let knows = knowledge_of(&snapshot, &routes, country).with_accounts(lines, cohorts);
+        let view = PlayerView::new(&snapshot, observer(country), &knows);
+        let mut own_lines = 0;
+        for line in lines.ids() {
+            let own = lines.get_table(line) == Some(of_countries)
+                && lines
+                    .get_owner(line)
+                    .is_some_and(|owner| owner.raw() == country.to_raw());
+            let current = view.read(LedgerLineTable::CURRENT, line).expect("readable");
+            let previous = view
+                .read(LedgerLineTable::PREVIOUS, line)
+                .expect("readable");
+            assert_eq!((current.is_some(), previous.is_some()), (own, own));
+            own_lines += usize::from(own);
+        }
+        let mut own_cohorts = 0;
+        for cohort in cohorts.ids() {
+            let home = cohorts.get_home(cohort).expect("a home");
+            let own = provinces.get_owner(home) == Some(country);
+            let size = view.read(CohortTable::SIZE, cohort).expect("readable");
+            let wealth = view.read(CohortTable::WEALTH, cohort).expect("readable");
+            assert_eq!((size.is_some(), wealth.is_some()), (own, own));
+            own_cohorts += usize::from(own);
+        }
+        assert!(own_lines > 0 && own_cohorts > 0, "{country:?}");
+
+        let without = knowledge_of(&snapshot, &routes, country);
+        let view = PlayerView::new(&snapshot, observer(country), &without);
+        assert!(
+            view.owned::<LedgerLineTable>()
+                .expect("readable")
+                .is_empty()
+        );
+        assert!(view.owned::<CohortTable>().expect("readable").is_empty());
+    }
 }
 
 /// A layer whose conquering profiles weigh a goal by the people of the capital of

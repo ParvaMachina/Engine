@@ -31,6 +31,11 @@ speed-resume = Sürdür
 mode-political = Siyasi
 mode-development = Gelişmişlik
 mode-news = Haber yaşı
+mode-price = Fiyat: { $good }
+mode-population = Nüfus
+map-legend = { $legend }
+legend-price = Haritada { $good } fiyatı (haberin ulaştığı kadarıyla): parlak daha pahalı, tepe taban fiyatın iki katı ve üstü; koyu mavi bilinmiyor. Sonraki mal için düğmeye yeniden basın.
+legend-population = Haritada eyalet başına nüfus (haberin ulaştığı kadarıyla): parlak daha kalabalık, tepe { $top } bin ve üstü; koyu mavi bilinmiyor.
 news-legend = Haritada haber yaşı: mavi güncel, sarı { $days } gün ve daha eski ya da bilinmiyor.
 mode-debug = Hata ayıklama: { $column }
 
@@ -52,7 +57,7 @@ province-line = { $kind ->
    *[2] Geçilmez
   } | gelişmişlik { $development } | nüfus { $population ->
     [unknown] ?
-   *[other] { $population } bin
+   *[other] { $population }
   }
 province-besieged = { $name ->
     [unknown] Kuşatma: ?
@@ -93,6 +98,85 @@ news-days = { $days } gün
 value-number = { $value }
 value-aged = { $value } (~{ $days } gün önce)
 
+## Yan paneller: ülke tablosu, pazar, nüfus ve bütçe
+plain-text = { $text }
+tab-countries = Ülkeler
+tab-market = Pazar
+tab-population = Nüfus
+tab-budget = Bütçe
+population-thousands = { $value } bin
+
+## Pazar paneli
+market-title = Pazar: { $region }
+market-none = Burada pazar yok
+market-news-now = Fiyatlar güncel.
+market-news-old = Fiyatlar { $days } günlük.
+market-news-unknown = Fiyatlar: ?
+market-note = Arz ve talep: son üç aylık tur. Fiyatın nedenini görmek için satırın üstüne gelin.
+market-note-abroad = Arz, talep ve fiyatı oluşturanlar yalnız kendi pazarlarınızda bilinir.
+col-good = Mal
+col-price = Fiyat
+col-supply = Arz
+col-demand = Talep
+region-alps = Alpler
+region-balkans = Balkanlar
+region-central_europe = Orta Avrupa
+region-east = Doğu
+region-france = Fransa
+region-germany = Almanya
+region-iberia = İberya
+region-isles = Adalar
+region-italy = İtalya
+region-low_countries = Alçak Ülkeler
+region-north = Kuzey
+
+## Nüfus paneli
+population-title = { $country }: { $people }
+population-work = Çalışan: { $work } bin (nüfusa oranı { $share })
+population-work-unknown = Çalışan: ?
+col-province = Eyalet
+col-people = Nüfus
+col-at-work = İşte
+col-class = Sınıf
+col-needs = İhtiyaç
+col-wealth = Altın
+population-note = İhtiyaç: son üç aylık turda karşılanan pay.
+
+## Bütçe paneli
+budget-title = { $country }
+budget-note = Vergi, pazar üç aylık turunu yaparken gelir. Harcama ve bakım her ay çıkar.
+budget-lines-title = Gelir ve gider
+col-this-month = Bu ay
+col-last-month = Geçen ay
+budget-line-opening = Açılış
+budget-line-tax = Vergi
+budget-line-upkeep = Bakım
+budget-line-spending = Harcama
+budget-line-construction = İnşaat
+budget-line-event = Olaylar
+col-item = Kalem
+col-value = Değer
+budget-treasury = Hazine
+budget-tax-rate = Vergi oranı
+budget-efficiency = Vergi verimi
+budget-stability = İstikrar
+budget-army = Ordu gücü
+budget-war = Savaşta
+budget-provinces = Eyalet sayısı
+
+## Fiyat ipucu: bir fiyatın `explain --why` kalemleri
+price-tooltip-title = { $good } fiyatı
+price-tooltip-body = Şimdi { $value }; pazarın son turundan önce { $previous }.
+price-tooltip-base = Taban fiyat: { $value }
+price-tooltip-inactive = { $name }: etkin değil
+price-stage-flat = Düz: taban artı düz kaynaklar = { $value }
+price-stage-change = Değişimler: { $factor } ile çarpılır = { $value }
+price-tooltip-change = { $name }: { $amount } (değişim)
+price-tooltip-target = Hedef: { $value }
+price-tooltip-share = Hedefe giden yolun payı: { $value }
+price-tooltip-result = Fiyat: { $value }
+price-tooltip-unknown = Başka pazardaki fiyatı neyin oluşturduğu haber olmaz: ?
+
 ## İpuçları
 why-not = Neden olmaz
 tooltip-tax-title = Vergi verimi
@@ -120,6 +204,11 @@ rule-actor-tax_rate = Vergi oranı
 rule-actor-at_war = Savaşta
 rule-actor-capital-development = Başkent gelişmişliği
 rule-actor-capital-population = Başkent nüfusu
+rule-market_good-supply = Arz
+rule-market_good-demand = Talep
+rule-market_good-traded = Alınıp satılan
+rule-market_good-good = Mal
+rule-market_good-market = Pazar
 tooltip-condition = Koşul
 tooltip-amount = Miktar
 
@@ -191,6 +280,13 @@ build-fully_developed = Eyalet tam gelişmiş
 build-already_building = Orada zaten bir inşaat sürüyor
 build-cooldown = Orada yeniden inşaat { $until } tarihinden sonra
 build-cannot_start = İnşaat başlatılamadı
+invest-unknown_workplace = Böyle bir iş yeri yok
+invest-unowned = Bu iş yerinin sahibi yok
+invest-no_funds = Yatırımın bedeli { $cost }
+invest-fully_grown = İş yeri daha fazla büyüyemez
+invest-already_investing = Orada zaten bir yatırım sürüyor
+invest-cooldown = Orada yeniden yatırım { $until } tarihinden sonra yapılabilir
+invest-cannot_start = Yatırım başlatılamadı
 controller-unknown_country = Böyle bir ülke yok
 choice-unavailable = Seçilecek bir şey yok
 choice-unknown = Bu seçim artık yanıt beklemiyor

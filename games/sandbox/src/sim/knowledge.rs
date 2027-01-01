@@ -6,6 +6,10 @@
 //! - The market of a province it owns it reads as it is: every column of its
 //!   goods, and the workplaces of its provinces. The price of a good of any
 //!   other market is news ([`CountryKnowledge::with_economy`]).
+//! - The lines of its own treasury and the cohorts of the provinces it owns it
+//!   reads as they are, and no other's ([`CountryKnowledge::with_accounts`]). A
+//!   province an army of its stands in does not open its cohorts. The AI asks
+//!   about neither and is made without them.
 //! - It sees the observed columns of what borders on its land and on its armies:
 //!   the provinces there and the countries that own them.
 //! - A province an army of its own stands in it reads as it reads its own: every
@@ -18,13 +22,16 @@
 
 use std::collections::BTreeSet;
 
+use parva_sim::ledger::LedgerLineTable;
 use parva_sim::{
     CooldownTable, KnowledgePolicy, Observer, ProcessTable, RawRef, RowId, Table, TableTag,
 };
 
 use super::commands::id_from_raw;
 use super::econ::markets::{MarketMap, NO_MARKET};
-use super::econ::tables::{MarketGoodId, MarketGoodTable, WorkplaceId, WorkplaceTable};
+use super::econ::tables::{
+    CohortTable, MarketGoodId, MarketGoodTable, WorkplaceId, WorkplaceTable,
+};
 use super::map::MapRoutes;
 use super::tables::{
     ArmyId, ArmyTable, CountryId, CountryTable, OpinionTable, ProvinceId, ProvinceTable,
@@ -45,6 +52,8 @@ pub struct CountryKnowledge<'a> {
     books: Books<'a>,
     /// What it knows of the economy; `None` knows nothing of it.
     economy: Option<Markets<'a>>,
+    /// The accounts it may be asked about; `None` knows nothing of them.
+    accounts: Option<Accounts<'a>>,
     routes: &'a MapRoutes,
     /// Province rows an army of its own stands in.
     occupied_provinces: BTreeSet<u32>,
@@ -71,6 +80,13 @@ impl Markets<'_> {
         let market = self.goods.get_market(MarketGoodId::new(row, 0))?;
         Some(market.index())
     }
+}
+
+/// The tables of what a country keeps account of.
+#[derive(Clone, Copy)]
+struct Accounts<'a> {
+    lines: &'a LedgerLineTable,
+    cohorts: &'a CohortTable,
 }
 
 /// The tables that say what is a country's own.
@@ -139,6 +155,7 @@ impl<'a> CountryKnowledge<'a> {
             country,
             books,
             economy: None,
+            accounts: None,
             routes,
             occupied_provinces,
             seen_countries: owners(&seen_provinces),
@@ -174,6 +191,19 @@ impl<'a> CountryKnowledge<'a> {
         self
     }
 
+    /// With the accounts: the lines of its treasury and the cohorts of the
+    /// provinces it owns are its to read. Without them the country reads no
+    /// line and no cohort.
+    #[must_use]
+    pub fn with_accounts(
+        mut self,
+        lines: &'a LedgerLineTable,
+        cohorts: &'a CohortTable,
+    ) -> CountryKnowledge<'a> {
+        self.accounts = Some(Accounts { lines, cohorts });
+        self
+    }
+
     /// The countries that own land next to its land, by row slot, ascending.
     pub fn neighbours(&self) -> impl Iterator<Item = u32> + '_ {
         self.neighbours.iter().copied()
@@ -200,6 +230,28 @@ impl<'a> CountryKnowledge<'a> {
             .as_ref()
             .and_then(|economy| economy.workplaces.get_province(workplace))
             .is_some_and(|province| self.owns_province(country, province.to_raw()))
+    }
+
+    /// Whether row `row` of `ledger_line` is a line of an account of `country`.
+    fn owns_line(&self, country: u32, row: u32) -> bool {
+        let countries = TableTag::of_table::<CountryTable>().0;
+        self.accounts.is_some_and(|accounts| {
+            live_at(accounts.lines, row).is_some_and(|line| {
+                accounts.lines.get_table(line) == Some(countries)
+                    && accounts.lines.get_owner(line).is_some_and(|owner| {
+                        id_from_raw::<CountryId>(owner.raw()).index() == country
+                    })
+            })
+        })
+    }
+
+    /// Whether the cohort in row `row` lives in a province `country` owns.
+    fn owns_cohort(&self, country: u32, row: u32) -> bool {
+        self.accounts.is_some_and(|accounts| {
+            live_at(accounts.cohorts, row)
+                .and_then(|cohort| accounts.cohorts.get_home(cohort))
+                .is_some_and(|home| self.owns_province(country, home.to_raw()))
+        })
     }
 
     /// Whether the row `raw` of the table tagged `table`, a province or a
@@ -272,6 +324,8 @@ impl KnowledgePolicy for CountryKnowledge<'_> {
                 live_at(economy.workplaces, row)
                     .is_some_and(|workplace| self.owns_workplace(observer.row, workplace.to_raw()))
             }),
+            "ledger_line" => self.owns_line(observer.row, row),
+            "cohort" => self.owns_cohort(observer.row, row),
             _ => false,
         }
     }

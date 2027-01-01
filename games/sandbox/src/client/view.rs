@@ -17,6 +17,7 @@ use parva_app::{ColumnMap, ExprResolver, SourceProvider, UiSnapshot, UiState, Wi
 use parva_det::{Fx, StableHasher};
 use parva_host::Published;
 use parva_rules::{ColumnRef, DataSource, KnownData, Moment, Schema, Value};
+use parva_sim::ledger::LedgerLineTable;
 use parva_sim::{
     AnyColumn, AnyTable, ColumnMeta, CooldownTable, Known, Observer, PlayerView, ProcessTable,
     Reflect, Snapshot as World, Table, TableKind, TableMeta,
@@ -27,7 +28,10 @@ use parva_ui::{
     SourceKind, UiValue,
 };
 
+use super::economy::TableRows;
 use super::sources::{CountryRows, EventList, NoticeList, SpeedRow};
+use crate::sim::econ::markets::MarketMap;
+use crate::sim::econ::tables::{CohortTable, MarketGoodTable, WorkplaceTable};
 use crate::sim::knowledge::{Books, CountryKnowledge};
 use crate::sim::map::{MapRoutes, borders};
 use crate::sim::tables::{
@@ -35,7 +39,9 @@ use crate::sim::tables::{
 };
 use crate::sim::view::WorldData;
 
-/// Reads the world as the country in row `observer` knows it.
+/// Reads the world as the country in row `observer` knows it: the same policy the computer's
+/// countries read through, the markets of the economy included, and with the country's own
+/// accounts (its treasury's lines and its cohorts), which only the panels ask about.
 ///
 /// # Errors
 ///
@@ -66,7 +72,19 @@ pub fn with_country_view<R>(
         .resource::<MapRoutes>()
         .ok_or("the world has no map routes")?;
     let adjacent = borders().ok_or("the map does not decode")?;
-    let knowledge = CountryKnowledge::new(country, adjacent, routes, books);
+    let mut knowledge = CountryKnowledge::new(country, adjacent, routes, books);
+    knowledge = knowledge.with_accounts(
+        table::<LedgerLineTable>(snapshot)?,
+        table::<CohortTable>(snapshot)?,
+    );
+    // A build without the markets has no map of them: the country then hears of no market.
+    if let Some(map) = snapshot.resource::<MarketMap>() {
+        knowledge = knowledge.with_economy(
+            map,
+            table::<MarketGoodTable>(snapshot)?,
+            table::<WorkplaceTable>(snapshot)?,
+        );
+    }
     let view = PlayerView::new(snapshot, Observer::new::<CountryTable>(country), &knowledge);
     Ok(read(&view))
 }
@@ -142,6 +160,9 @@ static UI_TABLE_META: TableMeta = TableMeta {
         column("narrow", "bool"),
         column("news_mode", "bool"),
         column("tools_open", "bool"),
+        column("price_mode", "bool"),
+        column("population_mode", "bool"),
+        column("panel", "Fx"),
         column("tick", "Fx"),
         column("text_revision", "Fx"),
     ],
@@ -186,6 +207,16 @@ pub struct ClientSnapshot {
     pub notices: NoticeList,
     /// The speed control.
     pub speed: SpeedRow,
+    /// The goods of the market panel.
+    pub market: TableRows,
+    /// The provinces of the population panel.
+    pub population: TableRows,
+    /// The lines of the budget panel.
+    pub budget: TableRows,
+    /// The income and expenses of the budget panel.
+    pub budget_lines: TableRows,
+    /// The strata of the population panel.
+    pub classes: TableRows,
 }
 
 impl ClientSnapshot {
@@ -221,6 +252,11 @@ impl ClientSnapshot {
             events: EventList::default(),
             notices: NoticeList::default(),
             speed: SpeedRow::default(),
+            market: TableRows::default(),
+            population: TableRows::default(),
+            budget: TableRows::default(),
+            budget_lines: TableRows::default(),
+            classes: TableRows::default(),
         }
     }
 
@@ -404,14 +440,15 @@ impl NotificationSource for Lent<'_, NoticeList> {
     }
 }
 
-/// The named data sources a definition may ask for: `countries`, `speed`, `events` and
-/// `notifications`.
+/// The named data sources a definition may ask for: `countries`, `market`, `population`,
+/// `classes`, `budget`, `budget_lines`, `speed`, `events` and `notifications`.
 pub struct ClientSources;
 
 impl SourceProvider<ClientSnapshot> for ClientSources {
     fn source_kind(&self, name: &str) -> Option<SourceKind> {
         match name {
-            "countries" | "speed" => Some(SourceKind::Rows),
+            "countries" | "market" | "population" | "classes" | "budget" | "budget_lines"
+            | "speed" => Some(SourceKind::Rows),
             "events" => Some(SourceKind::Events),
             "notifications" => Some(SourceKind::Notifications),
             _ => None,
@@ -427,6 +464,11 @@ impl SourceProvider<ClientSnapshot> for ClientSources {
         match name {
             "countries" => Some(Box::new(Lent(&snapshot.countries))),
             "speed" => Some(Box::new(Lent(&snapshot.speed))),
+            "market" => Some(Box::new(Lent(&snapshot.market))),
+            "population" => Some(Box::new(Lent(&snapshot.population))),
+            "budget" => Some(Box::new(Lent(&snapshot.budget))),
+            "budget_lines" => Some(Box::new(Lent(&snapshot.budget_lines))),
+            "classes" => Some(Box::new(Lent(&snapshot.classes))),
             _ => None,
         }
     }

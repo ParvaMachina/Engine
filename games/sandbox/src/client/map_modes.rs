@@ -5,8 +5,10 @@
 //! column's Merkle root is the version), and hands the renderer only the provinces whose facts
 //! differ from what it has. The debug mode colours every province by one column of the province
 //! table, read through the simulation's reflection. The "news age" mode and the developer tools
-//! paint the map from what one country knows instead ([`knowledge_values`]). Every other mode
-//! shows the world as it is (ADR-031: the map has no fog of war yet).
+//! paint the map from what one country knows instead ([`knowledge_values`]), and so do the
+//! price and population modes ([`economy_values`]): a distant price is the one the news brought,
+//! and a province nothing is known of reads as unknown. The political and development modes show
+//! the world as it is (ADR-031: the map has no fog of war yet).
 
 use parva_devtools::{MapLayer, MapRequest, column_numbers};
 use parva_map::{ProvinceId, ProvinceKind};
@@ -14,6 +16,9 @@ use parva_map_render::{MapMode, MapRenderError, MapRenderer, ProvinceFacts};
 use parva_sim::{PlayerView, Snapshot};
 
 use super::view::with_country_view;
+use crate::sim::content::Runtime;
+use crate::sim::econ::markets::{MarketMap, NO_MARKET};
+use crate::sim::econ::tables::MarketGoodTable;
 use crate::sim::tables::ProvinceTable;
 
 /// The colour of land nothing crosses, in every mode: a dark neutral, close to the sea and the
@@ -27,6 +32,23 @@ pub const DEVELOPMENT_RAMP_MAX: u32 = 150;
 /// The age of news, in ticks, that gets the high end of the ramp of the "news age" map; news
 /// older than that, and no news at all, look the same.
 pub const NEWS_AGE_RAMP_MAX: u32 = 32;
+
+/// The top of the ramp of the price and population maps.
+pub const ECONOMY_RAMP_MAX: u32 = 200;
+
+/// The ramp value of the least of what is known on the price and population maps: below it only
+/// [`ECONOMY_UNKNOWN`], so that what is not known never looks like a low value.
+pub const ECONOMY_KNOWN_FLOOR: u32 = 40;
+
+/// The ramp value of a province nothing is known of.
+pub const ECONOMY_UNKNOWN: u32 = 0;
+
+/// The price, as a multiple of the base price of the good, that gets the top of the ramp.
+pub const PRICE_RAMP_TOP: u32 = 2;
+
+/// The people of a province, in thousands, that get the top of the ramp. The ramp follows the
+/// square root: provinces differ by hundreds of times.
+pub const POPULATION_RAMP_TOP: u32 = 40_000;
 
 /// The columns of the province table the debug mode can colour by.
 pub const DEBUG_COLUMNS: [&str; 6] = [
@@ -49,6 +71,10 @@ pub enum ModeKind {
     Debug,
     /// Land coloured by the age of the player's news of it.
     NewsAge,
+    /// Land coloured by the price of one good in its market, as the player knows it.
+    Price,
+    /// Land coloured by its people, as the player knows them.
+    Population,
 }
 
 impl ModeKind {
@@ -63,6 +89,9 @@ impl ModeKind {
             ModeKind::NewsAge => MapMode::Data {
                 max: NEWS_AGE_RAMP_MAX,
             },
+            ModeKind::Price | ModeKind::Population => MapMode::Data {
+                max: ECONOMY_RAMP_MAX,
+            },
         }
     }
 
@@ -70,7 +99,11 @@ impl ModeKind {
     pub fn other(self) -> ModeKind {
         match self {
             ModeKind::Political => ModeKind::Development,
-            ModeKind::Development | ModeKind::Debug | ModeKind::NewsAge => ModeKind::Political,
+            ModeKind::Development
+            | ModeKind::Debug
+            | ModeKind::NewsAge
+            | ModeKind::Price
+            | ModeKind::Population => ModeKind::Political,
         }
     }
 
@@ -79,7 +112,9 @@ impl ModeKind {
         match self {
             ModeKind::Political => ModeKind::Development,
             ModeKind::Development => ModeKind::NewsAge,
-            ModeKind::NewsAge | ModeKind::Debug => ModeKind::Political,
+            ModeKind::NewsAge => ModeKind::Price,
+            ModeKind::Price => ModeKind::Population,
+            ModeKind::Population | ModeKind::Debug => ModeKind::Political,
         }
     }
 }
@@ -158,6 +193,105 @@ fn known_differs(
         || garrison.is_some_and(|value| Some(value) != provinces.get_garrison_strength(id))
 }
 
+/// What the price and population maps are painted from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EconomyLayer {
+    /// The price of the good at this content index.
+    Price(usize),
+    /// The people of each province.
+    Population,
+}
+
+/// The ramp value of `price` for a good whose base price is `base`.
+pub fn price_value(price: parva_det::Fx, base: parva_det::Fx) -> u32 {
+    let top = i128::from(base.raw().max(1)) * i128::from(PRICE_RAMP_TOP);
+    let span = i128::from(ECONOMY_RAMP_MAX - ECONOMY_KNOWN_FLOOR);
+    let share = i128::from(price.raw().max(0)).min(top) * span / top;
+    ECONOMY_KNOWN_FLOOR + u32::try_from(share).unwrap_or(0)
+}
+
+/// The ramp value of `people`, in thousands.
+pub fn population_value(people: parva_det::Fx) -> u32 {
+    let thousands = u64::try_from(people.to_int().max(0)).unwrap_or(0);
+    let root = thousands.min(u64::from(POPULATION_RAMP_TOP)).isqrt();
+    let top = u64::from(POPULATION_RAMP_TOP).isqrt();
+    let span = u64::from(ECONOMY_RAMP_MAX - ECONOMY_KNOWN_FLOOR);
+    ECONOMY_KNOWN_FLOOR + u32::try_from(root * span / top).unwrap_or(0)
+}
+
+/// The value of every province on the price or population map of the country in row `observer`,
+/// by province row, read through its [`PlayerView`].
+///
+/// # Errors
+///
+/// There is no such observer, or the world lacks what its knowledge is made of.
+pub fn economy_values(
+    snapshot: &Snapshot,
+    observer: u32,
+    layer: EconomyLayer,
+) -> Result<Vec<u32>, String> {
+    let provinces = snapshot
+        .table::<ProvinceTable>()
+        .ok_or("the world has no province table")?;
+    let values = with_country_view(snapshot, observer, |view| {
+        let good = match layer {
+            EconomyLayer::Price(good) => good,
+            EconomyLayer::Population => {
+                return provinces
+                    .ids()
+                    .map(|id| {
+                        view.known(ProvinceTable::POPULATION, id)
+                            .ok()
+                            .and_then(|known| known.value())
+                            .map_or(ECONOMY_UNKNOWN, population_value)
+                    })
+                    .collect::<Vec<_>>();
+            }
+        };
+        let mut values = vec![ECONOMY_UNKNOWN; provinces.ids().count()];
+        let (Ok(map), Ok(runtime), Ok(goods)) = (
+            view.resource::<MarketMap>(),
+            view.resource::<Runtime>(),
+            view.subjects::<MarketGoodTable>(),
+        ) else {
+            return values;
+        };
+        let Some(&base) = runtime.economy.base_prices.get(good) else {
+            return values;
+        };
+        // One value per market: every province of it shows the same price.
+        let mut by_market = vec![ECONOMY_UNKNOWN; map.provinces.len()];
+        for id in goods {
+            let of_good = view.read(MarketGoodTable::GOOD, id).ok().flatten();
+            if of_good.and_then(|found| usize::try_from(found).ok()) != Some(good) {
+                continue;
+            }
+            let market = view.read(MarketGoodTable::MARKET, id).ok().flatten();
+            let price = view
+                .known(MarketGoodTable::PRICE, id)
+                .ok()
+                .and_then(|known| known.value());
+            if let (Some(market), Some(price)) = (market, price)
+                && let Some(slot) = by_market.get_mut(market.index() as usize)
+            {
+                *slot = price_value(price, base);
+            }
+        }
+        for (row, value) in values.iter_mut().enumerate() {
+            if let Some(&market) = map.market_of.get(row)
+                && market != NO_MARKET
+            {
+                *value = by_market
+                    .get(market as usize)
+                    .copied()
+                    .unwrap_or(ECONOMY_UNKNOWN);
+            }
+        }
+        values
+    })?;
+    Ok(values)
+}
+
 /// What the renderer was last told, and the column versions that produced it.
 pub struct FactsCache {
     ids: Vec<ProvinceId>,
@@ -167,6 +301,8 @@ pub struct FactsCache {
     seen: Option<(u64, u64)>,
     /// The publication and the request the map was last painted from knowledge for.
     painted: Option<(u64, MapRequest)>,
+    /// The publication, observer and layer the price or population map was last painted for.
+    economy: Option<(u64, Option<u32>, EconomyLayer)>,
 }
 
 impl FactsCache {
@@ -193,6 +329,7 @@ impl FactsCache {
             impassable,
             seen: None,
             painted: None,
+            economy: None,
         }
     }
 
@@ -202,6 +339,7 @@ impl FactsCache {
         self.facts.fill(None);
         self.seen = None;
         self.painted = None;
+        self.economy = None;
     }
 
     /// Brings the renderer up to date with `snapshot`; returns how many provinces changed.
@@ -216,6 +354,7 @@ impl FactsCache {
         renderer: &mut MapRenderer,
     ) -> Result<usize, MapRenderError> {
         self.painted = None;
+        self.economy = None;
         let Some(provinces) = snapshot.table::<ProvinceTable>() else {
             return Ok(0);
         };
@@ -257,6 +396,7 @@ impl FactsCache {
         version: u64,
     ) -> Result<usize, MapRenderError> {
         self.painted = None;
+        self.economy = None;
         let seen = (version, column as u64);
         if self.seen == Some(seen) {
             return Ok(0);
@@ -298,6 +438,7 @@ impl FactsCache {
         request: MapRequest,
         version: u64,
     ) -> Result<usize, MapRenderError> {
+        self.economy = None;
         renderer.set_mode(match request.layer {
             MapLayer::KnownDiffers => MapMode::Debug,
             MapLayer::NewsAge => MapMode::Data {
@@ -316,6 +457,46 @@ impl FactsCache {
         self.seen = None;
         let changed = renderer.update_values(self.ids.iter().copied().zip(values))?;
         self.painted = Some((version, request));
+        Ok(changed)
+    }
+
+    /// Paints the price or population map of the country in row `observer`
+    /// ([`economy_values`]), when the layer, the observer or the publication (`version`)
+    /// changed. Like [`FactsCache::refresh_knowledge`] it sets the renderer's mode. With no
+    /// observer, or one that cannot be read, nothing is known anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the renderer does not know a province of the table.
+    pub fn refresh_economy(
+        &mut self,
+        snapshot: &Snapshot,
+        renderer: &mut MapRenderer,
+        observer: Option<u32>,
+        layer: EconomyLayer,
+        version: u64,
+    ) -> Result<usize, MapRenderError> {
+        self.painted = None;
+        renderer.set_mode(MapMode::Data {
+            max: ECONOMY_RAMP_MAX,
+        });
+        let request = (version, observer, layer);
+        if self.economy == Some(request) {
+            return Ok(0);
+        }
+        let values = observer
+            .map(|observer| economy_values(snapshot, observer, layer))
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the economy map cannot be painted");
+                None
+            })
+            .unwrap_or_else(|| vec![ECONOMY_UNKNOWN; self.ids.len()]);
+        // What the map modes told the renderer no longer holds.
+        self.facts.fill(None);
+        self.seen = None;
+        let changed = renderer.update_values(self.ids.iter().copied().zip(values))?;
+        self.economy = Some(request);
         Ok(changed)
     }
 }
@@ -340,6 +521,8 @@ mod tests {
             ModeKind::Political,
             ModeKind::Development,
             ModeKind::NewsAge,
+            ModeKind::Price,
+            ModeKind::Population,
         ] {
             let color = province_color(
                 mode.map_mode(),
@@ -365,6 +548,18 @@ mod tests {
     }
 
     #[test]
+    fn known_values_stay_above_the_unknown_one_and_within_the_ramp() {
+        let base = Fx::from_ratio(1, 2);
+        assert_eq!(price_value(Fx::ZERO, base), ECONOMY_KNOWN_FLOOR);
+        assert_eq!(price_value(base, base), 120);
+        assert_eq!(price_value(Fx::from_int(1), base), ECONOMY_RAMP_MAX);
+        assert_eq!(price_value(Fx::from_int(50), base), ECONOMY_RAMP_MAX);
+        assert_eq!(population_value(Fx::ZERO), ECONOMY_KNOWN_FLOOR);
+        assert_eq!(population_value(Fx::from_int(10_000)), 120);
+        assert_eq!(population_value(Fx::from_int(240_000)), ECONOMY_RAMP_MAX);
+    }
+
+    #[test]
     fn owners_are_keyed_by_slot_plus_one() {
         use crate::sim::tables::CountryId;
         assert_eq!(owner_key(CountryId::NONE), 0);
@@ -380,7 +575,9 @@ mod tests {
         assert_eq!(ModeKind::NewsAge.other(), ModeKind::Political);
         assert_eq!(ModeKind::Political.next(), ModeKind::Development);
         assert_eq!(ModeKind::Development.next(), ModeKind::NewsAge);
-        assert_eq!(ModeKind::NewsAge.next(), ModeKind::Political);
+        assert_eq!(ModeKind::NewsAge.next(), ModeKind::Price);
+        assert_eq!(ModeKind::Price.next(), ModeKind::Population);
+        assert_eq!(ModeKind::Population.next(), ModeKind::Political);
         assert_eq!(ModeKind::Debug.next(), ModeKind::Political);
         assert_eq!(
             ModeKind::NewsAge.map_mode(),

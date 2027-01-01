@@ -1,6 +1,7 @@
 // The sandbox's two screens: `main` holds the HUD, the province panel, the notifications and the
-// country table; `popup` (drawn above it) holds the window of an event that waits for a choice.
-// A mod layer patches them like any other content.
+// right side with one of four panels (the country table, the market, the population and the
+// budget); `popup` (drawn above it) holds the window of an event that waits for a choice. A mod
+// layer patches them like any other content.
 {
   "definitions": [
     { "kind": "ui_screen", "id": "main", "data": {
@@ -27,6 +28,12 @@
               "text": { "key": "mode-development" }, "on_click": { "action": "map_mode", "args": { "mode": 1 } } },
             { "kind": "button", "id": "mode_news",
               "text": { "key": "mode-news" }, "on_click": { "action": "map_mode", "args": { "mode": 3 } } },
+            // Choosing it again moves on to the next good.
+            { "kind": "button", "id": "mode_price",
+              "text": { "key": "mode-price", "args": { "good": "price_good_name" } },
+              "on_click": { "action": "map_mode", "args": { "mode": 4 } } },
+            { "kind": "button", "id": "mode_population",
+              "text": { "key": "mode-population" }, "on_click": { "action": "map_mode", "args": { "mode": 5 } } },
             // For developers: it paints the world as it is, past what the player knows.
             { "kind": "button", "id": "mode_debug", "visible": "tools_open",
               "text": { "key": "mode-debug", "args": { "column": "debug_column" } },
@@ -34,6 +41,8 @@
           ] },
           { "kind": "label", "id": "news_legend", "class": "secondary", "style": { "wrap": 740 },
             "visible": "news_mode", "text": { "key": "news-legend", "args": { "days": "news_days" } } },
+          { "kind": "label", "id": "economy_legend", "class": "secondary", "style": { "wrap": 740 },
+            "visible": "economy_map", "text": { "key": "map-legend", "args": { "legend": "legend_text" } } },
           { "kind": "label", "id": "status", "class": "secondary", "style": { "wrap": 740 },
             "visible": "status_text", "text": { "key": "hud-status", "args": { "status": "status_text" } } },
         ] },
@@ -78,28 +87,106 @@
               "props": { "source": "notifications", "max_rows": 4, "width": 310 } },
           ] },
           { "kind": "list", "id": "map_area", "class": "spacer" },
-          { "kind": "panel", "id": "country_panel", "class": "right", "style": { "width": 488 }, "visible": "wide_window",
-            "text": { "key": "countries-title" }, "children": [
-            { "kind": "table", "id": "countries", "style": { "grow": 1, "min_height": 0 },
-              "props": { "source": "countries", "text_size": 12, "columns": [
-                { "title": { "key": "col-country" }, "width": 100 },
-                { "title": { "key": "col-news" }, "width": 58 },
-                { "title": { "key": "col-treasury" }, "width": 72 },
-                { "title": { "key": "col-tax" }, "width": 50 },
-                { "title": { "key": "col-stability" }, "width": 72 },
-                { "title": { "key": "col-provinces" }, "width": 58 },
-                { "title": { "key": "col-war" }, "width": 52 },
-              ] } },
-          ] },
-          // In a narrow window: the first columns only, so that the map shows between the panels.
-          { "kind": "panel", "id": "country_panel_narrow", "class": "right_narrow", "visible": "narrow_window",
-            "text": { "key": "countries-title" }, "children": [
-            { "kind": "table", "id": "countries_narrow", "style": { "grow": 1, "min_height": 0 },
-              "props": { "source": "countries", "text_size": 12, "columns": [
-                { "title": { "key": "col-country" }, "width": 98 },
-                { "title": { "key": "col-news" }, "width": 58 },
-                { "title": { "key": "col-treasury" }, "width": 72 },
-              ] } },
+          // One panel at a time; two rows of buttons so that they fit the narrow panels.
+          { "kind": "list", "id": "side", "class": "side", "children": [
+            // A panel behind the buttons, so that the map's names do not show between them.
+            { "kind": "panel", "id": "side_tabs", "class": "stack", "style": { "shrink": 0 }, "children": [
+              { "kind": "list", "class": "row", "children": [
+                { "kind": "button", "id": "panel_countries", "props": { "width": 112 },
+                  "text": { "key": "tab-countries" }, "on_click": { "action": "show_panel", "args": { "panel": 0 } } },
+                { "kind": "button", "id": "panel_market", "props": { "width": 112 },
+                  "text": { "key": "tab-market" }, "on_click": { "action": "show_panel", "args": { "panel": 1 } } },
+              ] },
+              { "kind": "list", "class": "row", "children": [
+                { "kind": "button", "id": "panel_population", "props": { "width": 112 },
+                  "text": { "key": "tab-population" }, "on_click": { "action": "show_panel", "args": { "panel": 2 } } },
+                { "kind": "button", "id": "panel_budget", "props": { "width": 112 },
+                  "text": { "key": "tab-budget" }, "on_click": { "action": "show_panel", "args": { "panel": 3 } } },
+              ] },
+            ] },
+            { "kind": "panel", "id": "country_panel", "class": "right", "style": { "width": 488, "grow": 1 },
+              "visible": "countries_wide", "text": { "key": "countries-title" }, "children": [
+              { "kind": "table", "id": "countries", "style": { "grow": 1, "min_height": 0 },
+                "props": { "source": "countries", "text_size": 12, "columns": [
+                  { "title": { "key": "col-country" }, "width": 100 },
+                  { "title": { "key": "col-news" }, "width": 58 },
+                  { "title": { "key": "col-treasury" }, "width": 72 },
+                  { "title": { "key": "col-tax" }, "width": 50 },
+                  { "title": { "key": "col-stability" }, "width": 72 },
+                  { "title": { "key": "col-provinces" }, "width": 58 },
+                  { "title": { "key": "col-war" }, "width": 52 },
+                ] } },
+            ] },
+            // In a narrow window: the first columns only, so that the map shows between the panels.
+            { "kind": "panel", "id": "country_panel_narrow", "class": "right_narrow", "style": { "grow": 1, "shrink": 1 },
+              "visible": "countries_narrow", "text": { "key": "countries-title" }, "children": [
+              { "kind": "table", "id": "countries_narrow", "style": { "grow": 1, "min_height": 0 },
+                "props": { "source": "countries", "text_size": 12, "columns": [
+                  { "title": { "key": "col-country" }, "width": 98 },
+                  { "title": { "key": "col-news" }, "width": 58 },
+                  { "title": { "key": "col-treasury" }, "width": 72 },
+                ] } },
+            ] },
+            { "kind": "panel", "id": "market_panel", "class": "right_narrow", "style": { "width": 292, "grow": 1, "shrink": 1 },
+              "visible": "market_shown", "text": { "key": "tab-market" }, "children": [
+              { "kind": "label", "id": "market_title", "class": "heading", "style": { "wrap": 268 },
+                "text": { "key": "plain-text", "args": { "text": "market_title" } } },
+              { "kind": "label", "id": "market_news", "class": "secondary", "style": { "wrap": 268 },
+                "text": { "key": "plain-text", "args": { "text": "market_news" } } },
+              { "kind": "table", "id": "market", "style": { "grow": 1, "min_height": 0 },
+                "props": { "source": "market", "text_size": 12, "columns": [
+                  { "title": { "key": "col-good" }, "width": 66 },
+                  { "title": { "key": "col-price" }, "width": 52 },
+                  { "title": { "key": "col-supply" }, "width": 68 },
+                  { "title": { "key": "col-demand" }, "width": 74 },
+                ] } },
+              { "kind": "label", "id": "market_note", "class": "secondary", "style": { "wrap": 268 },
+                "text": { "key": "plain-text", "args": { "text": "market_note" } } },
+            ] },
+            { "kind": "panel", "id": "population_panel", "class": "right_narrow", "style": { "width": 292, "grow": 1, "shrink": 1 },
+              "visible": "population_shown", "text": { "key": "tab-population" }, "children": [
+              { "kind": "label", "id": "population_title", "class": "heading", "style": { "wrap": 268 },
+                "text": { "key": "plain-text", "args": { "text": "population_title" } } },
+              { "kind": "label", "id": "population_work", "class": "secondary", "style": { "wrap": 268 },
+                "text": { "key": "plain-text", "args": { "text": "population_work" } } },
+              // The strata of the whole country, then its provinces.
+              { "kind": "table", "id": "classes", "style": { "height": 96, "min_height": 50 },
+                "props": { "source": "classes", "text_size": 12, "row_height": 22, "header_height": 26, "columns": [
+                  { "title": { "key": "col-class" }, "width": 90 },
+                  { "title": { "key": "col-people" }, "width": 62 },
+                  { "title": { "key": "col-needs" }, "width": 58 },
+                  { "title": { "key": "col-wealth" }, "width": 58 },
+                ] } },
+              { "kind": "label", "id": "population_note", "class": "secondary", "style": { "wrap": 268 },
+                "text": { "key": "population-note" } },
+              { "kind": "table", "id": "population", "style": { "grow": 1, "min_height": 72 },
+                "props": { "source": "population", "text_size": 12, "columns": [
+                  { "title": { "key": "col-province" }, "width": 96 },
+                  { "title": { "key": "col-people" }, "width": 64 },
+                  { "title": { "key": "col-news" }, "width": 52 },
+                  { "title": { "key": "col-at-work" }, "width": 50 },
+                ] } },
+            ] },
+            { "kind": "panel", "id": "budget_panel", "class": "right_narrow", "style": { "width": 292, "grow": 1, "shrink": 1 },
+              "visible": "budget_shown", "text": { "key": "tab-budget" }, "children": [
+              { "kind": "label", "id": "budget_title", "class": "heading", "style": { "wrap": 268 },
+                "text": { "key": "plain-text", "args": { "text": "budget_title" } } },
+              { "kind": "table", "id": "budget", "style": { "height": 182, "shrink": 1, "min_height": 50 },
+                "props": { "source": "budget", "text_size": 12, "row_height": 22, "header_height": 26, "columns": [
+                  { "title": { "key": "col-item" }, "width": 130, "sortable": false },
+                  { "title": { "key": "col-value" }, "width": 76, "sortable": false },
+                  { "title": { "key": "col-news" }, "width": 56, "sortable": false },
+                ] } },
+              { "kind": "label", "id": "budget_lines_title", "text": { "key": "budget-lines-title" } },
+              { "kind": "table", "id": "budget_lines", "style": { "height": 160, "shrink": 1, "min_height": 50 },
+                "props": { "source": "budget_lines", "text_size": 12, "row_height": 22, "header_height": 26, "columns": [
+                  { "title": { "key": "col-item" }, "width": 90, "sortable": false },
+                  { "title": { "key": "col-this-month" }, "width": 88, "sortable": false },
+                  { "title": { "key": "col-last-month" }, "width": 90, "sortable": false },
+                ] } },
+              { "kind": "label", "id": "budget_note", "class": "secondary", "style": { "wrap": 268 },
+                "text": { "key": "budget-note" } },
+            ] },
           ] },
         ] },
       ],

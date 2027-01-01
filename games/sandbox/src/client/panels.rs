@@ -7,9 +7,15 @@
 //! and widget kinds the definition names, and adds what a definition cannot express (the nested
 //! explanation tooltips and the pressed look of the chosen map mode).
 //!
-//! The panels show what the player's country knows (ADR-031): the province panel and the country
-//! table read through a [`PlayerView`], so a value of another country's is a report with its age,
-//! or `?`. Nothing here previews an order about another country against the world as it is.
+//! The panels show what the player's country knows (ADR-031): the province panel, the country
+//! table and the market, population and budget panels read through a [`PlayerView`], so a value
+//! of another country's is a report with its age, or `?`. Nothing here previews an order about
+//! another country against the world as it is.
+//!
+//! The right side of the screen shows one of four panels ([`SidePanel`]). Their buttons are
+//! handled here; the market panel shows the market of the selected province (else of the
+//! player's capital), the population and budget panels the country that owns it (else the
+//! player's).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,13 +38,16 @@ use parva_ui::{
 };
 
 use super::commands::{Status, TaxGate, failure_status, why_not_title};
+use super::economy::{
+    MarketPanel, PanelQuery, budget_panel, market_of, market_panel, population_panel,
+};
 use super::explain::breakdown_tooltip;
-use super::map_modes::{DEBUG_COLUMNS, ModeKind, NEWS_AGE_RAMP_MAX};
+use super::map_modes::{DEBUG_COLUMNS, ModeKind, NEWS_AGE_RAMP_MAX, POPULATION_RAMP_TOP};
 use super::notices::{NoticeLog, Problem};
 use super::sources::{SpeedRow, digest};
 use super::strings::{
     self, EventText, UNKNOWN_MARK, UNKNOWN_VARIANT, aged, builtin_layer, country_name, date_text,
-    event_text, plain_number, province_name, signed_percent, text,
+    event_text, good_name, plain_number, province_name, signed_percent, text,
 };
 use super::view::{
     ClientResolver, ClientSnapshot, ClientSources, Reported, rule_schema, shown_precision,
@@ -47,6 +56,7 @@ use super::view::{
 use super::widgets::speed_bar;
 use crate::sim::KIND_LAND;
 use crate::sim::commands::issuer_of;
+use crate::sim::content::KIND_GOOD;
 use crate::sim::systems::tax_efficiency;
 use crate::sim::tables::{CountryId, CountryTable, ProvinceId as ProvinceRow, ProvinceTable};
 
@@ -62,21 +72,49 @@ pub const ACTION_SAVE: ActionId = ActionId(4);
 pub const ACTION_LOAD: ActionId = ActionId(5);
 /// Show the next language.
 pub const ACTION_LANGUAGE: ActionId = ActionId(6);
+/// A button that selects the panel of the right side; its argument `panel` is a
+/// [`SidePanel`]. The panels handle it themselves.
+pub const ACTION_PANEL: ActionId = ActionId(7);
 
-const ACTIONS: [(&str, ActionId); 6] = [
+const ACTIONS: [(&str, ActionId); 7] = [
     ("map_mode", ACTION_MAP_MODE),
     ("set_tax", ACTION_SET_TAX),
     ("play_as", ACTION_PLAY_AS),
     ("save", ACTION_SAVE),
     ("load", ACTION_LOAD),
     ("switch_language", ACTION_LANGUAGE),
+    ("show_panel", ACTION_PANEL),
 ];
 
-const MODE_BUTTONS: [(&str, ModeKind); 4] = [
+const MODE_BUTTONS: [(&str, ModeKind); 6] = [
     ("mode_political", ModeKind::Political),
     ("mode_development", ModeKind::Development),
     ("mode_news", ModeKind::NewsAge),
+    ("mode_price", ModeKind::Price),
+    ("mode_population", ModeKind::Population),
     ("mode_debug", ModeKind::Debug),
+];
+
+/// The panel the right side of the screen shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidePanel {
+    /// The country table.
+    #[default]
+    Countries,
+    /// The goods of one market.
+    Market,
+    /// The people of one country.
+    Population,
+    /// The money of one country.
+    Budget,
+}
+
+/// The buttons of the panels, in the order of [`SidePanel`].
+const PANEL_BUTTONS: [(&str, SidePanel); 4] = [
+    ("panel_countries", SidePanel::Countries),
+    ("panel_market", SidePanel::Market),
+    ("panel_population", SidePanel::Population),
+    ("panel_budget", SidePanel::Budget),
 ];
 
 /// The tax efficiency of the owner and where it comes from.
@@ -126,8 +164,8 @@ pub struct ProvinceDetails {
     pub kind: u8,
     /// Its development, as precisely as it is shown.
     pub development: Reported<Fx>,
-    /// Its population in thousands, as precisely as it is shown; `None` when it is not known.
-    pub population: Option<Fx>,
+    /// Its population in thousands, as precisely as it is shown.
+    pub population: Reported<Fx>,
     /// Its name.
     pub title: String,
     /// Who is besieging it, or empty; `None` when the player does not know.
@@ -269,9 +307,9 @@ pub fn province_details(query: &ProvinceQuery<'_>) -> Option<ProvinceDetails> {
             .unwrap_or_default()
             .map(shown_precision),
         population: view
-            .read(ProvinceTable::POPULATION, province)
-            .ok()
-            .flatten()
+            .known(ProvinceTable::POPULATION, province)
+            .map(Reported::from)
+            .unwrap_or_default()
             .map(shown_precision),
         title: province_name(query.l10n, &info.key),
         besieger,
@@ -318,7 +356,12 @@ fn province_texts(
         (
             "province_population",
             of_details(&|details| {
-                or_unknown(details.population.map(|value| plain_number(l10n, value)))
+                let report = &details.population;
+                or_unknown(report.value.map(|value| {
+                    let value = Arg::Text(plain_number(l10n, value));
+                    let written = l10n.format("population-thousands", &[("value", value)]);
+                    aged(l10n, written, report.age)
+                }))
             }),
         ),
         (
@@ -453,6 +496,14 @@ pub struct Panels {
     rebuilds: u64,
     notices_key: Option<(u64, u64)>,
     labels_language: Option<u64>,
+    /// The panel of the right side.
+    side: SidePanel,
+    /// The good of the price map, as its content index.
+    price_good: u32,
+    /// What the market panel shows, when it is the one shown.
+    market: MarketPanel,
+    /// What the market, population or budget panel was read from.
+    side_key: Option<u64>,
 }
 
 impl Panels {
@@ -495,6 +546,10 @@ impl Panels {
             rebuilds: 0,
             notices_key: None,
             labels_language: None,
+            side: SidePanel::default(),
+            price_good: 0,
+            market: MarketPanel::default(),
+            side_key: None,
         };
         panels
             .pipeline
@@ -573,6 +628,118 @@ impl Panels {
     /// The column numbering the definition's bindings read with.
     fn client_snapshot(&self, published: Arc<Published>) -> ClientSnapshot {
         ClientSnapshot::new(published, self.pipeline.compiler().columns())
+    }
+
+    /// The panel the right side of the screen shows.
+    pub fn side_panel(&self) -> SidePanel {
+        self.side
+    }
+
+    /// Shows `panel` on the right side from the next update on.
+    pub fn show_side_panel(&mut self, panel: SidePanel) {
+        self.side = panel;
+    }
+
+    /// The good of the price map, as its content index.
+    pub fn price_good(&self) -> u32 {
+        self.price_good
+    }
+
+    /// Moves the price map on to the next good of the content.
+    pub fn next_price_good(&mut self, db: &ContentDb) {
+        let goods = db.kind(KIND_GOOD).map_or(0, |goods| goods.len());
+        let next = usize::try_from(self.price_good).map_or(0, |good| good + 1);
+        self.price_good = u32::try_from(next % goods.max(1)).unwrap_or(0);
+    }
+
+    /// What the market panel shows, as of the last update that showed it.
+    pub fn market(&self) -> &MarketPanel {
+        &self.market
+    }
+
+    /// Reads the market, population or budget panel again when it is the one shown and
+    /// something it may depend on changed.
+    fn read_side(
+        &mut self,
+        snapshot: &mut ClientSnapshot,
+        frame: &Frame<'_>,
+        view: &PlayerView<'_>,
+    ) {
+        let key = digest(&(
+            self.side,
+            frame.selected,
+            frame.player,
+            frame.published.tick,
+            frame.published.hash,
+            self.l10n.version(),
+            frame.db.fingerprint(),
+        ));
+        if self.side_key == Some(key) {
+            return;
+        }
+        self.side_key = Some(key);
+        let Some(player) = frame.player else {
+            return;
+        };
+        let world = &frame.published.snapshot;
+        let query = PanelQuery {
+            l10n: &self.l10n,
+            db: frame.db,
+            map: frame.map,
+            view,
+        };
+        let owner = self
+            .details
+            .as_ref()
+            .and_then(|details| details.owner.as_ref());
+        let subject = owner.map_or(player, |owner| owner.id);
+        let texts = match self.side {
+            SidePanel::Countries => Vec::new(),
+            SidePanel::Market => {
+                let selected = self
+                    .details
+                    .as_ref()
+                    .and_then(|details| market_of(view, details.row));
+                let home = || {
+                    let capital = view.read(CountryTable::CAPITAL, player).ok().flatten()?;
+                    market_of(view, capital.index())
+                };
+                self.market = market_panel(&query, world, selected.or_else(home));
+                snapshot.market.set(self.market.rows.clone());
+                vec![
+                    ("market_title", self.market.title.clone()),
+                    ("market_news", self.market.news.clone()),
+                    ("market_note", self.market.note.clone()),
+                ]
+            }
+            SidePanel::Population => {
+                let panel = population_panel(&query, subject);
+                snapshot.population.set(panel.rows);
+                snapshot.classes.set(panel.classes);
+                vec![
+                    ("population_title", panel.title),
+                    ("population_work", panel.work),
+                ]
+            }
+            SidePanel::Budget => {
+                // Only the player's own: the country reads its own books.
+                let efficiency = (subject == player)
+                    .then(|| tax_efficiency(world, player))
+                    .flatten()
+                    .map(|breakdown| breakdown.total);
+                let panel = budget_panel(&query, subject, efficiency);
+                snapshot.budget.set(panel.rows);
+                snapshot.budget_lines.set(panel.lines);
+                vec![("budget_title", panel.title)]
+            }
+        };
+        let mut changed = false;
+        for (name, value) in texts {
+            changed |= self.set_text(name, value);
+        }
+        if changed {
+            self.revision += 1;
+        }
     }
 
     /// Registers what the definition names and builds it into `ui` (a fresh one after a change
@@ -772,6 +939,7 @@ impl Panels {
         let known = frame.player.map(|player| {
             with_country_view(world, player.index(), |view| {
                 self.read_details(&snapshot, frame, view);
+                self.read_side(&mut snapshot, frame, view);
                 snapshot.countries.refresh(
                     view,
                     &self.l10n,
@@ -786,6 +954,13 @@ impl Panels {
             self.details_key = None;
             self.show_details(frame, None);
             snapshot.countries.clear();
+            snapshot.market.set(Vec::new());
+            snapshot.population.set(Vec::new());
+            snapshot.budget.set(Vec::new());
+            snapshot.budget_lines.set(Vec::new());
+            snapshot.classes.set(Vec::new());
+            self.market = MarketPanel::default();
+            self.side_key = None;
         }
         snapshot.events.set(self.events(frame));
         let notices_key = (frame.notices.version(), digest(&(l10n_version, content)));
@@ -808,11 +983,25 @@ impl Panels {
             status.render(&self.l10n, frame.db, world)
         });
         let column = DEBUG_COLUMNS[frame.debug_column % DEBUG_COLUMNS.len()];
+        let good = good_name(&self.l10n, frame.db, self.price_good);
+        let legend = match frame.mode {
+            ModeKind::Price => self
+                .l10n
+                .format("legend-price", &[("good", Arg::Text(good.clone()))]),
+            ModeKind::Population => {
+                let top = plain_number(&self.l10n, Fx::from_int(i64::from(POPULATION_RAMP_TOP)));
+                self.l10n
+                    .format("legend-population", &[("top", Arg::Text(top))])
+            }
+            _ => String::new(),
+        };
         let texts = [
             ("date_text", date_text(&self.l10n, frame.published.tick)),
             ("hash_text", format!("{:#018x}", frame.published.hash)),
             ("player_name", player),
             ("status_text", status),
+            ("price_good_name", good),
+            ("legend_text", legend),
             (
                 "debug_column",
                 text(&self.l10n, &format!("column-{column}")),
@@ -855,6 +1044,9 @@ impl Panels {
         state.set_flag("can_tax_up", can_tax_up);
         state.set_flag("narrow", frame.narrow);
         state.set_flag("news_mode", frame.mode == ModeKind::NewsAge);
+        state.set_flag("price_mode", frame.mode == ModeKind::Price);
+        state.set_flag("population_mode", frame.mode == ModeKind::Population);
+        state.set_fx("panel", Fx::from_int(self.side as i64));
         state.set_flag("tools_open", frame.tools_open);
 
         match selected_row {
@@ -891,18 +1083,53 @@ impl Panels {
             None => Vec::new(),
         };
         self.snapshot = Some(snapshot);
+        let events = self.take_panel_actions(events);
         self.decorate(ui, frame.mode);
         events
     }
 
-    /// What a definition cannot express: the pressed look of the chosen map mode, the
-    /// explanation of a refused tax button and the nested one of the tax efficiency.
+    /// Acts on the buttons of the side panels and returns the other events.
+    fn take_panel_actions(&mut self, events: Vec<DefEvent>) -> Vec<DefEvent> {
+        events
+            .into_iter()
+            .filter(|event| {
+                let DefEvent::Action { action, args } = event else {
+                    return true;
+                };
+                if *action != ACTION_PANEL {
+                    return true;
+                }
+                let chosen =
+                    args.iter()
+                        .find(|(name, _)| name == "panel")
+                        .and_then(|(_, value)| {
+                            PANEL_BUTTONS
+                                .iter()
+                                .find(|(_, panel)| *panel as i64 == *value)
+                        });
+                if let Some((_, panel)) = chosen {
+                    self.side = *panel;
+                }
+                false
+            })
+            .collect()
+    }
+
+    /// What a definition cannot express: the pressed look of the chosen map mode and side
+    /// panel, the explanation of a refused tax button, the nested one of the tax efficiency and
+    /// the makeup of each price of the market panel.
     fn decorate(&mut self, ui: &mut Ui, mode: ModeKind) {
         for (id, button) in MODE_BUTTONS {
             if let Some(node) = ui.node_by_id(id) {
                 show_chosen(ui, node, button == mode);
             }
         }
+        for (id, panel) in PANEL_BUTTONS {
+            if let Some(node) = ui.node_by_id(id) {
+                show_chosen(ui, node, panel == self.side);
+            }
+        }
+        self.explain_prices(ui);
         let efficiency = self
             .details
             .as_ref()
@@ -925,6 +1152,31 @@ impl Panels {
                 unlocked: text(&self.l10n, "tooltip-unlocked"),
                 locked: text(&self.l10n, "tooltip-locked"),
             });
+        }
+    }
+
+    /// Puts the makeup of each price behind its row of the market table. The table keeps a
+    /// pool of rows and binds them as it scrolls and sorts, so this follows the binding.
+    fn explain_prices(&self, ui: &mut Ui) {
+        let Some(node) = ui.node_by_id("market") else {
+            return;
+        };
+        let Some(id) = ui
+            .table_ids()
+            .find(|id| ui.table(*id).is_some_and(|table| table.node() == node))
+        else {
+            return;
+        };
+        let rows: Vec<(NodeId, Option<usize>)> = ui.table(id).map_or_else(Vec::new, |table| {
+            (0..table.pool_rows())
+                .filter_map(|slot| Some((table.row_node(slot)?, table.slot_source_row(slot))))
+                .collect()
+        });
+        for (row, source) in rows {
+            let tooltip = source
+                .and_then(|source| self.market.tooltips.get(source))
+                .map(|tooltip| &**tooltip);
+            set_tooltip(ui, row, tooltip);
         }
     }
 

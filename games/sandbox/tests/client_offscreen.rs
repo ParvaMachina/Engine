@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use common::{SEED, base_db, chain_layer, country, new_sim};
+use common::{SEED, base_db, chain_layer, country, document, new_sim};
 use parva_app::{App, AppError, ColumnMap, FrameCx, HostHandle, OffscreenOptions};
 use parva_content::ContentDb;
 use parva_det::Fx;
@@ -34,13 +34,14 @@ use parva_devtools::{
     format_cell,
 };
 use parva_gfx::GfxError;
-use parva_host::{Host, HostConfig, Mode, Speed};
+use parva_host::{Host, HostConfig, HostView, Mode, Speed};
 use parva_l10n::{Locale, Localization};
 use parva_map::{BakedMap, ProvinceId, ProvinceKind};
 use parva_map_render::{Camera, LabelLevel, MapMode, MapRenderer, MapTheme, ShownLabel, Viewport};
 use parva_platform::{InputEvent, Modifiers, PointerButton};
 use parva_rules::event::EventRuntime;
 use parva_rules::{ColumnRef, DataSource, ModifierSource};
+use parva_sim::ledger::{self, Reason};
 use parva_sim::{
     AiOutcome, AiRecord, EventHistoryTable, PendingChoiceTable, Sim, Snapshot, Source,
 };
@@ -55,22 +56,30 @@ use sandbox::client::devtools::{
     KEEP_EVERY, SandboxAi, SandboxEdits, SandboxKnowledge, SandboxTables, SharedStrings,
     ToolContent,
 };
+use sandbox::client::economy::{PanelQuery, budget_panel, population_panel};
 use sandbox::client::map_labels::ClientLabels;
-use sandbox::client::map_modes::{ModeKind, NEWS_AGE_RAMP_MAX, knowledge_values};
+use sandbox::client::map_modes::{
+    ECONOMY_RAMP_MAX, ECONOMY_UNKNOWN, EconomyLayer, ModeKind, NEWS_AGE_RAMP_MAX, economy_values,
+    knowledge_values, population_value, price_value,
+};
 use sandbox::client::notices::{NoticeKind, NoticeLog};
-use sandbox::client::panels::{Frame, Panels, texts_under};
+use sandbox::client::numbers::parse_fx;
+use sandbox::client::panels::{Frame, Panels, SidePanel, texts_under};
 use sandbox::client::reload::{ContentReload, ContentReloaded};
 use sandbox::client::smoke::{self, SmokeError, save_frame};
 use sandbox::client::sources::{COUNTRY_COLUMNS, CountryRows, SpeedRow};
 use sandbox::client::strings::EventText;
 use sandbox::client::view::{ClientSnapshot, rule_schema, with_country_view};
 use sandbox::client::{
-    ClientMode, ClientOptions, MIN_SMOKE_FRAMES, SandboxClient, Script, UI_FONT_FAMILY, UI_FONTS,
-    app_config, content_layers, developer_tools, explain, new_game, new_panels, parse_args, save,
-    strings, text_layers, wants_client,
+    ClientMode, ClientOptions, MIN_SMOKE_FRAMES, NARROW_WIDTH, SandboxClient, Script,
+    UI_FONT_FAMILY, UI_FONTS, app_config, content_layers, developer_tools, explain, new_game,
+    new_panels, parse_args, save, strings, text_layers, wants_client,
 };
 use sandbox::sim::KIND_LAND;
 use sandbox::sim::commands::{DeclareWar, MoveArmy, SetTaxRate, id_from_raw, issuer_of};
+use sandbox::sim::econ::markets::{MarketMap, NO_MARKET};
+use sandbox::sim::econ::tables::{MarketGoodId, MarketGoodTable};
+use sandbox::sim::econ::{CONSTRUCTION, EVENT, SPENDING, TAX, UPKEEP};
 use sandbox::sim::map::{baked_map, borders, graph};
 use sandbox::sim::tables::{
     ArmyTable, CountryId, CountryTable, ProvinceId as SimProvinceId, ProvinceTable,
@@ -934,6 +943,7 @@ fn every_text_of_the_content_and_the_client_is_translated() {
     // The message keys the client's own code names.
     let source = [
         include_str!("../src/client/commands.rs"),
+        include_str!("../src/client/economy.rs"),
         include_str!("../src/client/explain.rs"),
         include_str!("../src/client/mod.rs"),
         include_str!("../src/client/notices.rs"),
@@ -943,7 +953,19 @@ fn every_text_of_the_content_and_the_client_is_translated() {
     .concat();
     for quoted in source.split('"').skip(1).step_by(2) {
         let is_key = [
-            "notice-", "status-", "event-", "tooltip-", "why-", "save-", "failure-", "nobody",
+            "notice-",
+            "status-",
+            "event-",
+            "tooltip-",
+            "why-",
+            "save-",
+            "failure-",
+            "nobody",
+            "market-",
+            "population-",
+            "budget-",
+            "price-",
+            "legend-",
         ]
         .iter()
         .any(|prefix| quoted.starts_with(prefix))
@@ -955,7 +977,19 @@ fn every_text_of_the_content_and_the_client_is_translated() {
             keys.push(quoted.to_owned());
         }
     }
-    assert!(keys.len() > 60, "{} keys", keys.len());
+    // The refusals of an investment: the simulation names them, the client words them.
+    let refusals: BTreeSet<String> = include_str!("../src/sim/commands.rs")
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|quoted| quoted.starts_with("invest."))
+        .map(|quoted| quoted.replace('.', "-"))
+        .collect();
+    assert_eq!(refusals.len(), 7, "{refusals:?}");
+    keys.extend(refusals);
+    for wanted in ["market-news-unknown", "price-stage-flat", "budget-line-tax"] {
+        assert!(keys.iter().any(|key| key == wanted), "`{wanted}` unseen");
+    }
 
     for (index, locale) in strings::LOCALES.iter().enumerate() {
         let mut panels = Panels::new(index, &base_layers()).expect("the panels");
@@ -2475,7 +2509,7 @@ fn a_foreign_country_is_shown_by_its_news_with_a_question_mark_for_the_unknown()
     assert!(details.development.age > 0, "{details:?}");
     assert_eq!((owner.tax_percent, owner.stability), (None, None));
     assert_eq!(owner.efficiency, None);
-    assert_eq!(details.population, None);
+    assert!(details.population.age > 0, "{details:?}");
     assert_eq!(details.besieger, None);
     let known = with_country_view(&snapshot, ita.index(), |view| {
         view.known(CountryTable::TREASURY, owner.id)
@@ -2486,7 +2520,6 @@ fn a_foreign_country_is_shown_by_its_news_with_a_question_mark_for_the_unknown()
 
     for wanted in [
         "days ago)",
-        "population ?",
         "Siege: ?",
         "Stability ?",
         "Tax rate ?",
@@ -2685,7 +2718,7 @@ fn the_players_siege_abroad_names_the_besieger() {
     let details = panels.details().expect("a province");
     // The people of a province on the border are seen; its siege is not.
     assert_eq!(details.besieger, None);
-    assert!(details.population.is_some(), "{details:?}");
+    assert!(details.population.value.is_some(), "{details:?}");
     assert!(texts.contains("Siege: ?"), "{texts}");
 
     let besieger = |host: &Host| {
@@ -2707,7 +2740,7 @@ fn the_players_siege_abroad_names_the_besieger() {
     let details = panels.details().expect("a province");
     assert_eq!(details.besieger.as_deref(), Some("Italy"), "{details:?}");
     assert!(texts.contains("Besieged by Italy"), "{texts}");
-    assert!(details.population.is_some(), "{details:?}");
+    assert!(details.population.value.is_some(), "{details:?}");
     assert_eq!(details.development.age, 0, "{details:?}");
     // What is not observed of the country that owns it stays closed.
     let owner = details.owner.as_ref().expect("an owner");
@@ -2722,9 +2755,13 @@ fn the_players_siege_abroad_names_the_besieger() {
 #[test]
 fn the_panel_code_has_no_way_past_what_the_player_knows() {
     let sources = common::manifest_dir().join("src/client");
-    let allowed: [(&str, &[&str]); 7] = [
+    let allowed: [(&str, &[&str]); 8] = [
         // The tag of the country a refusal names, which is public.
         ("commands.rs", &["CountryTable"]),
+        // No table: the market, population and budget panels read through their view. The one
+        // read of the world is `econ::derivation` for the makeup of a price, which this test
+        // does not see, made only for a good the view owns.
+        ("economy.rs", &[]),
         ("explain.rs", &[]),
         // The player's own choices to answer, and tags, which are public.
         (
@@ -2745,6 +2782,10 @@ fn the_panel_code_has_no_way_past_what_the_player_knows() {
                 "OpinionTable",
                 "ProcessTable",
                 "CooldownTable",
+                "LedgerLineTable",
+                "CohortTable",
+                "MarketGoodTable",
+                "WorkplaceTable",
                 "ProvinceTable",
                 "CountryTable",
             ],
@@ -3033,4 +3074,554 @@ fn the_news_age_map_is_the_players_and_an_order_about_a_foreign_province_is_refu
     assert_eq!(why.key, "command.not_your_country");
     assert!(why.params.is_empty() && why.causes.is_empty(), "{why:?}");
     assert!(shown.texts.contains("Tax rate ?"), "{}", shown.texts);
+}
+
+// --- the market, population and budget panels ------------------------------------------------------
+
+/// The panels of `player` with `side` shown on the right and the province at `row` selected,
+/// updated until their tables have laid their rows out.
+fn side_panels(
+    db: &ContentDb,
+    view: &HostView,
+    player: CountryId,
+    row: Option<u32>,
+    side: SidePanel,
+) -> (Panels, Ui) {
+    sized_side_panels(db, view, player, row, side, (1280.0, 800.0))
+}
+
+/// [`side_panels`] in a window of `size`, narrow below the width the client takes as narrow.
+fn sized_side_panels(
+    db: &ContentDb,
+    view: &HostView,
+    player: CountryId,
+    row: Option<u32>,
+    side: SidePanel,
+    size: (f32, f32),
+) -> (Panels, Ui) {
+    let map = baked_map().expect("the map");
+    let mut panels = Panels::new(0, &base_layers()).expect("the panels");
+    let mut ui = Ui::new(size.0, size.1, 1.0);
+    panels.build(&mut ui).expect("the definition builds");
+    assert!(panels.missing_text_keys().is_empty());
+    panels.show_side_panel(side);
+    let notices = NoticeLog::default();
+    let answered = BTreeMap::new();
+    for _ in 0..3 {
+        let frame = Frame {
+            db,
+            host: view,
+            map,
+            published: view.latest(),
+            player: Some(player),
+            selected: row.map(|row| map.graph().provinces()[row as usize].id),
+            mode: ModeKind::Political,
+            debug_column: 0,
+            tools_open: false,
+            speed: SpeedRow {
+                paused: true,
+                level: 2,
+            },
+            status: None,
+            notices: &notices,
+            answered: &answered,
+            held: false,
+            narrow: size.0 < NARROW_WIDTH,
+        };
+        panels.update(&mut ui, &frame);
+        ui.layout(&mut Fixed);
+    }
+    (panels, ui)
+}
+
+/// The rows of the table with the id `id`, as the pool of the table holds them: the row of the
+/// source each shows and its tooltip.
+fn table_rows(ui: &Ui, id: &str) -> Vec<(usize, Option<parva_ui::TooltipContent>)> {
+    let node = ui.node_by_id(id).expect("the table");
+    let table = ui
+        .table_ids()
+        .filter_map(|table| ui.table(table))
+        .find(|table| table.node() == node)
+        .expect("a table widget");
+    (0..table.pool_rows())
+        .filter_map(|slot| {
+            let tooltip = ui
+                .tree()
+                .data(table.row_node(slot)?)
+                .and_then(|data| data.interact.tooltip.as_deref())
+                .cloned();
+            Some((table.slot_source_row(slot)?, tooltip))
+        })
+        .collect()
+}
+
+fn capital_row(snapshot: &Snapshot, of: CountryId) -> u32 {
+    snapshot
+        .table::<CountryTable>()
+        .and_then(|countries| countries.get_capital(of))
+        .expect("a capital")
+        .index()
+}
+
+/// A country whose capital lies in a market `player` has no province in.
+fn without_a_share_of(snapshot: &Snapshot, player: CountryId) -> CountryId {
+    let map = snapshot.resource::<MarketMap>().expect("the markets");
+    let provinces = snapshot.table::<ProvinceTable>().expect("provinces");
+    let own: BTreeSet<u32> = provinces
+        .by_owner(player)
+        .iter()
+        .map(|id| map.market_of[id.index() as usize])
+        .collect();
+    snapshot
+        .table::<CountryTable>()
+        .expect("countries")
+        .ids()
+        .find(|id| {
+            let market = map.market_of[capital_row(snapshot, *id) as usize];
+            market != NO_MARKET && !own.contains(&market)
+        })
+        .expect("a market abroad")
+}
+
+#[test]
+fn the_price_tooltip_lists_the_items_of_explain_why() {
+    let db = base_db();
+    let mut host = HostHandle::spawn(new_sim(&db, SEED), paused_config()).expect("the host starts");
+    host.step(DAYS_OF_NEWS).expect("a step request");
+    wait_for_tick_after(&host, DAYS_OF_NEWS - 1);
+    let file = common::scratch("price_tooltip").join("prices.prvs");
+    save::save_game(&mut host, &db, &file, None).expect("the game saves");
+    let file = file.to_str().expect("a UTF-8 path");
+    let snapshot = host.latest().snapshot.clone();
+    let ita = country(&snapshot, "ita");
+    let (panels, ui) = side_panels(
+        &db,
+        host.view(),
+        ita,
+        Some(capital_row(&snapshot, ita)),
+        SidePanel::Market,
+    );
+    let l10n = panels.l10n();
+    let market = panels.market();
+    assert_eq!(market.goods.len(), 6, "{market:?}");
+
+    // The rows on screen carry the makeup of the row of the source they show.
+    let rows = table_rows(&ui, "market");
+    assert_eq!(rows.len(), market.goods.len(), "{rows:?}");
+    for (source, tooltip) in rows {
+        assert_eq!(tooltip.as_ref(), Some(&*market.tooltips[source]));
+    }
+
+    let amount =
+        |value: &serde_json::Value| parse_fx(value.as_str().expect("a value")).expect("a number");
+    let mut active = 0;
+    for (index, (good, tooltip)) in market.goods.iter().zip(&market.tooltips).enumerate() {
+        let cell = format!("market_good:{good}:price");
+        let out = common::sandbox(&["explain", file, "--why", &cell, "--format", "json"]);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let document = document(&out);
+        let explanation = &document["result"]["explanation"];
+        let tree = &explanation["tree"];
+        let price = strings::number(l10n, amount(&explanation["value"]["value"]), 4);
+        // The cell of the table, the head of the tooltip and its last line are that price.
+        assert_eq!(
+            market.rows[index].cells[1],
+            strings::number(l10n, amount(&explanation["value"]["value"]), 2)
+        );
+        let parts = tree["children"].as_array().expect("the parts of a price");
+        let [previous, target, share, _] = parts.as_slice() else {
+            panic!("{tree}");
+        };
+        let body = tooltip.body.as_deref().expect("a body");
+        let previous = strings::number(l10n, amount(&previous["value"]), 4);
+        assert!(
+            body.starts_with(&format!("{price} now; {previous} before")),
+            "{body}"
+        );
+
+        let items = target["children"].as_array().expect("the items");
+        assert_eq!(tooltip.lines.len(), items.len() + 3, "{tooltip:?}");
+        for (item, line) in items.iter().zip(&tooltip.lines) {
+            let kind = item["kind"].as_str().expect("a kind");
+            let value = amount(&item["value"]);
+            let name = item["text"]
+                .as_str()
+                .and_then(|text| text.split_once(": "))
+                .map(|(id, _)| strings::text(l10n, &format!("price_modifier-{id}-name")));
+            match kind {
+                "contribution" => {
+                    active += 1;
+                    assert!(line.text.contains(&name.expect("a modifier")), "{line:?}");
+                    // Both modifiers of the content are shares of the price.
+                    let share = strings::signed_percent(l10n, value);
+                    assert!(line.text.contains(&share), "{share} in {line:?}");
+                }
+                "inactive" => {
+                    assert!(line.text.contains(&name.expect("a modifier")), "{line:?}");
+                    assert!(line.text.ends_with("inactive"), "{line:?}");
+                }
+                _ => {
+                    let value = strings::number(l10n, value, 4);
+                    assert!(line.text.ends_with(&value), "{value} in {line:?}");
+                }
+            }
+        }
+        let [goal, part, result] = &tooltip.lines[items.len()..] else {
+            panic!("{tooltip:?}");
+        };
+        let goal_value = strings::number(l10n, amount(&target["value"]), 4);
+        assert!(goal.text.ends_with(&goal_value), "{goal:?}");
+        let part_value = strings::percent(l10n, amount(&share["value"]));
+        assert!(part.text.ends_with(&part_value), "{part:?}");
+        assert!(result.text.ends_with(&price), "{result:?}");
+    }
+    assert!(active > 0, "no price modifier applied anywhere");
+}
+
+#[test]
+fn the_market_population_and_budget_panels_show_what_is_known() {
+    let db = base_db();
+    let host = run_host(&db);
+    let view = host.view();
+    let snapshot = view.latest().snapshot.clone();
+    let ita = country(&snapshot, "ita");
+    let far = without_a_share_of(&snapshot, ita);
+
+    // The market of the player's own land is read as it is.
+    let (panels, ui) = side_panels(&db, &view, ita, None, SidePanel::Market);
+    let own = panels.market().clone();
+    assert_eq!(own.news, "Prices are current.");
+    for row in &own.rows {
+        assert!(row.cells.iter().all(|cell| cell != "?"), "{row:?}");
+    }
+    let shown = texts_under(&ui, "market_panel");
+    for wanted in ["Market of", "Prices are current.", "Grain", "quarter"] {
+        assert!(shown.contains(wanted), "`{wanted}` is not in {shown}");
+    }
+
+    // The price of a market abroad is news, and what is on offer there is not known.
+    let row = capital_row(&snapshot, far);
+    let (panels, ui) = side_panels(&db, &view, ita, Some(row), SidePanel::Market);
+    let abroad = panels.market();
+    assert_ne!(abroad.title, own.title);
+    assert!(abroad.news.ends_with("days old."), "{}", abroad.news);
+    for (row, tooltip) in abroad.rows.iter().zip(&abroad.tooltips) {
+        assert_ne!(row.cells[1], "?", "{row:?}");
+        assert_eq!(&row.cells[2..], ["?", "?"], "{row:?}");
+        assert!(tooltip.lines.is_empty(), "{tooltip:?}");
+        assert!(
+            tooltip
+                .body
+                .as_deref()
+                .is_some_and(|body| body.ends_with('?'))
+        );
+    }
+    assert!(texts_under(&ui, "market_panel").contains('?'));
+
+    let l10n = panels.l10n();
+    let map = baked_map().expect("the map");
+    let (people, people_abroad, money, money_abroad) =
+        with_country_view(&snapshot, ita.index(), |view| {
+            let query = PanelQuery {
+                l10n,
+                db: &db,
+                map,
+                view,
+            };
+            (
+                population_panel(&query, ita),
+                population_panel(&query, far),
+                budget_panel(&query, ita, Some(Fx::from_ratio(1, 10))),
+                budget_panel(&query, far, None),
+            )
+        })
+        .expect("a view");
+    assert!(!people.rows.is_empty() && !people_abroad.rows.is_empty());
+    assert!(!people.work.ends_with('?'), "{}", people.work);
+    assert!(people.rows.iter().all(|row| row.cells[2] == "now"));
+    assert!(people.rows.iter().all(|row| row.cells[3] != "?"));
+    assert!(people_abroad.work.ends_with('?'), "{}", people_abroad.work);
+    assert!(
+        people_abroad.title.contains("days ago)"),
+        "{}",
+        people_abroad.title
+    );
+    // Some of it borders on the player's land and reads as it is; the rest is news. Who works
+    // there is nobody else's to know.
+    let abroad_rows = &people_abroad.rows;
+    assert!(abroad_rows.iter().all(|row| row.cells[3] == "?"));
+    assert!(abroad_rows.iter().any(|row| row.cells[2].ends_with(" d")));
+
+    // The strata and the income and expenses are the country's own books.
+    assert_eq!(people.classes.len(), 3, "{:?}", people.classes);
+    assert!(
+        people
+            .classes
+            .iter()
+            .flat_map(|row| &row.cells)
+            .all(|cell| cell != "?")
+    );
+    assert!(
+        people_abroad
+            .classes
+            .iter()
+            .all(|row| row.cells[1..].iter().all(|cell| cell == "?")),
+        "{:?}",
+        people_abroad.classes
+    );
+    assert_eq!(money.lines.len(), 6, "{:?}", money.lines);
+    assert!(
+        money
+            .lines
+            .iter()
+            .flat_map(|row| &row.cells)
+            .all(|cell| cell != "?")
+    );
+    assert!(
+        money_abroad
+            .lines
+            .iter()
+            .all(|row| row.cells[1..] == ["?", "?"]),
+        "{:?}",
+        money_abroad.lines
+    );
+    for (index, reason) in [Reason::OPENING, TAX, UPKEEP, SPENDING, CONSTRUCTION, EVENT]
+        .into_iter()
+        .enumerate()
+    {
+        let line = ledger::line(
+            snapshot.as_world(),
+            CountryTable::treasury_cell(ita),
+            reason,
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            money.lines[index].cells[1..],
+            [
+                strings::number(l10n, line.current, 1),
+                strings::number(l10n, line.previous, 1)
+            ],
+            "{reason:?}"
+        );
+    }
+    // The opening balance and what the month added are the treasury: no reason is left out.
+    let cell = CountryTable::treasury_cell(ita);
+    let sum: Fx = [Reason::OPENING, TAX, UPKEEP, SPENDING, CONSTRUCTION, EVENT]
+        .into_iter()
+        .filter_map(|reason| ledger::line(snapshot.as_world(), cell, reason))
+        .map(|line| line.current)
+        .sum();
+    assert_eq!(Some(sum), ledger::balance(snapshot.as_world(), cell));
+
+    let value = |panel: &sandbox::client::economy::BudgetPanel, item: &str| {
+        panel
+            .rows
+            .iter()
+            .find(|row| row.cells[0] == item)
+            .map(|row| row.cells[1].clone())
+            .unwrap_or_else(|| panic!("no `{item}` line"))
+    };
+    assert!(
+        money.rows.iter().all(|row| row.cells[1] != "?"),
+        "{money:?}"
+    );
+    for item in ["Tax rate", "Tax efficiency", "Stability"] {
+        assert_eq!(value(&money_abroad, item), "?", "{item}");
+    }
+    assert_ne!(value(&money_abroad, "Treasury"), "?");
+
+    // Each panel is drawn in its place, and the country table makes way for it.
+    for (side, id, wanted) in [
+        (SidePanel::Population, "population_panel", "At work:"),
+        (SidePanel::Budget, "budget_panel", "Treasury"),
+    ] {
+        let (_, ui) = side_panels(&db, &view, ita, None, side);
+        let shown = texts_under(&ui, id);
+        assert!(shown.contains(wanted), "`{wanted}` is not in {shown}");
+        assert_eq!(texts_under(&ui, "country_panel"), "");
+        let tables = match side {
+            SidePanel::Population => ["population", "classes"],
+            _ => ["budget", "budget_lines"],
+        };
+        for table in tables {
+            assert!(!table_rows(&ui, table).is_empty(), "{table} has no rows");
+        }
+    }
+}
+
+#[test]
+fn the_price_and_population_maps_are_painted_from_what_the_player_knows() {
+    let db = base_db();
+    let host = run_host(&db);
+    let snapshot = host.view().latest().snapshot.clone();
+    let ita = country(&snapshot, "ita");
+    let provinces = snapshot.table::<ProvinceTable>().expect("provinces");
+    let goods = snapshot.table::<MarketGoodTable>().expect("market goods");
+    let map = snapshot.resource::<MarketMap>().expect("the markets");
+
+    let known = |id| {
+        with_country_view(&snapshot, ita.index(), |view| {
+            view.known(ProvinceTable::POPULATION, id)
+                .expect("readable")
+                .value()
+        })
+        .expect("a view")
+    };
+    let people = economy_values(&snapshot, ita.index(), EconomyLayer::Population).expect("values");
+    for (id, value) in provinces.ids().zip(&people) {
+        assert_eq!(*value, known(id).map_or(ECONOMY_UNKNOWN, population_value));
+    }
+
+    // The price of the first good, per market: the same on every province of it, and as old as
+    // news of that market is.
+    let prices = economy_values(&snapshot, ita.index(), EconomyLayer::Price(0)).expect("values");
+    let base = Fx::from_ratio(3, 10);
+    let mut stale = 0;
+    for (row, value) in prices.iter().enumerate() {
+        let market = map.market_of[row];
+        if market == NO_MARKET {
+            assert_eq!(*value, ECONOMY_UNKNOWN);
+            continue;
+        }
+        let id = goods
+            .ids()
+            .find(|id| {
+                goods.get_market(*id).expect("a market").index() == market
+                    && goods.get_good(*id) == Some(0)
+            })
+            .unwrap_or(MarketGoodId::NONE);
+        let told = with_country_view(&snapshot, ita.index(), |view| {
+            view.known(MarketGoodTable::PRICE, id).expect("readable")
+        })
+        .expect("a view");
+        assert_eq!(
+            *value,
+            told.value()
+                .map_or(ECONOMY_UNKNOWN, |price| price_value(price, base))
+        );
+        let truth = price_value(goods.get_price(id).expect("a price"), base);
+        stale += usize::from(truth != *value);
+    }
+    assert!(stale > 0, "every market reads as it is");
+
+    // The client paints them, and choosing the price map again moves to the next good.
+    let seen: Rc<RefCell<Vec<(MapMode, bool, String)>>> = Rc::default();
+    let look = |layer: EconomyLayer| -> Step {
+        let seen = Rc::clone(&seen);
+        Box::new(move |client, cx| {
+            let published = cx.host.latest();
+            let observer = client.player().expect("a player").index();
+            let wanted = economy_values(&published.snapshot, observer, layer).expect("values");
+            let shown: Vec<u32> = graph()
+                .expect("the map")
+                .provinces()
+                .iter()
+                .map(|province| cx.map.facts(province.id).expect("facts").value)
+                .collect();
+            seen.borrow_mut()
+                .push((cx.map.mode(), shown == wanted, texts_under(cx.ui, "hud")));
+            true
+        })
+    };
+    let press = |id: &'static str| -> Step {
+        Box::new(move |_, cx| {
+            let rect = cx.ui.rect(cx.ui.node_by_id(id).expect("the button"));
+            let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            let _ = cx.ui.handle(&InputEvent::PointerMoved { x, y });
+            for pressed in [true, false] {
+                let _ = cx.ui.handle(&InputEvent::PointerButton {
+                    button: PointerButton::Left,
+                    pressed,
+                    x,
+                    y,
+                    modifiers: Modifiers::default(),
+                });
+            }
+            true
+        })
+    };
+    let side: Rc<RefCell<Vec<SidePanel>>> = Rc::default();
+    let chosen = || -> Step {
+        let side = Rc::clone(&side);
+        Box::new(move |client, _| {
+            side.borrow_mut().push(client.panels().side_panel());
+            true
+        })
+    };
+    let steps: Vec<Step> = vec![
+        press("mode_price"),
+        look(EconomyLayer::Price(0)),
+        press("mode_price"),
+        look(EconomyLayer::Price(1)),
+        press("mode_population"),
+        look(EconomyLayer::Population),
+        press("panel_market"),
+        chosen(),
+        press("panel_population"),
+        chosen(),
+        press("panel_budget"),
+        chosen(),
+        press("panel_countries"),
+        chosen(),
+    ];
+    let Some((_, _)) = run_steps(&ClientOptions::default(), SIZE, steps, "economy-maps") else {
+        return;
+    };
+    let mode = MapMode::Data {
+        max: ECONOMY_RAMP_MAX,
+    };
+    let seen = seen.borrow();
+    let wanted = ["Price of Grain", "Price of Timber", "People per province"];
+    assert_eq!(seen.len(), wanted.len());
+    for ((shown_mode, painted, hud), wanted) in seen.iter().zip(wanted) {
+        assert_eq!((*shown_mode, *painted), (mode, true), "{wanted}");
+        assert!(hud.contains(wanted), "`{wanted}` is not in {hud}");
+    }
+    assert_eq!(
+        *side.borrow(),
+        [
+            SidePanel::Market,
+            SidePanel::Population,
+            SidePanel::Budget,
+            SidePanel::Countries
+        ]
+    );
+}
+
+#[test]
+fn every_side_panel_stays_inside_the_smallest_window_with_its_tables() {
+    let db = base_db();
+    let host = run_host(&db);
+    let view = host.view();
+    let ita = country(&view.latest().snapshot, "ita");
+    let (width, height) = (SMALLEST.0 as f32, SMALLEST.1 as f32);
+    for (side, panel, tables) in [
+        (
+            SidePanel::Countries,
+            "country_panel_narrow",
+            &["countries_narrow"][..],
+        ),
+        (SidePanel::Market, "market_panel", &["market"]),
+        (
+            SidePanel::Population,
+            "population_panel",
+            &["classes", "population"],
+        ),
+        (
+            SidePanel::Budget,
+            "budget_panel",
+            &["budget", "budget_lines"],
+        ),
+    ] {
+        let (_, ui) = sized_side_panels(&db, &view, ita, None, side, (width, height));
+        for id in tables.iter().chain([&panel]) {
+            let rect = ui.rect(ui.node_by_id(id).expect("the node"));
+            assert!(
+                rect.x + rect.w <= width && rect.y + rect.h <= height,
+                "{id} leaves the window: {rect:?}"
+            );
+            // Room for a header and a row at least: the rest scrolls.
+            assert!(rect.h >= 48.0, "{id}: {rect:?}");
+        }
+    }
 }

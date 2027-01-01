@@ -40,7 +40,7 @@ use common::{country, manifest_dir};
 use parva_app::{App, AppError, FrameCx, OffscreenOptions};
 use parva_gfx::capture::{Image, Tolerance, compare, decode_png, write_png};
 use parva_gfx::{AdapterSummary, GfxError, wgpu};
-use parva_platform::InputEvent;
+use parva_platform::{InputEvent, Modifiers, PointerButton};
 use parva_sim::{PendingChoiceTable, RowId, Sim};
 use parva_ui::Ui;
 use parva_ui::taffy::NodeId;
@@ -83,6 +83,10 @@ enum Action {
     Mode(ModeKind),
     /// Zooms in by this factor on the capital of a country.
     ZoomTo(&'static str, f64),
+    /// Clicks the button with this id.
+    Click(&'static str),
+    /// Points at the first row on screen of the table with this id.
+    HoverRow(&'static str),
 }
 
 struct Shot {
@@ -116,6 +120,30 @@ const NEWS: &[Action] = &[
 ];
 /// Long enough for every frame of news to hold its own day.
 const DAYS_OF_NEWS: u64 = 200;
+
+/// The price map beside the market of Italy.
+const PRICES: &[Action] = &[
+    Action::SelectCapital("ita"),
+    Action::Click("panel_market"),
+    Action::Click("mode_price"),
+];
+/// The makeup of a price of the player's own market.
+const PRICE_WHY: &[Action] = &[
+    Action::SelectCapital("ita"),
+    Action::Click("panel_market"),
+    Action::HoverRow("market"),
+];
+const PEOPLE: &[Action] = &[
+    Action::SelectCapital("ita"),
+    Action::Click("panel_population"),
+    Action::Click("mode_population"),
+];
+/// The player's own books: the treasury and its income and expenses.
+const OWN_BUDGET: &[Action] = &[Action::SelectCapital("ita"), Action::Click("panel_budget")];
+/// What is known of another country's money, and what is not.
+const FOREIGN_BUDGET: &[Action] = &[Action::SelectCapital("pol"), Action::Click("panel_budget")];
+/// A market abroad in the smallest window: what is on offer there is not known.
+const FOREIGN_MARKET: &[Action] = &[Action::SelectCapital("pol"), Action::Click("panel_market")];
 
 const BALKANS: &[Action] = &[Action::ZoomTo("bih", 2.0)];
 const NORTH_ITALY: &[Action] = &[Action::SelectCapital("ita"), Action::ZoomTo("che", 7.0)];
@@ -235,6 +263,71 @@ const SHOTS: &[Shot] = &[
         words: &["gün önce)", "Haber yaşı", "Haritada haber yaşı"],
         tooltip: false,
     },
+    Shot {
+        name: "prices-en",
+        locale: "en",
+        size: SIZE,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: PRICES,
+        words: &[
+            "Price: Grain",
+            "Price of Grain",
+            "Market of Italy",
+            "Supply",
+        ],
+        tooltip: false,
+    },
+    Shot {
+        name: "price-tooltip-tr",
+        locale: "tr",
+        size: SIZE,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: PRICE_WHY,
+        words: &["fiyatı", "Taban fiyat", "Hedefe giden yolun payı"],
+        tooltip: true,
+    },
+    Shot {
+        name: "population-en",
+        locale: "en",
+        size: SIZE,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: PEOPLE,
+        words: &["People per province", "At work:", "Italy:", "Peasants"],
+        tooltip: false,
+    },
+    Shot {
+        name: "budget-en",
+        locale: "en",
+        size: SIZE,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: OWN_BUDGET,
+        words: &["Budget", "Income and expenses", "Upkeep", "Opening"],
+        tooltip: false,
+    },
+    Shot {
+        name: "budget-foreign-tr",
+        locale: "tr",
+        size: SIZE,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: FOREIGN_BUDGET,
+        words: &["Bütçe", "Polonya", "Hazine", "Gelir ve gider", "?"],
+        tooltip: false,
+    },
+    Shot {
+        name: "market-compact-en",
+        locale: "en",
+        size: SMALLEST,
+        days: DAYS_OF_NEWS,
+        event: false,
+        actions: FOREIGN_MARKET,
+        words: &["Market of", "days old", "only of your own markets", "?"],
+        tooltip: false,
+    },
 ];
 
 fn env_is_one(name: &str) -> bool {
@@ -303,6 +396,36 @@ fn apply(action: Action, client: &mut SandboxClient, cx: &mut FrameCx<'_>) {
             });
         }
         Action::Mode(mode) => client.set_mode(cx, mode),
+        Action::Click(id) => {
+            let node = cx.ui.node_by_id(id).expect("the button");
+            let rect = cx.ui.rect(node);
+            let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            let _ = cx.ui.handle(&InputEvent::PointerMoved { x, y });
+            for pressed in [true, false] {
+                let _ = cx.ui.handle(&InputEvent::PointerButton {
+                    button: PointerButton::Left,
+                    pressed,
+                    x,
+                    y,
+                    modifiers: Modifiers::default(),
+                });
+            }
+        }
+        Action::HoverRow(id) => {
+            let node = cx.ui.node_by_id(id).expect("the table");
+            let row = cx
+                .ui
+                .table_ids()
+                .filter_map(|table| cx.ui.table(table))
+                .find(|table| table.node() == node)
+                .and_then(|table| table.row_node(0))
+                .expect("a row");
+            let rect = cx.ui.rect(row);
+            let _ = cx.ui.handle(&InputEvent::PointerMoved {
+                x: rect.x + rect.w / 2.0,
+                y: rect.y + rect.h / 2.0,
+            });
+        }
     }
 }
 
