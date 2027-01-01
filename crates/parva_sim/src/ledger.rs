@@ -670,8 +670,10 @@ pub fn row_ref_columns() -> [RowRefColumn; 1] {
     }]
 }
 
-/// The stored name of a balance column.
-fn column_key(table: &str, column: &str) -> u32 {
+/// The stored name of the balance column `column` of `table`: the upper half of
+/// `ledger_line.entry`. A save is checked against it as it loads.
+#[must_use]
+pub fn column_key(table: &str, column: &str) -> u32 {
     let mut writer = CanonWriter::new(StableHasher::new());
     writer.write_str(table).write_str(column);
     let hash = writer.into_inner().finish();
@@ -1383,14 +1385,24 @@ type SlotSums = Vec<Option<(u64, i128)>>;
 struct AccountSums {
     /// `(column key, by slot: (raw id, sum))`.
     columns: Vec<(u32, SlotSums)>,
-    /// Accounts past [`DENSE_SLOTS`], and rows that had the slot of another
-    /// account.
+    /// Accounts of a column without an array or past [`DENSE_SLOTS`], and rows
+    /// that had the slot of another account.
     others: BTreeMap<(u64, u32), i128>,
 }
 
 impl AccountSums {
-    fn of(lines: &LedgerLineTable) -> AccountSums {
-        let mut sums = AccountSums::default();
+    /// Sums with an array for each of `columns`, the ones that have lines. Only
+    /// these get one: a damaged save may name any number of columns, so the
+    /// arrays are as many as the game declares.
+    fn for_columns(columns: impl IntoIterator<Item = u32>) -> AccountSums {
+        AccountSums {
+            columns: columns.into_iter().map(|key| (key, Vec::new())).collect(),
+            others: BTreeMap::new(),
+        }
+    }
+
+    fn of(lines: &LedgerLineTable, columns: &[LineColumn]) -> AccountSums {
+        let mut sums = AccountSums::for_columns(columns.iter().map(|(key, _, _)| *key));
         let rows = lines
             .owner_column()
             .iter()
@@ -1405,19 +1417,12 @@ impl AccountSums {
     }
 
     fn add(&mut self, row: u64, column: u32, raw: i64) {
-        let at = match self.columns.iter().position(|(key, _)| *key == column) {
-            Some(at) => at,
-            None => {
-                self.columns.push((column, Vec::new()));
-                self.columns.len() - 1
-            }
-        };
-        let slots = &mut self.columns[at].1;
         let slot = slot_of(row) as usize;
-        if slot >= DENSE_SLOTS {
+        let array = self.columns.iter_mut().find(|(key, _)| *key == column);
+        let Some((_, slots)) = array.filter(|_| slot < DENSE_SLOTS) else {
             *self.others.entry((row, column)).or_default() += i128::from(raw);
             return;
-        }
+        };
         if slot >= slots.len() {
             slots.resize(slot + 1, None);
         }
@@ -1468,9 +1473,9 @@ pub(crate) fn close_period(world: &mut World, ledger: Option<&Ledger>) {
     if lines.is_empty() {
         return;
     }
-    let sums = AccountSums::of(lines);
-    let opening = Reason::OPENING.key();
     let columns = ledger.map(Ledger::line_columns).unwrap_or_default();
+    let sums = AccountSums::of(lines, &columns);
+    let opening = Reason::OPENING.key();
     let removed = |owner: RawRef, entry: RawRef| {
         columns
             .iter()
@@ -1510,6 +1515,9 @@ pub(crate) fn close_period(world: &mut World, ledger: Option<&Ledger>) {
         lines.remove_pair(owner, entry);
     }
 }
+
+/// `(column key, table, balance)` of a balance with `lines`.
+type LineColumn = (u32, &'static TableOps, usize);
 
 /// The balances of a game: which tables have them. See the [module docs](self).
 #[derive(Clone, Default)]
@@ -1553,7 +1561,7 @@ impl Ledger {
     }
 
     /// `(column key, table, balance)` of every balance with `lines`.
-    fn line_columns(&self) -> Vec<(u32, &'static TableOps, usize)> {
+    fn line_columns(&self) -> Vec<LineColumn> {
         self.tables
             .iter()
             .flat_map(|&ops| {
@@ -1719,7 +1727,7 @@ impl Ledger {
             return Ok(());
         }
         let columns = self.line_columns();
-        for ((row, column), sum) in AccountSums::of(lines).iter() {
+        for ((row, column), sum) in AccountSums::of(lines, &columns).iter() {
             let Some((_, ops, at)) = columns.iter().find(|(key, _, _)| *key == column) else {
                 return Err(format!(
                     "`ledger_line` has lines of row {} for a column no balance table has",
@@ -1825,12 +1833,25 @@ mod tests {
         // The first row is past the dense bound; the second grows the array to
         // within that bound of it.
         let (far, near) = (DENSE_SLOTS as u64 + 50_000, 100_000);
-        let mut sums = AccountSums::default();
+        let mut sums = AccountSums::for_columns([7]);
         sums.add(far, 7, 3);
         sums.add(near, 7, 5);
         sums.add(far, 7, 4);
         assert_eq!(sums.get(far, 7), Some(7));
         assert_eq!(sums.get(near, 7), Some(5));
         assert_eq!(sums.iter().count(), 2);
+    }
+
+    #[test]
+    fn a_column_without_lines_gets_no_array() {
+        // What a damaged save can name: any column, at any slot.
+        let far = DENSE_SLOTS as u64 - 1;
+        let mut sums = AccountSums::default();
+        for column in 1..=3 {
+            sums.add(far, column, i64::from(column));
+        }
+        assert!(sums.columns.iter().all(|(_, slots)| slots.is_empty()));
+        assert_eq!(sums.get(far, 2), Some(2));
+        assert_eq!(sums.iter().count(), 3);
     }
 }
