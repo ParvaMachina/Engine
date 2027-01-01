@@ -65,7 +65,9 @@ fn a_new_world_has_markets_and_every_person_in_a_cohort() {
     let cohorts = world.table::<CohortTable>().expect("the cohorts");
     assert_eq!(cohorts.len(), land.len() * strata);
     let workplaces = world.table::<WorkplaceTable>().expect("the workplaces");
-    assert_eq!(workplaces.len(), land.len() * 2);
+    // In every province its farm, its weaving shed and one of the recipes that
+    // take turns.
+    assert_eq!(workplaces.len(), land.len() * 3);
 
     let provinces = world.table::<ProvinceTable>().expect("the provinces");
     for id in provinces.ids() {

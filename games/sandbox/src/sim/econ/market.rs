@@ -37,8 +37,13 @@ use crate::sim::content::{PRICE, Runtime};
 use crate::sim::systems::efficiency_of;
 use crate::sim::tables::{CountryId, CountryTable, ProvinceId, ProvinceTable};
 
-/// Share of its money a market pays out to those at work in a month.
-const PAID_OUT: Fx = Fx::from_raw(5_000);
+/// Share of its money a market pays out to those at work in a month: all of it.
+/// What a market keeps back between its turns is what its neighbours' exports
+/// can take, and a market that buys more than it sells would lose its money to
+/// them for good. The other side of it: a market can buy from its neighbours
+/// only out of what it earned from them and what treasuries spent there since
+/// its last turn, so less is traded than with a share kept back.
+const PAID_OUT: Fx = Fx::from_raw(10_000);
 /// Share of the way to its target a price goes in a month.
 const PRICE_SHARE: Fx = Fx::from_raw(2_500);
 /// Share of what a cohort holds beyond the cost of its needs that it spends at

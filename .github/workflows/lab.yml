@@ -1,6 +1,6 @@
 # The balance laboratory (`lab run`, `lab report`; docs/cli.md). A push or pull request plays
-# small smoke runs. The nightly run plays the whole balance and AI experiments and two soaks, of
-# the sandbox and of the 30000 province stress world, whose memory growth is gated.
+# small smoke runs. The nightly run plays the whole balance, economy and AI experiments and two
+# soaks, of the sandbox and of the 30000 province stress world, whose memory growth is gated.
 name: Lab
 
 on:
@@ -67,6 +67,24 @@ jobs:
             jq -e '.error.code == "lab.expectation_failed"' "$result"
             echo "::warning::lab smoke: $(jq -r .error.message "$result")"
           fi
+      # The economy experiment on 4 seeds of 10 years: it fails when a metric no longer compiles
+      # against the world or a turn fails. Its expectations are for year 150 and are left to the
+      # nightly run (the report is not read here).
+      - name: Economy smoke run
+        if: ${{ !cancelled() }}
+        run: |
+          experiment="$RUNNER_TEMP/economy-smoke.jsonc"
+          sed -e 's/"years": 150,/"years": 10,/' -e 's/"count": 200/"count": 4/' \
+            -e 's/"metric": "\([a-z-]*\)", "at": 50,/"metric": "\1", "at": 10,/' \
+            games/sandbox/lab/economy.jsonc > "$experiment"
+          grep -q '"years": 10,' "$experiment"
+          result="$RUNNER_TEMP/economy-run.json"
+          status=0
+          target/release/sandbox lab run "$experiment" --out "$RUNNER_TEMP/economy-smoke" \
+            --format json > "$result" || status=$?
+          cat "$result"
+          [ "$status" = 0 ]
+          jq -e '.result.total == 4 and .result.complete and .result.failed == 0' "$result"
       # The AI experiment on 4 seeds of 5 years. A lab run is strict, so a failed turn of the AI
       # fails the step. Its expectations are written for year 50 and are not judged here.
       - name: AI smoke run
@@ -106,6 +124,12 @@ jobs:
         run: |
           out="$RUNNER_TEMP/lab/balance"
           target/release/sandbox lab run games/sandbox/lab/default-balance.jsonc --out "$out"
+          target/release/sandbox lab report "$out" --csv
+      - name: Economy experiment
+        if: ${{ !cancelled() }}
+        run: |
+          out="$RUNNER_TEMP/lab/economy"
+          target/release/sandbox lab run games/sandbox/lab/economy.jsonc --out "$out"
           target/release/sandbox lab report "$out" --csv
       - name: AI experiment
         if: ${{ !cancelled() }}

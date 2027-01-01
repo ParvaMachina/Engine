@@ -4,7 +4,9 @@
 // in every land province; the `rotating` ones take turns over the provinces of a
 // market, one to a province. A province has room for
 // `posts_permille_per_development` thousandths of a thousand workers per point
-// of development.
+// of development. Weaving is done in every province: every stratum needs cloth,
+// and a market of a few provinces that could not make it would have to buy it
+// from its neighbours with money it never earns back.
 {
   "definitions": [
     { "kind": "recipe", "id": "grain_farm",
@@ -44,8 +46,8 @@
       "data": {
         "name": "recipe.weaving_shed.name",
         "outputs": [{ "good": "cloth", "amount_permille": 6000 }],
-        "placement": "rotating",
-        "posts_permille_per_development": 3000000,
+        "placement": "every_province",
+        "posts_permille_per_development": 750000,
       } },
     { "kind": "recipe", "id": "vineyard",
       "data": {

@@ -31,6 +31,6 @@
     { "metric": "stability-mean", "at": "end", "stat": "p5", "min": 65 },
     { "metric": "treasury-mean", "at": "end", "stat": "p95", "max": 20000 },
     { "metric": "armies", "at": "end", "stat": "p5", "min": 15 },
-    { "metric": "population", "at": "end", "stat": "min", "min": 3500000 },
+    { "metric": "population", "at": "end", "stat": "min", "min": 7000000 },
   ],
 }

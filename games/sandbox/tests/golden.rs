@@ -69,6 +69,13 @@
 //! scale of the taxes on what is earned. That moved every value below, on
 //! purpose. The values until then, after a hundred years: seed 1
 //! `0xb569_d5b0_084f_4e96`, seed 2 `0xa043_395d_2400_3397`.
+//!
+//! **M4a, phase 12:** the balance of the economy: a market pays out all of its
+//! money to those at work, so that a market that buys more than it sells is not
+//! drained by its neighbours, and weaving is done in every province, so that no
+//! market lacks cloth. That moved every value below, on purpose. The values
+//! until then, after a hundred years: seed 1 `0x2bb2_600d_d33e_d2de`, seed 2
+//! `0x2a21_adf9_06a6_ffc2`.
 
 mod common;
 
@@ -78,26 +85,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0x2bb2_600d_d33e_d2de;
+const GOLDEN_SEED_1: u64 = 0x3130_60a0_a4bb_047d;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0x2a21_adf9_06a6_ffc2;
+const GOLDEN_SEED_2: u64 = 0x49b9_1b1c_4b93_44ec;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0x1a86_840a_1952_9931),
-    (10, 0xdd32_ff0c_cbdc_9c35),
-    (50, 0xc7dd_ad1f_6950_0c20),
-    (100, 0x2bb2_600d_d33e_d2de),
+    (1, 0x236f_898b_e62b_6af9),
+    (10, 0x6656_2f1b_ebdc_c5a1),
+    (50, 0x37c2_2b10_9efb_5d64),
+    (100, 0x3130_60a0_a4bb_047d),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x70fa_15d5_65ba_cc67),
-    (10, 0x9f4e_8e0e_db87_85d1),
-    (50, 0xa188_f8d5_3857_a0d8),
-    (100, 0x2a21_adf9_06a6_ffc2),
+    (1, 0x5f4f_a9d5_be29_6f53),
+    (10, 0x83ac_f22d_eb45_d65a),
+    (50, 0x13e0_3781_1fc5_c0fb),
+    (100, 0x49b9_1b1c_4b93_44ec),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {

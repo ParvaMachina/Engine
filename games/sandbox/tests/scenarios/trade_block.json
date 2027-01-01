@@ -1,0 +1,18 @@
+{
+  "description": "Market 0 (North Africa) has one passage, to Iberia (market 7). With its timber no longer felled it buys what it lacks there; when war between the countries that hold the two sides closes the passage, nothing crosses and the price of timber on the two sides drifts apart.",
+  "seed": 1,
+  "setup": [
+    { "do": "give_market", "market": 0, "country": "grc" },
+    { "do": "idle_workplaces", "market": 0, "good": "timber" }
+  ],
+  "players": ["grc", "esp"],
+  "steps": [
+    { "do": "run", "days": 270 },
+    { "do": "expect_trade", "markets": [0, 7], "traded": true },
+    { "do": "declare_war", "country": "grc", "target": "esp" },
+    { "do": "run", "days": 200 },
+    { "do": "expect_trade", "markets": [0, 7], "traded": false },
+    { "do": "expect_market_good", "market": 0, "good": "timber", "values": { "price": { "at_least": "0.9" } } },
+    { "do": "expect_market_good", "market": 7, "good": "timber", "values": { "price": { "at_most": "0.35" } } }
+  ]
+}
