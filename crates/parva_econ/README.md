@@ -23,6 +23,10 @@ All features are on by default. The workspace dependency is declared with `defau
 
 The ledger (`parva_sim::ledger`) and the flow over a network (`parva_map::flow`) are not features and not part of this crate; it does not depend on `parva_map`.
 
+## Who uses it
+
+The `economy` load of [the stress world](../../games/stress/README.md) and the economy of [the sandbox](../../games/sandbox/README.md) (`games/sandbox/src/sim/econ`), which shows how the plans are booked in the ledger and how a game switches modules off.
+
 ## Rounding and errors
 
 Amounts are `Fx` and never negative. Nothing creates value by rounding: parts of a whole add up to it exactly, a part of a claim never exceeds it, inputs used are rounded up and never exceed the stock, outputs, payments and dues are rounded down. A bad input is an error, not a saturated number.

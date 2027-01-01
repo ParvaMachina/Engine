@@ -4,12 +4,12 @@ The engine's commands are a library (`parva_cli`) that a game's binary embeds, b
 
 | Binary | Commands | Built with |
 |---|---|---|
-| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab`, `mcp` | `cargo run -p sandbox [--no-default-features] -- <command>` |
+| `sandbox` (the reference game) | `run`, `validate`, `replay`, `bisect`, `inspect`, `query`, `diff`, `explain`, `test-rules`, `capabilities`, `schema`, `bench`, `lab`, `mcp` | `cargo run -p sandbox [--no-default-features --features economy] -- <command>` |
 | `parva` (no game) | `bake-map`, `gen-map`, `save-dump`, `schema` | `cargo run -p parva_cli -- <command>` |
 
-`sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features` to build the command line alone, without any presentation crate.
+`sandbox` is the game's command line **and** a windowed client; see [The windowed client](#the-windowed-client). Pass `--no-default-features --features economy` to build the command line alone, without any presentation crate. `--no-default-features` on its own also leaves out the [economy](extending.md#turn-an-economy-module-off): it is another game, with other hashes, whose saves the full one refuses.
 
-In the examples below, `sandbox ...` stands for `cargo run -q -p sandbox --no-default-features -- ...`, and `parva ...` for `cargo run -q -p parva_cli -- ...`. Inside the development container, prefix with `tools/dev/run.sh`.
+In the examples below, `sandbox ...` stands for `cargo run -q -p sandbox --no-default-features --features economy -- ...`, and `parva ...` for `cargo run -q -p parva_cli -- ...`. Inside the development container, prefix with `tools/dev/run.sh`.
 
 ## Conventions for agents and scripts
 
@@ -93,14 +93,16 @@ A run that fails writes a crash bundle into the data directory (`details.crash_b
 ```console
 $ sandbox run --headless --years 1
 sandbox 0.0.0: ran 365 tick(s), tick 0 -> 365 (1401-01-01)
-final hash 0xcd1bfef462d154d6
-seed 1, scenario default, content a5810f186bb69f36a0b0421c34de4c7f0b71abc0955b3b982a48cc3dea78f277
-commands: 104 applied, 0 rejected
+final hash 0x236f898be62b6af9
+seed 1, scenario default, content 660a5834e547df8090015c987eaf9d7bb7ebf491f26a741d3ed50d9666b159bb
+commands: 122 applied, 0 rejected
 ```
 
 A run resumed from a save reaches the hash the uninterrupted run reaches: `run --ticks 30 --save-out a.prvs` followed by `run --ticks 40 --from-save a.prvs` ends in the hash of `run --ticks 70`.
 
 A save of **other content** (another content fingerprint: definitions added or reordered, values tuned) resumes when its references can be followed by id: the save holds the id table of every content kind the game declares, and every id it refers to is still in the content. Event options are followed by id too: a reordered option list keeps the option that was chosen, waiting or the default; options have no aliases, so a removed or renamed one is gone, and the save is refused if a choice or an answer is still waiting on it. An option that is gone and was only chosen in the past does not refuse the save: the history then records no option for that firing. The run then says so, `content_changed: true` in JSON and a line in the text output, and does not end in the hash the old content would have reached. Otherwise it exits `5`: `save.missing_content_id` names the id (or the option, as `event/option`) that is gone; `save.identity_mismatch` means the save has no id tables to follow (a game that declares no content kind never has any); `save.migration_failed` means an event waiting in the queue cannot be checked against the new content; `save.unmappable_command` means an order waiting in the queue cannot be carried over (its command declared no payload layout, or a row it names is gone). Resume with the content the save was made with, or save at another tick. The sandbox's commands declare their layouts, so its waiting orders follow. `replay` and `bisect` still demand the content of the recording.
+
+A sandbox save of an earlier milestone (save schema 1 to 4) is migrated as it loads: the economy is filled in from the provinces and the content, each province's people divided over the strata so that they add up to what they were. Replays of those builds no longer verify. A save of M3b made **with a mod** is refused (`save.identity_mismatch`). A save of a build that leaves an economy module out is refused by one that has it, and the other way round (`save.invalid`).
 
 The JSON `result` carries the game and its version, the content summary (fingerprint, layers, definitions per kind, conflicts), `seed`, `scenario` (empty after `--from-save`), `start` (`scenario` or `save`), `content_changed` (the resumed save was made with other content), `start_tick`, `end_tick`, `ticks_run`, `end_date`, `final_hash`, command counts, `metrics`, the files written, `dry_run`, `planned`, `watch` and `autosave` (each `null` unless its flag was given), and [`row_failures`](#rows-that-failed).
 
@@ -128,7 +130,7 @@ Compiles the content and reports every problem. Content that compiles is then ch
 ```console
 $ sandbox validate
 content is valid: 0 error(s), 0 warning(s)
-layers [base], 19 country, 8 modifier, 11 event, 1 recurring_action, 3 ai_profile; fingerprint a5810f186bb69f36a0b0421c34de4c7f0b71abc0955b3b982a48cc3dea78f277
+layers [base], 19 country, 8 modifier, 2 price_modifier, 11 event, 1 recurring_action, 6 good, 6 recipe, 3 stratum, 3 ai_profile; fingerprint 660a5834e547df8090015c987eaf9d7bb7ebf491f26a741d3ed50d9666b159bb
 ```
 
 Content errors exit `4` with `content.invalid`; so do the game's setup findings, which are reported as `setup.invalid` errors with the position of the definition. A layer that holds no content file (no `.json` or `.jsonc` besides its `layer.jsonc` manifest and no translation) is reported as a `layer.empty` warning: it changes nothing, which is nearly always a wrong path.
@@ -150,7 +152,7 @@ Re-runs a replay and verifies every recorded hash.
 
 ```console
 $ sandbox replay run.replay
-run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x4e9d966b6f03cd69
+run.replay: 730 tick(s) reproduced (730 hashes, 0 commands), final hash 0x0f85904ec0e9d106
 ```
 
 A replay holds every command of its run: `run --replay-out` of a game that bounds its command log and had records drop out of it exits `1` with `replay.log_incomplete` and writes no replay; the other files asked for are written. A replay file may hold at most `65536` content swaps (and as many embedded contents) and one tick hash for each tick of its run, and a save at most `1048576` queued events and `65536` issuer marks (one for each issuer whose commands were applied); more exits `5` with `save.invalid`, whether it is being written or read.
@@ -223,11 +225,11 @@ Reads the rows of a table. The state is chosen as for `inspect`.
 
 ```console
 $ sandbox query run.replay --tick 365 --table country --where 'country.treasury > 100 and country.ai' --select tag,treasury --order-by treasury:desc --limit 3
-run.replay: 3 of 16 row(s) of country at tick 365
+run.replay: 3 of 5 row(s) of country at tick 365
 row	tag	treasury
-1:0	6713953	774.4646
-0:0	6911073	728.1747
-2:0	6648688	613.0322
+2:0	6648688	352.2247
+1:0	6713953	303.9898
+4:0	7368556	221.8027
 ```
 
 `matched` counts every row that satisfies the condition, `returned` the rows listed. Each cell is `{ "kind": ..., "value": ... }`: `bool`, `unsigned` and `signed` carry JSON values; `fx` is its exact decimal text; `id` is `index:generation` (or `none`); `series` is the samples of a history ring. An unknown table or column is `query.rejected`.
@@ -238,7 +240,7 @@ What the engine counted while it simulated, summed over the systems into one row
 
 | Column | Meaning |
 |---|---|
-| `decisions` | Runs of a row of a row system (`SystemSpec::decide_each`), failed ones included; in the sandbox, the turns of the countries. Runs of other systems are not counted. |
+| `decisions` | Runs of a row of a row system (`SystemSpec::decide_each`), failed ones included; in the sandbox, the turns of the countries and the monthly run of each market. Runs of other systems are not counted. |
 | `commands` | Commands the systems asked for and queued; for the sandbox, the orders of the AI and the options the computer's countries choose in events (`engine.choose_option`). |
 | `rejected` | Commands of the systems that the check at a tick boundary refused, one tick after they were asked for. A command that was waiting in the loaded state a replay starts from counts here and not in `commands`, so `rejected` can exceed it early on. |
 | `truncated` | Row runs cut short, by the work budget **or** by a limit on commands or orders (the engine's ceiling per row, a game's limit of orders per turn). The two are not told apart: a value above zero does not say that the budget ran out. |
@@ -248,7 +250,7 @@ What the engine counted while it simulated, summed over the systems into one row
 $ sandbox query run.replay --table engine
 run.replay: 1 of 1 row(s) of engine at tick 730
 row	decisions	commands	rejected	truncated	row_errors
-0:0	617	204	0	0	0
+0:0	905	239	0	0	0
 ```
 
 ### `sandbox diff <FILE_A> <FILE_B>`
@@ -295,17 +297,18 @@ A balance is a column that changes only by a ledger posting (`#[balance]`). The 
 
 ```console
 $ sandbox explain run.replay --postings country:0:treasury
-country[0].treasury = 90 at tick 14
-2 entry(ies) in ticks 12..=13: received 20, paid 5 (coin)
-tick 12: +20 tax from farm[0].cash (effects `taxes`)
-tick 13: -5 upkeep to outside (effects `upkeep`)
+country[0].treasury = 158.0273 at tick 730
+3 entry(ies) in ticks 699..=729: received 0.9807, paid 20.2656 (gold)
+tick 699: -12 upkeep to cohort[1518].wealth, cohort[1519].wealth, cohort[1520].wealth (effects `economy`)
+tick 699: -8.2656 spending to market[2].cash, market[9].cash (effects `economy`)
+tick 702: +0.9807 tax from cohort[117].wealth, cohort[118].wealth, ..., 648 more (effects `market`)
 ```
 
 Exit codes: `state.needs_replay` for a save; `query.rejected` for a table, column or row that is not there, a column that is not a fixed-point number or a game without a ledger; `state.tick_out_of_range` when no tick has been played. A number column that is no balance is not refused: it succeeds with no entry and a `null` `unit`, which is also what a balance nothing moved gives, and the output cannot tell the two apart (the text output says so in a note).
 
 #### `--actor`: why an actor did that
 
-An actor is a row of the table a row system (`SystemSpec::decide_each`) runs over. `SLOT` alone is enough when the game has one such table; with several, name it (`TABLE=SLOT`). `--tick T` asks about the decisions **taken in** tick `T`; without it, about the last tick in which the actor decided. The replay is played to just past that tick (so that the orders, which run at the next tick boundary, have an outcome); `state` in the result describes where it stopped.
+An actor is a row of the table a row system (`SystemSpec::decide_each`) runs over. `SLOT` alone is enough when the game has one such table; with several, name it (`TABLE=SLOT`). The sandbox has two, `country` and `market`, so name it: `--actor 0` exits `2` with `usage.invalid_arguments`. `--tick T` asks about the decisions **taken in** tick `T`; without it, about the last tick in which the actor decided. The replay is played to just past that tick (so that the orders, which run at the next tick boundary, have an outcome); `state` in the result describes where it stopped.
 
 `explanation` has `table`, `row`, `actor` (the row's `index:generation`), `decided_tick`, `dropped` (records the ring of decisions pushed out) and `decisions`, one for each row system that ran the actor's row in that tick:
 
@@ -318,16 +321,16 @@ An actor is a row of the table a row system (`SystemSpec::decide_each`) runs ove
 A candidate has its `rank`, `name`, `target`, `score`, `verdict` (`chosen`, `ineligible`: its condition did not hold or its target is gone, `not_positive`, `backing_off` with `retry_at`, `outranked`, `declined` by the game, `over_budget`), the `features` it was offered with, the `weight` of its rule in percent, the `condition` and the score `tree` with every value (the score is the tree's value times the weight; a candidate whose rule was not worked out in the turn has none of the three, `weight` being `null`: one the profile has no rule for, one whose target is gone, and a goal kept with the score it had because the budget cut the offers short), the `orders` it asked for, and `knowledge`: the cells the rules read, each with its `value`, its `source` (`live`, `report`, `unknown`) and for a report its `age` in ticks. What the game's own code read to work out the features is not listed, only what the rules read.
 
 ```console
-$ sandbox explain run.replay --actor 0
+$ sandbox explain run.replay --actor country=0
 country 0:0 in tick 721: 1 decision(s)
 ai.strategy: acted (4 looked at, 4 scored)
   strategy turn
-    1. conquer on country 14:0: chosen, score 146.4 (weight 100%)
+    1. conquer on country 14:0: chosen, score 172.55 (weight 100%)
       score:
-        100 + (actor.army_strength - rival.army_strength) / 4 - sense.opinion / 5 = 146.4
+        100 + (actor.army_strength - rival.army_strength) / 4 - sense.opinion / 5 = 172.55
 ...
       knows country.army_strength[0] = 300 (live)
-      knows country.army_strength[14] = 100 (live)
+      knows country.army_strength[14] = 45 (live)
 ...
 $ sandbox explain run.replay --actor country=1 --tick 400
 error[state.no_decision]: row 1 of `country` made no decision in tick 400; it decided in tick(s) 245, 272, 275, 306, 336, 362, 367, 398
@@ -588,7 +591,7 @@ The server ends when its stdin does. A client therefore keeps stdin open until i
 | `validate_content` | `validate` | nothing |
 | `test_rules` | `test-rules` | nothing |
 | `run_simulation` | `run`, with `--save-out` (`save_out`, `.prvs`) and `--replay-out` (`replay_out`, `.prvr`) | new files of the work directory |
-| `inspect_state`, `query_state`, `explain_state` | `inspect`, `query`, `explain` | nothing |
+| `inspect_state`, `query_state`, `explain_state` | `inspect`, `query`, `explain` (`explain_state` takes `why` and `postings` too) | nothing |
 | `diff_states`, `verify_replay`, `bisect_replay` | `diff`, `replay`, `bisect` | nothing |
 | `lab_run`, `lab_report` | `lab run`, `lab report` | a directory of the work directory |
 | `lab_compare` | `lab compare` | nothing |
@@ -687,13 +690,15 @@ A dump builds at most `33554432` JSON values over everything it prints. A queued
 
 `schema output <COMMAND>` and `schema errors` work as in `sandbox`. `schema content`, `schema docs` and `schema rules` need a game and exit `2` with `usage.requires_game`; use `sandbox schema ...`.
 
+**The economy experiment:** `economy.jsonc` plays 200 seeds of 150 years and holds the economy to expectations on debt, population, how well the people are served, prices and the gold that enters or leaves the world. Its metrics fold one table each, and no table keeps what a market exported, so it does not measure trade.
+
 ## The windowed client
 
 `sandbox` is also the game's client. It starts only when run with no arguments or with a mode flag; the other client flags do not start it on their own (so `sandbox --save my.prvs` is a command line error, and `sandbox --play --save my.prvs` is correct).
 
 | Flag | Meaning |
 |---|---|
-| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` goes from the political to the development map, then to the news age map and back (from the debug map, to political), `F12` opens and closes the developer tools (closed at the start). |
+| (none), `--play` | The game in a window. Keys: `Space` pauses, `1` to `5` set the speed, `M` goes from the political to the development map, then to the news age map, the price map, the population map and back (from the debug map, to political), `F12` opens and closes the developer tools (closed at the start). |
 | `--smoke-offscreen [--frames N]` | `N` is at least `180` (default `240`); a smaller value is a command line error (exit `2`), because the script needs about 110 frames and its result would depend on the machine. The same frame loop without a window, driven by a script that selects a province, sends a tax command, reads the explanation tooltip, saves and loads, shows the debug map and the Turkish panels, swaps the content of the running game, follows an event chain to the player's choice, answers it, loads the save made before the swap and checks that the map and the UI were drawn. Needs a GPU adapter (a software one is enough). Exits `3` and prints `SKIPPED` when there is none and `PARVA_REQUIRE_GPU` is not set. |
 | `--bench` | The frame-time measurement, five runs one after the other, each in a window of its own. The frames are drawn into 1920 by 1080 physical pixels at interface scale 1 on every display (see below). The one `RESULT:` line at the end is the verdict: `PASS` (exit `0`), `FAIL` (`1`) or `INVALID` (`2`). |
 
@@ -708,6 +713,8 @@ When a choice comes up while the game runs, the game stops on that very day, at 
 Save writes the game as it stands. An order that waits for its day (a tax order, a choice, "Play as") is applied first, by running one day; the client's own order that says who plays at the start does not count.
 
 A window narrower than 1000 logical pixels shows the first three columns of the country table, so that the map stays in view between the panels. The client logs warnings and errors to stderr; that is the log its notifications refer to. The command line commands are not affected: with `--format json` they write nothing to stderr.
+
+**The economy.** Beside the country table the side panel has tabs for a market, the population and the budget. The market panel lists the price, supply and demand of each good; hovering a row of one of your own markets shows what the price is made of, the items of `explain --why`. The population panel lists the provinces of a country and, for your own, its strata. The budget panel lists the treasury, its income and its expenses. The price map colours land by the price of one good in its market (press the button again for the next good), the population map by the people of each province; both follow what your country knows.
 
 **What the player knows.** The province panel and the country table show what the country the player plays knows, not what is. A value of another country is as old as the news of it takes to reach the capital and is shown with its age; what is not known is `?`. The country table has a News column, and the news age map (button or `M`) colours every province by the age of the news of it. Orders about another country's province follow the owner the panel shows. The developer tools are not filtered, and neither are the political and development maps: the **development map shows the true development** of every province and the political map the true owners.
 

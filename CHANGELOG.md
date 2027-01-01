@@ -68,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Developer tools: a Knowledge tab (known against true values, with the age and the source of each) and an AI tab (an actor's goals, memory, recorded decisions, budgets, refused orders and replayed score trees), and two debug map paintings, "known differs" and "news age".
 - The `engine` table: the counters of the simulation (`decisions`, `commands`, `rejected`, `truncated`, `row_errors`) as one row, in `query --table engine` (replays) and in the metrics of laboratory experiments; the sandbox experiment `games/sandbox/lab/ai-behaviour.jsonc` on how the AI behaves. `truncated` does not tell a used up budget from a limit on commands or orders.
 - `games/stress`: optional loads `ai` and `knowledge` (`--with ai,knowledge`), in which every actor is played by `parva_ai` and reads the world as delayed news; `scripts/measure.sh` also measures the main point with them, their save and load, the full hash of the world and the sampling of a column. The stress content now holds `ai_profile` definitions, so its content fingerprint has changed.
+- `parva_rules`: `ModifierSet::total_in` and `total_stacked` return a modifier total without building its breakdown.
+- `parva_map::flow`: capacitated shipment allocation over a directed network (`allocate`).
+- `parva_sim::ledger` and `#[balance]` columns: a balance changes only by a posting, with an external account by unit and reason, monthly lines, a conservation invariant and a ring of postings in the causality log. New errors `LedgerError::ReasonClash` and `SimError::LedgerNameClash`.
+- `parva_econ` (layer 2): economic primitives (sharing out, recipes, baskets, population change, clearing, price steps with explanations, levies), one cargo feature per module.
+- `explain --why <TABLE:ROW:COLUMN>` (a save or a replay) shows what a value is made of, as the game explains it through `Game::derivation`; `explain --postings <TABLE:ROW:COLUMN>` (a replay) lists the entries of a balance for a month. The MCP tool `explain_state` takes `why` and `postings`. New error code `query.no_derivation`.
+- `games/stress`: optional `economy` load (markets, pops, workplaces, every transfer in the ledger) and a measurement point with it; each of its markets runs once a quarter.
 
 ### Changed
 
@@ -127,6 +133,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (sandbox)
 
+- The economy: markets, cohorts, workplaces and goods; the treasury is a ledger balance; upkeep and construction are paid to the people.
+- Sandbox markets run a quarterly cycle of work, production, consumption, pay, tax, demography, prices and trade.
+- New content kinds `good`, `recipe`, `stratum` and `price_modifier`.
+- Prices are explained item by item (`explain --why market_good:<row>:price`).
+- Cargo features `population`, `production`, `market`, `trade` (umbrella `economy`).
+- **Breaking:** recipe and stratum amounts are per million people; headless builds need `--features economy` (`--no-default-features` alone builds the game without the economy, and the golden test refuses to build without it).
+- **Breaking:** sandbox saves are save schema `5`. Saves of M1, M3a and M3b load; earlier replays no longer verify, and a save of M3b made with a mod is refused (`save.identity_mismatch`).
+- The sandbox AI invests in workplaces (`invest`, command `sandbox.invest`).
+- Breaking: `explain --actor` needs the table in the sandbox (`--actor country=<SLOT>`): the markets are a row system too (`market`), so a bare slot exits `2` (`usage.invalid_arguments`).
+- A country reads the markets its land lies in; the price of a distant market is news.
+- Sandbox balance: a market pays out all its money as wages; weaving is done in every province.
+- Lab experiment `economy`; scenario steps for markets, needs and trade.
+- Sandbox client: market, population and budget panels; price and population map modes; a price explains itself in a tooltip. The budget panel lists income and expenses; the population panel breaks the country down by stratum.
+- The golden hashes were renewed four times on the way (the data model, the market cycle, the AI and the balance). After the last, the world hashes at year 100 are `0x313060a0a4bb047d` (seed 1) and `0x49b91b1c4b9344ec` (seed 2).
+- The instruction count of the headless sandbox rose from 27,862,660,750 to 49,210,587,404 (+76.6%) with the economy; the baseline of `perf-gate` was renewed.
+- Known limit: the economy was balanced over 150 years. From about year 250 the gold no longer suffices for the population and the share of needs met collapses.
 - The reference game uses the rule framework: content events that chain and offer a choice, a recurring action, constructions that take months and leave a cooldown (`sandbox.build`), opinions between countries, a treasury history, modifier layers and keys (tax efficiency, construction speed), country templates, a namespaced test mod and rule tests. `sandbox.set_controller` hands a country to a player or back to the AI, with its open event choices; orders the AI gave before the handover are refused. The AI's commands and choices carry an issuer of their own (the country's issuer with the top bit set).
 - The sandbox map has regions, terrain and typed edges; armies follow the cheapest route and cannot cross a ridge.
 - A save of M1 is migrated on load (the `setup` table is dropped; M1's content and map fingerprints are accepted). A replay of M1 is refused (`save.identity_mismatch`): it was recorded on other content.

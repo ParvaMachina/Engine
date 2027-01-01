@@ -1,6 +1,6 @@
 # Extending the engine
 
-How to add a table, a system, a command, an observed column, an AI goal and profile, an event, a process, content, a save migration, interface, translations, map data and a CLI command. Every recipe points at working code in `games/sandbox`, the reference game; read it next to this page. Read [architecture.md](architecture.md) first for the vocabulary.
+How to add a table, a balance column, a system, a command, an observed column, an AI goal and profile, an event, a process, content, a good or a recipe, a save migration, interface, translations, map data and a CLI command, and how to turn a module of the economy off. Every recipe points at working code in `games/sandbox`, the reference game; read it next to this page. Read [architecture.md](architecture.md) first for the vocabulary.
 
 Two things hold for every recipe:
 
@@ -91,15 +91,66 @@ let changed = diff(&before, sim.world(), 1000);
 
 An unknown table or column is an error, not an empty result. The command line offers the same through [`query`, `diff` and `inspect`](cli.md#sandbox-query-file---table-name).
 
+## Add a balance column
+
+A **balance** is an amount that must never appear or vanish without a reason: money, a stock, a head count. Mark its `Fx` column, and the engine holds the game to it (see [architecture.md](architecture.md#balances-and-the-ledger)). The sandbox's balances are `country.treasury`, `market.cash`, `market_good.stock`, `cohort.size` and `cohort.wealth`.
+
+```rust
+use parva_sim::ledger::{self, Ledger, Party, Reason};
+
+/// A guild of a country.
+#[derive(Table)]
+#[table(name = "guild", id = GuildId, kind = Dynamic)]
+pub struct Guild {
+    /// The money the guild holds.
+    #[balance(unit = "gold")]
+    pub coffers: Fx,
+}
+```
+
+- `unit = "gold"` gives the whole column one unit; `unit_by = "good"` reads it, row by row, from the column `good` of the same row. A posting moves one unit between accounts of that unit; nothing is converted. A game can have only one `unit_by` column name whose values are content indices.
+- `overdraft` lets the balance go below zero; `lines` adds its postings up by reason for this month and the last.
+- The derive generates `get_coffers` and `coffers_cell(id)`, and **no** setter.
+
+Move an amount with a posting, in an effect or an event handler:
+
+```rust
+pub const DUES: Reason = Reason::new("dues");
+
+ledger::post_up_to(
+    ctx,
+    Party::Cell(CountryTable::treasury_cell(country)),
+    Party::Cell(GuildTable::coffers_cell(guild)),
+    Fx::from_int(5),
+    DUES,
+)?;
+```
+
+`post` refuses an amount an account without `overdraft` does not hold, `post_up_to` moves what is there, `post_batch` makes many legs together or none, and `Party::External` is the other world. A refused posting writes nothing. `ledger::apportion` splits an amount into parts that add up to it exactly.
+
+Then wire it up:
+
+1. **Declare the table in the ledger.** Every table with a balance is in the `Ledger` the game gives the builder, or the sums leave it out: add `.table::<GuildTable>()` to `books()` in `sim/econ/mod.rs` (`builder.add_ledger(econ::books())` in `sim/mod.rs`).
+2. **Create and save it** as [any table](#add-a-table).
+3. **Declare access.** A system or handler that posts names the tables of the balances and the two ledger tables: `ledger::access(Access::new().write::<CountryTable>().write::<GuildTable>())`.
+4. **Book the opening amounts.** Rows inserted with amounts before `books().open(world)` are booked by it, once, against the external account (the sandbox calls it in `sim/econ/setup.rs`). It refuses books that have an entry already, so a [migration](#change-the-saved-format) gives a new balance the value zero and the game posts what it should hold; anything else halts the first tick on `ledger.conservation`. `ledger::row_ref_columns` and the tables `ledger_external` and `ledger_line` are already declared for saves.
+
+Content cannot write a balance directly. The sandbox lets events change `country.treasury` and `province.population` by publishing an event of its own that posts the difference under the reason `event` (`sim/events.rs`).
+
+Check with: `cargo test -p sandbox`, then `sandbox explain <replay> --postings country:0:treasury`, which lists what came into and left a balance in a month, with the reason and the other side of every entry.
+
 ## Add a system
 
 A system runs on a schedule, declares which tables it reads and writes, and in its Decide phase only reads a snapshot and emits **effects**. Effects are applied later in a fixed order. In `sim/systems.rs`:
 
 ```rust
+/// Why a route pays: listed with every posting.
+pub const TOLL: Reason = Reason::new("toll");
+
 /// Monthly: routes earn their income.
 pub fn trade(ctx: &DecideCtx<'_>, out: &mut EffectSink) -> Result<(), SystemError> {
     let routes = ctx.table::<RouteTable>()?;
-    for id in routes.ids() {
+    for id in routes.ids_in(ctx.slice()) {
         out.emit(id.to_raw(), PayRoute { route: id });
     }
     Ok(())
@@ -115,9 +166,19 @@ impl Effect for PayRoute {
         // Re-read the live state: earlier effects of this tick may have changed it.
         let routes = ctx.table::<RouteTable>()?;
         let Some(route) = routes.get(self.route) else { return Ok(()) };
-        let income = route.volume;
-        let countries = ctx.table_mut::<CountryTable>()?;
-        // ... add `income` to the right country's treasury.
+        let (start, income) = (route.from, route.volume);
+        let Some(owner) = ctx.table::<ProvinceTable>()?.get_owner(start) else { return Ok(()) };
+        if owner.is_none() {
+            return Ok(());
+        }
+        // The treasury is a balance: the money is posted, here from the outside world.
+        ledger::post(
+            ctx,
+            Party::External,
+            Party::Cell(CountryTable::treasury_cell(owner)),
+            income,
+            TOLL,
+        )?;
         Ok(())
     }
 }
@@ -129,10 +190,17 @@ Register it in `assemble` (`sim/mod.rs`):
 .add_system(SystemSpec::decide(
     "trade",
     Schedule::monthly().staggered(),
-    Access::new().read::<RouteTable>().write::<CountryTable>(),
+    ledger::access(
+        Access::new()
+            .read::<RouteTable>()
+            .read::<ProvinceTable>()
+            .write::<CountryTable>(),
+    ),
     systems::trade,
 ))?
 ```
+
+`country.treasury` is a balance, which has no setter: the effect posts to it, and `ledger::access` declares the two ledger tables besides the table of the balance. See [Add a balance column](#add-a-balance-column).
 
 Rules of thumb:
 
@@ -253,7 +321,7 @@ A decide system sends a command with `out.command(issuer, command)` (see `sim/ai
 
 An actor, computer or player, does not read the world as it is. It reads **knowledge**: its own rows live, what it can see live, and everything else as news that is as old as the way takes. A column takes part in this when it is marked `#[observed]`. The engine then keeps its recent past once for all actors, in an ordinary table `<name>_frames`: one frame every 4 ticks, the last 32 of them (128 days). The frames are state, so they are hashed, saved and queried like any table. The API is in `parva_sim::knowledge` (`cargo doc -p parva_sim --open`).
 
-Only a `kind = Static` table can have observed columns. The sandbox observes six (`sim/tables.rs`); here is how `province.development` is wired, and another column or table is wired the same way.
+Only a `kind = Static` table can have observed columns. The sandbox observes eight (seven in `sim/tables.rs` and the price of a good in `sim/econ/tables.rs`); here is how `province.development` is wired, and another column or table is wired the same way.
 
 1. **Mark the column.** The derive adds the row, id and table types of the frames (`ProvinceFrameTable`) and a typed key per column (`ProvinceTable::DEVELOPMENT`, `ProvinceTable::BY_OWNER`).
 
@@ -269,19 +337,19 @@ Only a `kind = Static` table can have observed columns. The sandbox observes six
 5. **Declare access.** A system that reads knowledge declares the table and its frames: `.read::<ProvinceTable>().read::<ProvinceFrameTable>()`. A system that reads rules through `KnownData` must declare the frames tables of every observed table.
 6. **Migrate.** Adding an observed column changes the saved format of the frames table, so it takes a new save schema and a migration step. The example adds a new observed column, `province.harbour` (a new column also gets a value where the rows are made, in `sim/setup.rs`). Do these in order, in `sim/migration.rs` unless said otherwise:
 
-   - **Pin the step that is last today.** Every step writes `to:` a constant of its own, except the last, which writes `to: SAVE_SCHEMA` (today `m3b_to_ai`). Give the old number a constant and make that step end there. Without this, raising `SAVE_SCHEMA` turns it into a step from 3 to 5: the new step never runs, and saves older than the old schema no longer load.
+   - **Pin the step that is last today.** Every step writes `to:` a constant of its own, except the last, which writes `to: SAVE_SCHEMA` (today `m3b_to_m4a`, with `SAVE_SCHEMA` `5`). Give the old number a constant and make that step end there. Without this, raising `SAVE_SCHEMA` turns it into a step from 4 to 6: the new step never runs, and saves older than the old schema no longer load.
 
      ```rust
-     const AI_SAVE_SCHEMA: u32 = 4;
-     // in m3b_to_ai: `to: AI_SAVE_SCHEMA,` instead of `to: SAVE_SCHEMA,`
+     const M4A_SAVE_SCHEMA: u32 = 5;
+     // in m3b_to_m4a: `to: M4A_SAVE_SCHEMA,` instead of `to: SAVE_SCHEMA,`
      ```
 
-   - **Raise `SAVE_SCHEMA`** (to `5`) and write the new step from the old number to it. It drops `province_frames` and adds it again empty; the column of the table itself is added as usual:
+   - **Raise `SAVE_SCHEMA`** (to `6`) and write the new step from the old number to it. It drops `province_frames` and adds it again empty; the column of the table itself is added as usual:
 
      ```rust
      pub fn add_harbour() -> Result<MigrationStep, SaveError> {
          Ok(MigrationStep {
-             from: AI_SAVE_SCHEMA,
+             from: M4A_SAVE_SCHEMA,
              to: SAVE_SCHEMA,
              ops: vec![
                  MigrationOp::AddColumn {
@@ -322,7 +390,7 @@ let mine = view.owned_by(ProvinceTable::BY_OWNER, id)?;  // its own rows
 
 `KnownData` lets rule-language expressions read the same view. `TruthView::for_devtools()` is the one named way to the truth, for developer tools. The protection is against reading the truth by accident: a decide system also holds its context, which reads every table it declared, so keep what chooses and scores in functions that take the view alone.
 
-Check with: `cargo test -p sandbox`; `sandbox explain <replay> --actor 0` lists the cells the rules read with their source and age. A new observed column or table moves the golden hashes, because the frames are part of the world.
+Check with: `cargo test -p sandbox`; `sandbox explain <replay> --actor country=0` lists the cells the rules read with their source and age. A new observed column or table moves the golden hashes, because the frames are part of the world.
 
 ## Add an AI goal or profile
 
@@ -368,6 +436,8 @@ sandbox validate --content games/sandbox/content/base --content my_ai
 - Expressions read what the actor **knows**. In the sandbox `actor` is the country, `rival` the other country, `site` the province of a candidate and `sense.<name>` the numbers the game works out (`Sense` in `sim/ai.rs`). Those three scopes exist in profiles only; `validate` refuses them elsewhere.
 - `budget` lowers the ceilings of a turn and `backoff` sets how long a refused order waits.
 
+The sandbox's actions are `raise_tax`, `lower_tax`, `declare_war`, `march`, `return_home`, `build` and `invest`. `invest` (the command `sandbox.invest`) pays to give a workplace room for more workers; it is offered for one workplace of each good in each market the country has land in, and only by a build with the market. Its numbers are `sense.price` (the price of the good there as a multiple of its base price), `sense.shortage` (the share of what was asked for that was not on offer in the last turn) and `sense.investing` (investments under way).
+
 ### A goal
 
 A goal kind or an action is an entry of the game's `Vocabulary` (`sim/ai.rs`). Append it and give it a constant for its index:
@@ -403,7 +473,7 @@ A goal does nothing by itself. The operation turn (`Government`, the game's `Ope
 
 The steps that wire a game to the framework (tables, saves, the two row systems) are listed in the crate documentation (`cargo doc -p parva_ai --open`) and in `crates/parva_ai/tests/common`, a small game wired that way. Saves refer to goal kinds and actions by name, so adding and reordering them keeps older saves loadable.
 
-Check with: `sandbox validate`, rule tests of the profile (`content/rule_tests/ai_profiles.jsonc`), `sandbox explain <replay> --actor <SLOT>` for why an actor chose what it did, and `sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out <DIR>` for how the computer's countries behave over many seeds.
+Check with: `sandbox validate`, rule tests of the profile (`content/rule_tests/ai_profiles.jsonc`), `sandbox explain <replay> --actor country=<SLOT>` for why an actor chose what it did, and `sandbox lab run games/sandbox/lab/ai-behaviour.jsonc --out <DIR>` for how the computer's countries behave over many seeds.
 
 ## Add a resource
 
@@ -532,18 +602,18 @@ The same framework has named groups of rows (`group`) and the record of which co
 A kind is a Rust type; its JSON Schema is generated from it. In `sim/content.rs`:
 
 ```rust
-/// A trade good (kind `good`).
+/// A kind of trade route (kind `route_type`).
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct GoodDef {
+pub struct RouteTypeDef {
     /// Localisation key of the name.
     pub name: TextKey,
-    /// Base price.
+    /// Goods it carries per month.
     #[schemars(range(min = 1, max = 1000))]
-    pub price: i64,
+    pub capacity: i64,
 }
 
-pub const KIND_GOOD: &str = "good";
+pub const KIND_ROUTE_TYPE: &str = "route_type";
 ```
 
 Register it in `kinds()`:
@@ -552,20 +622,105 @@ Register it in `kinds()`:
 KindRegistry::new()
     .register::<CountryDef>(KIND_COUNTRY)?
     // ...
-    .register::<GoodDef>(KIND_GOOD)
+    .register::<RouteTypeDef>(KIND_ROUTE_TYPE)
 ```
 
 Use the field types of `parva_content::types` for values the pipeline must understand: references to other definitions, `ConditionExpr` and `NumberExpr` (rule-language expressions, compiled and type-checked at build time against the game's rule schema), `EffectList`, and `TextKey`. Plain `serde` and `schemars` attributes (`range`, `length`) become schema constraints and validation errors with codes such as `content.invalid_value`.
 
 Then:
 
-1. Add a file under `games/sandbox/content/base/` with `{ "definitions": [ { "kind": "good", "id": "grain", "data": { ... } } ] }`. JSONC: comments and trailing commas are allowed.
+1. Add a file under `games/sandbox/content/base/` with `{ "definitions": [ { "kind": "route_type", "id": "road", "data": { ... } } ] }`. JSONC: comments and trailing commas are allowed.
 2. Make the runtime read it: compile the definitions into the `Runtime` that systems consult (`content::register`, `runtime_of`), because systems are plain function pointers and cannot capture content.
 3. Keep `deny_unknown_fields`, so a typo in a content file is an error with a `file:line:column` and not a silent no-op.
 
 Check with: `sandbox validate` (the new kind appears in the summary line), `sandbox schema content --format json` (the new schema is there, generated from the type), and a mod layer that `patch`es a definition (`games/sandbox/content/mods/test_mod` is the example): `sandbox validate --content <base> --content <mod>`.
 
 Mods change the content fingerprint, which is written into saves and replays; a replay recorded with one set of layers refuses to run with another unless you pass `--ignore-identity`.
+
+## Add a good or a recipe
+
+Goods, recipes and strata are content, so a mod adds to the economy without any code. The base definitions are `content/base/goods.jsonc`, `recipes.jsonc` and `strata.jsonc`. This layer adds salt, the recipe that makes it, and makes the burghers ask for it:
+
+```jsonc
+// salt/layer.jsonc
+{ "namespace": "salt_mod" }
+```
+
+```jsonc
+// salt/salt.jsonc
+{
+  "definitions": [
+    { "kind": "good", "id": "salt",
+      "data": { "name": "good.salt.name", "base_price_permille": 500, "opening_stock": 20 } },
+    { "kind": "recipe", "id": "salt_pan",
+      "data": {
+        "name": "recipe.salt_pan.name",
+        "outputs": [{ "good": "salt_mod:salt", "amount_permille": 1000 }],
+        "placement": "rotating",
+        "posts_permille_per_development": 3000000,
+      } },
+    { "op": "patch", "kind": "stratum", "id": "burghers",
+      "patch": { "needs": [
+        { "good": "grain", "amount_permille": 1000 },
+        { "good": "cloth", "amount_permille": 400 },
+        { "good": "wine", "amount_permille": 500 },
+        { "good": "salt_mod:salt", "amount_permille": 100 },
+      ] } },
+  ],
+}
+```
+
+```text
+# salt/l10n/en/content.ftl
+good-salt-name = Salt
+recipe-salt_pan-name = Salt pan
+```
+
+```bash
+sandbox validate --content games/sandbox/content/base --content salt
+sandbox run --headless --years 1 --content games/sandbox/content/base --content salt
+```
+
+- The `patch` gives the whole `needs` list: it replaces the old one.
+- **Amounts are per million people a month**, in thousandths of a unit: what a million workers use and make (`recipe`), what a million people ask for (`stratum`). A good's `base_price_permille` is thousandths of gold per unit, and `opening_stock` is in units.
+- A recipe takes `inputs` (at most 8) and `outputs` (1 to 8); the first output is the good the recipe counts for when the AI weighs an investment. `placement` is `every_province` or `rotating` (the rotating recipes take turns over the provinces of a market). `posts_permille_per_development` is the room for workers a province has per point of development.
+- The `share_permille` of all strata add up to `1000`. The content may define at most 64 goods, 32 recipes and 8 strata.
+- Where a price heads is the business of `price_modifier` definitions (`content/base/modifiers.jsonc`): they apply to every good, and may read `market_good.supply`, `.demand`, `.traded`, `.good` and `.market`.
+- A new game builds the cohorts and workplaces from these definitions. A save that already has the economy and is loaded with a new good gets its rows in every market with nothing in stock, but no workplace of a new recipe and no cohort of a new stratum: those are made only when the economy is first filled.
+
+Check with: `sandbox validate`, then `sandbox query <save> --table market_good --where "market_good.good == 6"` on a save of the run (`--save-out`): a good is its content index, and salt comes after the six of the base game.
+
+## Turn an economy module off
+
+The sandbox's economy is four cargo features of the game, all on by default (`economy` names them together):
+
+| Feature | Needs | Without it |
+|---|---|---|
+| `population` | | no births, deaths or moves |
+| `production` | | nobody works and nothing is made; `market` and `trade` are off too |
+| `market` | `production` | nothing is bought or paid, prices stand, taxes are those of development again; `trade` is off too |
+| `trade` | `market` | nothing moves between markets |
+
+A build leaves a module out by not naming it. `--no-default-features` alone is the build **without any of them** (and without the client); the headless game is `--no-default-features --features economy`:
+
+```bash
+cargo run -p sandbox --no-default-features --features economy -- run --headless --years 1
+cargo run -p sandbox --no-default-features --features sim,population,production -- run --headless --years 1
+```
+
+A build that leaves a module out adds a marker table to its world (`without_market`, ...), so a build with the module refuses its saves (`save.invalid`), and the other way round. The golden hashes are those of the whole economy: `cargo test -p sandbox --no-default-features --test golden` is an error that says the target requires `economy`.
+
+A game of your own takes the primitives it uses: the workspace dependency on `parva_econ` has `default-features = false`, so name the modules (`parva_econ = { workspace = true, features = ["recipe"] }`). To make a module optional as the sandbox does, declare a feature that enables it (`games/sandbox/Cargo.toml`), keep the `#[cfg]` switches in one module (`sim/econ/mod.rs`) with an empty stand-in for the stage that is off, and register a marker table for its absence. The `features` CI job runs each combination.
+
+## Explain a value
+
+`explain --cell` says what wrote a cell. To say what a number is **made of**, implement `Game::derivation(snapshot, table, column, row)` and return an `ExplainNode` tree whose root is the value of the cell, worked out again from the tables and resources of the snapshot. Read only what keeps its value between the tick that wrote the cell and the tick asked about. The sandbox keeps `price_before`, `supply` and `demand` in `market_good` for this and answers for `price` (`sim/econ/explain.rs`):
+
+```bash
+sandbox explain <save or replay> --why market_good:0:price
+```
+
+A cell the game returns `None` for is `query.no_derivation`.
 
 ## Change the saved format
 
@@ -753,7 +908,7 @@ A scenario is a JSON file in `games/sandbox/tests/scenarios/`: a seed, content l
   "players": ["ita"],
   "steps": [
     { "do": "run", "days": 1 },
-    { "do": "expect_country", "country": "ita", "values": { "treasury": "208.07" } },
+    { "do": "expect_country", "country": "ita", "values": { "treasury": "131.1" } },
     { "do": "build", "country": "ita", "province": "fra_paris", "refused": "command.not_your_province" },
     { "do": "build", "country": "ita", "province": "ita_genova" }
   ]
@@ -764,7 +919,12 @@ A scenario is a JSON file in `games/sandbox/tests/scenarios/`: a seed, content l
 |---|---|
 | `description`, `seed` | what it shows; the world seed |
 | `content` | layers, base first, relative to `games/sandbox` (default: the base game) |
+| `setup` | changes of the world before the first tick, which no command can make: objects named by `do` (default: none) |
 | `players` | country tags handed to a player before the first step |
 | `steps` | objects named by `do`, in order |
 
-The steps are `run` (`days`), `set_tax_rate` (`country`, `rate`), `build` (`country`, `province`), `declare_war` (`country`, `target`), `move_army` (`country`, `army`, `province`), `choose` (`country`, `option`), `expect_country` (`country`, `values`), `expect_province` (`province`, `values`), `expect_army` (`country`, `army`, `values`), `expect_event` (`country`, `event`, `times`, optional `option`) and `expect_choices` (`country`, `waiting`). An order is given by its own country unless `by` names another; `refused` is the denial key it must be refused with. `army` and `option` are numbers counted from 0, not ids. An expected value is written as it prints (`"0.3"`, `true`, `12`) or as a range (`{ "at_least": "90", "at_most": "100" }`). Run them with `cargo test -p sandbox --test scenarios`. A change of the HUD or map also changes the [reference pictures](../CONTRIBUTING.md#changing-the-interface).
+The steps are `run` (`days`), `set_tax_rate` (`country`, `rate`), `build` (`country`, `province`), `declare_war` (`country`, `target`), `move_army` (`country`, `army`, `province`), `choose` (`country`, `option`), `expect_country` (`country`, `values`), `expect_province` (`province`, `values`), `expect_army` (`country`, `army`, `values`), `expect_event` (`country`, `event`, `times`, optional `option`), `expect_choices` (`country`, `waiting`), `expect_market_good` (`market`, `good`, `values`), `expect_shortage` (`market`, `good`), `expect_needs` (`country`, `met`) and `expect_trade` (`markets`, `traded`). An order is given by its own country unless `by` names another; `refused` is the denial key it must be refused with. `army` and `option` are numbers counted from 0, not ids. An expected value is written as it prints (`"0.3"`, `true`, `12`) or as a range (`{ "at_least": "90", "at_most": "100" }`).
+
+A `market` is named by its row (the order of the map's regions) and a `good` by its content id. `expect_market_good` reads `price`, `stock`, `supply`, `demand` and `traded`. `expect_shortage` checks that the explanation of the price adds up to it and lists a shortage that raises it. `expect_needs` expects the share of their needs met by the people of a country, weighted by head count. `expect_trade` says whether goods went from one of the two `markets` to the other since the last such step, or since the start. The two `setup` changes are `idle_workplaces` (`market`, `good`: the workplaces of the market that make the good lose their room for workers) and `give_market` (`market`, `country`: every province of the market goes to the country, so that a war can close its passages). The market steps need the economy features, which are on by default. `grain_shortage.json` and `trade_block.json` are examples.
+
+Run them with `cargo test -p sandbox --test scenarios`. A change of the HUD or map also changes the [reference pictures](../CONTRIBUTING.md#changing-the-interface).
