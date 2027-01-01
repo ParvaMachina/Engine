@@ -139,6 +139,21 @@ pub const PROCESS_BUILD: u32 = 1;
 /// The cooldown key of a province that was just developed.
 pub const COOLDOWN_BUILD: u32 = 1;
 
+/// Gold an investment in a workplace costs.
+pub const INVEST_COST: Fx = Fx::from_int(40);
+/// Room for workers an investment adds to a workplace per point of development
+/// of its province, in thousands.
+pub const INVEST_POSTS_PER_DEVELOPMENT: Fx = Fx::from_int(1_500);
+/// Room for workers per point of development of its province past which a
+/// workplace takes no more investment, in thousands.
+pub const MAX_POSTS_PER_DEVELOPMENT: Fx = Fx::from_int(18_000);
+/// Days after an investment before the workplace takes another.
+pub const INVEST_COOLDOWN_DAYS: u64 = 730;
+/// The `kind` of an investment in the `process` table.
+pub const PROCESS_INVEST: u32 = 2;
+/// The cooldown key of a workplace that was just invested in.
+pub const COOLDOWN_INVEST: u32 = 2;
+
 /// The best opinion a country can have of another.
 pub const MAX_OPINION: Fx = Fx::from_int(100);
 /// The worst opinion a country can have of another.
@@ -306,6 +321,7 @@ fn configure(content: &ContentDb, seed: u64) -> Result<SimBuilder, BoxError> {
         .register_command::<commands::MoveArmy>()?
         .register_command::<commands::DeclareWar>()?
         .register_command::<commands::Build>()?
+        .register_command::<commands::Invest>()?
         .register_command::<commands::SetController>()?;
     for invariant in systems::invariants() {
         builder.add_invariant(invariant)?;
@@ -408,7 +424,9 @@ fn ai_access() -> Access {
             .read::<ProvinceFrameTable>()
             .read::<CountryFrameTable>()
             .read::<MarketGoodTable>()
-            .read::<MarketGoodFrameTable>(),
+            .read::<MarketGoodFrameTable>()
+            .read::<WorkplaceTable>()
+            .resource::<MarketMap>(),
     )
 }
 

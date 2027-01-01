@@ -224,6 +224,8 @@ pub struct Economy {
     pub strata: usize,
     /// How many recipes there are.
     pub recipes_count: usize,
+    /// The good each recipe is run for, its first output, by content index.
+    pub outputs: Vec<u32>,
     /// The recipes, by content index.
     #[cfg(feature = "production")]
     pub recipes: Vec<parva_econ::recipe::Recipe>,
@@ -254,6 +256,12 @@ impl Economy {
             base_prices: definitions.goods().iter().map(|good| good.price).collect(),
             strata: definitions.strata().len(),
             recipes_count: definitions.recipes().len(),
+            outputs: definitions
+                .recipes()
+                .iter()
+                // The content schema holds a recipe to one output at least.
+                .map(|recipe| recipe.outputs.first().map_or(u32::MAX, |&(good, _)| good))
+                .collect(),
             #[cfg(feature = "production")]
             recipes: definitions
                 .recipes()

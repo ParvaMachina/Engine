@@ -46,8 +46,8 @@ const RESUMED_HASH: u64 = 0x07ce_738c_618e_f1c4;
 /// system keys of M3b (`0xc98f_a750_a12c_db96` before), with its AI
 /// (`0xb65b_ae0b_58bf_9ab9` before) and with the economy of M4a
 /// (`0x47ed_c10b_3e3e_ad92` before its tables, `0xc0c7_6568_985c_543e` before
-/// its cycle).
-const CONTINUED_HASH: u64 = 0xe453_83c4_8574_ca3e;
+/// its cycle, `0xe453_83c4_8574_ca3e` before the AI invested).
+const CONTINUED_HASH: u64 = 0x29c4_6500_00b8_fcca;
 /// The stable hash of the ids and keys of the provinces of M1's map.
 const M1_PROVINCE_KEYS_HASH: u64 = 0x9280_7d17_4785_611e;
 

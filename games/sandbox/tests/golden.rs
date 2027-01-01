@@ -63,6 +63,12 @@
 //! changed with the price modifiers. That moved every value below, on purpose.
 //! The values until then, after a hundred years: seed 1
 //! `0xd6cf_cbf4_f287_75ec`, seed 2 `0x065d_97d4_83e1_db99`.
+//!
+//! **M4a, phase 11:** the AI knows its markets (ADR-031) and invests in their
+//! workplaces (`invest`, `sandbox.invest`), and its tax thresholds follow the
+//! scale of the taxes on what is earned. That moved every value below, on
+//! purpose. The values until then, after a hundred years: seed 1
+//! `0xb569_d5b0_084f_4e96`, seed 2 `0xa043_395d_2400_3397`.
 
 mod common;
 
@@ -72,26 +78,26 @@ use common::*;
 
 /// The world hash after a hundred years from seed 1: `sandbox run --headless
 /// --years 100 --seed 1`.
-const GOLDEN_SEED_1: u64 = 0xb569_d5b0_084f_4e96;
+const GOLDEN_SEED_1: u64 = 0x2bb2_600d_d33e_d2de;
 
 /// The same century from seed 2.
-const GOLDEN_SEED_2: u64 = 0xa043_395d_2400_3397;
+const GOLDEN_SEED_2: u64 = 0x2a21_adf9_06a6_ffc2;
 
 /// `(years run, hash after the last tick of the last of them)` of seed 1, so a
 /// divergence can be placed in time before it is bisected.
 const CHECKPOINTS_SEED_1: [(i32, u64); 4] = [
-    (1, 0x9084_5d77_6e3a_e54c),
-    (10, 0xbaad_e42b_f889_1f59),
-    (50, 0xb15b_44af_fcf1_facc),
-    (100, 0xb569_d5b0_084f_4e96),
+    (1, 0x1a86_840a_1952_9931),
+    (10, 0xdd32_ff0c_cbdc_9c35),
+    (50, 0xc7dd_ad1f_6950_0c20),
+    (100, 0x2bb2_600d_d33e_d2de),
 ];
 
 /// The hashes of seed 2 at the same moments.
 const CHECKPOINTS_SEED_2: [(i32, u64); 4] = [
-    (1, 0x1f38_29a0_cc9a_68ad),
-    (10, 0x7695_d392_b6b7_7ca9),
-    (50, 0x3d45_813c_e3a5_bc86),
-    (100, 0xa043_395d_2400_3397),
+    (1, 0x70fa_15d5_65ba_cc67),
+    (10, 0x9f4e_8e0e_db87_85d1),
+    (50, 0xa188_f8d5_3857_a0d8),
+    (100, 0x2a21_adf9_06a6_ffc2),
 ];
 
 fn century(seed: u64) -> parva_sim::Sim {

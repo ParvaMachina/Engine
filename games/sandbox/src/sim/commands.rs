@@ -8,6 +8,8 @@
 //!   scheduled event;
 //! - [`Build`]: a country pays the people of one of its provinces to develop it,
 //!   which takes months (see [`super::construction`]);
+//! - [`Invest`]: the same for one of the workplaces of a province, to give it
+//!   room for more workers;
 //! - [`SetController`]: a country is handed to a player, or back to the AI.
 //!
 //! An applied command tells the AI so ([`parva_ai::confirm`]): an order the AI
@@ -36,11 +38,13 @@ use parva_sim::{
     TableAccessError, TaggedRow,
 };
 
-use super::ai::{BUILD, DECLARE_WAR, LOWER_TAX, MARCH, RAISE_TAX, RETURN_HOME};
-use super::construction::{province_ref, under_way, work_per_day};
+use super::ai::{BUILD, DECLARE_WAR, INVEST, LOWER_TAX, MARCH, RAISE_TAX, RETURN_HOME};
+use super::construction::{
+    grown_capacity, investment_under_way, province_ref, under_way, work_per_day,
+};
 use super::content::Runtime;
 use super::diplomacy::shift_opinion;
-use super::econ::tables::CohortTable;
+use super::econ::tables::{CohortTable, WorkplaceId, WorkplaceTable};
 use super::econ::{CONSTRUCTION, pay_wages};
 use super::events::{EVENT_PEACE, encode_peace};
 use super::map::{Hop, MapRoutes};
@@ -50,9 +54,10 @@ use super::tables::{
 };
 use super::view::View;
 use super::{
-    BUILD_COST, BUILD_DEVELOPMENT_GAIN, BUILD_WORK, COOLDOWN_BUILD, DECLARATION_OPINION_AGGRESSOR,
-    DECLARATION_OPINION_TARGET, KIND_LAND, MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE,
-    PROCESS_BUILD, WAR_DECLARATION_STABILITY_COST, WAR_MIN_DAYS, WAR_SPREAD_DAYS,
+    BUILD_COST, BUILD_DEVELOPMENT_GAIN, BUILD_WORK, COOLDOWN_BUILD, COOLDOWN_INVEST,
+    DECLARATION_OPINION_AGGRESSOR, DECLARATION_OPINION_TARGET, INVEST_COST, KIND_LAND,
+    MAX_DEVELOPMENT, MAX_STABILITY, MAX_TAX_RATE, PROCESS_BUILD, PROCESS_INVEST,
+    WAR_DECLARATION_STABILITY_COST, WAR_MIN_DAYS, WAR_SPREAD_DAYS,
 };
 
 /// Random-stream purpose of the length of a war.
@@ -105,6 +110,8 @@ const COUNTRY_ROW: FieldKind = FieldKind::RowRaw(RowTable::Fixed("country"));
 const PROVINCE_ROW: FieldKind = FieldKind::RowRaw(RowTable::Fixed("province"));
 /// A row of the payload that is an army.
 const ARMY_ROW: FieldKind = FieldKind::RowRaw(RowTable::Fixed("army"));
+/// A row of the payload that is a workplace.
+const WORKPLACE_ROW: FieldKind = FieldKind::RowRaw(RowTable::Fixed("workplace"));
 
 /// Whether `issuer` may give orders for `country`: the country's own issuer
 /// always, the AI's only while the AI plays it, so an order the AI gave before a
@@ -604,6 +611,144 @@ impl Command for Build {
     fn decode(input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
         Ok(Build {
             province: id_from_raw(input.read_u64()?),
+        })
+    }
+
+    fn validate(&self, view: &Snapshot, issuer: Issuer) -> Result<(), Denial> {
+        self.check(view, issuer)
+    }
+
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), Denial> {
+        let issuer = ctx.issuer().ok_or_else(|| denied("command.no_issuer"))?;
+        self.execute(ctx, issuer)
+    }
+}
+
+// --- Invest ---------------------------------------------------------------------
+
+fn cannot_invest(error: String) -> Denial {
+    denied("invest.cannot_start").with_param("error", DenialValue::Text(error))
+}
+
+/// The owner of the province a workplace stands in pays to give it room for
+/// more workers. The work takes months and goes on at the owner's construction
+/// speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invest {
+    /// The workplace to grow.
+    pub workplace: WorkplaceId,
+}
+
+impl Act for Invest {
+    fn check<V: View + Resources + ?Sized>(&self, view: &V, issuer: Issuer) -> Result<(), Denial> {
+        let workplaces = view.table::<WorkplaceTable>().map_err(table_denial)?;
+        let Some(workplace) = workplaces.get(self.workplace) else {
+            return Err(denied("invest.unknown_workplace"));
+        };
+        let provinces = view.table::<ProvinceTable>().map_err(table_denial)?;
+        let Some(owner) = provinces
+            .get_owner(workplace.province)
+            .filter(|owner| !owner.is_none())
+        else {
+            return Err(denied("invest.unowned"));
+        };
+        let countries = view.table::<CountryTable>().map_err(table_denial)?;
+        if !may_order(countries, issuer, owner) {
+            return Err(denied("command.not_your_province"));
+        }
+        if countries
+            .get_treasury(owner)
+            .is_none_or(|gold| gold < INVEST_COST)
+        {
+            return Err(denied("invest.no_funds").with_param("cost", DenialValue::Fx(INVEST_COST)));
+        }
+        if provinces
+            .get_development(workplace.province)
+            .and_then(|development| grown_capacity(workplace.capacity, development))
+            .is_none()
+        {
+            return Err(denied("invest.fully_grown"));
+        }
+        let processes = view.table::<ProcessTable>().map_err(table_denial)?;
+        if investment_under_way(processes, self.workplace).is_some() {
+            return Err(denied("invest.already_investing"));
+        }
+        let cooldowns = view.table::<CooldownTable>().map_err(table_denial)?;
+        if let Some(ready) = cooldowns
+            .ready_at(TaggedRow::of(self.workplace), COOLDOWN_INVEST)
+            .filter(|ready| *ready > view.now())
+        {
+            return Err(denied("invest.cooldown").with_param(
+                "until",
+                DenialValue::Int(i64::try_from(ready).unwrap_or(i64::MAX)),
+            ));
+        }
+        // As for a construction: a negative pace must be a refusal here.
+        if build_rate(view, owner)? < Fx::ZERO {
+            return Err(cannot_invest(
+                "a process rate cannot be negative".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn execute(&self, ctx: &mut ApplyCtx<'_>, issuer: Issuer) -> Result<(), Denial> {
+        self.check(&*ctx, issuer)?;
+        let Some(province) = ctx
+            .table::<WorkplaceTable>()
+            .map_err(table_denial)?
+            .get_province(self.workplace)
+        else {
+            return Err(denied("invest.unknown_workplace"));
+        };
+        let Some(owner) = ctx
+            .table::<ProvinceTable>()
+            .map_err(table_denial)?
+            .get_owner(province)
+        else {
+            return Err(denied("invest.unowned"));
+        };
+        let rate = build_rate(&*ctx, owner)?;
+        // The process goes first, and the wages after it cannot fail, as for a
+        // construction.
+        ctx.start_process(ProcessSpec::new(
+            TaggedRow::of(self.workplace),
+            PROCESS_INVEST,
+            BUILD_WORK,
+            rate,
+        ))
+        .map_err(|error| cannot_invest(error.to_string()))?;
+        let provinces = ctx.table::<ProvinceTable>().map_err(table_denial)?;
+        let mut wages = Batch::new();
+        pay_wages(
+            &mut wages,
+            ctx.table::<CohortTable>().map_err(table_denial)?,
+            province,
+            provinces.by_owner(owner),
+            CountryTable::treasury_cell(owner),
+            INVEST_COST,
+            CONSTRUCTION,
+        )
+        .map_err(|error| cannot_invest(error.to_string()))?;
+        ledger::post_batch(ctx, &wages).map_err(|error| cannot_invest(error.to_string()))?;
+        let target = Some(TaggedRow::of(province));
+        confirm_order(ctx, owner, &[INVEST], target)
+    }
+}
+
+impl Command for Invest {
+    const KIND: &'static str = "sandbox.invest";
+    const PAYLOAD: PayloadSchema =
+        PayloadSchema::Declared(PayloadLayout::from_static(&[WORKPLACE_ROW]));
+    const APPLY_NEVER_REFUSES: bool = true;
+
+    fn encode(&self, out: &mut CanonWriter<Vec<u8>>) {
+        out.write_u64(self.workplace.to_raw());
+    }
+
+    fn decode(input: &mut ByteReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Invest {
+            workplace: id_from_raw(input.read_u64()?),
         })
     }
 

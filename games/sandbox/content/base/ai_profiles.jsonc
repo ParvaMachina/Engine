@@ -8,9 +8,16 @@
 // `rival` the other country and `site` the province of a candidate, and `sense`
 // the numbers the game works out for it (see `src/sim/ai.rs`).
 //
+// `invest` is offered for a workplace of each good in each market the country has
+// land in: `sense.price` is the price of the good there as a multiple of its base
+// price, `sense.shortage` the share of the demand that was not on offer, and
+// `sense.investing` the investments already under way.
+//
 // What tells the three apart is how often they go to war (`sense.roll` of
 // `0..=99`), how much stronger they want to be first, how much money they want
-// in hand and how high they tax.
+// in hand, how high they tax and what they invest in: `balanced` weighs both the
+// shortage and the price, `expansionist` only feeds a severe shortage, and
+// `builder` invests often, in whatever sells dearest.
 {
   "definitions": [
     {
@@ -28,7 +35,7 @@
             "score": "1 + sense.step * 100",
           },
           "lower_tax": {
-            "when": "(actor.stability < 30 or actor.treasury > 400) and sense.step <= 0.02 and sense.rate >= 0.05",
+            "when": "(actor.stability < 30 or actor.treasury > 250) and sense.step <= 0.02 and sense.rate >= 0.05",
             "score": "1 + sense.step * 100",
           },
           "declare_war": {
@@ -40,6 +47,10 @@
           "build": {
             "when": "not actor.at_war and actor.treasury >= 150 and sense.building < 1 and sense.roll < 17",
             "score": "16 - site.development",
+          },
+          "invest": {
+            "when": "not actor.at_war and actor.treasury >= 80 and sense.investing < 1 and sense.roll < 35 and (sense.shortage > 0 or sense.price > 0.9)",
+            "score": "sense.shortage * 10 + sense.price",
           },
         },
       },
@@ -59,7 +70,7 @@
             "score": "1 + sense.step * 100",
           },
           "lower_tax": {
-            "when": "(actor.stability < 30 or actor.treasury > 600) and sense.step <= 0.02 and sense.rate >= 0.05",
+            "when": "(actor.stability < 30 or actor.treasury > 400) and sense.step <= 0.02 and sense.rate >= 0.05",
             "score": "1 + sense.step * 100",
           },
           "declare_war": {
@@ -71,6 +82,10 @@
           "build": {
             "when": "not actor.at_war and actor.treasury >= 200 and sense.building < 1 and sense.roll < 10",
             "score": "16 - site.development",
+          },
+          "invest": {
+            "when": "not actor.at_war and actor.treasury >= 100 and sense.investing < 1 and sense.roll < 25 and sense.shortage > 0.05",
+            "score": "sense.shortage",
           },
         },
       },
@@ -91,7 +106,7 @@
             "score": "1 + sense.step * 100",
           },
           "lower_tax": {
-            "when": "(actor.stability < 40 or actor.treasury > 400) and sense.step <= 0.02 and sense.rate >= 0.05",
+            "when": "(actor.stability < 40 or actor.treasury > 250) and sense.step <= 0.02 and sense.rate >= 0.05",
             "score": "1 + sense.step * 100",
           },
           "declare_war": {
@@ -103,6 +118,10 @@
           "build": {
             "when": "not actor.at_war and actor.treasury >= 100 and sense.building < 2 and sense.roll < 35",
             "score": "16 - site.development",
+          },
+          "invest": {
+            "when": "actor.treasury >= 60 and sense.investing < 2 and sense.roll < 55 and sense.price > 0.8",
+            "score": "sense.price",
           },
         },
       },

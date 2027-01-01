@@ -1,9 +1,9 @@
 //! The AI (ADR-032): a century without a failure, characters that differ, what
-//! it knows and why it decided, and the tables it keeps.
+//! it knows and why it decided, where it invests, and the tables it keeps.
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,19 +15,29 @@ use parva_cli::{BoxError, ContentLayer, Game, SimStart};
 use parva_content::{ContentCompiler, ContentDb};
 use parva_det::{Fx, RngStream};
 use parva_save::{Expect, Limits, SaveIdentity, SaveOptions, TableRegistry, encode_sim, load_save};
+use parva_sim::ledger;
 use parva_sim::{
-    Access, AiRecord, ApplyCtx, CommandOutcome, CommandSource, ContentSwap, CooldownTable,
-    FRAME_INTERVAL, KnowledgePolicy, Observer, PlayerView, ProcessTable, Resource, RowId, Schedule,
-    Sim, Snapshot, SystemError, SystemSpec,
+    Access, AiRecord, ApplyCtx, ByteReader, Command, CommandOutcome, CommandSource, ContentSwap,
+    CooldownTable, FRAME_INTERVAL, KnowledgePolicy, Observer, PlayerView, ProcessTable, Resource,
+    RowId, Schedule, Sim, Snapshot, Source, SystemError, SystemSpec,
 };
 use sandbox::SandboxGame;
-use sandbox::sim::assemble;
+use sandbox::sim::commands::{Invest, SetController, id_from_raw, issuer_of};
+use sandbox::sim::construction::{finished_capacity, grown_capacity, investment_under_way};
+use sandbox::sim::econ::CONSTRUCTION;
+use sandbox::sim::econ::markets::MarketMap;
+use sandbox::sim::econ::tables::{
+    CohortTable, MarketGoodId, MarketGoodTable, MarketId, WorkplaceId, WorkplaceTable,
+};
 use sandbox::sim::knowledge::{Books, CountryKnowledge};
 use sandbox::sim::map::{MapRoutes, borders};
 use sandbox::sim::setup::pack_tag;
 use sandbox::sim::tables::{
     ArmyId, ArmyTable, CountryFrameTable, CountryId, CountryTable, OpinionTable,
     ProvinceFrameTable, ProvinceId, ProvinceTable,
+};
+use sandbox::sim::{
+    INVEST_COST, INVEST_POSTS_PER_DEVELOPMENT, MAX_POSTS_PER_DEVELOPMENT, assemble,
 };
 use serde_json::Value;
 
@@ -91,6 +101,8 @@ fn a_century_of_the_ai_runs_in_strict_mode_without_a_failure() {
         "sandbox.declare_war",
         "sandbox.move_army",
         "sandbox.build",
+        #[cfg(feature = "market")]
+        "sandbox.invest",
     ] {
         assert!(kinds.contains(&kind), "the AI sent no `{kind}`");
     }
@@ -264,6 +276,8 @@ enum Deed {
     Post(ArmyId, ProvinceId),
     /// The army is on its way from where it is to the province.
     SetOut(ArmyId, ProvinceId),
+    /// The province is developed to this much.
+    Develop(ProvinceId, Fx),
 }
 
 /// Deeds, each done in its tick.
@@ -304,6 +318,10 @@ fn meddle(ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
                 armies.set_next_stop(army, province);
                 armies.set_destination(army, province);
                 armies.set_leg_days(army, 30);
+            }
+            Deed::Develop(province, level) => {
+                ctx.table_mut::<ProvinceTable>()?
+                    .set_development(province, level);
             }
         }
     }
@@ -1151,4 +1169,514 @@ fn validate_accepts_effects_and_triggers_that_name_actor_only() {
     let mut sim = new_sim(&db, SEED);
     sim.set_strict(true);
     sim.run_until(ticks_for_years(2)).expect("the content runs");
+}
+
+// --- the economy: what is known of the markets and where the AI invests --------
+
+/// The goods of the market in row `market`, by their rows of `market_good`.
+fn goods_of(goods: &MarketGoodTable, market: u32) -> Vec<MarketGoodId> {
+    goods.by_market(MarketId::new(market, 0)).to_vec()
+}
+
+/// The price of the row `good` in the state the deciding of `tick` reads.
+fn price_at(db: &ContentDb, good: MarketGoodId, tick: u64) -> Fx {
+    let mut sim = new_sim(db, SEED);
+    sim.run_until(tick).expect("the run");
+    sim.snapshot()
+        .table::<MarketGoodTable>()
+        .and_then(|goods| goods.get_price(good))
+        .expect("a price")
+}
+
+/// A country reads the market its land lies in as it is, and the price of a
+/// distant one as it was when the news of it left.
+#[test]
+fn a_country_reads_its_own_market_live_and_a_distant_price_with_its_age() {
+    let db = base_db();
+    let mut sim = new_sim(&db, SEED);
+    let map = MarketMap::new().expect("the map lays out markets");
+    let routes = MapRoutes::new();
+    let start = sim.snapshot();
+    let ita = country(&start, "ita");
+    let provinces = start.table::<ProvinceTable>().expect("provinces");
+    let home = start
+        .table::<CountryTable>()
+        .and_then(|countries| countries.get_capital(ita))
+        .expect("a capital");
+    let own: BTreeSet<u32> = provinces
+        .by_owner(ita)
+        .iter()
+        .map(|province| map.market_of[province.index() as usize])
+        .collect();
+    let (far, delay) = (0u32..)
+        .zip(&map.provinces)
+        .filter(|(market, _)| !own.contains(market))
+        .map(|(market, rows)| {
+            let days = routes.news_days(home.index(), rows[0]).expect("news");
+            (market, u64::from(days))
+        })
+        .max_by_key(|(_, days)| *days)
+        .expect("a market it has no land in");
+    assert!(
+        delay >= FRAME_INTERVAL,
+        "the news takes {delay} day(s) only"
+    );
+    let near = map.market_of[home.index() as usize];
+
+    // Day by day until a distant price has moved and the news has not arrived.
+    sim.run_until(delay + FRAME_INTERVAL).expect("the run");
+    let (stale, value, as_of, truth) = loop {
+        sim.step().expect("a day runs");
+        assert!(sim.tick() < ticks_for_years(3), "no distant price moved");
+        let snapshot = sim.snapshot();
+        let goods = snapshot.table::<MarketGoodTable>().expect("goods");
+        let knows = knowledge_of(&snapshot, &routes, ita).with_economy(
+            &map,
+            goods,
+            snapshot.table::<WorkplaceTable>().expect("workplaces"),
+        );
+        let view = PlayerView::new(&snapshot, observer(ita), &knows);
+
+        for row in goods_of(goods, near) {
+            let price = view.known(MarketGoodTable::PRICE, row).expect("readable");
+            assert_eq!(
+                (price.value(), price.age(), price.source()),
+                (goods.get_price(row), Some(0), Source::Live)
+            );
+            let demand: Option<Fx> = view.read(MarketGoodTable::DEMAND, row).expect("readable");
+            assert_eq!(demand, goods.get_demand(row));
+        }
+        let mut moved = None;
+        for row in goods_of(goods, far) {
+            let price = view.known(MarketGoodTable::PRICE, row).expect("readable");
+            assert_eq!(price.source(), Source::Report);
+            let age = price.age().expect("news has an age");
+            assert!(
+                (delay..delay + FRAME_INTERVAL).contains(&age),
+                "{age} of {delay}"
+            );
+            // What is not observed of a distant market stays closed.
+            let demand: Option<Fx> = view.read(MarketGoodTable::DEMAND, row).expect("readable");
+            assert_eq!(demand, None);
+            let truth = goods.get_price(row).expect("a price");
+            let value = price.value().expect("a value");
+            if value != truth {
+                moved = Some((row, value, price.as_of().expect("a day"), truth));
+            }
+        }
+        if let Some(found) = moved {
+            break found;
+        }
+    };
+    // The frame of a day holds the state after it.
+    assert_eq!(value, price_at(&db, stale, as_of + 1), "as it was then");
+    assert_ne!(value, truth);
+}
+
+/// Where the computer put its money in ten years, when every country plays as
+/// `profile`: how often each workplace was invested in.
+#[cfg(feature = "market")]
+fn investments(profile: &str) -> BTreeMap<u64, u32> {
+    let db = build_db(&[base_layer(), all_play_as(profile)]);
+    let mut sim = new_sim(&db, SEED);
+    sim.set_strict(true);
+    sim.run_until(ticks_for_years(10)).expect("ten years");
+    let mut found = BTreeMap::new();
+    for record in sim.command_log().records() {
+        if record.kind == "sandbox.invest" && record.outcome == CommandOutcome::Applied {
+            let workplace = Invest::decode(&mut ByteReader::new(&record.payload))
+                .expect("its payload")
+                .workplace;
+            *found.entry(workplace.to_raw()).or_insert(0) += 1;
+        }
+    }
+    found
+}
+
+/// How many of `investments` went into each recipe.
+#[cfg(feature = "market")]
+fn by_recipe(investments: &BTreeMap<u64, u32>) -> BTreeMap<u32, u32> {
+    let sim = new_sim(&base_db(), SEED);
+    let snapshot = sim.snapshot();
+    let workplaces = snapshot.table::<WorkplaceTable>().expect("workplaces");
+    let mut found = BTreeMap::new();
+    for (raw, times) in investments {
+        let recipe = workplaces
+            .get_recipe(id_from_raw(*raw))
+            .expect("a workplace");
+        *found.entry(recipe).or_insert(0) += times;
+    }
+    found
+}
+
+#[cfg(feature = "market")]
+#[test]
+fn two_profiles_in_the_same_world_invest_differently() {
+    let (builder, expansionist) = (investments("builder"), investments("expansionist"));
+    let total = |found: &BTreeMap<u64, u32>| found.values().sum::<u32>();
+    assert!(total(&expansionist) > 0, "the expansionist never invested");
+    assert!(
+        total(&builder) > total(&expansionist),
+        "investments: builder {}, expansionist {}",
+        total(&builder),
+        total(&expansionist)
+    );
+    assert_ne!(by_recipe(&builder), by_recipe(&expansionist));
+}
+
+/// `explain --actor` shows the investment with the score of the live turn and
+/// what it was weighed on.
+#[cfg(feature = "market")]
+#[test]
+fn the_explanation_shows_an_investment_with_its_score() {
+    const YEARS: i32 = 4;
+    let db = base_db();
+    let mut sim = new_sim(&db, SEED);
+    let live = decisions(&mut sim, YEARS);
+    let record = live
+        .iter()
+        .find(|record| {
+            record
+                .decision
+                .chosen
+                .iter()
+                .any(|option| option.name == "invest")
+        })
+        .expect("an investment in four years");
+    let score = record
+        .decision
+        .chosen
+        .iter()
+        .find(|option| option.name == "invest")
+        .expect("chosen")
+        .score
+        .to_string();
+    let replay = replay_of("explained_investment", YEARS);
+    let row = record.decision.actor & u64::from(u32::MAX);
+    let explained = explain(&replay, row, record.tick);
+    let invest = explained["decisions"]
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .filter(|decision| decision["system"] == "ai")
+        .flat_map(|decision| decision["turns"].as_array().expect("turns"))
+        .flat_map(|turn| turn["chosen"].as_array().expect("chosen"))
+        .find(|candidate| candidate["name"] == "invest")
+        .unwrap_or_else(|| panic!("no investment: {explained}"));
+    assert_eq!(invest["score"], score.as_str(), "{invest}");
+    let features: Vec<&str> = invest["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .filter_map(|feature| feature["name"].as_str())
+        .collect();
+    for name in ["price", "shortage"] {
+        assert!(features.contains(&name), "{invest}");
+    }
+    assert!(
+        invest["knowledge"].as_array().is_some(),
+        "what it read is told: {invest}"
+    );
+}
+
+/// The room of a workplace.
+fn capacity(sim: &Sim, workplace: WorkplaceId) -> Fx {
+    sim.snapshot()
+        .table::<WorkplaceTable>()
+        .and_then(|workplaces| workplaces.get_capacity(workplace))
+        .expect("a workplace")
+}
+
+/// How developed `province` is.
+fn development(sim: &Sim, province: ProvinceId) -> Fx {
+    sim.snapshot()
+        .table::<ProvinceTable>()
+        .and_then(|provinces| provinces.get_development(province))
+        .expect("a province")
+}
+
+/// The most developed province of `country` that is not its capital, and the
+/// first workplace of it (its fields, which every province has).
+fn a_workplace_of(snapshot: &Snapshot, country: CountryId) -> (ProvinceId, WorkplaceId) {
+    let capital = snapshot
+        .table::<CountryTable>()
+        .and_then(|countries| countries.get_capital(country))
+        .expect("a capital");
+    let provinces = snapshot.table::<ProvinceTable>().expect("provinces");
+    let province = provinces
+        .by_owner(country)
+        .iter()
+        .copied()
+        .filter(|province| *province != capital)
+        .max_by_key(|province| provinces.get_development(*province))
+        .expect("a province");
+    let workplace = snapshot
+        .table::<WorkplaceTable>()
+        .map(|workplaces| workplaces.by_province(province)[0])
+        .expect("a workplace");
+    (province, workplace)
+}
+
+/// The money the people of `province` hold.
+fn wealth_of(sim: &Sim, province: ProvinceId) -> Fx {
+    let snapshot = sim.snapshot();
+    let cohorts = snapshot.table::<CohortTable>().expect("cohorts");
+    cohorts
+        .by_home(province)
+        .iter()
+        .map(|cohort| cohorts.get_wealth(*cohort).expect("a cohort"))
+        .sum()
+}
+
+/// Hands `country` to a player, so that the AI leaves it alone.
+fn take_over(sim: &mut Sim, country: CountryId) {
+    let player = SetController { country, ai: false };
+    sim.submit(issuer_of(country), 1, player).expect("accepted");
+    sim.step().expect("a day runs");
+}
+
+/// An investment is paid to the people of the province, takes months, gives the
+/// workplace more room and rests it; a save in between goes on the same.
+#[test]
+fn an_investment_grows_a_workplace_after_months_of_work() {
+    let db = base_db();
+    let mut sim = new_sim(&db, SEED);
+    sim.set_strict(true);
+    let snapshot = sim.snapshot();
+    let ita = country(&snapshot, "ita");
+    let fra = country(&snapshot, "fra");
+    let (province, workplace) = a_workplace_of(&snapshot, ita);
+    let command = Invest { workplace };
+    let denial = |sim: &Sim, issuer| {
+        sim.can_submit(issuer, &command)
+            .map_err(|denial| denial.key)
+    };
+    assert_eq!(
+        denial(&sim, issuer_of(fra)),
+        Err("command.not_your_province".to_owned())
+    );
+    assert_eq!(
+        sim.can_submit(
+            issuer_of(ita),
+            &Invest {
+                workplace: WorkplaceId::new(u32::MAX - 1, 0)
+            }
+        )
+        .map_err(|denial| denial.key),
+        Err("invest.unknown_workplace".to_owned())
+    );
+
+    take_over(&mut sim, ita);
+    let before = capacity(&sim, workplace);
+    // The same day without the order, to tell what the order alone moved.
+    let mut idle = load(save(&sim, &db), &db);
+    sim.submit(issuer_of(ita), 2, command).expect("accepted");
+    sim.step().expect("a day runs");
+    idle.step().expect("a day runs");
+    let spent = |sim: &Sim| {
+        let cell = CountryTable::treasury_cell(ita);
+        ledger::line(sim.world(), cell, CONSTRUCTION).map_or(Fx::ZERO, |line| line.current)
+    };
+    assert_eq!(
+        spent(&sim) - spent(&idle),
+        -INVEST_COST,
+        "the treasury pays"
+    );
+    assert_eq!(
+        wealth_of(&sim, province) - wealth_of(&idle, province),
+        INVEST_COST,
+        "the people of the province are paid"
+    );
+    assert_eq!(capacity(&sim, workplace), before, "it takes months");
+    assert_eq!(
+        denial(&sim, issuer_of(ita)),
+        Err("invest.already_investing".to_owned())
+    );
+    let snapshot = sim.snapshot();
+    let processes = snapshot.table::<ProcessTable>().expect("processes");
+    assert!(investment_under_way(processes, workplace).is_some());
+
+    let mut resumed = load(save(&sim, &db), &db);
+    assert_eq!(resumed.world().hash(), sim.world().hash());
+    sim.run_until(sim.tick() + 300).expect("the work is done");
+    resumed
+        .run_until(sim.tick())
+        .expect("the resumed game plays on");
+    assert_eq!(resumed.world().hash(), sim.world().hash());
+
+    assert!(capacity(&sim, workplace) > before);
+    assert_eq!(
+        denial(&sim, issuer_of(ita)),
+        Err("invest.cooldown".to_owned())
+    );
+}
+
+/// A layer with `definitions` over the base content.
+fn layered(name: &str, definitions: &[String]) -> ContentDb {
+    let dir = scratch(name);
+    fs::write(
+        dir.join("patch.jsonc"),
+        format!("{{ \"definitions\": [ {} ] }}", definitions.join(",")),
+    )
+    .expect("the layer is written");
+    build_db(&[base_layer(), dir])
+}
+
+#[test]
+fn an_investment_the_rules_refuse_says_why() {
+    let denial = |sim: &Sim, country, workplace| {
+        sim.can_submit(issuer_of(country), &Invest { workplace })
+            .map_err(|denial| denial.key)
+    };
+    // A treasury of one gold less than the price, and of the price.
+    let price = INVEST_COST.to_int();
+    for (treasury, expected) in [
+        (price - 1, Err("invest.no_funds".to_owned())),
+        (price, Ok(())),
+    ] {
+        let patch = format!(
+            r#"{{ "op": "patch", "kind": "country", "id": "ita", "patch": {{ "treasury": {treasury} }} }}"#
+        );
+        let db = layered(&format!("treasury_{treasury}"), &[patch]);
+        let sim = new_sim(&db, SEED);
+        let ita = country(&sim.snapshot(), "ita");
+        let (_, workplace) = a_workplace_of(&sim.snapshot(), ita);
+        assert_eq!(denial(&sim, ita, workplace), expected, "{treasury}");
+    }
+
+    // A workplace as large as its province's development allows.
+    let db = base_db();
+    let (builder, mut world) = assemble(
+        &db,
+        SEED,
+        SimStart::New {
+            scenario: parva_cli::DEFAULT_SCENARIO,
+        },
+    )
+    .expect("the world is built");
+    let start = new_sim(&db, SEED).snapshot();
+    let ita = country(&start, "ita");
+    let (province, workplace) = a_workplace_of(&start, ita);
+    let most = start
+        .table::<ProvinceTable>()
+        .and_then(|provinces| provinces.get_development(province))
+        .expect("a province")
+        * MAX_POSTS_PER_DEVELOPMENT;
+    world
+        .table_mut::<WorkplaceTable>()
+        .expect("workplaces")
+        .set_capacity(workplace, most);
+    let sim = builder.build(world).expect("the simulation builds");
+    assert_eq!(
+        denial(&sim, ita, workplace),
+        Err("invest.fully_grown".to_owned())
+    );
+
+    // A workplace of a province nobody owns.
+    let sim = new_sim(&db, SEED);
+    let snapshot = sim.snapshot();
+    let provinces = snapshot.table::<ProvinceTable>().expect("provinces");
+    let workplaces = snapshot.table::<WorkplaceTable>().expect("workplaces");
+    let unowned = workplaces
+        .ids()
+        .find(|workplace| {
+            workplaces
+                .get_province(*workplace)
+                .and_then(|province| provinces.get_owner(province))
+                .is_some_and(|owner: CountryId| owner.is_none())
+        })
+        .expect("a workplace on unowned land");
+    assert_eq!(denial(&sim, ita, unowned), Err("invest.unowned".to_owned()));
+}
+
+/// The computer does not ask for what its treasury cannot pay for, even when its
+/// profile would.
+#[test]
+fn the_ai_offers_no_investment_it_cannot_pay_for() {
+    let patches: Vec<String> = base_db()
+        .kind("country")
+        .expect("countries")
+        .iter()
+        .map(|definition| {
+            format!(
+                r#"{{ "op": "patch", "kind": "country", "id": "{}", "patch": {{ "treasury": 0 }} }}"#,
+                definition.id()
+            )
+        })
+        .chain(["balanced", "expansionist", "builder"].iter().map(|profile| {
+            format!(
+                r#"{{ "op": "patch", "kind": "ai_profile", "id": "{profile}",
+                     "patch": {{ "actions": {{ "invest": {{ "when": "true", "score": "1" }} }} }} }}"#
+            )
+        }))
+        .collect();
+    let db = layered("penniless", &patches);
+    let mut sim = new_sim(&db, SEED);
+    sim.set_strict(true);
+    // The first turn of every country.
+    sim.run_until(40).expect("the run");
+    let refused: Vec<&CommandOutcome> = sim
+        .command_log()
+        .records()
+        .iter()
+        .filter(|record| {
+            record.kind == "sandbox.invest" && record.outcome != CommandOutcome::Applied
+        })
+        .map(|record| &record.outcome)
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// An investment adds room for as long as the development of the province
+/// allows.
+#[test]
+fn a_workplace_takes_no_more_than_the_development_allows() {
+    let development = Fx::from_int(2);
+    let step = development * INVEST_POSTS_PER_DEVELOPMENT;
+    let most = development * MAX_POSTS_PER_DEVELOPMENT;
+    assert_eq!(grown_capacity(most - step, development), Some(most));
+    assert_eq!(grown_capacity(most, development), None);
+    assert_eq!(grown_capacity(Fx::ZERO, Fx::ZERO), None);
+    // Finished, it fills what is left and never takes room away.
+    let one = Fx::from_int(1);
+    assert_eq!(finished_capacity(most - step, development), most);
+    assert_eq!(finished_capacity(most - one, development), most);
+    assert_eq!(finished_capacity(most + one, development), most + one);
+}
+
+/// The development of a province falls while an investment that filled it to the
+/// ceiling is under way: it still adds what the ceiling then leaves room for.
+#[test]
+fn an_investment_finished_after_the_development_fell_fills_what_is_left() {
+    const FALLS: u64 = 20;
+    let db = base_db();
+    let start = new_sim(&db, SEED).snapshot();
+    let ita = country(&start, "ita");
+    let (province, workplace) = a_workplace_of(&start, ita);
+    let room = start
+        .table::<WorkplaceTable>()
+        .and_then(|workplaces| workplaces.get_capacity(workplace))
+        .expect("a workplace");
+    // Fields of 9000 posts a point under a ceiling of 18000: a little over half
+    // the development leaves less room than an investment adds.
+    let level = start
+        .table::<ProvinceTable>()
+        .and_then(|provinces| provinces.get_development(province))
+        .expect("a province")
+        * Fx::from_ratio(52, 100);
+    let mut sim = meddled_sim(&db, Script(vec![(FALLS, Deed::Develop(province, level))]));
+    sim.set_strict(true);
+    take_over(&mut sim, ita);
+    sim.submit(issuer_of(ita), 2, Invest { workplace })
+        .expect("accepted");
+    sim.run_until(300).expect("the work is done");
+
+    let now = development(&sim, province);
+    let after = capacity(&sim, workplace);
+    assert!(after > room, "{after} of {room}");
+    assert!(
+        after < room + level * INVEST_POSTS_PER_DEVELOPMENT,
+        "{after}"
+    );
+    assert!(after <= now * MAX_POSTS_PER_DEVELOPMENT, "{after} at {now}");
 }
