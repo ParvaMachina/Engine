@@ -307,6 +307,11 @@ pub struct StratumDef {
     /// Gold a million of its people hold at the start, in thousandths.
     #[schemars(range(min = 0, max = 100_000_000))]
     pub opening_wealth_permille: u32,
+    /// New gold a million of its people bring into the world when their numbers
+    /// grow, in thousandths.
+    #[serde(default)]
+    #[schemars(range(min = 0, max = 100_000_000))]
+    pub minted_wealth_permille: u32,
     /// What a million of its people ask for in a month.
     #[schemars(length(max = 16))]
     pub needs: Vec<GoodQuantity>,

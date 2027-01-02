@@ -11,9 +11,11 @@
 //
 // The external account (`ledger_external`) is what came into the world (negative)
 // and what left it (positive). Its gold unit is 864723665, and its reasons are
-// numbers: 2450148002 the opening of the books, 1149601845 `event`. The numbers
-// are hashes of names: were `gold` or `event` renamed, `gold-events` would match
-// no row and sum to nothing, which its upper bound refuses.
+// numbers: 2450148002 the opening of the books, 1149601845 `event`, 4270977950
+// `minted`, the new gold that comes with the growth of the people. The numbers
+// are hashes of names: were `gold`, `event` or `minted` renamed, `gold-events`
+// or `gold-minted` would match no row and sum to nothing, which its upper bound
+// refuses.
 {
   "name": "economy",
   "years": 150,
@@ -43,10 +45,11 @@
     { "id": "cloth-price-mean", "table": "market_good", "where": "market_good.good == 4", "value": "market_good.price", "fold": "mean" },
     { "id": "cloth-price-max", "table": "market_good", "where": "market_good.good == 4", "value": "market_good.price", "fold": "max" },
     { "id": "wine-price-mean", "table": "market_good", "where": "market_good.good == 5", "value": "market_good.price", "fold": "mean" },
-    // The external account of money: what events brought in, and what any other
-    // reason created or destroyed.
+    // The external account of money: what events and the growth of the people
+    // brought in, and what any other reason created or destroyed.
     { "id": "gold-events", "table": "ledger_external", "where": "ledger_external.unit_family == 864723665 and ledger_external.reason == 1149601845", "value": "ledger_external.amount", "fold": "sum" },
-    { "id": "gold-other", "table": "ledger_external", "where": "ledger_external.unit_family == 864723665 and ledger_external.reason != 1149601845 and ledger_external.reason != 2450148002", "value": "ledger_external.amount", "fold": "sum" },
+    { "id": "gold-minted", "table": "ledger_external", "where": "ledger_external.unit_family == 864723665 and ledger_external.reason == 4270977950", "value": "ledger_external.amount", "fold": "sum" },
+    { "id": "gold-other", "table": "ledger_external", "where": "ledger_external.unit_family == 864723665 and ledger_external.reason != 1149601845 and ledger_external.reason != 2450148002 and ledger_external.reason != 4270977950", "value": "ledger_external.amount", "fold": "sum" },
   ],
   // What a healthy economy holds to, with room around what it does today.
   "expect": [
@@ -80,11 +83,13 @@
     { "metric": "cloth-price-max", "at": "end", "stat": "p95", "max": "1.35" },
     { "metric": "wine-price-mean", "at": "end", "stat": "p5", "min": "0.6" },
     { "metric": "wine-price-mean", "at": "end", "stat": "p95", "max": "1.5" },
-    // The external account: events bring money into the world (a negative
-    // balance, well away from nothing after 150 years) and nothing else creates
-    // or destroys any.
+    // The external account: events and the growth of the people bring money into
+    // the world (a negative balance, well away from nothing after 150 years) and
+    // nothing else creates or destroys any.
     { "metric": "gold-events", "at": "end", "stat": "min", "min": -50000 },
     { "metric": "gold-events", "at": "end", "stat": "max", "max": -5000 },
+    { "metric": "gold-minted", "at": "end", "stat": "min", "min": -200000 },
+    { "metric": "gold-minted", "at": "end", "stat": "max", "max": -50000 },
     { "metric": "gold-other", "at": "end", "stat": "min", "min": 0 },
     { "metric": "gold-other", "at": "end", "stat": "max", "max": 0 },
   ],

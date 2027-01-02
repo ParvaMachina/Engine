@@ -65,6 +65,8 @@
 //! - [`ledger`]: balances, `#[balance]` columns that change only by a posting
 //!   ([`ledger::post`]), with an external account, monthly lines and a
 //!   conservation invariant (`ledger_external` and `ledger_line` tables);
+//! - [`contribution`]: who put how much on a value of a row, with fading, an
+//!   end and a cap (`contribution` table), what an explanation lists;
 //! - [`template`]: where a row came from (`template_origin` pair table);
 //! - [`preview`]: [`Sim::preview`], what a command would do, run on a copy of the
 //!   world and reported as a diff;
@@ -101,6 +103,7 @@ pub mod calendar;
 pub mod causality;
 pub mod column;
 pub mod command;
+pub mod contribution;
 pub mod diff;
 pub mod effect;
 pub mod events;
@@ -160,6 +163,11 @@ pub use command::{
     ByteReader, CONTENT_SWAP_KIND, Command, CommandRegistry, CommandRegistryError, CommandTicket,
     DecodeError, Denial, DenialValue, DynCommand, ENGINE_ISSUER, InternalEnvelope, Issuer,
     IssuerMapFn, SubmitError, content_swap_payload, parse_content_swap_payload,
+};
+pub use contribution::{
+    CONTRIBUTION_INVARIANT, Contribution, ContributionId, ContributionItem, ContributionOutcome,
+    ContributionSpec, ContributionTable, FADE_INTERVAL, Layer, LayerSums, Layered, NO_END,
+    SUBJECT_LIMIT, check_contribution, contribution_invariant, name_collision, name_tag,
 };
 pub use diff::{CellChange, Change, WorldDiff, diff};
 pub use effect::{ApplyCtx, Effect, EffectSink, Probe, RngCoord};

@@ -190,11 +190,12 @@ pub trait TickObserver: Send {
     }
 
     /// A decide system failed or panicked on a worker thread and then did not on
-    /// the simulation's thread, where the phase ran again: it breaks the
-    /// contract of [`DecideFn`](crate::DecideFn), for one by depending on the
-    /// thread it runs on. The tick is right, but its decide phase was computed
-    /// twice. Told after the phase, once for each such system; never on one
-    /// thread. It is no part of the state.
+    /// the simulation's thread, where the phase, or only the rows of that row
+    /// system, ran again: it breaks the contract of
+    /// [`DecideFn`](crate::DecideFn), for one by depending on the thread it runs
+    /// on. The tick is right, but that work was computed twice. Told after the
+    /// phase, once for each such system; never on one thread. It is no part of
+    /// the state.
     fn decide_repeated(&mut self, system: u32, name: &'static str) {
         let _ = (system, name);
     }

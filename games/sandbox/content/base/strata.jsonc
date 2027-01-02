@@ -1,8 +1,10 @@
 // The groups people live in. `share_permille` is the share of a province's
 // population that is of the stratum (the shares add up to a thousand),
 // `opening_wealth_permille` the gold a million of its people hold at the start,
-// in thousandths, and `needs` what a million of its people ask for in a month,
-// in thousandths of a unit. Those at work are paid in proportion to what their
+// in thousandths, `minted_wealth_permille` the new gold a million of its people
+// bring into the world when their numbers grow, so that money keeps up with
+// them, and `needs` what a million of its people ask for in a month, in
+// thousandths of a unit. Those at work are paid in proportion to what their
 // stratum's needs cost.
 {
   "definitions": [
@@ -11,6 +13,7 @@
         "name": "stratum.peasants.name",
         "share_permille": 750,
         "opening_wealth_permille": 1200,
+        "minted_wealth_permille": 9600,
         "needs": [
           { "good": "grain", "amount_permille": 1000 },
           { "good": "cloth", "amount_permille": 100 },
@@ -21,6 +24,7 @@
         "name": "stratum.artisans.name",
         "share_permille": 200,
         "opening_wealth_permille": 2000,
+        "minted_wealth_permille": 16000,
         "needs": [
           { "good": "grain", "amount_permille": 900 },
           { "good": "cloth", "amount_permille": 250 },
@@ -33,6 +37,7 @@
         "name": "stratum.burghers.name",
         "share_permille": 50,
         "opening_wealth_permille": 3600,
+        "minted_wealth_permille": 28800,
         "needs": [
           { "good": "grain", "amount_permille": 1000 },
           { "good": "cloth", "amount_permille": 400 },

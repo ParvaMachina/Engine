@@ -31,6 +31,19 @@ The simulation core: table storage, the tick, systems, commands, scheduled event
 - `process` (timed work with lazy progress, and cooldowns), `group` (named sets of rows) and `template` (which content template a row came from) are engine tables a game adds with `add_framework_tables` and `register_processes`.
 - `Sim::preview` and `preview_on` run a command on a copy of the world and report what it would change.
 
+## Contributions
+
+`contribution` is the itemised, timed part of a value: who (`source`, a law, an event, a war) put how much on which `key` of one row of any table, so that an opinion or a stability can be explained line by line.
+
+- `contribution::add_tables` adds the `contribution` table; it is not part of `add_framework_tables`, and a game without it pays nothing.
+- One row per `(subject, key, source)`: adding again replaces it. Rows sit in the layers of `parva_rules` modifiers (flat, increase, multiplier).
+- A contribution can end (`until`) and can fade: every `FADE_INTERVAL` (30) ticks it loses `fade` towards the neutral value of its layer. Both are closed forms of the tick, so nothing walks the rows each tick; `ApplyCtx::sweep_contributions` removes what is gone, one slice at a time, and reports the `(subject, key)` pairs it touched.
+- `ContributionTable::total_at` and `items_at` give the total and the lines that make it at a tick. A game that stores a total keeps the tick beside it and writes both again whenever it adds, replaces, removes or sweeps.
+- Caps: `SUBJECT_LIMIT` (32) rows on one row, and a table limit the game passes. A command checks with `check_contribution` and is refused with a reason; a system or an event gets `ContributionOutcome::Dropped` and the `contribution.dropped` notification.
+- Whoever removes a row of the game calls `remove_contributions`; `contribution_invariant` halts a run that left one behind.
+- A reference kept past a removal removes nothing of the row that took the slot, and adding through it is refused once that row has a contribution.
+- For saves, register `ContributionTable`: its row reference is in `framework::row_ref_columns`. Keys and sources are `name_tag` hashes, not content indices; refuse two names with one tag when content loads (`name_collision`).
+
 ## Ledger
 
 `ledger` is the one way a balance changes. A game marks an `Fx` column `#[balance(unit = "..")]` (or `unit_by = "column"`, with `overdraft` and `lines` as options): the derive then generates no setter and no write access to the column, and `<column>_cell(id)` names it for a posting.

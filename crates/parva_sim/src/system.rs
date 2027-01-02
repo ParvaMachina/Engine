@@ -23,9 +23,14 @@
 //!
 //! A decide system may also run **row by row** ([`SystemSpec::decide_each`], a
 //! [`DecideRowFn`]): once for every live row of a table it names that its slice
-//! owns, in row order. It is for work where one row (an actor of an AI, say) must
-//! not be able to spoil another's:
+//! owns. It is for work where one row (an actor of an AI, say) must not be able
+//! to spoil another's:
 //!
+//! - the rows run one after the other in row order, or, with
+//!   [`Sim::set_threads`](crate::Sim::set_threads) above `1`, side by side on the
+//!   worker threads when there are two or more of them and the tables the system
+//!   declares hold enough live rows (16384). Which of the two it was shows in no
+//!   result;
 //! - each row has an [`EffectSink`] of its own, and what the rows emitted is
 //!   put together in row order (the tick then orders effects and commands as it
 //!   does for any system);
@@ -61,7 +66,7 @@ use crate::calendar::{Date, TickInfo};
 use crate::causality::{AiDecision, AiOrder, AiOutcome};
 use crate::effect::{ApplyCtx, COMMAND_STREAM, EVENT_STREAM, EffectSink, FailedRow, Probe};
 use crate::events::{EventAccessError, EventKind};
-use crate::parallel::report_panics;
+use crate::parallel::{RowSplit, report_panics, worth_splitting};
 use crate::resource::{Resource, ResourceError};
 use crate::schedule::{Schedule, ScheduleError, Slice};
 use crate::table::{AnyTable, Table};
@@ -485,7 +490,8 @@ impl SystemKey {
 ///
 /// A worker belongs to the simulation's own `rayon` pool: a system that uses
 /// `rayon` while it holds a lock can deadlock, because a thread that waits for
-/// its tasks may take up another decide system that wants the same lock.
+/// its tasks may take up another decide system, or a row of one, that wants the
+/// same lock.
 pub type DecideFn = fn(&DecideCtx<'_>, &mut EffectSink) -> Result<(), SystemError>;
 
 /// Function of a row system ([`SystemSpec::decide_each`]): one run decides for
@@ -493,8 +499,12 @@ pub type DecideFn = fn(&DecideCtx<'_>, &mut EffectSink) -> Result<(), SystemErro
 ///
 /// It is bound by the contract of [`DecideFn`], row by row: what it emits and
 /// returns is a function of its context and `row` alone, so it does not depend on
-/// which rows ran before it, nor on whether one of them failed. A memo it shares
-/// with them must stay usable after a panic while it was held.
+/// which rows ran before it, nor on whether one of them failed. With threads the
+/// rows of one run may also run at the same time, on different workers, so a row
+/// neither relies on running alone nor on a thread local left by another. A memo
+/// it shares with them must stay usable after a panic while it was held. In
+/// strict mode, when a row fails on the workers, every row of the run runs a
+/// second time, one after the other.
 ///
 /// For an error it drops what it emitted and is counted (see the
 /// [module docs](self)). That includes a wiring bug such as an undeclared table,
@@ -609,6 +619,17 @@ pub(crate) struct RowSystem {
     run: DecideRowFn,
 }
 
+/// One row of one run: what it put into its own sink and what there is to count.
+struct RowRun {
+    row: u32,
+    raw: u64,
+    sink: EffectSink,
+    /// Whether the row's budget or command limit cut it short.
+    truncated: bool,
+    record: Option<AiDecision>,
+    failure: Option<RowFailure>,
+}
+
 /// Why the run of a row system stopped.
 pub(crate) enum RowAbort {
     /// The rows could not be listed.
@@ -618,11 +639,23 @@ pub(crate) enum RowAbort {
 }
 
 impl RowSystem {
-    /// Runs the rows the slice of `ctx` owns, in slot order, and puts what each
-    /// emitted into `out`, together with what there is to count. A row that fails
-    /// leaves nothing but the count; in `strict` mode it ends the run.
-    fn run(&self, ctx: &DecideCtx<'_>, strict: bool, out: &mut EffectSink) -> Result<(), RowAbort> {
-        let rows = ctx
+    /// Runs the rows the slice of `ctx` owns and puts what each emitted into
+    /// `out` in slot order, together with what there is to count. A row that
+    /// fails leaves nothing but the count; in `strict` mode the first failing row
+    /// in slot order ends the run.
+    ///
+    /// With `split` the rows run side by side when that is worth it. Returns
+    /// whether they then ran a second time, one after the other, and no row
+    /// failed: a row that fails on a worker only. A system that is itself tried
+    /// (`split.tried`) ends with the failure instead, as its phase runs again.
+    fn run(
+        &self,
+        ctx: &DecideCtx<'_>,
+        strict: bool,
+        split: Option<RowSplit<'_>>,
+        out: &mut EffectSink,
+    ) -> Result<bool, RowAbort> {
+        let mut rows = ctx
             .snapshot
             .as_world()
             .any_table(self.table)
@@ -630,49 +663,103 @@ impl RowSystem {
                 TableAccessError::Missing { table: self.table },
             )))?
             .live_slot_list();
-        for (row, generation) in rows {
-            if !ctx.slice.contains(u64::from(row)) {
-                continue;
-            }
-            let mut work = WorkBudget::new(self.work);
-            let mut sink = out.row_sink(ROW_COMMAND_LIMIT);
-            let mut call = || {
-                catch_unwind(AssertUnwindSafe(|| {
-                    (self.run)(ctx, row, &mut work, &mut sink)
-                }))
-            };
-            // In strict mode a failure ends the run, and on a worker the whole
-            // phase runs again on the caller's thread, which reports the panic.
-            // Otherwise the row is not run again: report it where it happens.
-            let ran = if strict { call() } else { report_panics(call) };
-            out.tally.decisions += 1;
-            let cut = work.is_truncated() || sink.cut();
-            out.tally.truncated += u64::from(cut);
-            let failure = match ran {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(RowFailure::Error(error)),
-                Err(payload) => Some(RowFailure::Panic(panic_message(payload.as_ref()))),
-            };
-            let raw = (u64::from(generation) << 32) | u64::from(row);
-            if out.records_decisions() {
-                let record = self.record(ctx, raw, &work, cut, &mut sink, failure.as_ref());
-                out.tally.records.push(record);
-            }
-            let Some(failure) = failure else {
-                out.append_row(sink);
-                continue;
-            };
-            out.tally.errors += 1;
-            if out.tally.reported.len() < ROW_FAILED_NOTIFICATION_LIMIT {
-                out.tally.reported.push(FailedRow {
-                    table: self.table,
-                    raw,
-                    failure: failure.clone(),
+        rows.retain(|&(row, _)| ctx.slice.contains(u64::from(row)));
+
+        let mut failed_side_by_side = false;
+        if let Some(split) = split
+            && worth_splitting(rows.len(), declared_rows(ctx), split.threshold)
+        {
+            let jobs: Vec<(u32, u32, EffectSink)> = rows
+                .iter()
+                .map(|&(row, generation)| (row, generation, out.row_sink(ROW_COMMAND_LIMIT)))
+                .collect();
+            // In strict mode a failure is raised again where it belongs: below,
+            // or by the second run of the phase.
+            let runs = split
+                .workers
+                .run_all(jobs, strict, |(row, generation, sink)| {
+                    self.row(ctx, strict, row, generation, sink)
                 });
+            let here = strict && !split.tried;
+            if !(here && runs.iter().any(|run| run.failure.is_some())) {
+                for run in runs {
+                    self.keep(run, strict, out)?;
+                }
+                return Ok(false);
             }
-            if strict {
-                return Err(RowAbort::Row { row, failure });
-            }
+            failed_side_by_side = true;
+        }
+
+        for (row, generation) in rows {
+            let sink = out.row_sink(ROW_COMMAND_LIMIT);
+            let run = self.row(ctx, strict, row, generation, sink);
+            self.keep(run, strict, out)?;
+        }
+        Ok(failed_side_by_side)
+    }
+
+    /// Runs one row into `sink`. It touches nothing but what it is given, so rows
+    /// may run at the same time.
+    fn row(
+        &self,
+        ctx: &DecideCtx<'_>,
+        strict: bool,
+        row: u32,
+        generation: u32,
+        mut sink: EffectSink,
+    ) -> RowRun {
+        let mut work = WorkBudget::new(self.work);
+        let mut call = || {
+            catch_unwind(AssertUnwindSafe(|| {
+                (self.run)(ctx, row, &mut work, &mut sink)
+            }))
+        };
+        // In strict mode a failure ends the run, and on a worker the row runs
+        // again on the thread that ends it, which reports the panic. Otherwise
+        // the row is not run again: report it where it happens.
+        let ran = if strict { call() } else { report_panics(call) };
+        let truncated = work.is_truncated() || sink.cut();
+        let failure = match ran {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(RowFailure::Error(error)),
+            Err(payload) => Some(RowFailure::Panic(panic_message(payload.as_ref()))),
+        };
+        let raw = (u64::from(generation) << 32) | u64::from(row);
+        let record = sink
+            .records_decisions()
+            .then(|| self.record(ctx, raw, &work, truncated, &mut sink, failure.as_ref()));
+        RowRun {
+            row,
+            raw,
+            sink,
+            truncated,
+            record,
+            failure,
+        }
+    }
+
+    /// Takes one row's run into `out`: rows are taken in slot order.
+    fn keep(&self, run: RowRun, strict: bool, out: &mut EffectSink) -> Result<(), RowAbort> {
+        out.tally.decisions += 1;
+        out.tally.truncated += u64::from(run.truncated);
+        out.tally.records.extend(run.record);
+        let Some(failure) = run.failure else {
+            out.append_row(run.sink);
+            return Ok(());
+        };
+        out.tally.errors += 1;
+        if out.tally.reported.len() < ROW_FAILED_NOTIFICATION_LIMIT {
+            out.tally.reported.push(FailedRow {
+                table: self.table,
+                raw: run.raw,
+                failure: failure.clone(),
+            });
+        }
+        if strict {
+            return Err(RowAbort::Row {
+                row: run.row,
+                failure,
+            });
         }
         Ok(())
     }
@@ -731,6 +818,14 @@ impl RowSystem {
     }
 }
 
+/// The live rows of all the tables the system of `ctx` declares.
+fn declared_rows(ctx: &DecideCtx<'_>) -> u64 {
+    ctx.access
+        .tables()
+        .map(|table| ctx.snapshot.as_world().live_rows(table))
+        .sum()
+}
+
 /// The text a panic was raised with.
 fn panic_message(payload: &(dyn Any + Send)) -> String {
     payload
@@ -766,19 +861,22 @@ pub(crate) enum DecideRun {
 }
 
 impl DecideRun {
-    /// Runs the system into `out`. See [`RowSystem::run`] for `strict`.
+    /// Runs the system into `out`. See [`RowSystem::run`] for `strict`, `split`
+    /// and what is returned.
     pub(crate) fn run(
         &self,
         ctx: &DecideCtx<'_>,
         strict: bool,
+        split: Option<RowSplit<'_>>,
         out: &mut EffectSink,
-    ) -> Result<(), RowAbort> {
+    ) -> Result<bool, RowAbort> {
         match self {
             DecideRun::Whole(run) => {
                 out.tally.decisions = 1;
-                run(ctx, out).map_err(RowAbort::System)
+                run(ctx, out).map_err(RowAbort::System)?;
+                Ok(false)
             }
-            DecideRun::Rows(rows) => rows.run(ctx, strict, out),
+            DecideRun::Rows(rows) => rows.run(ctx, strict, split, out),
         }
     }
 }

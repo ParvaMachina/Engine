@@ -4,6 +4,9 @@
 //! None of it is added on its own: a game that never starts a process pays for
 //! no table. The game calls [`add_framework_tables`] when it builds its world and
 //! [`register_processes`] when it builds its simulation.
+//!
+//! The balance books ([`ledger`](crate::ledger)) and the
+//! [`contribution`](crate::contribution) table have their own `add_tables`.
 
 use crate::EventKind;
 use crate::events::EventHandler;
@@ -68,10 +71,11 @@ pub fn register_processes(builder: &mut SimBuilder) -> Result<(), SimError> {
 
 /// Every column of the framework tables that holds a row reference, for a save to
 /// rewrite when rows move: `process.owner`, `cooldown.owner`,
-/// `group_member.member` and `template_origin.owner`, in that order. **The one
-/// entry point to these declarations**, and complete: no other framework column
-/// holds a row (`group_member.group` is an ordinary `#[relation]`, which a save
-/// rewrites like any other; the `PROCESS_DONE` payload is declared with its event).
+/// `group_member.member`, `template_origin.owner` and `contribution.subject`, in
+/// that order. **The one entry point to these declarations**, and complete: no
+/// other framework column holds a row (`group_member.group` is an ordinary
+/// `#[relation]`, which a save rewrites like any other; the `PROCESS_DONE`
+/// payload is declared with its event).
 ///
 /// Each says which table and column, whether the column is a pair key, and where
 /// the tag that names the referenced table is ([`TagSource`](crate::TagSource));
@@ -87,5 +91,6 @@ pub fn row_ref_columns() -> Vec<RowRefColumn> {
         .into_iter()
         .chain(crate::group::row_ref_columns())
         .chain(crate::template::row_ref_columns())
+        .chain(crate::contribution::row_ref_columns())
         .collect()
 }

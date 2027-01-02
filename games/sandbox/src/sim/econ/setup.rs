@@ -62,6 +62,8 @@ pub struct StratumStart {
     pub share: Fx,
     /// Gold a lot of its people hold at the start.
     pub wealth: Fx,
+    /// New gold a lot of its people bring into the world when a cohort grows.
+    pub minted: Fx,
     /// What a lot of its people ask for in a month, as `(good index, units)`.
     pub needs: Vec<(u32, Fx)>,
 }
@@ -175,6 +177,7 @@ impl Definitions {
                 Ok(StratumStart {
                     share: permille(stratum.share_permille),
                     wealth: permille(stratum.opening_wealth_permille),
+                    minted: permille(stratum.minted_wealth_permille),
                     needs: quantities(definition, KIND_STRATUM, "needs", &stratum.needs)?,
                 })
             })

@@ -27,9 +27,6 @@ parva_rules.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-# Itself, with no feature added: until a game depends on the crate, this is the one user of the
-# workspace dependency, and cargo warns about one without a user.
-parva_econ.workspace = true
 # For the rationing test: a game joins the primitives with the flow over a network.
 parva_map.workspace = true
 proptest.workspace = true

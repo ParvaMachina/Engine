@@ -9,8 +9,8 @@
 //! One order is not the player's: the client itself says who plays when a world does not
 //! ([`OwnOrder`]). While that is all that waits, the world is saved as it stands, without a day
 //! passing; the order stays queued in the running game, and a game loaded from the file is given
-//! it again. A load builds a new simulation around the restored world
-//! and replaces the session's.
+//! it again. A load builds a new simulation around the restored world, gives it the client's
+//! threads and replaces the session's.
 //!
 //! The hash in the report is the world hash at the save's tick: it is what the HUD shows after a
 //! save, and what it shows again after the file is loaded.
@@ -28,6 +28,7 @@ use parva_save::{
 use parva_sim::Sim;
 
 use super::commands::CommandPort;
+use super::give_threads;
 use crate::SandboxGame;
 
 /// Ticks a save will step to apply waiting commands before it gives up.
@@ -196,18 +197,34 @@ pub fn save_game(
     .map_err(|error| SaveError::Other(error.to_string()))?
 }
 
-/// Loads the game saved at `path` and starts it in place of the running one.
+/// [`load_game_on`] one thread.
+///
+/// # Errors
+///
+/// As [`load_game_on`].
+pub fn load_game(
+    host: &mut HostHandle,
+    db: &ContentDb,
+    port: &CommandPort,
+    path: &Path,
+) -> Result<LoadOutcome, String> {
+    load_game_on(host, db, port, path, 1)
+}
+
+/// Loads the game saved at `path` and starts it in place of the running one, its decide systems
+/// on `threads` threads. A save holds no thread count: the caller says which the game runs on.
 ///
 /// # Errors
 ///
 /// The reason in words: the file is unreadable, damaged, from another map, or refers to content
 /// this content no longer has; the running game is left alone in every one of those cases. A save
 /// of other content that only reorders or adds definitions loads.
-pub fn load_game(
+pub fn load_game_on(
     host: &mut HostHandle,
     db: &ContentDb,
     port: &CommandPort,
     path: &Path,
+    threads: u32,
 ) -> Result<LoadOutcome, String> {
     let registry = SandboxGame
         .content_registry(db)
@@ -237,6 +254,7 @@ pub fn load_game(
         )
         .map_err(|error| error.to_string())?;
     resume.apply_to(&mut sim);
+    give_threads(&mut sim, threads);
     let report = SaveReport {
         tick: sim.tick(),
         hash: sim.world().hash(),
@@ -247,4 +265,41 @@ pub fn load_game(
     }
     host.replace(sim).map_err(|error| error.to_string())?;
     Ok(LoadOutcome { report, changes })
+}
+
+#[cfg(test)]
+mod tests {
+    use parva_host::{HostConfig, Speed};
+
+    use super::*;
+    use crate::client::{ClientOptions, new_game};
+
+    #[test]
+    fn a_loaded_game_runs_on_the_threads_it_is_given() {
+        let game = new_game(&ClientOptions {
+            threads: 4,
+            ..ClientOptions::default()
+        })
+        .expect("a new game");
+        let db = game.db;
+        let config = HostConfig {
+            speed: Speed::Paused,
+            ..HostConfig::default()
+        };
+        let mut host = HostHandle::spawn(game.sim, config).expect("the host starts");
+        let file =
+            std::env::temp_dir().join(format!("sandbox-load-threads-{}.prvs", std::process::id()));
+        let port = CommandPort::new();
+        let saved = save_game(&mut host, &db, &file, None).expect("the game saves");
+        // A save keeps the simulation, and with it its threads.
+        assert_eq!(host.swap(|sim| sim.threads()).expect("a session"), 4);
+        for threads in [4, 1, 3] {
+            let loaded = load_game_on(&mut host, &db, &port, &file, threads).expect("it loads");
+            assert_eq!(loaded.report.hash, saved.hash, "{threads} threads");
+            assert_eq!(host.swap(|sim| sim.threads()).expect("a session"), threads);
+        }
+        load_game(&mut host, &db, &port, &file).expect("it loads");
+        assert_eq!(host.swap(|sim| sim.threads()).expect("a session"), 1);
+        let _ = std::fs::remove_file(&file);
+    }
 }

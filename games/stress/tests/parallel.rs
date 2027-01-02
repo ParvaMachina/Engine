@@ -1,7 +1,9 @@
 //! A large profile with the decide systems on several threads: the run ends as it
 //! does on one, and its replay verifies on any number (`--threads`). `s30k` is
 //! the profile whose months start with ticks large enough to go to the threads
-//! by themselves; forty ticks hold two of them.
+//! by themselves; forty ticks hold two of them. With the optional loads the rows
+//! of the `ai`, `ai.strategy` and `market` row systems are split across the
+//! threads as well.
 
 mod common;
 
@@ -142,7 +144,8 @@ fn forty_ticks_hash_the_same_on_one_four_and_eight_threads() {
 fn the_optional_loads_hash_the_same_on_one_four_and_eight_threads() {
     let scenario = Scenario::new(Profile::S30k)
         .with(Load::Ai)
-        .with(Load::Knowledge);
+        .with(Load::Knowledge)
+        .with(Load::Economy);
     hashes_the_same_on_any_thread_count(scenario, "parallel-loads");
 }
 

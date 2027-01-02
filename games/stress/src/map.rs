@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use parva_content::Fingerprint;
 use parva_map::{
-    BakedMap, FormatError, Geography, MapGraph, Mobility, NavMap, NavOverrides, NavProfile,
-    NavQuery, Passability, PathCache, ProvinceKind, TravelMatrix, TravelOptions, Traversal,
+    BakedMap, FormatError, Geography, Lookup, MapGraph, Mobility, NavMap, NavOverrides, NavProfile,
+    NavQuery, Passability, PathCache, PathScratch, ProvinceKind, TravelMatrix, TravelOptions,
+    Traversal, solve,
 };
 use parva_sim::Resource;
 
@@ -130,12 +131,15 @@ impl StressMap {
 
 /// The map as a resource of the simulation, with the memo of its route searches.
 ///
-/// A search tree is a pure function of the constant map, so the memo can change how long an
-/// answer takes, never the answer.
+/// A search is a pure function of the constant map, so the memo can change how long an
+/// answer takes, never the answer. Searches run outside the lock of the memo, so two threads
+/// can search at once.
 #[derive(Debug)]
 pub struct Atlas {
     map: Arc<StressMap>,
     cache: Mutex<PathCache>,
+    /// Working memory of searches that are not running.
+    spare: Mutex<Vec<PathScratch>>,
 }
 
 impl Resource for Atlas {
@@ -152,12 +156,22 @@ impl Atlas {
         Atlas {
             map,
             cache: Mutex::new(PathCache::with_budget(budget)),
+            spare: Mutex::new(Vec::new()),
         }
     }
 
     /// The map.
     pub fn map(&self) -> &StressMap {
         &self.map
+    }
+
+    /// Provinces the route searches have settled so far: their work, which no clock enters
+    /// into. It depends on the order of the questions, never does an answer.
+    pub fn settled(&self) -> u64 {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .settled()
     }
 
     /// The cost of the cheapest march from province row `from` to row `to`; `None` when water
@@ -172,7 +186,17 @@ impl Atlas {
             &self.map.passability,
             &self.map.overrides,
         );
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.cost(&query, from, to)
+        let cache = || self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        // A statement of its own: the guard must be gone before the search starts.
+        let found = cache().lookup(&query, from, to);
+        let job = match found {
+            Lookup::Cost(cost) => return cost,
+            Lookup::Search(job) => job,
+        };
+        let mut scratch = spare().pop().unwrap_or_default();
+        let answer = solve(&job, &mut scratch);
+        spare().push(scratch);
+        cache().absorb(answer)
     }
 }

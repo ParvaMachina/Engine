@@ -1,9 +1,9 @@
 //! Row references that name their table without a string.
 //!
-//! The engine's process, cooldown, group and template tables point at rows of
-//! *any* table of the game: a province builds something, a character has a
-//! spell on cooldown, a country belongs to a group. A table cell cannot hold a
-//! table name, so the reference is a pair:
+//! The engine's process, cooldown, group, template and contribution tables
+//! point at rows of *any* table of the game: a province builds something, a
+//! character has a spell on cooldown, a country belongs to a group. A table cell
+//! cannot hold a table name, so the reference is a pair:
 //!
 //! - [`TableTag`]: a stable 32-bit hash of the table's name. Two tables of one
 //!   world never share a tag ([`World::insert`](crate::World::insert) refuses a
@@ -28,9 +28,9 @@
 //! declared nowhere else). They are *not* on
 //! [`EventHandlers::row_columns`](crate::EventHandlers::row_columns): that channel
 //! carries [`RowColumn`](crate::RowColumn)s, which can only name a table through a
-//! content index, and these references name theirs through a tag. Until a save
-//! reads this list, a load that renumbers rows does **not** rewrite these four
-//! columns, and says nothing about it.
+//! content index, and these references name theirs through a tag. A save's table
+//! registry reads this list by itself for every framework table the game
+//! registered, and a load that renumbers rows rewrites those columns.
 
 use parva_det::{ByteSink, CanonWriter, StableHasher};
 

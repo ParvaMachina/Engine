@@ -1,6 +1,7 @@
 //! Births, deaths and moves: how well a cohort was served decides how it grows,
 //! and the destitute move within their market to where they are served best,
-//! with their share of what they hold.
+//! with their share of what they hold. A cohort that grew brings new gold into
+//! the world.
 
 use parva_det::Fx;
 use parva_econ::population::{change, migrate, split_holding};
@@ -9,7 +10,7 @@ use parva_sim::SystemError;
 
 use super::cycle::Cycle;
 use super::tables::CohortTable;
-use super::{BORN, DIED, MOVED, PERSON, over_cycle, share_over_cycle};
+use super::{BORN, DIED, GOLD, HEADS_PER_LOT, MINTED, MOVED, PERSON, over_cycle, share_over_cycle};
 
 /// Births per head and month of a cohort with its needs met.
 const BIRTHS: Fx = Fx::from_raw(15);
@@ -41,6 +42,13 @@ fn birth_rate(met: Fx) -> Fx {
 /// decimals, the same as taking them month by month.
 fn death_rate(met: Fx) -> Fx {
     share_over_cycle(DEATHS) + over_cycle(UNMET_DEATHS) * (Fx::ONE - met)
+}
+
+/// The new gold of a cohort that had `born` births and `died` deaths, of a
+/// stratum that brings `rate` per lot of the heads it grows by. A cohort that
+/// shrank takes none with it.
+fn minted(born: Fx, died: Fx, rate: Fx) -> Fx {
+    (born - died).max(Fx::ZERO) * rate / HEADS_PER_LOT
 }
 
 /// The births, deaths and moves of the turn.
@@ -122,7 +130,7 @@ pub(super) fn run(cycle: &mut Cycle<'_>) -> Result<(), SystemError> {
         }
     }
 
-    let (mut born, mut died) = (Fx::ZERO, Fx::ZERO);
+    let (mut born, mut died, mut new_gold) = (Fx::ZERO, Fx::ZERO, Fx::ZERO);
     for (at, person) in cycle.people.iter().enumerate() {
         let size = CohortTable::size_cell(person.id);
         let wealth = CohortTable::wealth_cell(person.id);
@@ -146,12 +154,21 @@ pub(super) fn run(cycle: &mut Cycle<'_>) -> Result<(), SystemError> {
         if settled[at] > Fx::ZERO {
             cycle.batch.give(wealth, settled[at], MOVED);
         }
+        let rate = cycle.runtime.economy.minted[person.stratum];
+        let gold = minted(step.born[at], step.died[at], rate);
+        if gold > Fx::ZERO {
+            cycle.batch.give(wealth, gold, MINTED);
+            new_gold += gold;
+        }
     }
     if born > Fx::ZERO {
         cycle.batch.take_external(PERSON, born, BORN);
     }
     if died > Fx::ZERO {
         cycle.batch.give_external(PERSON, died, DIED);
+    }
+    if new_gold > Fx::ZERO {
+        cycle.batch.take_external(GOLD, new_gold, MINTED);
     }
     Ok(())
 }
@@ -169,5 +186,17 @@ mod tests {
         assert_eq!(death_rate(Fx::from_raw(9_700)), Fx::from_raw(26));
         // With nothing met: what 0.0038 a month comes to.
         assert_eq!(death_rate(Fx::ZERO), share_over_cycle(Fx::from_raw(38)));
+    }
+
+    #[test]
+    fn only_growth_brings_new_gold() {
+        let rate = Fx::from_ratio(3, 1);
+        // Ten thousand more heads of a lot of a million: a hundredth of it.
+        assert_eq!(
+            minted(Fx::from_int(25), Fx::from_int(15), rate),
+            Fx::from_raw(300)
+        );
+        assert_eq!(minted(Fx::from_int(15), Fx::from_int(25), rate), Fx::ZERO);
+        assert_eq!(minted(Fx::from_int(15), Fx::from_int(15), rate), Fx::ZERO);
     }
 }

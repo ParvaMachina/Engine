@@ -11,7 +11,8 @@
 //!   paths ([`find_path`]) with their shortest-path trees ([`PathTree`]).
 //! - [`nav`]: the data a weighted path reads: [`NavMap`], [`NavProfile`] (cost per mover class),
 //!   [`Passability`] (movement restrictions) and [`NavOverrides`] (what the game state closes).
-//! - [`path_cache`]: the deterministic [`PathCache`] of shortest-path trees, bounded in bytes.
+//! - [`path_cache`]: the deterministic [`PathCache`] of shortest-path trees, bounded in bytes,
+//!   and the searches it hands out to run outside a lock ([`solve`]).
 //! - [`analysis`]: questions about many provinces at once: [`distance_field`] from several
 //!   sources, connected [`components`], [`within_hops`] and [`within_box`].
 //! - [`travel`]: the cost between every two regions of a map ([`TravelMatrix`]).
@@ -68,10 +69,12 @@ pub use nav::{
     TRAVERSALS,
 };
 pub use path::{
-    Mobility, NavQuery, Path, PathTree, WeightedPath, find_path, shortest_path, shortest_path_tree,
-    travel_time,
+    Mobility, NavQuery, Path, PathScratch, PathTree, WeightedPath, find_path, shortest_path,
+    shortest_path_tree, travel_time,
 };
-pub use path_cache::{CacheStats, DEFAULT_BUDGET, PathCache};
+pub use path_cache::{
+    COST_TABLES, CacheStats, DEFAULT_BUDGET, Lookup, PathCache, RouteAnswer, RouteJob, solve,
+};
 pub use projection::{Georef, GeorefError};
 pub use raster::{IdRaster, RasterError};
 pub use region::{Region, RegionError, RegionId, check_regions};

@@ -27,14 +27,15 @@
 //! contexts and kept outside the state; see [`Sim::drain_notifications`].
 //!
 //! The tick runs on the caller's thread. [`Sim::set_threads`] puts the decide
-//! systems, and nothing else, on worker threads (ADR-009): they read the same
-//! snapshot, and their effects and commands are collected in registration order
-//! and sorted as on one thread. Commands, events, effects and exclusive systems
-//! are sequential. The number of threads is not state: hashes, saves, replays
-//! and what the development tools record are the same with any number. A tick
-//! too small for the workers to pay off stays on the caller's thread. A tick
-//! with a failing system runs its decide phase a second time, on the caller's
-//! thread, so that it fails as it would have on one.
+//! systems and the rows of row systems, and nothing else, on worker threads
+//! (ADR-009): they read the same snapshot, and their effects and commands are
+//! collected in registration and row order and sorted as on one thread.
+//! Commands, events, effects and exclusive systems are sequential. The number of
+//! threads is not state: hashes, saves, replays and what the development tools
+//! record are the same with any number. Systems of a tick too small for the
+//! workers to pay off run on the caller's thread. A tick with a failing system
+//! runs its decide phase a second time, on the caller's thread and without
+//! splitting rows, so that it fails as it would have on one.
 //!
 //! # Development tools
 //!
@@ -98,7 +99,9 @@ use crate::observe::{
     Boundary, LogMemory, Observers, SimMemory, Stage, SystemCounters, SystemSpan, TickObserver,
     TickPhase,
 };
-use crate::parallel::{MAX_THREADS, MIN_SIDE_ROWS, ThreadsError, Workers, worth_dispatching};
+use crate::parallel::{
+    MAX_THREADS, MIN_SIDE_ROWS, RowSplit, ThreadsError, Workers, worth_dispatching,
+};
 use crate::resource::{ContentSwap, Resource, ResourceSet, ResourceSetError, SwapError};
 use crate::schedule::Slice;
 use crate::shuffle::{Shuffle, entity_order, row_allocators, shuffle_effects, shuffle_exclusive};
@@ -685,6 +688,12 @@ impl Sim {
         &self.systems
     }
 
+    /// The balances whose books the tick checks, as
+    /// [`SimBuilder::add_ledger`] registered them; `None` without a ledger.
+    pub fn ledger(&self) -> Option<&Ledger> {
+        self.invariants.ledger()
+    }
+
     /// The subscribers of every event kind, and the payload layouts they declared
     /// ([`EventHandlers::payload_schema`]): what a save needs to rewrite the
     /// references of queued events.
@@ -824,17 +833,21 @@ impl Sim {
     /// Runs the decide systems of the next ticks on `threads` threads (see the
     /// [module docs](self)); `1`, the default, runs them on the caller's thread
     /// and keeps none. Above `1` the simulation owns that many worker threads.
-    /// Each due system is one task, so a tick is no faster than its longest
-    /// system.
+    /// Each due system is one task, and each row of a
+    /// [row system](crate::SystemSpec::decide_each) is one of its own, so a tick
+    /// is no faster than its longest whole system or longest row.
     ///
     /// Handing work to the threads costs tens to hundreds of microseconds a
-    /// tick, so they are used only in a tick whose due decide systems declare
-    /// tables with at least 16384 rows beside those of the system with the most
-    /// (a staggered system counts its share of them). A smaller tick stays on
-    /// the caller's thread. Only rows count: systems that compute long over few
-    /// rows run one after the other. A tick on the threads can still be slower
-    /// than on one. Every tick stays on the caller's thread while a [`Probe`] is
-    /// installed ([`Sim::set_probe`]): what it is told depends on the order.
+    /// tick, so the systems go to them only in a tick whose due decide systems
+    /// declare tables with at least 16384 rows beside those of the system with
+    /// the most (a staggered system counts its share of them). The rows of a row
+    /// system are split, in such a tick or not, when it runs two or more of them
+    /// and the tables it declares hold at least 16384 live rows, all of them. A
+    /// smaller tick stays on the caller's thread. Only rows count: systems that
+    /// compute long over few rows run one after the other. A tick on the threads
+    /// can still be slower than on one. Every tick stays on the caller's thread
+    /// while a [`Probe`] is installed ([`Sim::set_probe`]): what it is told
+    /// depends on the order.
     ///
     /// A decide system on a worker finds nothing the caller's thread keeps for
     /// itself: its thread locals, a log subscriber set for that thread only. Do
@@ -864,13 +877,14 @@ impl Sim {
     }
 
     /// **For tests.** Replaces the rows a tick needs beside its largest system
-    /// to go to the worker threads (16384, see [`Sim::set_threads`]); with `0`
-    /// every tick with two or more due decide systems goes there. A test of a
-    /// small game uses it to run its systems side by side at all. It chooses
-    /// only where the systems run: it is not state, and no result, hash, save
-    /// or replay depends on it. It does nothing on one thread. Not a setting
-    /// for players: nothing in the engine's command line or configuration
-    /// reaches it.
+    /// to go to the worker threads, and a row system needs in its tables to split
+    /// its rows (16384, see [`Sim::set_threads`]); with `0` every tick with two
+    /// or more due decide systems goes there, and so does every run of two or
+    /// more rows. A test of a small game uses it to run its systems side by side
+    /// at all. It chooses only where the systems run: it is not state, and no
+    /// result, hash, save or replay depends on it. It does nothing on one thread.
+    /// Not a setting for players: nothing in the engine's command line or
+    /// configuration reaches it.
     #[doc(hidden)]
     pub fn set_dispatch_threshold(&mut self, rows: u64) {
         self.dispatch_threshold = rows;
@@ -1703,6 +1717,9 @@ impl Sim {
             let snapshot = self.world.snapshot();
             // Set when a system failed or panicked on a worker.
             let mut failed_on_workers = Vec::new();
+            // A phase that runs again after that runs the way one thread does:
+            // its rows are not split.
+            let mut again = false;
             // With a probe the systems report as they run: one after the other.
             let tried = match &self.workers {
                 Some(workers) if self.probe.is_none() => decide_on_workers(
@@ -1717,7 +1734,10 @@ impl Sim {
                         record: self.causality.is_some(),
                     },
                 )
-                .map_err(|failed| failed_on_workers = failed)
+                .map_err(|failed| {
+                    again = !failed.is_empty();
+                    failed_on_workers = failed;
+                })
                 .ok(),
                 _ => None,
             };
@@ -1740,6 +1760,15 @@ impl Sim {
                     report.decide_systems_run += 1;
                 }
             } else {
+                let split = match &self.workers {
+                    // With a probe the rows report as they run, too.
+                    Some(workers) if self.probe.is_none() && !again => Some(RowSplit {
+                        workers,
+                        threshold: self.dispatch_threshold,
+                        tried: false,
+                    }),
+                    _ => None,
+                };
                 for (system, slice) in &due {
                     let SystemFn::Decide(run) = system.run else {
                         continue;
@@ -1763,7 +1792,7 @@ impl Sim {
                         Stage::Decide,
                         Boundary::Begin,
                     );
-                    let ran = run.run(&ctx, self.config.strict, &mut sink);
+                    let ran = run.run(&ctx, self.config.strict, split, &mut sink);
                     self.observers
                         .system(system.id(), system.name(), Stage::Decide, Boundary::End);
                     let emitted = sink.into_emitted();
@@ -1776,7 +1805,7 @@ impl Sim {
                         system,
                         emitted.tally,
                     );
-                    ran.map_err(|abort| match abort {
+                    let repeated = ran.map_err(|abort| match abort {
                         RowAbort::System(source) => TickError::System {
                             name: system.name(),
                             source,
@@ -1787,6 +1816,9 @@ impl Sim {
                             failure,
                         },
                     })?;
+                    if repeated {
+                        failed_on_workers.push(system);
+                    }
                     pending.extend(emitted.effects);
                     asked.extend(emitted.commands);
                     report.decide_systems_run += 1;
@@ -2056,6 +2088,11 @@ fn decide_on_workers<'a>(
         job.span = observers.decide_span(job.system.id(), job.system.name());
     }
     let (seed, strict) = (config.seed, config.strict);
+    let split = Some(RowSplit {
+        workers,
+        threshold: dispatch.threshold,
+        tried: true,
+    });
     let tried = workers.try_all(&mut jobs, |job| {
         let ctx = DecideCtx {
             snapshot,
@@ -2073,7 +2110,7 @@ fn decide_on_workers<'a>(
         if let Some(span) = job.span.as_mut() {
             span.boundary(Boundary::Begin);
         }
-        let ran = job.run.run(&ctx, strict, &mut sink);
+        let ran = job.run.run(&ctx, strict, split, &mut sink);
         if let Some(span) = job.span.as_mut() {
             span.boundary(Boundary::End);
         }

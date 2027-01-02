@@ -191,9 +191,13 @@ fn ledger_of_books() -> Ledger {
 
 fn world() -> Result<World, BoxError> {
     let mut countries = CountryTable::new();
-    countries
-        .insert(Country { treasury: Fx::ZERO })
-        .ok_or("the country table is full")?;
+    // Only the first country takes part in the books: nothing moves the balance
+    // of the second.
+    for _ in 0..2 {
+        countries
+            .insert(Country { treasury: Fx::ZERO })
+            .ok_or("the country table is full")?;
+    }
     let mut farms = FarmTable::new();
     for _ in 0..FARMS {
         farms
@@ -733,7 +737,8 @@ fn postings_refuse_what_has_none() {
         "nothing:0:treasury",
         "country:0:nothing",
         "country:9:treasury",
-        // A balance is a number.
+        // Neither a number nor another value is a balance without `#[balance]`.
+        "market:0:price",
         "market:0:open",
     ] {
         assert_eq!(
@@ -742,22 +747,24 @@ fn postings_refuse_what_has_none() {
             "{cell}"
         );
     }
+    let value = explain(&BOOKS, &replay, &["--postings", "market:0:price"]);
+    assert_eq!(
+        value["error"]["message"],
+        "column `price` of `market` (a `Fx`) is not a balance of the ledger"
+    );
     assert_eq!(
         refusal(&BOOKS, &replay, &["--postings", "country:0"]),
         "usage.invalid_arguments"
     );
-    // A number nothing posts to has no entry, and the text says that the
-    // column may not be a balance.
-    let out = answer(&BOOKS, &replay, &["--postings", "market:0:price"]);
+    // A balance nothing posts to is answered, with no entry.
+    let idle = "country:1:treasury";
+    let out = answer(&BOOKS, &replay, &["--postings", idle]);
     assert_eq!(out["entries"], serde_json::json!([]));
     assert_eq!(out["unit"], Value::Null);
-    let text = run(
-        &BOOKS,
-        &["explain", p(&replay), "--postings", "market:0:price"],
-    );
+    let text = run(&BOOKS, &["explain", p(&replay), "--postings", idle]);
     assert!(
         text.stdout
-            .contains("note: no entry in these ticks; a column that is not a `#[balance]`"),
+            .contains("note: nothing moved this balance in these ticks"),
         "{}",
         text.stdout
     );

@@ -30,6 +30,11 @@
 //! Contributions that are all flat and a key without caps (the M1 behaviour)
 //! reduce to `total == base + sum(applied items)`.
 //!
+//! What a source put on a row while the simulation ran is not in the set but in
+//! the state ([`parva_sim::contribution`]). [`ModifierSet::total_with`] and
+//! [`ModifierSet::breakdown_with`] stack those ([`ExtraContribution`]) with the
+//! set's own, in one itemisation.
+//!
 //! Order is deterministic and independent of how contributions were added: items
 //! sort by source `(kind, id)`, then by the order they were added for the same
 //! source; layers apply in the order above and, inside a layer, in item order
@@ -38,6 +43,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use parva_det::Fx;
+use parva_sim::{ContributionItem, LayerSums};
+
+/// Where a contribution sits in the stacking order (see the module
+/// documentation). The same layers as the contributions the state holds
+/// ([`parva_sim::contribution`]).
+pub use parva_sim::Layer;
 
 use crate::eval::{Ctx, Value};
 use crate::explain::{ExplainKind, ExplainNode};
@@ -83,38 +94,6 @@ pub enum ModifierError {
     /// The key applies to another table than the target row's.
     #[error("modifier key {} applies to a different table than the target", .0.0)]
     WrongTarget(ModifierKey),
-}
-
-/// Where a contribution sits in the stacking order (see the module documentation).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Layer {
-    /// Added to the base.
-    #[default]
-    Flat,
-    /// A fraction (`0.25` is +25%); all active increases are summed into one factor.
-    Increase,
-    /// A multiplier (`1.1` is x1.1); applied one after another.
-    Multiply,
-}
-
-impl Layer {
-    /// What an inactive contribution of this layer amounts to: `0` for flat and
-    /// increase, `1` for a multiplier.
-    pub fn neutral(self) -> Fx {
-        match self {
-            Layer::Flat | Layer::Increase => Fx::ZERO,
-            Layer::Multiply => Fx::ONE,
-        }
-    }
-
-    /// Stable lower-case name.
-    pub fn name(self) -> &'static str {
-        match self {
-            Layer::Flat => "flat",
-            Layer::Increase => "increase",
-            Layer::Multiply => "multiplier",
-        }
-    }
 }
 
 /// Caps of a modifier key: the final value is clamped into `[min, max]`.
@@ -485,7 +464,7 @@ impl ModifierSet {
             &rebound
         };
         let ctx = &Ctx::new(ctx.source(), scopes);
-        let mut sums = Sums::default();
+        let mut sums = LayerSums::default();
         for modifier in list.iter().filter(|m| m.layer != Layer::Multiply) {
             if let Some(amount) = modifier.evaluate(ctx) {
                 sums.add(modifier.layer, amount);
@@ -495,7 +474,7 @@ impl ModifierSet {
             .iter()
             .filter(|m| m.layer == Layer::Multiply)
             .filter_map(|m| m.evaluate(ctx));
-        sums.stages(base, multipliers, stacking).capped
+        stack(sums, base, multipliers, stacking).capped
     }
 
     /// The `total` of [`breakdown_in`](ModifierSet::breakdown_in) with the same
@@ -517,6 +496,93 @@ impl ModifierSet {
         let stacking = declared_stacking(schema, target, key)?;
         Ok(self.total_stacked(target, key, base, stacking, target_scope, ctx))
     }
+
+    /// Like [`breakdown_stacked`](ModifierSet::breakdown_stacked), with the
+    /// `extra` contributions in the same itemisation. Items stay sorted by
+    /// source; among equal sources the set's come first. The result does not
+    /// depend on the order of `extra`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments of breakdown_stacked and the extra items"
+    )]
+    pub fn breakdown_with(
+        &self,
+        target: ModifierTarget,
+        key: ModifierKey,
+        base: Fx,
+        stacking: Stacking,
+        target_scope: usize,
+        ctx: &Ctx<'_>,
+        extra: &[ExtraContribution],
+    ) -> Breakdown {
+        let mut breakdown = self.breakdown_stacked(target, key, base, stacking, target_scope, ctx);
+        let mut extra = extra.to_vec();
+        extra.sort_unstable();
+        breakdown
+            .items
+            .extend(extra.into_iter().map(|item| Contribution {
+                source: item.source,
+                layer: item.layer,
+                amount: item.amount,
+                active: true,
+                condition: None,
+                amount_explain: None,
+            }));
+        // Stable: the set's items stay before the extra ones of their source.
+        breakdown.items.sort_by_key(|item| item.source);
+        breakdown.total = breakdown.stages().capped;
+        breakdown
+    }
+
+    /// The `total` of [`breakdown_with`](ModifierSet::breakdown_with) with the
+    /// same arguments, computed without building any explanation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments of total_stacked and the extra items"
+    )]
+    pub fn total_with(
+        &self,
+        target: ModifierTarget,
+        key: ModifierKey,
+        base: Fx,
+        stacking: Stacking,
+        target_scope: usize,
+        ctx: &Ctx<'_>,
+        extra: &[ExtraContribution],
+    ) -> Fx {
+        if extra.is_empty() {
+            return self.total_stacked(target, key, base, stacking, target_scope, ctx);
+        }
+        let scopes = ctx.bindings_with(target_scope, target.row);
+        let ctx = &Ctx::new(ctx.source(), &scopes);
+        let list = self
+            .entries
+            .get(&(target, key))
+            .map_or(&[][..], Vec::as_slice);
+        let mut items: Vec<ExtraContribution> = list
+            .iter()
+            .filter_map(|modifier| {
+                Some(ExtraContribution {
+                    source: modifier.source,
+                    layer: modifier.layer,
+                    amount: modifier.evaluate(ctx)?,
+                })
+            })
+            .collect();
+        let own = items.len();
+        items.extend_from_slice(extra);
+        items[own..].sort_unstable();
+        items.sort_by_key(|item| item.source);
+        let mut sums = LayerSums::default();
+        for item in &items {
+            sums.add(item.layer, item.amount);
+        }
+        let multipliers = items
+            .iter()
+            .filter(|item| item.layer == Layer::Multiply)
+            .map(|item| item.amount);
+        stack(sums, base, multipliers, stacking).capped
+    }
 }
 
 /// The caps the schema declares for `key`, checked against the table of `target`.
@@ -534,43 +600,48 @@ fn declared_stacking(
     Ok(decl.stacking)
 }
 
-/// The sums of the active flat and increase contributions, accumulated in item
-/// order (saturating). The one place the stacking order is written down, shared
-/// by [`Breakdown::stages`] and [`ModifierSet::total_stacked`].
-#[derive(Clone, Copy, Debug, Default)]
-struct Sums {
-    flat: Fx,
-    increase: Fx,
+/// The layers of `sums` and the active `multipliers` (in item order) on `base`,
+/// then the caps.
+fn stack(
+    sums: LayerSums,
+    base: Fx,
+    multipliers: impl Iterator<Item = Fx>,
+    stacking: Stacking,
+) -> Stages {
+    let layered = sums.apply(base, multipliers);
+    Stages {
+        flat: layered.flat,
+        factor: layered.factor,
+        increased: layered.increased,
+        multiplied: layered.multiplied,
+        capped: stacking.clamp(layered.multiplied),
+    }
 }
 
-impl Sums {
-    /// Adds an active contribution; multipliers are not summed, they go to
-    /// [`stages`](Sums::stages).
-    fn add(&mut self, layer: Layer, amount: Fx) {
-        match layer {
-            Layer::Flat => self.flat += amount,
-            Layer::Increase => self.increase += amount,
-            Layer::Multiply => {}
-        }
-    }
+/// A contribution from outside a [`ModifierSet`], one the state holds, stacked
+/// with the set's own by [`ModifierSet::total_with`] and
+/// [`ModifierSet::breakdown_with`]. It is always active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExtraContribution {
+    /// Where it comes from.
+    pub source: ModifierSource,
+    /// Which layer of the stacking order it sits in.
+    pub layer: Layer,
+    /// What it adds or multiplies by.
+    pub amount: Fx,
+}
 
-    /// Stacks the sums on `base`, then the active `multipliers` in item order,
-    /// then the caps.
-    fn stages(self, base: Fx, multipliers: impl Iterator<Item = Fx>, stacking: Stacking) -> Stages {
-        let flat = base + self.flat;
-        let factor = Fx::ONE + self.increase;
-        let increased = if self.increase == Fx::ZERO {
-            flat
-        } else {
-            flat * factor
-        };
-        let multiplied = multipliers.fold(increased, |value, amount| value * amount);
-        Stages {
-            flat,
-            factor,
-            increased,
-            multiplied,
-            capped: stacking.clamp(multiplied),
+impl ExtraContribution {
+    /// A row of the `contribution` table as it was at a tick, named as a source
+    /// of the game's category `kind` with the row's source tag for an id.
+    pub fn from_item(kind: u32, item: &ContributionItem) -> ExtraContribution {
+        ExtraContribution {
+            source: ModifierSource {
+                kind,
+                id: item.source,
+            },
+            layer: item.layer,
+            amount: item.amount,
         }
     }
 }
@@ -652,14 +723,14 @@ impl Breakdown {
     /// the items and the caps.
     pub fn stages(&self) -> Stages {
         let active = || self.items.iter().filter(|item| item.active);
-        let mut sums = Sums::default();
+        let mut sums = LayerSums::default();
         for item in active() {
             sums.add(item.layer, item.amount);
         }
         let multipliers = active()
             .filter(|item| item.layer == Layer::Multiply)
             .map(|item| item.amount);
-        sums.stages(self.base, multipliers, self.stacking)
+        stack(sums, self.base, multipliers, self.stacking)
     }
 
     /// Whether the itemisation accounts for the total: the total is what

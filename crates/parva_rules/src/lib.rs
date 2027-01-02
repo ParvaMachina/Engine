@@ -95,8 +95,8 @@ pub use limits::{
     MAX_TREE_DEPTH, MAX_TRIGGER_NESTING, MAX_TRIGGER_NODES, MAX_WEIGHTED_OPTIONS,
 };
 pub use modifier::{
-    Amount, Breakdown, Contribution, Layer, Modifier, ModifierError, ModifierKey, ModifierSet,
-    ModifierSource, ModifierTarget, Stacking, Stages,
+    Amount, Breakdown, Contribution, ExtraContribution, Layer, Modifier, ModifierError,
+    ModifierKey, ModifierSet, ModifierSource, ModifierTarget, Stacking, Stages,
 };
 pub use schema::{ColumnRef, ModifierKeyDecl, Schema, SchemaError, TableIx, Ty};
 pub use scope::{Quantifier, ScopeScan, ScopeScanSpec, ScopeSwitch, ScopeSwitchSpec};

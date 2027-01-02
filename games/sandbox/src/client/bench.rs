@@ -51,6 +51,9 @@
 //! the GPU busy, which shows how much of the GPU time is the GPU's power state) and
 //! `--bench-no-vsync` (present without waiting for the display).
 //!
+//! The simulation runs as the game's does, on [`default_threads`](super::default_threads) of the
+//! machine unless `--threads` says otherwise; every run gets the same number.
+//!
 //! The run needs a display, so it is the user's to run on the M4 Pro; the container only tests
 //! the verdict arithmetic and the report.
 
@@ -1755,6 +1758,15 @@ pub fn run_dump_path(path: &Path, run: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// `args` with the thread count this process runs with, so that every run it starts has that one
+/// (a later flag wins over an earlier one).
+fn pinned_args(args: &[OsString], threads: u32) -> Vec<OsString> {
+    let mut args = args.to_vec();
+    args.push("--threads".into());
+    args.push(threads.to_string().into());
+    args
+}
+
 /// The arguments of one run: those of this process, with where the run leaves its record and its
 /// dump (a later flag wins over an earlier one).
 pub fn child_args(args: &[OsString], record: &Path, dump: Option<&Path>) -> Vec<OsString> {
@@ -1875,11 +1887,13 @@ fn measure_runs(options: &ClientOptions, args: &[OsString]) -> ExitCode {
         .saturating_mul(RUNS as u64);
     println!(
         "sandbox bench: {RUNS} runs of {frames} frames each, one after the other, each in its own \
-         window ({} to {} s of frames on a 120 to 60 Hz display, plus the start of each run). Do \
-         not use the machine until the RESULT line.",
+         window ({} to {} s of frames on a 120 to 60 Hz display, plus the start of each run), the \
+         simulation on {} thread(s). Do not use the machine until the RESULT line.",
         drawn / 120,
-        drawn / 60
+        drawn / 60,
+        options.threads
     );
+    let args = pinned_args(args, options.threads);
     let started = Instant::now();
     let (runs, broken) = collect_runs(frames, |run| {
         println!("-- run {run} of {RUNS} --");
@@ -1889,7 +1903,7 @@ fn measure_runs(options: &ClientOptions, args: &[OsString]) -> ExitCode {
             .as_deref()
             .map(|path| run_dump_path(path, run));
         let status = Command::new(&program)
-            .args(child_args(args, &record, dump.as_deref()))
+            .args(child_args(&args, &record, dump.as_deref()))
             .status();
         run_result(status, &record)
     });
@@ -1921,7 +1935,9 @@ fn measure_once(options: &ClientOptions, record: &Path) -> ExitCode {
         }
     };
     let frames = options.frames.unwrap_or(DEFAULT_FRAMES);
-    let client = SandboxClient::new(
+    // What the simulation got, which is one when its threads could not be started.
+    println!("simulation threads: {}", game.sim.threads());
+    let mut client = SandboxClient::new(
         Arc::clone(&game.db),
         CommandPort::new(),
         std::env::temp_dir().join(format!("sandbox-bench-{}.prvs", std::process::id())),
@@ -1931,6 +1947,7 @@ fn measure_once(options: &ClientOptions, record: &Path) -> ExitCode {
             options.bench,
         )))),
     );
+    client.use_threads(options.threads);
     // The developer tools stay off: the measurement is of the game.
     let mut config = app_config("sandbox bench", LOGICAL_SIZE);
     // No title bar: it would take part of the display the 1920x1080 window needs.
@@ -2563,6 +2580,16 @@ mod tests {
         // Without the record flag the process is the one that starts the runs.
         let options = super::super::parse_args(&args).expect("valid");
         assert_eq!(options.bench_run_record, None);
+    }
+
+    #[test]
+    fn every_run_is_given_the_thread_count_of_the_process_that_starts_it() {
+        for (given, threads) in [(&["--bench"][..], 4), (&["--bench", "--threads", "1"], 1)] {
+            let args: Vec<OsString> = given.iter().map(OsString::from).collect();
+            let child = child_args(&pinned_args(&args, threads), Path::new("run-1.txt"), None);
+            let options = super::super::parse_args(&child).expect("valid");
+            assert_eq!(options.threads, threads, "{given:?}");
+        }
     }
 
     /// 400 measured frames after a warm-up of 3: frame 50 is slow after a map mode switch, frame

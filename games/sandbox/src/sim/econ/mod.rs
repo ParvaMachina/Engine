@@ -8,6 +8,11 @@
 //! out of nowhere: what enters or leaves the world is posted against the other
 //! world under a reason.
 //!
+//! Money grows with the people: a cohort that has more heads after a turn than
+//! before it, by births and deaths alone, brings new gold for the difference
+//! ([`MINTED`]). Without it the money of the world stands still while its people
+//! multiply, until the markets can no longer pay for what they need.
+//!
 //! A market is one leaf region of the map. The cohorts and workplaces stand in
 //! the rows of their market, one after another, which is a matter of speed only.
 //!
@@ -29,7 +34,7 @@
 //!
 //! | off | what changes |
 //! |---|---|
-//! | `population` | no births, deaths or moves of the cycle |
+//! | `population` | no births, deaths or moves of the cycle, and no new gold |
 //! | `production` | nobody works and nothing is made (`market` and `trade` are off too) |
 //! | `market` | nothing is bought or paid, prices stand, the taxes are those of development again |
 //! | `trade` | nothing moves between markets |
@@ -170,6 +175,8 @@ pub const UPKEEP: Reason = Reason::new("upkeep");
 pub const CONSTRUCTION: Reason = Reason::new("construction");
 /// What the content's events give and take.
 pub const EVENT: Reason = Reason::new("event");
+/// New gold that comes into the world with the growth of the people.
+pub const MINTED: Reason = Reason::new("minted");
 /// What a country spends of its treasury at the markets of its provinces.
 pub const SPENDING: Reason = Reason::new("spending");
 /// What people pay a market for what they get.
@@ -222,6 +229,9 @@ pub struct Economy {
     pub base_prices: Vec<Fx>,
     /// How many strata there are.
     pub strata: usize,
+    /// New gold a lot of each stratum brings when it grows, by content index.
+    #[cfg(feature = "population")]
+    pub minted: Vec<Fx>,
     /// How many recipes there are.
     pub recipes_count: usize,
     /// The good each recipe is run for, its first output, by content index.
@@ -255,6 +265,12 @@ impl Economy {
         Ok(Economy {
             base_prices: definitions.goods().iter().map(|good| good.price).collect(),
             strata: definitions.strata().len(),
+            #[cfg(feature = "population")]
+            minted: definitions
+                .strata()
+                .iter()
+                .map(|stratum| stratum.minted)
+                .collect(),
             recipes_count: definitions.recipes().len(),
             outputs: definitions
                 .recipes()
