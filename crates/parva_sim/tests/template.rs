@@ -556,7 +556,8 @@ fn a_row_reference_is_rewritten_in_the_table_its_tag_names() {
 
 #[test]
 fn every_declared_row_reference_names_columns_that_exist() {
-    let world = world();
+    let mut world = world();
+    parva_sim::contribution::add_tables(&mut world).unwrap();
     let columns = framework::row_ref_columns();
     let declared: Vec<_> = columns
         .iter()
@@ -569,6 +570,7 @@ fn every_declared_row_reference_names_columns_that_exist() {
             ("cooldown", "owner"),
             ("group_member", "member"),
             ("template_origin", "owner"),
+            ("contribution", "subject"),
         ]
     );
     // Which of them key a pair table: a rewrite of those invalidates its index.
