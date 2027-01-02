@@ -81,7 +81,8 @@
         "mtth": "6000",
         "delay_days": 20,
         "immediate": [
-          { "op": "add", "target": "actor.capital.population", "value": "-150" },
+          // A tenth of the people of the capital, however many they are.
+          { "op": "add", "target": "actor.capital.population", "value": "-0.1 * actor.capital.population" },
           { "op": "add", "target": "actor.capital.development", "value": "-0.5" },
           { "op": "add", "target": "actor.stability", "value": "-5" },
         ],

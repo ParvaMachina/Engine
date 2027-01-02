@@ -127,7 +127,7 @@ The base content's event `reform_movement` can set the tax rate of an unstable c
 
 ### Known limit
 
-The balance of the economy was tuned over a horizon of 150 years. From about the year 250 the gold in the world no longer suffices for the population, which keeps growing, and the share of needs met collapses. It is left for a later milestone.
+The balance of the economy was tuned over a horizon of 150 years, and `lab run games/sandbox/lab/long-horizon.jsonc` holds it to 400. After the year 300 the share of the people who are served (90% or more of their needs met) falls again: over 100 seeds its 5th percentile is about 0.92 in the year 300, 0.87 in the year 350 and 0.84 in the year 400. Nothing beyond the year 400 has been measured, and the cause of the fall has not been established.
 
 ## Knowledge and the AI
 

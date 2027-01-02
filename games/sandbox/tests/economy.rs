@@ -31,7 +31,7 @@ use sandbox::sim::econ::markets::MarketMap;
 use sandbox::sim::econ::tables::{
     CohortTable, MarketGoodTable, MarketTable, WorkplaceId, WorkplaceTable,
 };
-use sandbox::sim::econ::{self, TAX, WithoutTradeTable};
+use sandbox::sim::econ::{self, GOLD, MINTED, TAX, WithoutTradeTable};
 use sandbox::sim::tables::{ArmyTable, CountryId, CountryTable, ProvinceId, ProvinceTable};
 
 /// Goods of the base content, by content index.
@@ -481,6 +481,76 @@ fn money_goes_from_the_markets_to_the_people_and_stays_in_the_books() {
         .sum();
     let mean = served / Fx::from_int(i64::try_from(cohorts.len()).expect("few cohorts"));
     assert!(mean > Fx::from_ratio(6, 10), "needs met: {mean}");
+}
+
+/// Money grows with the people: what came into the world as `minted` gold is
+/// what is held beyond the opening and the events.
+#[test]
+fn a_growing_people_brings_new_gold_into_the_world() {
+    let db = base_db();
+    let mut sim = strict_sim(&db);
+    let opening = gold_held(sim.world());
+    sim.run_until(ticks_for_years(5)).expect("five years");
+    let world = sim.world();
+    econ::books().check(world).expect("the books balance");
+    // The external account is what left the world: negative for what came in.
+    let minted = Fx::ZERO - ledger::external(world, GOLD, MINTED);
+    let events = Fx::ZERO - ledger::external(world, GOLD, econ::EVENT);
+    assert!(minted > Fx::ZERO, "no gold was minted");
+    assert_eq!(gold_held(world), opening + events + minted);
+}
+
+/// The gold of the treasuries, the markets and the cohorts.
+fn gold_held(world: &World) -> Fx {
+    let countries = world.table::<CountryTable>().expect("the countries");
+    let markets = world.table::<MarketTable>().expect("the markets");
+    let cohorts = world.table::<CohortTable>().expect("the cohorts");
+    let treasuries = countries.ids().filter_map(|id| countries.get_treasury(id));
+    let cash = markets.ids().filter_map(|id| markets.get_cash(id));
+    let wealth = cohorts.ids().filter_map(|id| cohorts.get_wealth(id));
+    treasuries.chain(cash).chain(wealth).sum()
+}
+
+/// S4: a plague kills a tenth of the people of the capital, however few they
+/// are, so that it empties none.
+#[test]
+fn a_plague_kills_a_tenth_of_the_people_of_the_capital() {
+    let dir = scratch("econ_plague");
+    let file = dir.join("plague.jsonc");
+    let case = |people: u32, died: u32| {
+        format!(
+            r#"{{ "name": "a capital of {people} thousand loses {died}",
+                "world": {{ "country": {{ "0": {{ "capital": 3, "stability": 50 }} }},
+                    "province": {{ "3": {{ "population": {people}, "development": 4 }} }} }},
+                "scopes": {{ "actor": 0 }},
+                "effects": {{ "from": {{ "kind": "event", "id": "plague", "field": "/immediate" }} }},
+                "expect": {{ "writes": [
+                    {{ "target": "province.population", "row": 3, "op": "add", "value": -{died} }},
+                    {{ "target": "province.development", "row": 3, "op": "add", "value": "-0.5" }},
+                    {{ "target": "country.stability", "row": 0, "op": "add", "value": -5 }},
+                ] }} }}"#
+        )
+    };
+    fs::write(
+        &file,
+        format!(
+            r#"{{ "tests": [ {}, {} ] }}"#,
+            case(50, 5),
+            case(20_000, 2_000)
+        ),
+    )
+    .expect("the test file is written");
+    let base = base_layer();
+    let out = sandbox(&[
+        "test-rules",
+        text(&file),
+        "--content",
+        text(&base),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(document(&out)["result"]["total"], 2);
 }
 
 /// Whether some treasury has postings of `reason` this month or the last.

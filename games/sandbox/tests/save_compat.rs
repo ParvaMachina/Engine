@@ -48,8 +48,9 @@ const RESUMED_HASH: u64 = 0xe24d_27cf_1893_771a;
 /// (`0xb65b_ae0b_58bf_9ab9` before) and with the economy of M4a
 /// (`0x47ed_c10b_3e3e_ad92` before its tables, `0xc0c7_6568_985c_543e` before
 /// its cycle, `0xe453_83c4_8574_ca3e` before the AI invested,
-/// `0x29c4_6500_00b8_fcca` before the balance of the economy).
-const CONTINUED_HASH: u64 = 0x6435_e3ef_bccb_bac1;
+/// `0x29c4_6500_00b8_fcca` before the balance of the economy,
+/// `0x6435_e3ef_bccb_bac1` before M4b's new gold and plague).
+const CONTINUED_HASH: u64 = 0xc8bf_016d_e2dd_a6f2;
 /// The stable hash of the ids and keys of the provinces of M1's map.
 const M1_PROVINCE_KEYS_HASH: u64 = 0x9280_7d17_4785_611e;
 

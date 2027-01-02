@@ -48,7 +48,6 @@ is that M4a wrote them.
 
 `games/sandbox/tests/m4a_archive.rs`. Its checks of the header, the pending
 orders, the totals (as the file holds them and as the save loads) and the
-replay's own records hold for every later build. Its last test, that this build
-reproduces the replay and runs the save on to the same hash, holds only while the
-simulation is that of M4a; the change that moves it replaces it with checks of
-what the later build makes of them.
+replay's own records hold for every later build. Its last test is what the current build
+makes of them since M4b changed the simulation: the replay no longer reproduces
+and the save runs on, to a hash of its own.

@@ -2,8 +2,9 @@
 //! tests check only what the files themselves record, so no later change of the
 //! simulation or of the save schema can move them. The third checks that the
 //! save loads with its people and money, as it is or migrated, which every
-//! later build has to keep. The last one holds only while the simulation is that
-//! of M4a: the replay reproduces and the save runs on to the same hash.
+//! later build has to keep. The last one is what this build makes of them now
+//! that the simulation is no longer that of M4a: the replay no longer
+//! reproduces and the save runs on.
 
 mod common;
 
@@ -29,9 +30,9 @@ const POPULATION_RAW: i64 = 40_918_666_043;
 /// The gold of the treasuries, the markets and the cohorts at that tick, as the
 /// raw value of an `Fx`: 9127.1392.
 const GOLD_RAW: i64 = 91_271_392;
-/// The world hash one year (365 ticks) after the save, which is also that of an
-/// uninterrupted run of 4335 ticks.
-const CONTINUED_HASH: &str = "0xd23a4a0c0376573d";
+/// The world hash one year (365 ticks) after the save, in this build. M4a's was
+/// `0xd23a4a0c0376573d`; M4b's new gold and plague moved it.
+const CONTINUED_HASH: &str = "0x7a87165b102a24d0";
 
 #[test]
 fn the_save_of_m4a_holds_its_state_and_pending_ai_orders() {
@@ -168,11 +169,24 @@ fn the_save_of_m4a_loads_with_its_people_and_money() {
 }
 
 #[test]
-fn this_build_reproduces_the_replay_of_m4a_and_runs_its_save_on() {
+fn the_save_of_m4a_runs_on_and_its_replay_diverges() {
     let dir = scratch("m4a_archive");
     let replay = manifest_dir().join("tests/fixtures/m4a/seed1.prvr");
     let out = sandbox(&["replay", text(&replay), "--format", "json"]);
-    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(out.code, parva_cli::exit::CONTAINER, "{}", out.stdout);
+    assert_eq!(document(&out)["error"]["code"], "save.identity_mismatch");
+    let out = sandbox(&[
+        "replay",
+        text(&replay),
+        "--ignore-identity",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.code, parva_cli::exit::DIVERGED, "{}", out.stdout);
+    let value = document(&out);
+    assert_eq!(value["error"]["code"], "replay.diverged", "{value}");
+    // The markets take their first turns on the second tick.
+    assert_eq!(value["result"]["divergence"]["tick"], 1, "{value}");
 
     let save = manifest_dir().join("tests/fixtures/m4a/seed1.prvs");
     let out = sandbox(&[

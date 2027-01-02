@@ -1,0 +1,49 @@
+// The long horizon of the default game: 100 seeds of 400 years, sampled every
+// fifty. It holds that the money of the world keeps up with its people.
+//
+//   sandbox lab run games/sandbox/lab/long-horizon.jsonc --out <DIR>
+//   sandbox lab report <DIR>
+//
+// Head counts are in thousands and money in gold. A person is served when its
+// cohort had 90% or more of its needs met in its last turn. A metric folds the
+// rows of one table and cannot divide two sums, so the share of the people who
+// are served is held by `served-margin`: the served less 0.8 of all, which is
+// not below zero exactly when that share is at least 0.8.
+//
+// `ledger_external` is explained in `economy.jsonc`: gold is the unit
+// 864723665, and its reasons are 2450148002 the opening of the books,
+// 1149601845 `event` and 4270977950 `minted`.
+{
+  "name": "long-horizon",
+  "years": 400,
+  "seeds": { "from": 1, "count": 100 },
+  "sample_every_years": 50,
+  "metrics": [
+    // The people.
+    { "id": "population", "table": "province", "value": "province.population", "fold": "sum" },
+    { "id": "served", "table": "cohort", "where": "cohort.needs_met >= 0.9", "value": "cohort.size", "fold": "sum" },
+    { "id": "served-margin", "table": "cohort", "value": "if(cohort.needs_met >= 0.9, cohort.size * 0.2, 0 - cohort.size * 0.8)", "fold": "sum" },
+    // Where the money is.
+    { "id": "gold-treasuries", "table": "country", "value": "country.treasury", "fold": "sum" },
+    { "id": "gold-markets", "table": "market", "value": "market.cash", "fold": "sum" },
+    { "id": "gold-people", "table": "cohort", "value": "cohort.wealth", "fold": "sum" },
+    // Where it came from: a negative balance is money that came into the world.
+    { "id": "gold-events", "table": "ledger_external", "where": "ledger_external.unit_family == 864723665 and ledger_external.reason == 1149601845", "value": "ledger_external.amount", "fold": "sum" },
+    { "id": "gold-minted", "table": "ledger_external", "where": "ledger_external.unit_family == 864723665 and ledger_external.reason == 4270977950", "value": "ledger_external.amount", "fold": "sum" },
+    { "id": "gold-other", "table": "ledger_external", "where": "ledger_external.unit_family == 864723665 and ledger_external.reason != 1149601845 and ledger_external.reason != 2450148002 and ledger_external.reason != 4270977950", "value": "ledger_external.amount", "fold": "sum" },
+  ],
+  "expect": [
+    // At least four in five are served, through the whole run.
+    { "metric": "served-margin", "at": 150, "stat": "p5", "min": 0 },
+    { "metric": "served-margin", "at": 250, "stat": "p5", "min": 0 },
+    { "metric": "served-margin", "at": 350, "stat": "p5", "min": 0 },
+    { "metric": "served-margin", "at": "end", "stat": "p5", "min": 0 },
+    // The people go on growing.
+    { "metric": "population", "at": "end", "stat": "min", "min": 40000000 },
+    // New gold comes in with them, and nothing else but events creates or
+    // destroys any.
+    { "metric": "gold-minted", "at": "end", "stat": "max", "max": -100000 },
+    { "metric": "gold-other", "at": "end", "stat": "min", "min": 0 },
+    { "metric": "gold-other", "at": "end", "stat": "max", "max": 0 },
+  ],
+}
