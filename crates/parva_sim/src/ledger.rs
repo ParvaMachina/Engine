@@ -1547,6 +1547,14 @@ impl Ledger {
         self
     }
 
+    /// Whether `column` of `table` is a balance of this ledger: a `#[balance]`
+    /// column of a table added with [`Ledger::table`].
+    pub fn has_balance(&self, table: &str, column: &str) -> bool {
+        self.tables
+            .iter()
+            .any(|ops| ops.table == table && ops.balances.iter().any(|meta| meta.column == column))
+    }
+
     fn add(&mut self, ops: &'static TableOps) {
         if !self.tables.iter().any(|known| known.table == ops.table) {
             self.tables.push(ops);

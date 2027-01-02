@@ -326,7 +326,9 @@ Only a `kind = Static` table can have observed columns. The sandbox observes eig
 1. **Mark the column.** The derive adds the row, id and table types of the frames (`ProvinceFrameTable`) and a typed key per column (`ProvinceTable::DEVELOPMENT`, `ProvinceTable::BY_OWNER`).
 
    ```rust
-   /// How developed the province is; its monthly tax base.
+   /// How developed the province is: it raises what its workplaces make and
+   /// sets the room for workers they can have. Without the `market` module it
+   /// is also the monthly tax base.
    #[observed]
    pub development: Fx,
    ```

@@ -27,7 +27,9 @@ pub struct Province {
     pub owner: CountryId,
     /// `0` land, `1` water, `2` impassable (see [`super::KIND_LAND`]).
     pub kind: u8,
-    /// How developed the province is; its monthly tax base.
+    /// How developed the province is: it raises what its workplaces make and
+    /// sets the room for workers they can have. Without the `market` module it
+    /// is also the monthly tax base.
     #[observed]
     pub development: Fx,
     /// Inhabitants, in thousands: a summary of the province's cohorts

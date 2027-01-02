@@ -685,6 +685,12 @@ impl Sim {
         &self.systems
     }
 
+    /// The balances whose books the tick checks, as
+    /// [`SimBuilder::add_ledger`] registered them; `None` without a ledger.
+    pub fn ledger(&self) -> Option<&Ledger> {
+        self.invariants.ledger()
+    }
+
     /// The subscribers of every event kind, and the payload layouts they declared
     /// ([`EventHandlers::payload_schema`]): what a save needs to rewrite the
     /// references of queued events.

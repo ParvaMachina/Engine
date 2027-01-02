@@ -305,6 +305,35 @@ fn opening_books_what_the_world_holds() {
 }
 
 #[test]
+fn a_simulation_says_which_columns_are_balances() {
+    let (sim, _) = sim_with(Vec::new());
+    let ledger = sim.ledger().expect("the books are registered");
+    for (table, column) in [
+        ("state", "treasury"),
+        ("purse", "money"),
+        ("purse", "size"),
+        ("stock", "held"),
+    ] {
+        assert!(ledger.has_balance(table, column), "{table}.{column}");
+    }
+    // A column that is no balance, the column of another table, a table that is
+    // not there and a column of the ledger's own.
+    for (table, column) in [
+        ("stock", "good"),
+        ("state", "money"),
+        ("nothing", "money"),
+        ("ledger_external", "amount"),
+    ] {
+        assert!(!ledger.has_balance(table, column), "{table}.{column}");
+    }
+
+    let plain = SimBuilder::new(Arc::new(UniformCalendar::new(12, 3).unwrap()))
+        .build(World::new())
+        .unwrap();
+    assert!(plain.ledger().is_none());
+}
+
+#[test]
 fn opening_twice_is_refused() {
     let mut world = world();
     assert_eq!(books().open(&mut world), Err(LedgerError::NotEmpty));

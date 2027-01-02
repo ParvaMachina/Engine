@@ -7,7 +7,8 @@
 //! - `--postings` lists what came into and left one balance in the month of the
 //!   state. Postings are not state, so it needs a replay: the month is played
 //!   with the causality log on, and the log is read and emptied after every
-//!   tick, which keeps a long month within its ring.
+//!   tick, which keeps a long month within its ring. A column that is no balance
+//!   of the game's ledger is refused.
 
 use std::collections::BTreeMap;
 
@@ -219,8 +220,7 @@ pub struct PostingsOut {
     pub column: String,
     /// The balance at the tick of the state.
     pub value: CellOut,
-    /// What the balance counts; absent without an entry, which is also what a
-    /// number column that is no balance gives.
+    /// What the balance counts; absent without an entry.
     pub unit: Option<String>,
     /// The first tick listed.
     pub since: u64,
@@ -233,8 +233,7 @@ pub struct PostingsOut {
     pub received: String,
     /// The sum of what left.
     pub paid: String,
-    /// The entries, oldest first. Empty for a balance nothing moved, and for a
-    /// number column that is no `#[balance]`: the two cannot be told apart.
+    /// The entries, oldest first; empty for a balance nothing moved.
     pub entries: Vec<PostingOut>,
     /// Entries left out of `entries`; `received` and `paid` count them.
     pub omitted: u64,
@@ -267,9 +266,7 @@ impl PostingsOut {
             );
         }
         if self.entries.is_empty() {
-            text.push_str(
-                "\nnote: no entry in these ticks; a column that is not a `#[balance]` never has one",
-            );
+            text.push_str("\nnote: nothing moved this balance in these ticks");
         }
         for entry in &self.entries {
             let inward = !entry.delta.starts_with('-');
@@ -461,18 +458,17 @@ pub(super) fn postings(state: &State) -> Result<Explanation, CliError> {
     let world = state.world();
     let spec = &journal.spec;
     let cell = find_cell(world, spec)?;
-    if world.any_table("ledger_external").is_none() {
+    let Some(ledger) = sim.ledger() else {
         return Err(CliError::new(
             codes::QUERY_REJECTED,
             "the game keeps no ledger, so nothing has postings".to_owned(),
         ));
-    }
-    // Every balance is a fixed-point number.
-    if cell.ty != "Fx" {
+    };
+    if !ledger.has_balance(&spec.table, cell.column) {
         return Err(CliError::new(
             codes::QUERY_REJECTED,
             format!(
-                "column `{}` of `{}` is a `{}`, not a balance",
+                "column `{}` of `{}` (a `{}`) is not a balance of the ledger",
                 cell.column, spec.table, cell.ty
             ),
         ));

@@ -304,7 +304,7 @@ tick 699: -8.2656 spending to market[2].cash, market[9].cash (effects `economy`)
 tick 702: +0.9807 tax from cohort[117].wealth, cohort[118].wealth, ..., 648 more (effects `market`)
 ```
 
-Exit codes: `state.needs_replay` for a save; `query.rejected` for a table, column or row that is not there, a column that is not a fixed-point number or a game without a ledger; `state.tick_out_of_range` when no tick has been played. A number column that is no balance is not refused: it succeeds with no entry and a `null` `unit`, which is also what a balance nothing moved gives, and the output cannot tell the two apart (the text output says so in a note).
+Exit codes: `state.needs_replay` for a save; `query.rejected` for a table, column or row that is not there, a column that is not a balance of the game's ledger (a `#[balance]` column of a table registered with it) or a game without a ledger; `state.tick_out_of_range` when no tick has been played. A balance nothing moved succeeds with no entry and a `null` `unit`.
 
 #### `--actor`: why an actor did that
 
