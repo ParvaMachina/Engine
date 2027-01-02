@@ -72,6 +72,31 @@ fn sim_with(second: SystemSpec) -> Sim {
     sim
 }
 
+/// A simulation on two threads whose tick stays on the caller's thread, with one
+/// row system: its rows are split all the same.
+fn lone_rows_sim(strict: bool) -> Sim {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder
+        .add_system(SystemSpec::decide_each::<BallastTable>(
+            "loud_rows",
+            Schedule::daily(),
+            Access::new().read::<BallastTable>(),
+            1,
+            loud_row,
+        ))
+        .unwrap();
+    let mut ballast = BallastTable::new();
+    for _ in 0..ROWS {
+        ballast.insert(Ballast { kilos: 1 }).unwrap();
+    }
+    let mut world = World::new();
+    world.insert(ballast).unwrap();
+    let mut sim = builder.build(world).unwrap();
+    sim.set_threads(2).unwrap();
+    sim.set_strict(strict);
+    sim
+}
+
 fn rows_sim(strict: bool) -> Sim {
     let mut sim = sim_with(SystemSpec::decide_each::<BallastTable>(
         "loud_rows",
@@ -120,6 +145,15 @@ fn a_panic_of_a_decide_system_or_row_is_reported_once() {
     let mut sim = rows_sim(true);
     let strict = sim.step();
     let after_strict = take();
+
+    // The same two where only the rows go to the workers.
+    let mut sim = lone_rows_sim(false);
+    let lone_lenient = sim.step();
+    let after_lone_lenient = take();
+
+    let mut sim = lone_rows_sim(true);
+    let lone_strict = sim.step();
+    let after_lone_strict = take();
     let _ = std::panic::take_hook();
 
     assert!(whole.is_err());
@@ -138,6 +172,19 @@ fn a_panic_of_a_decide_system_or_row_is_reported_once() {
 
     assert!(matches!(strict, Err(TickError::Row { row: 7, .. })));
     let (reported, ran_on) = after_strict;
+    assert_eq!(ran_on.len(), 2, "{ran_on:?}");
+    assert!(ran_on[0].starts_with("parva-decide-"), "{ran_on:?}");
+    assert_eq!(reported, [caller]);
+
+    assert!(lone_lenient.is_ok());
+    let (reported, ran_on) = after_lone_lenient;
+    assert_eq!(ran_on.len(), 1, "{ran_on:?}");
+    assert!(ran_on[0].starts_with("parva-decide-"), "{ran_on:?}");
+    assert_eq!(reported.len(), 1);
+    assert_ne!(reported[0], caller);
+
+    assert!(matches!(lone_strict, Err(TickError::Row { row: 7, .. })));
+    let (reported, ran_on) = after_lone_strict;
     assert_eq!(ran_on.len(), 2, "{ran_on:?}");
     assert!(ran_on[0].starts_with("parva-decide-"), "{ran_on:?}");
     assert_eq!(reported, [caller]);

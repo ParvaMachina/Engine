@@ -264,10 +264,10 @@ impl EffectSink {
     }
 
     /// An empty sink for one row of a row system, which takes at most
-    /// `command_limit` commands. It numbers what it takes after what `self` holds.
+    /// `command_limit` commands. [`EffectSink::append_row`] numbers what it took
+    /// after what `self` holds.
     pub(crate) fn row_sink(&self, command_limit: u32) -> EffectSink {
         EffectSink {
-            next_seq: self.next_seq,
             command_limit: Some(command_limit),
             note: self.note.as_ref().map(|_| Box::default()),
             ..EffectSink::new(self.system)
@@ -276,7 +276,15 @@ impl EffectSink {
 
     /// Takes over what the row sink `row` holds, after what is there.
     pub(crate) fn append_row(&mut self, mut row: EffectSink) {
-        self.next_seq = row.next_seq;
+        // A row numbers what it emits from `0`, so that rows can run side by
+        // side: here it moves behind the rows before it.
+        for effect in &mut row.pending {
+            effect.seq += self.next_seq;
+        }
+        for command in &mut row.commands {
+            command.seq += self.next_seq;
+        }
+        self.next_seq += row.next_seq;
         self.pending.append(&mut row.pending);
         self.commands.append(&mut row.commands);
     }

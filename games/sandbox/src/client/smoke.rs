@@ -906,6 +906,7 @@ pub fn run(options: &ClientOptions) -> Result<SmokeReport, SmokeError> {
             scratch.layer.clone(),
         )))),
     );
+    client.use_threads(options.threads);
     // The script drives the watcher itself (a release build reloads nothing on its own).
     client
         .watch(Mode::Dev, &options.content, None)

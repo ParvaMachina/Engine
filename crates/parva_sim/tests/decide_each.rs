@@ -2,15 +2,16 @@
 //! failing or a greedy row costs the others nothing, and the counters say what
 //! happened.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use parva_sim::{
     Access, ApplyCtx, ByteReader, CanonWriter, Command, CommandOutcome, DayCalendar, DecideCtx,
-    DecodeError, Denial, DenialValue, Effect, EffectSink, Issuer, Notification, ROW_COMMAND_LIMIT,
-    ROW_FAILED_NOTIFICATION, ROW_FAILED_NOTIFICATION_LIMIT, RegistryError, RowFailure, RowId,
-    Schedule, Sim, SimBuilder, SimConfig, SimError, Snapshot, SystemCounters, SystemError,
-    SystemSpan, SystemSpec, TableAccessError, TickError, TickObserver, WorkBudget, World,
+    DecisionRecord, DecodeError, Denial, DenialValue, Effect, EffectSink, Issuer, Notification,
+    Probe, ROW_COMMAND_LIMIT, ROW_FAILED_NOTIFICATION, ROW_FAILED_NOTIFICATION_LIMIT,
+    RegistryError, RowFailure, RowId, Schedule, Sim, SimBuilder, SimConfig, SimError, Snapshot,
+    SystemCounters, SystemError, SystemSpan, SystemSpec, TableAccessError, TickError, TickObserver,
+    WorkBudget, World,
 };
 
 /// One decider. The plan columns say what its run does.
@@ -747,4 +748,357 @@ fn the_live_rows_of_a_table_are_found_once_for_many_slots() {
         .unwrap()
         .step()
         .unwrap();
+}
+
+// --- rows side by side ------------------------------------------------------------
+
+/// More live rows than the rows of a system need to be split (16384,
+/// [`Sim::set_threads`]).
+const BALLAST: u32 = 20_000;
+
+/// Rows that are only declared: they make a row system worth splitting.
+#[derive(parva_sim::Table)]
+#[table(name = "ballast", id = BallastId, kind = Static)]
+struct Ballast {
+    kilos: u32,
+}
+
+fn weighted(plans: &[Plan], ballast: u32) -> World {
+    let mut world = world(plans);
+    let mut table = BallastTable::new();
+    for _ in 0..ballast {
+        table.insert(Ballast { kilos: 1 }).unwrap();
+    }
+    world.insert(table).unwrap();
+    world
+}
+
+/// One daily row system that declares the ballast: the only decide system of its
+/// tick, so that the tick itself never goes to the workers.
+fn lone(config: SimConfig, world: World, run: parva_sim::DecideRowFn, threads: u32) -> Sim {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar)).config(config);
+    builder
+        .add_system(SystemSpec::decide_each::<ActorTable>(
+            "actors",
+            Schedule::daily(),
+            actor_access().read::<BallastTable>(),
+            WORK,
+            run,
+        ))
+        .unwrap()
+        .register_command::<Gain>()
+        .unwrap();
+    let mut sim = builder.build(world).unwrap();
+    sim.set_threads(threads).unwrap();
+    sim
+}
+
+/// The names of the threads rows ran on, in the order they reported.
+type Threads = Mutex<Vec<String>>;
+
+fn thread_name() -> String {
+    std::thread::current().name().unwrap_or_default().to_owned()
+}
+
+fn on_worker(name: &str) -> bool {
+    name.starts_with("parva-decide-")
+}
+
+static SPLIT_SEEN: Threads = Mutex::new(Vec::new());
+
+fn seen_split(
+    _: &DecideCtx<'_>,
+    _: u32,
+    _: &mut WorkBudget,
+    _: &mut EffectSink,
+) -> Result<(), SystemError> {
+    SPLIT_SEEN.lock().unwrap().push(thread_name());
+    Ok(())
+}
+
+#[test]
+fn rows_are_split_only_with_threads_rows_and_declared_work() {
+    // `(rows, ballast, threads, whether a probe is installed)` and whether the
+    // rows go to the workers.
+    for ((rows, ballast, threads, probed), split) in [
+        ((64, BALLAST, 4, false), true),
+        ((64, BALLAST, 1, false), false),
+        ((64, 100, 4, false), false),
+        ((1, BALLAST, 4, false), false),
+        ((64, BALLAST, 4, true), false),
+    ] {
+        SPLIT_SEEN.lock().unwrap().clear();
+        let world = weighted(&vec![PLAIN; rows], ballast);
+        let mut sim = lone(strict(), world, seen_split, threads);
+        if probed {
+            let probe: Probe = Arc::new(());
+            sim.set_probe(Some(probe));
+        }
+        sim.step().unwrap();
+        let seen = std::mem::take(&mut *SPLIT_SEEN.lock().unwrap());
+        let case = (rows, ballast, threads, probed);
+        assert_eq!(seen.len(), rows, "{case:?}");
+        if split {
+            assert!(seen.iter().all(|name| on_worker(name)), "{case:?}");
+        } else {
+            let caller = thread_name();
+            assert!(seen.iter().all(|name| *name == caller), "{case:?}");
+        }
+    }
+}
+
+/// Folds `digit` into the marks of the first actor: the result says in which
+/// order the effects were applied.
+struct Fold {
+    digit: u32,
+}
+
+impl Effect for Fold {
+    fn apply(&self, ctx: &mut ApplyCtx<'_>) -> Result<(), SystemError> {
+        let first = ActorId::new(0, 0);
+        let actors = ctx.table_mut::<ActorTable>()?;
+        if let Some(marks) = actors.get_marks(first) {
+            actors.set_marks(first, marks.wrapping_mul(31).wrapping_add(self.digit));
+        }
+        Ok(())
+    }
+}
+
+/// Every row emits about one entity and asks as one issuer, a different number
+/// of times: only the sequence numbers keep the rows apart.
+fn crowd(
+    _: &DecideCtx<'_>,
+    row: u32,
+    _: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    for turn in 0..=row % 3 {
+        out.emit(
+            0,
+            Fold {
+                digit: row * 3 + turn,
+            },
+        );
+        out.command(
+            Issuer(1),
+            Gain {
+                actor: ActorId::new(row, 0),
+                amount: i64::from(turn) + 1,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn split_rows_apply_and_queue_in_row_order() {
+    const ROWS: u32 = 300;
+    let folded = (0..ROWS)
+        .flat_map(|row| (0..=row % 3).map(move |turn| row * 3 + turn))
+        .fold(0_u32, |marks, digit| {
+            marks.wrapping_mul(31).wrapping_add(digit)
+        });
+    let run = |threads: u32| {
+        let world = weighted(&vec![PLAIN; ROWS as usize], BALLAST);
+        let mut sim = lone(strict(), world, crowd, threads);
+        sim.run(2).unwrap();
+        let marks = outcome(&sim)[0].1;
+        let log: Vec<String> = sim
+            .command_log()
+            .sourced()
+            .map(|entry| format!("{entry:?}"))
+            .collect();
+        (marks, log, sim.world().canonical_bytes())
+    };
+    let one = run(1);
+    // Two ticks fold the same digits onto what the first left.
+    assert_eq!(
+        one.0,
+        (0..ROWS)
+            .flat_map(|row| (0..=row % 3).map(move |turn| row * 3 + turn))
+            .fold(folded, |marks, digit| marks
+                .wrapping_mul(31)
+                .wrapping_add(digit))
+    );
+    assert!(!one.1.is_empty());
+    for threads in [4, 8] {
+        assert!(run(threads) == one, "{threads} threads");
+    }
+}
+
+#[test]
+fn split_rows_leave_the_same_records_writers_and_counts() {
+    let run = |threads: u32| {
+        let world = weighted(&many_plans(), BALLAST);
+        let mut sim = lone(lenient(), world, act, threads);
+        sim.set_causality(Some(1_000_000));
+        sim.set_attribution(true);
+        sim.run(5).unwrap();
+        let decisions: Vec<DecisionRecord> = sim.causality().unwrap().iter().cloned().collect();
+        let writers: Vec<String> = (0..600)
+            .map(|row| format!("{:?}", sim.last_writer("actor", row, "gold")))
+            .collect();
+        (
+            sim.hash_log().clone(),
+            sim.command_log().clone(),
+            sim.counters().to_vec(),
+            sim.drain_notifications(),
+            decisions,
+            writers,
+        )
+    };
+    let one = run(1);
+    assert!(one.2[0].row_errors > 0 && one.2[0].truncated > 0);
+    assert!(!one.4.is_empty());
+    for threads in [4, 8] {
+        let other = run(threads);
+        assert!(one.0 == other.0, "{threads} threads: hashes differ");
+        assert!(one.1 == other.1, "{threads} threads: command logs differ");
+        assert_eq!(one.2, other.2, "{threads} threads");
+        assert_eq!(one.3, other.3, "{threads} threads");
+        assert_eq!(one.4, other.4, "{threads} threads");
+        assert_eq!(one.5, other.5, "{threads} threads");
+    }
+}
+
+#[test]
+fn strict_mode_halts_split_rows_at_the_first_failing_row() {
+    for fault in [ERRS, PANICS] {
+        let mut plans = vec![PLAIN; 200];
+        plans[70] = with_fault(fault);
+        plans[150] = with_fault(ERRS);
+        let run = |threads: u32| {
+            let mut sim = lone(strict(), weighted(&plans, BALLAST), act, threads);
+            let error = sim.step().unwrap_err();
+            (error, sim.counters().to_vec(), sim.is_halted())
+        };
+        let one = run(1);
+        assert!(matches!(one.0, TickError::Row { row: 70, .. }));
+        assert_eq!(one.1[0].decisions, 71);
+        for threads in [4, 8] {
+            assert_eq!(run(threads), one, "fault {fault}, {threads} threads");
+        }
+    }
+}
+
+/// Breaks the contract: the row fails only where it runs on a worker.
+fn moody(
+    _: &DecideCtx<'_>,
+    row: u32,
+    _: &mut WorkBudget,
+    out: &mut EffectSink,
+) -> Result<(), SystemError> {
+    out.emit(
+        u64::from(row),
+        Mark {
+            actor: ActorId::new(row, 0),
+        },
+    );
+    if row == 3 && on_worker(&thread_name()) {
+        return Err(SystemError::Failed("not on a worker".to_owned()));
+    }
+    Ok(())
+}
+
+/// The systems an observer was told ran a second time.
+struct Repeats(Arc<Mutex<Vec<&'static str>>>);
+
+impl TickObserver for Repeats {
+    fn decide_repeated(&mut self, _system: u32, name: &'static str) {
+        self.0.lock().unwrap().push(name);
+    }
+}
+
+#[test]
+fn a_row_that_fails_on_a_worker_only_runs_again_and_is_named() {
+    for (threads, expected) in [(1, 0), (4, 5)] {
+        let world = weighted(&[PLAIN; 8], BALLAST);
+        let mut sim = lone(strict(), world, moody, threads);
+        let repeated = Arc::new(Mutex::new(Vec::new()));
+        sim.set_observer(Box::new(Repeats(Arc::clone(&repeated))));
+        sim.run(5).expect("the second run of the rows succeeds");
+        assert_eq!(
+            *repeated.lock().unwrap(),
+            vec!["actors"; expected],
+            "{threads} threads"
+        );
+        assert_eq!(outcome(&sim), vec![(0, 5); 8]);
+    }
+}
+
+#[test]
+fn in_a_tick_on_the_workers_such_a_row_runs_again_with_its_phase() {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar)).config(strict());
+    builder
+        .add_system(SystemSpec::decide_each::<ActorTable>(
+            "actors",
+            Schedule::daily(),
+            actor_access().read::<BallastTable>(),
+            WORK,
+            moody,
+        ))
+        .unwrap()
+        .add_system(SystemSpec::decide(
+            "idle",
+            Schedule::daily(),
+            Access::new().read::<BallastTable>(),
+            |_, _| Ok(()),
+        ))
+        .unwrap();
+    let mut sim = builder.build(weighted(&[PLAIN; 8], BALLAST)).unwrap();
+    sim.set_threads(4).unwrap();
+    let repeated = Arc::new(Mutex::new(Vec::new()));
+    sim.set_observer(Box::new(Repeats(Arc::clone(&repeated))));
+    sim.run(5).expect("the second run of the phase succeeds");
+    assert_eq!(*repeated.lock().unwrap(), ["actors"; 5]);
+    assert_eq!(outcome(&sim), vec![(0, 5); 8]);
+    assert_eq!(sim.counters()[0].decisions, 40);
+}
+
+static AGAIN_SEEN: Threads = Mutex::new(Vec::new());
+
+fn seen_again(
+    _: &DecideCtx<'_>,
+    _: u32,
+    _: &mut WorkBudget,
+    _: &mut EffectSink,
+) -> Result<(), SystemError> {
+    AGAIN_SEEN.lock().unwrap().push(thread_name());
+    Ok(())
+}
+
+fn fails_on_a_worker(_: &DecideCtx<'_>, _: &mut EffectSink) -> Result<(), SystemError> {
+    if on_worker(&thread_name()) {
+        return Err(SystemError::Failed("not on a worker".to_owned()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_phase_that_runs_again_does_not_split_rows() {
+    let mut builder = SimBuilder::new(Arc::new(DayCalendar));
+    builder
+        .add_system(SystemSpec::decide_each::<ActorTable>(
+            "actors",
+            Schedule::daily(),
+            actor_access().read::<BallastTable>(),
+            WORK,
+            seen_again,
+        ))
+        .unwrap()
+        .add_system(SystemSpec::decide(
+            "moody",
+            Schedule::daily(),
+            Access::new().read::<BallastTable>(),
+            fails_on_a_worker,
+        ))
+        .unwrap();
+    let mut sim = builder.build(weighted(&[PLAIN; 64], BALLAST)).unwrap();
+    sim.set_threads(4).unwrap();
+    sim.step().unwrap();
+    let seen = std::mem::take(&mut *AGAIN_SEEN.lock().unwrap());
+    // The try on the workers, then the run that counts.
+    assert_eq!(seen.len(), 128);
+    assert!(seen[..64].iter().all(|name| on_worker(name)));
+    assert!(seen[64..].iter().all(|name| *name == thread_name()));
 }

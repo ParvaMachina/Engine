@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Measures the engine on the stress world and writes the results to one directory: the point
 # with the `economy` load the tick budget is stated at, the main point as it is and with the
-# `ai` and `knowledge` loads, and what explains them.
+# `ai` and `knowledge` loads, and what explains them. The point with the economy is also run on
+# 4 and 8 threads (`--threads`), and the sandbox on 1 and 4, to see what threads give and cost.
 #
 #   games/stress/scripts/measure.sh                  the main point and what explains it
 #   games/stress/scripts/measure.sh --matrix         the same, then one axis changed at a time
@@ -55,6 +56,12 @@ ECONOMY = {"with": "ai,knowledge,economy", "without": "monthly", "cohorts": 0}
 ECONOMY_BASE = {"with": "ai,knowledge", "without": "monthly", "cohorts": 0}
 # What the whole economy may add to the median tick.
 BUDGET_ECONOMY_P50_NS = 800_000
+# The thread counts of the point with the economy, beside one thread.
+THREADS = (4, 8)
+# The sandbox is compared on one and on four threads, the default of its client, over years
+# enough for its short ticks to add up.
+SANDBOX_THREADS = (1, 4)
+SANDBOX_YEARS = 20
 THRESHOLD = 0.15
 # The least uncertainty of a share: between whole invocations on one machine the same
 # difference has moved by about two points of the p99 tick.
@@ -170,8 +177,8 @@ def environment():
 class Runner:
     """Runs the built binaries, keeps their JSON, and times and sizes each process."""
 
-    def __init__(self, stress, parva, out):
-        self.stress, self.parva, self.out = stress, parva, out
+    def __init__(self, stress, parva, sandbox, out):
+        self.stress, self.parva, self.sandbox, self.out = stress, parva, sandbox, out
         self.raw = os.path.join(out, "raw")
         self.work = os.path.join(out, "work")
         os.makedirs(self.raw)
@@ -223,10 +230,15 @@ class Runner:
                 argv += ["--" + key, world[key]]
         return self.process(label, argv + command + ["--format", "json"])
 
-    def measure(self, label, kind, world, years):
-        """One run of `kind`: `bench`, `plain`, `held` or `autosave`."""
+    def measure(self, label, kind, world, years, threads=None):
+        """One run of `kind`: `bench`, `plain`, `held`, `autosave`, or `sandbox` (the bench of
+        the sandbox game, which takes no world). `threads` is for the two benches."""
+        count = [] if threads is None else ["--threads", str(threads)]
         if kind == "bench":
-            return self.game(label, world, ["bench", "--years", str(years)])
+            return self.game(label, world, ["bench", "--years", str(years)] + count)
+        if kind == "sandbox":
+            return self.process(label, [self.sandbox, "bench", "--years", str(years)] + count
+                                + ["--format", "json"])
         data = self.path("data-" + label)
         command = ["run", "--years", str(years), "--measure", "--data-dir", data,
                    "--set", "recovery.enabled=false"]
@@ -242,9 +254,9 @@ class Runner:
 
 
 class Case:
-    def __init__(self, name, kind, world, years, reps):
+    def __init__(self, name, kind, world, years, reps, threads=None):
         self.name, self.kind, self.world = name, kind, world
-        self.years, self.reps = years, reps
+        self.years, self.reps, self.threads = years, reps, threads
         self.runs = []
 
 
@@ -261,7 +273,8 @@ def run_cases(runner, cases, loads, label):
             done += 1
             note("[%s %d/%d] %s %s #%d" % (label, done, total, case.name, case.kind, rep + 1))
             case.runs.append(runner.measure(
-                "%s.%s.%d" % (case.name, case.kind, rep + 1), case.kind, case.world, case.years))
+                "%s.%s.%d" % (case.name, case.kind, rep + 1), case.kind, case.world, case.years,
+                case.threads))
 
 
 # --- Reading the results ------------------------------------------------------------------
@@ -301,8 +314,12 @@ def stat(case, read):
     return Stat(read(run) for run in case.runs)
 
 
+def is_bench(case):
+    return case.kind in ("bench", "sandbox")
+
+
 def tick(case, key):
-    if case.kind == "bench":
+    if is_bench(case):
         return stat(case, lambda run: run["result"]["tick_time"][key])
     return stat(case, lambda run: run["result"]["metrics"]["tick_time"][key])
 
@@ -321,7 +338,7 @@ def system(case, name, stage, key, required=False):
     must not pass on a number that is not there."""
     def read(run):
         result = run["result"]
-        systems = result["systems"] if case.kind == "bench" else result["metrics"]["systems"]
+        systems = result["systems"] if is_bench(case) else result["metrics"]["systems"]
         for entry in systems:
             if entry["name"] == name and entry["stage"] == stage:
                 return entry[key]
@@ -344,7 +361,10 @@ def disagreements(cases):
                               ("economy", "bench", "point with the economy"),
                               ("economy-base", "bench", "its reference without the economy"),
                               ("main", "plain", "reference of the differences"),
-                              ("main-1y", "bench", "reference of the axes")):
+                              ("main-1y", "bench", "reference of the axes")) + tuple(
+                              ("economy-%dt" % count, "bench",
+                               "point with the economy on %d threads" % count)
+                              for count in THREADS):
         case = cases.get((name, kind))
         if case is None:
             continue
@@ -375,15 +395,59 @@ def table(header, rows):
 
 
 def check_hashes(cases):
-    """Runs of one world and length must end in one hash, however they were run."""
+    """Runs of one world and length must end in one hash, however they were run, on any number
+    of threads too."""
     seen = {}
     for case in cases:
-        key = (tuple(sorted(case.world.items())), case.years)
+        key = (case.kind == "sandbox", tuple(sorted(case.world.items())), case.years)
         for run in case.runs:
             found = run["result"]["final_hash"]
             if seen.setdefault(key, found) != found:
                 fail("hashes differ for %s %s: %s and %s" % (
                     case.name, case.kind, seen[key], found))
+
+
+def threads_section(cases):
+    """What more threads give the point with the economy, and cost the sandbox."""
+    runs = [(1, cases[("economy", "bench")])]
+    runs += [(count, cases[("economy-%dt" % count, "bench")]) for count in THREADS]
+
+    def decide(case, name):
+        return system(case, name, "decide", "p50_ns", required=True)
+
+    single = decide(runs[0][1], "ai").mid + decide(runs[0][1], "market").mid
+    lines = ["## Threads: the point with the economy", "",
+             "`bench --threads`. Milliseconds, median of the runs (lowest-highest). `ai` and",
+             "`market` are their Decide stage per run, p50; the last column is how many times",
+             "shorter the sum of the two is than on one thread. With threads the time of a stage",
+             "is from its start to its end on one of them, which includes other work that thread",
+             "took up while it waited for its rows, so the ratio can be understated.", ""]
+    rows = []
+    for count, case in runs:
+        ai, market = decide(case, "ai"), decide(case, "market")
+        rows.append([count, tick(case, "p50_ns").ms(), tick(case, "p99_ns").ms(), ai.ms(),
+                     market.ms(), "%.2f" % (single / (ai.mid + market.mid))])
+    lines += table(["threads", "tick p50", "tick p99", "ai Decide", "market Decide",
+                    "ai + market, times shorter"], rows)
+
+    one = cases[("sandbox-%dt" % SANDBOX_THREADS[0], "sandbox")]
+    lines += ["## Threads: the sandbox, %d years" % SANDBOX_YEARS, "",
+              "`sandbox bench --threads`, the game without its client. Microseconds, median of",
+              "the runs (lowest-highest); the differences are from one thread.", ""]
+    rows = []
+    for count in SANDBOX_THREADS:
+        case = cases[("sandbox-%dt" % count, "sandbox")]
+        row = [count]
+        for key in ("p50_ns", "p99_ns"):
+            value = tick(case, key)
+            row += ["%.1f (%.1f-%.1f)" % (value.mid / 1e3, value.low / 1e3, value.high / 1e3),
+                    "%+.1f" % ((value.mid - tick(one, key).mid) / 1e3)]
+        total = stat(case, lambda run: run["result"]["total_ns"])
+        base = stat(one, lambda run: run["result"]["total_ns"])
+        row += ["%.0f" % (total.mid / 1e6), "%+.0f %%" % ((total.mid / base.mid - 1) * 100)]
+        rows.append(row)
+    return lines + table(["threads", "tick p50", "difference", "tick p99", "difference",
+                          "all ticks ms", "difference"], rows)
 
 
 def main_section(cases):
@@ -891,11 +955,13 @@ def power_settings(env):
 
 def build():
     note("building release binaries (the first build takes a few minutes)")
-    command = ["cargo", "build", "--release", "--locked", "--offline", "-p", "stress",
-               "-p", "parva_cli"]
-    if subprocess.run(command, cwd=REPO).returncode != 0:
-        fail("the build failed. If a crate is missing from the cargo cache, run "
-             "`cargo fetch --locked` once (it uses the network) and start again.")
+    # The sandbox is built on its own, without its client: what `bench` measures needs none.
+    for which in (["-p", "stress", "-p", "parva_cli"],
+                  ["-p", "sandbox", "--no-default-features", "--features", "economy"]):
+        command = ["cargo", "build", "--release", "--locked", "--offline"] + which
+        if subprocess.run(command, cwd=REPO).returncode != 0:
+            fail("the build failed. If a crate is missing from the cargo cache, run "
+                 "`cargo fetch --locked` once (it uses the network) and start again.")
     metadata = capture(["cargo", "metadata", "--offline", "--locked", "--no-deps",
                         "--format-version", "1"])
     if metadata is None:
@@ -960,7 +1026,8 @@ def main():
     target = build()
     out = output_directory(args.out, target)
     binaries = os.path.join(target, "release")
-    runner = Runner(os.path.join(binaries, "stress"), os.path.join(binaries, "parva"), out)
+    runner = Runner(*(os.path.join(binaries, name) for name in ("stress", "parva", "sandbox")),
+                    out)
     started = time.perf_counter()
 
     cases = {}
@@ -982,6 +1049,12 @@ def main():
         add(name, "bench", world, MAIN_YEARS, MAIN_REPS)
         for kind in ("plain", "held"):
             add(name, kind, world)
+    for count in THREADS:
+        name = "economy-%dt" % count
+        cases[(name, "bench")] = Case(name, "bench", ECONOMY, MAIN_YEARS, MAIN_REPS, count)
+    for count in SANDBOX_THREADS:
+        name = "sandbox-%dt" % count
+        cases[(name, "sandbox")] = Case(name, "sandbox", {}, SANDBOX_YEARS, MAIN_REPS, count)
     queue_names = []
     for queued in (0, 1000, MAIN_QUEUE, 100000):
         name = "main" if queued == MAIN_QUEUE else "queue-%d" % queued
@@ -1062,6 +1135,7 @@ def main():
         ["measuring took", "%d s" % env["seconds_measuring"]],
     ])
     lines += economy_section(cases)
+    lines += threads_section(cases)
     lines += main_section(cases)
     lines += loaded_section(cases)
     lines += optional_section(cases)

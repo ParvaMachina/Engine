@@ -1,8 +1,9 @@
 //! The worker threads of a parallel Decide phase (ADR-009, [`Sim::set_threads`]).
 //!
-//! Only decide systems run here: they read the tick's snapshot and write nothing
-//! but their own effect sink. Nothing that depends on which of them finishes
-//! first is kept: the results come back in the order the jobs were given.
+//! Only decide systems run here, and the rows of row systems: they read the
+//! tick's snapshot and write nothing but their own effect sink. Nothing that
+//! depends on which of them finishes first is kept: the results come back in the
+//! order the jobs were given.
 //!
 //! Handing work to the workers and waiting for it has a price of its own, so a
 //! tick goes to them only when there is work to run beside the largest system
@@ -17,6 +18,14 @@
 //! The one exception is a row of a row system that panics outside strict mode:
 //! the system catches it and goes on, so the worker reports it itself
 //! ([`report_panics`]) and the phase does not run again.
+//!
+//! The rows of one run of a row system are split across the workers too
+//! ([`worth_splitting`]), whether its system runs on a worker or on the caller's
+//! thread, and what they emitted is put together in row order. In strict mode a
+//! row that fails there runs again, so that the run ends at the first failing
+//! row as on one thread: with its phase when the system is on a worker, and one
+//! after the other with the other rows when it is on the caller's thread. A phase
+//! that is run again splits nothing.
 //!
 //! [`Sim::set_threads`]: crate::Sim::set_threads
 
@@ -35,9 +44,9 @@ pub const WORKER_THREAD_PREFIX: &str = "parva-decide-";
 /// The most threads [`Sim::set_threads`](crate::Sim::set_threads) takes.
 pub const MAX_THREADS: u32 = 256;
 
-/// The rows the workers need to be worth it (see [`worth_dispatching`]). Waiting
-/// for them costs tens to hundreds of microseconds; reading this many rows costs
-/// about as much.
+/// The rows the workers need to be worth it (see [`worth_dispatching`] and
+/// [`worth_splitting`]). Waiting for them costs tens to hundreds of
+/// microseconds; reading this many rows costs about as much.
 pub(crate) const MIN_SIDE_ROWS: u64 = 16_384;
 
 /// Whether a tick goes to the workers. `rows` is, for every due decide system,
@@ -51,6 +60,16 @@ pub(crate) fn worth_dispatching(rows: impl Iterator<Item = u64>, threshold: u64)
             (systems + 1, total.saturating_add(rows), largest.max(rows))
         });
     systems > 1 && total - largest >= threshold
+}
+
+/// Whether the rows of one run of a row system are split across the workers.
+/// Like [`worth_dispatching`] it counts rows and never reads a clock: `rows` are
+/// the rows this run decides for, and `declared` the live rows of the tables the
+/// system declares, all of them, whatever the run's share. What one row costs
+/// grows with what it reads, so the rows of a system over small tables stay on
+/// one thread.
+pub(crate) fn worth_splitting(rows: usize, declared: u64, threshold: u64) -> bool {
+    rows > 1 && declared >= threshold
 }
 
 /// The stack of a worker: what a main thread usually has, so that a system does
@@ -90,13 +109,18 @@ fn silence_tries() {
     });
 }
 
-/// Runs `run` with its panics reported where they are raised, on a worker too:
-/// for a call that catches its own panics and is not run again.
-pub(crate) fn report_panics<R>(run: impl FnOnce() -> R) -> R {
-    let was = TRYING.replace(false);
+/// Runs `run` with the panics it raises reported (`silent` false) or not.
+fn trying<R>(silent: bool, run: impl FnOnce() -> R) -> R {
+    let was = TRYING.replace(silent);
     let result = run();
     TRYING.set(was);
     result
+}
+
+/// Runs `run` with its panics reported where they are raised, on a worker too:
+/// for a call that catches its own panics and is not run again.
+pub(crate) fn report_panics<R>(run: impl FnOnce() -> R) -> R {
+    trying(false, run)
 }
 
 /// Runs `run`; `None` when it fails or panics.
@@ -144,4 +168,33 @@ impl Workers {
                 .collect()
         })
     }
+
+    /// Runs `run` on every job, side by side, and returns the results in the
+    /// order of the jobs. `run` catches what its jobs raise; with `silent` such a
+    /// panic is not reported, because the caller runs the job again itself. It
+    /// may be called on a worker of the pool, which then takes its share.
+    pub(crate) fn run_all<J: Send, R: Send>(
+        &self,
+        jobs: Vec<J>,
+        silent: bool,
+        run: impl Fn(J) -> R + Sync,
+    ) -> Vec<R> {
+        self.pool.install(|| {
+            jobs.into_par_iter()
+                .with_max_len(1)
+                .map(|job| trying(silent, || run(job)))
+                .collect()
+        })
+    }
+}
+
+/// Where a row system may split its rows, and from which size
+/// ([`worth_splitting`]).
+#[derive(Clone, Copy)]
+pub(crate) struct RowSplit<'a> {
+    pub(crate) workers: &'a Workers,
+    pub(crate) threshold: u64,
+    /// Whether the system is itself tried on a worker: a failure then runs the
+    /// whole phase again, and its rows need no second run of their own.
+    pub(crate) tried: bool,
 }

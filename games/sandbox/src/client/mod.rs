@@ -14,6 +14,10 @@
 //! (ADR-031, [`view`]), and so do the news age, price and population maps; the political and
 //! development maps show the world, which has no fog of war yet.
 //!
+//! The game in a window and `--bench` run the simulation's decide systems on up to four
+//! threads ([`default_threads`]), a smoke run and a test on one, and `--threads` says otherwise.
+//! The number changes no result, and a loaded game keeps it.
+//!
 //! The client never writes the world. It reads published snapshots and sends commands
 //! (`HostView::submit`), which the host validates against the newest snapshot and the simulation
 //! validates again at the tick boundary (ADR-008, ADR-011).
@@ -54,6 +58,7 @@ pub mod widgets;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -72,7 +77,9 @@ use parva_map::{BakedMap, ProvinceId};
 use parva_map_render::{MapTheme, ModeColors};
 use parva_platform::{Key, WindowConfig};
 use parva_rules::event::EventRuntime;
-use parva_sim::{DEFAULT_CAUSALITY_CAPACITY, PendingChoiceTable, RowId, Sim, Snapshot};
+use parva_sim::{
+    DEFAULT_CAUSALITY_CAPACITY, MAX_THREADS, PendingChoiceTable, RowId, Sim, Snapshot,
+};
 use parva_ui::{ActionId, DefEvent, SpeedRequest, SpeedState, UiEvent};
 
 use self::commands::{
@@ -100,6 +107,25 @@ use crate::sim::tables::{CountryId, CountryTable, ProvinceId as ProvinceRow, Pro
 
 /// Ticks per second at each level of the speed control (a tick is a day).
 pub const SPEEDS: [u32; SPEED_LEVELS as usize] = [2, 8, 30, 120, 480];
+
+/// The most threads the game takes for its simulation when it was not told a number.
+pub const MAX_DEFAULT_THREADS: u32 = 4;
+
+/// The threads of the game in a window and of `--bench` on a machine with `cores` cores, when
+/// `--threads` is not given: one per core, at most [`MAX_DEFAULT_THREADS`].
+pub fn default_threads(cores: usize) -> u32 {
+    u32::try_from(cores)
+        .unwrap_or(MAX_DEFAULT_THREADS)
+        .clamp(1, MAX_DEFAULT_THREADS)
+}
+
+/// Gives `sim` `threads` threads for its decide systems. When they cannot be started the client
+/// says so and the game goes on as it was, on one thread for a new simulation.
+fn give_threads(sim: &mut Sim, threads: u32) {
+    if let Err(error) = sim.set_threads(threads) {
+        tracing::warn!(%error, threads, "the simulation runs on one thread");
+    }
+}
 
 /// The save file of a game that was not told another.
 pub const DEFAULT_SAVE_FILE: &str = "sandbox.prvs";
@@ -152,6 +178,9 @@ pub struct ClientOptions {
     pub mode: ClientMode,
     /// World seed of a new game.
     pub seed: u64,
+    /// Threads the simulation's decide systems run on. [`parse_args`] gives the game in a
+    /// window and `--bench` [`default_threads`] of the machine when `--threads` is not there.
+    pub threads: u32,
     /// Frames of a smoke or bench run (`None`: the mode's default).
     pub frames: Option<u64>,
     /// Where Save writes and Load reads (`None`: `sandbox.prvs`, or a temporary file in a smoke
@@ -184,6 +213,7 @@ impl Default for ClientOptions {
         ClientOptions {
             mode: ClientMode::Play,
             seed: 1,
+            threads: 1,
             frames: None,
             save_path: None,
             content: Vec::new(),
@@ -209,6 +239,8 @@ options:
   --frames N        frames of a smoke run (at least 180; default 240) or of each bench run
                     (default 1500)
   --seed N          world seed of a new game (default 1)
+  --threads N       threads the simulation decides on, 1 to 256 (default: one per core, at most
+                    4; 1 with --smoke-offscreen); the results do not depend on it
   --save FILE       the file Save writes and Load reads (default sandbox.prvs)
   --content DIR     a content layer, base first; repeat for more
   --ui-layer DIR    a layer of panels and texts (DIR/ui, DIR/l10n) over the built-in one
@@ -246,6 +278,7 @@ pub fn wants_client(args: &[OsString]) -> bool {
 /// An unknown flag, a missing value or a value that is not a number.
 pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
     let mut options = ClientOptions::default();
+    let mut threads = None;
     let mut args = args.iter().map(|arg| {
         arg.to_str()
             .map(str::to_owned)
@@ -291,6 +324,16 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
                     .parse()
                     .map_err(|_| "--seed needs a whole number".to_owned())?;
             }
+            "--threads" => {
+                let number = value("--threads")?
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MAX_THREADS).contains(n))
+                    .ok_or_else(|| {
+                        format!("--threads needs a whole number from 1 to {MAX_THREADS}")
+                    })?;
+                threads = Some(number);
+            }
             "--save" => options.save_path = Some(PathBuf::from(value("--save")?)),
             "--content" => options.content.push(PathBuf::from(value("--content")?)),
             "--ui-layer" => options.ui_layers.push(PathBuf::from(value("--ui-layer")?)),
@@ -316,6 +359,12 @@ pub fn parse_args(args: &[OsString]) -> Result<ClientOptions, String> {
              the smoke script cannot finish in fewer"
         ));
     }
+    options.threads = threads.unwrap_or_else(|| match options.mode {
+        ClientMode::SmokeOffscreen => 1,
+        ClientMode::Play | ClientMode::Bench => {
+            default_threads(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+        }
+    });
     Ok(options)
 }
 
@@ -386,14 +435,14 @@ impl NewGame {
     }
 }
 
-/// Builds the content, a new simulation and the map.
+/// Builds the content, a new simulation (on `options.threads` threads) and the map.
 ///
 /// # Errors
 ///
 /// The reason in words.
 pub fn new_game(options: &ClientOptions) -> Result<NewGame, String> {
     let db = compile_content(&options.content)?;
-    let sim = SandboxGame
+    let mut sim = SandboxGame
         .build_sim(
             &db,
             options.seed,
@@ -402,6 +451,7 @@ pub fn new_game(options: &ClientOptions) -> Result<NewGame, String> {
             },
         )
         .map_err(|error| error.to_string())?;
+    give_threads(&mut sim, options.threads);
     let map = baked_map().map_err(|error| error.to_string())?.clone();
     Ok(NewGame {
         db: Arc::new(db),
@@ -564,6 +614,7 @@ fn play(options: &ClientOptions) -> ExitCode {
         panels,
         None,
     );
+    client.use_threads(options.threads);
     let mode = Mode::for_build();
     let mut config = app_config("ParvaMachina - Sandbox Realm", (1280.0, 800.0));
     let mut overlay = None;
@@ -677,6 +728,8 @@ pub struct SandboxClient {
     strings: Option<devtools::SharedStrings>,
     /// Whether a loaded game gets the decision log switched on, as the first one did.
     keeps_decision_log: bool,
+    /// The threads a loaded game's simulation runs on, as the first one's.
+    threads: u32,
     fonts_registered: bool,
     frames: u64,
     script: Option<Script>,
@@ -719,6 +772,7 @@ impl SandboxClient {
             reload: None,
             strings: None,
             keeps_decision_log: false,
+            threads: 1,
             fonts_registered: false,
             frames: 0,
             script,
@@ -729,6 +783,12 @@ impl SandboxClient {
     /// the published states they replay decisions from and the map they ask to be painted.
     pub fn share_strings(&mut self, strings: devtools::SharedStrings) {
         self.strings = Some(strings);
+    }
+
+    /// Runs the simulation of every loaded game on `threads` threads. The caller gives the
+    /// first simulation its own ([`new_game`] does).
+    pub fn use_threads(&mut self, threads: u32) {
+        self.threads = threads;
     }
 
     /// Switches the decision log on again after every load, so that the developer tools keep
@@ -1173,7 +1233,8 @@ impl SandboxClient {
 
     /// Loads the game from the save file.
     pub fn load(&mut self, cx: &mut FrameCx<'_>) -> Result<save::LoadOutcome, String> {
-        let result = save::load_game(cx.host, &self.db, &self.port, &self.save_path);
+        let result =
+            save::load_game_on(cx.host, &self.db, &self.port, &self.save_path, self.threads);
         if result.is_ok()
             && self.keeps_decision_log
             && let Err(error) = cx
@@ -1673,4 +1734,130 @@ impl GameModule for SandboxClient {
 /// Whether the run is a windowed one (a smoke run has no display to hover over).
 pub fn is_windowed(cx: &FrameCx<'_>) -> bool {
     cx.mode == RunMode::Windowed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use parva_app::OffscreenOptions;
+    use parva_gfx::GfxError;
+
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Result<ClientOptions, String> {
+        parse_args(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    /// What `--threads` left out gives the game in a window on this machine.
+    fn window_default() -> u32 {
+        default_threads(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+    }
+
+    #[test]
+    fn the_default_is_one_thread_per_core_and_at_most_four() {
+        for (cores, threads) in [(1, 1), (2, 2), (3, 3), (4, 4), (12, 4), (usize::MAX, 4)] {
+            assert_eq!(default_threads(cores), threads, "{cores} cores");
+        }
+    }
+
+    #[test]
+    fn the_window_and_the_bench_take_the_default_and_a_smoke_run_one_thread() {
+        for args in [&[][..], &["--play"], &["--bench"]] {
+            assert_eq!(parsed(args).unwrap().threads, window_default(), "{args:?}");
+        }
+        assert_eq!(parsed(&["--smoke-offscreen"]).unwrap().threads, 1);
+        // What a test builds is on one thread.
+        assert_eq!(ClientOptions::default().threads, 1);
+        for mode in ["--play", "--bench", "--smoke-offscreen"] {
+            for threads in [1, 3, 4, MAX_THREADS] {
+                // The flag counts before the mode flag as after it.
+                for args in [
+                    [mode, "--threads", &threads.to_string()],
+                    ["--threads", &threads.to_string(), mode],
+                ] {
+                    assert_eq!(parsed(&args).unwrap().threads, threads, "{args:?}");
+                }
+            }
+        }
+        for bad in ["0", "257", "-1", "four"] {
+            assert!(parsed(&["--threads", bad]).is_err(), "{bad}");
+        }
+        assert!(parsed(&["--threads"]).is_err());
+    }
+
+    #[test]
+    fn a_new_game_runs_on_the_threads_of_the_options() {
+        for threads in [1, 4] {
+            let options = ClientOptions {
+                threads,
+                ..ClientOptions::default()
+            };
+            assert_eq!(new_game(&options).unwrap().sim.threads(), threads);
+        }
+    }
+
+    /// The whole path of the player's load, in the frame loop: needs a GPU adapter, a software
+    /// one will do.
+    #[test]
+    fn a_game_the_client_loads_runs_on_the_threads_it_was_given() {
+        const THREADS: u32 = 4;
+        let options = ClientOptions {
+            threads: THREADS,
+            ..ClientOptions::default()
+        };
+        let game = new_game(&options).unwrap();
+        let file = std::env::temp_dir().join(format!(
+            "sandbox-client-threads-{}.prvs",
+            std::process::id()
+        ));
+        let seen = Arc::new(AtomicU32::new(0));
+        let mut frame = 0;
+        let driver: Driver = {
+            let seen = Arc::clone(&seen);
+            Box::new(move |client, cx| {
+                frame += 1;
+                if frame == 3 {
+                    client.save(cx).expect("the game saves");
+                    client.load(cx).expect("the game loads");
+                    let threads = cx.host.swap(|sim| sim.threads()).expect("the session");
+                    seen.store(threads, Ordering::Relaxed);
+                }
+            })
+        };
+        let mut client = SandboxClient::new(
+            Arc::clone(&game.db),
+            CommandPort::new(),
+            file.clone(),
+            new_panels(&options).unwrap(),
+            Some(Script::Custom(driver)),
+        );
+        client.use_threads(options.threads);
+        let app = App::new(
+            app_config("sandbox threads", (1280.0, 800.0)),
+            game.map,
+            game.sim,
+            client,
+        );
+        let outcome = app.run_offscreen(&OffscreenOptions {
+            size: (1280, 800),
+            scale: 1.0,
+            frames: 4,
+            frame_interval: Duration::from_millis(5),
+            capture: false,
+        });
+        let _ = std::fs::remove_file(&file);
+        match outcome {
+            Ok(_) => assert_eq!(seen.load(Ordering::Relaxed), THREADS),
+            Err(AppError::Gfx(GfxError::NoAdapter(why))) => {
+                assert!(
+                    std::env::var_os("PARVA_REQUIRE_GPU").is_none_or(|value| value != "1"),
+                    "PARVA_REQUIRE_GPU=1 but there is no GPU adapter: {why}"
+                );
+                eprintln!("SKIPPED, no GPU adapter ({why})");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
 }
