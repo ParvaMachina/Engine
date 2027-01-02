@@ -48,7 +48,7 @@ zstd = { version = "0.14", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 crc32fast = "1"
 schemars = "1"
-jsonc-parser = "0.34"
+jsonc-parser = "0.35"
 # Schema validation only; the HTTP and TLS resolvers stay off.
 jsonschema = { version = "0.67", default-features = false }
 png = "0.18"
