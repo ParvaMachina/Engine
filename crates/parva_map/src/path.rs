@@ -12,6 +12,12 @@
 //!   from [`NavOverrides`]; see the [`nav`](crate::nav) module. A [`PathTree`] holds the
 //!   cheapest routes from one province to every other, which is what
 //!   [`PathCache`](crate::path_cache::PathCache) keeps.
+//!
+//! The weighted searches share one core. It keeps its working memory in a [`PathScratch`] that
+//! the next search may reuse, reads the price of a step either from the inputs or from a table
+//! made of them once (`EdgeCosts`), and takes provinces off a radix heap. A step never costs
+//! less than one, and with a table the cheapest step is known, so provinces whose costs differ
+//! by less than that may leave the heap in any order.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -288,10 +294,13 @@ impl PathTree {
 
     /// Bytes the tree holds on the heap, about 22 per province of its map.
     pub fn memory_bytes(&self) -> usize {
-        self.ids.len() * size_of::<ProvinceId>()
-            + self.cost.len() * size_of::<u64>()
-            + self.distance.len() * size_of::<i64>()
-            + self.predecessor.len() * size_of::<u32>()
+        PathTree::bytes_for(self.ids.len())
+    }
+
+    /// The [`memory_bytes`](Self::memory_bytes) of a tree of a map with `provinces` provinces.
+    pub(crate) fn bytes_for(provinces: usize) -> usize {
+        provinces
+            * (size_of::<ProvinceId>() + size_of::<u64>() + size_of::<i64>() + size_of::<u32>())
     }
 
     /// Cheapest cost from the origin to `to`; `None` when unknown or unreachable.
@@ -331,80 +340,283 @@ impl PathTree {
     }
 }
 
-/// Runs the search; stops as soon as `stop_at` is settled (the tree is then complete only
-/// for the provinces on the route to it). `None` when `from` is not a province.
-fn search(query: &NavQuery<'_>, from: ProvinceId, stop_at: Option<usize>) -> Option<PathTree> {
-    let graph = query.map.graph();
-    let provinces = graph.provinces();
-    let offsets = graph.offsets();
-    let edges = graph.edges();
-    let count = provinces.len();
-    let source = graph.index_of(from)?;
+// ---------------------------------------------------------------------------------------------
+// The search
+// ---------------------------------------------------------------------------------------------
 
-    let mut cost = vec![UNREACHED; count];
-    let mut distance = vec![0i64; count];
-    let mut predecessor = vec![NO_PREDECESSOR; count];
-    let mut settled = vec![false; count];
-    if query.passability.allows_province(provinces[source].kind) {
-        let mut heap = BinaryHeap::new();
-        cost[source] = 0;
-        heap.push(Reverse((0u64, source)));
-        while let Some(Reverse((spent, node))) = heap.pop() {
-            if settled[node] {
+/// The price of every directed edge for one map, mover class, restriction and set of
+/// closures: [`NavQuery::step`] worked out once, [`UNREACHED`] where the step is forbidden.
+#[derive(Debug)]
+pub(crate) struct EdgeCosts {
+    prices: Vec<u64>,
+    /// The base 2 logarithm, rounded down, of the cheapest price.
+    shift: u32,
+}
+
+impl EdgeCosts {
+    /// The prices `query` asks for, by edge index; 8 bytes per directed edge.
+    pub(crate) fn new(query: &NavQuery<'_>) -> EdgeCosts {
+        let graph = query.map.graph();
+        let offsets = graph.offsets();
+        let mut costs = Vec::with_capacity(graph.edges().len());
+        for (node, ends) in offsets.windows(2).enumerate() {
+            for edge in ends[0] as usize..ends[1] as usize {
+                let step = query.step(node, edge, query.map.target_at(edge));
+                costs.push(step.unwrap_or(UNREACHED));
+            }
+        }
+        let cheapest = costs.iter().copied().min().unwrap_or(1);
+        EdgeCosts {
+            prices: costs,
+            shift: cheapest.max(1).ilog2(),
+        }
+    }
+}
+
+/// What a search knows about one province.
+#[derive(Clone, Copy, Debug)]
+struct Label {
+    cost: u64,
+    distance: i64,
+    predecessor: u32,
+    settled: bool,
+}
+
+const UNSEEN: Label = Label {
+    cost: UNREACHED,
+    distance: 0,
+    predecessor: NO_PREDECESSOR,
+    settled: false,
+};
+
+/// A priority queue for keys that never fall below the last one taken: bucket `i` holds the
+/// keys whose highest bit differing from that last key is bit `i - 1`. Provinces of equal
+/// key leave it in no particular order, which no result depends on.
+#[derive(Clone, Debug, Default)]
+struct RadixHeap {
+    last: u64,
+    buckets: Vec<Vec<(u64, u32)>>,
+    /// Bit `i - 1` is set while bucket `i` holds anything.
+    occupied: u64,
+}
+
+impl RadixHeap {
+    const BUCKETS: usize = u64::BITS as usize + 1;
+
+    fn bucket(key: u64, last: u64) -> usize {
+        (u64::BITS - (key ^ last).leading_zeros()) as usize
+    }
+
+    fn clear(&mut self) {
+        self.last = 0;
+        self.occupied = 0;
+        self.buckets.resize_with(RadixHeap::BUCKETS, Vec::new);
+        self.buckets.iter_mut().for_each(Vec::clear);
+    }
+
+    /// `key` must not be below the key of the last [`pop`](Self::pop).
+    fn push(&mut self, key: u64, node: u32) {
+        let bucket = RadixHeap::bucket(key, self.last);
+        if bucket > 0 {
+            self.occupied |= 1 << (bucket - 1);
+        }
+        self.buckets[bucket].push((key, node));
+    }
+
+    fn pop(&mut self) -> Option<(u64, u32)> {
+        if self.buckets[0].is_empty() {
+            if self.occupied == 0 {
+                return None;
+            }
+            let first = self.occupied.trailing_zeros() as usize + 1;
+            self.occupied &= self.occupied - 1;
+            // Its keys all move down, so the storage can be taken out and put back.
+            let mut bucket = std::mem::take(&mut self.buckets[first]);
+            self.last = bucket.iter().map(|&(key, _)| key).min()?;
+            for &(key, node) in &bucket {
+                self.push(key, node);
+            }
+            bucket.clear();
+            self.buckets[first] = bucket;
+        }
+        self.buckets[0].pop()
+    }
+}
+
+/// The working memory of weighted searches. It only saves allocations: a search answers the
+/// same with a new scratch and with one any number of earlier searches used, on this map or
+/// another.
+#[derive(Clone, Debug, Default)]
+pub struct PathScratch {
+    labels: Vec<Label>,
+    /// The provinces whose label is not [`UNSEEN`], so that a short search costs as little
+    /// to clean up as it did to run.
+    touched: Vec<u32>,
+    queue: RadixHeap,
+}
+
+impl PathScratch {
+    /// An empty scratch; it grows to the map it is used on.
+    pub fn new() -> PathScratch {
+        PathScratch::default()
+    }
+
+    fn reset(&mut self, provinces: usize) {
+        for &node in &self.touched {
+            self.labels[node as usize] = UNSEEN;
+        }
+        self.touched.clear();
+        self.labels.resize(provinces, UNSEEN);
+        self.queue.clear();
+    }
+
+    /// The Dijkstra loop; `price` gives the cost of the step along an edge, and no step costs
+    /// less than `1 << shift`. Returns how many provinces it settled.
+    fn run(
+        &mut self,
+        map: &NavMap<'_>,
+        source: usize,
+        stop_at: Option<usize>,
+        shift: u32,
+        price: impl Fn(usize, usize, usize) -> u64,
+    ) -> usize {
+        let offsets = map.graph().offsets();
+        let edges = map.graph().edges();
+        let first_node = u32::try_from(source).unwrap_or(NO_PREDECESSOR);
+        self.labels[source].cost = 0;
+        self.touched.push(first_node);
+        self.queue.push(0, first_node);
+        let mut settled = 0;
+        // The queue orders provinces by `cost >> shift`. A step from a province that is still
+        // queued reaches at least the next such key, so a province is final when it leaves.
+        while let Some((_, node_id)) = self.queue.pop() {
+            let node = node_id as usize;
+            if self.labels[node].settled {
                 continue;
             }
-            settled[node] = true;
+            self.labels[node].settled = true;
+            settled += 1;
             if stop_at == Some(node) {
                 break;
             }
-            let node_id = u32::try_from(node).unwrap_or(NO_PREDECESSOR);
+            let spent = self.labels[node].cost;
+            let travelled_so_far = self.labels[node].distance;
             let first = offsets[node] as usize;
-            for (offset, link) in edges[first..offsets[node + 1] as usize].iter().enumerate() {
-                let edge = first + offset;
-                let next = query.map.target_at(edge);
-                if settled[next] {
+            let links = &edges[first..offsets[node + 1] as usize];
+            for (edge, link) in (first..).zip(links) {
+                let next = map.target_at(edge);
+                let label = &mut self.labels[next];
+                if label.settled {
                     continue;
                 }
-                let Some(step) = query.step(node, edge, next) else {
-                    continue;
-                };
-                let candidate = spent.saturating_add(step);
+                let candidate = spent.saturating_add(price(node, edge, next));
                 if candidate == UNREACHED {
                     continue;
                 }
-                let travelled = distance[node].saturating_add(link.distance.raw());
-                // Every step costs at least 1, so every optimal predecessor of `next` is settled
-                // before `next` is: the lowest-id one always gets to claim it.
-                if candidate < cost[next] {
-                    cost[next] = candidate;
-                    distance[next] = travelled;
-                    predecessor[next] = node_id;
-                    heap.push(Reverse((candidate, next)));
-                } else if candidate == cost[next] && node_id < predecessor[next] {
-                    distance[next] = travelled;
-                    predecessor[next] = node_id;
+                // Every optimal predecessor of `next` is cheaper by a whole step, so it is
+                // settled before `next` is: the lowest-id one always gets to claim it.
+                if candidate < label.cost {
+                    let next_id = u32::try_from(next).unwrap_or(NO_PREDECESSOR);
+                    if label.cost == UNREACHED {
+                        self.touched.push(next_id);
+                    }
+                    label.cost = candidate;
+                    label.distance = travelled_so_far.saturating_add(link.distance.raw());
+                    label.predecessor = node_id;
+                    self.queue.push(candidate >> shift, next_id);
+                } else if candidate == label.cost && node_id < label.predecessor {
+                    label.distance = travelled_so_far.saturating_add(link.distance.raw());
+                    label.predecessor = node_id;
                 }
             }
         }
+        settled
     }
-    Some(PathTree {
-        source: from,
-        ids: provinces.iter().map(|province| province.id).collect(),
-        cost,
-        distance,
-        predecessor,
-    })
+
+    /// Searches from the province at index `source`, stopping as soon as `stop_at` is
+    /// settled (only the routes to settled provinces are final then). `costs`, when given,
+    /// must be the prices of `query`. Returns how many provinces it settled; none when the
+    /// source may not be entered.
+    pub(crate) fn search(
+        &mut self,
+        query: &NavQuery<'_>,
+        source: usize,
+        stop_at: Option<usize>,
+        costs: Option<&EdgeCosts>,
+    ) -> usize {
+        let provinces = query.map.graph().provinces();
+        self.reset(provinces.len());
+        if !query.passability.allows_province(provinces[source].kind) {
+            return 0;
+        }
+        match costs {
+            Some(costs) => self.run(query.map, source, stop_at, costs.shift, |_, edge, _| {
+                costs.prices[edge]
+            }),
+            // Without a table the cheapest step is not known; a step costs at least 1.
+            None => self.run(query.map, source, stop_at, 0, |from, edge, to| {
+                query.step(from, edge, to).unwrap_or(UNREACHED)
+            }),
+        }
+    }
+
+    /// The cost the last search found for the province at index `target`.
+    pub(crate) fn cost_of(&self, target: usize) -> Option<u64> {
+        let cost = self.labels[target].cost;
+        (cost != UNREACHED).then_some(cost)
+    }
+
+    /// The route the last search found to the province at index `target`.
+    fn path_to(&self, graph: &MapGraph, target: usize) -> Option<WeightedPath> {
+        let cost = self.cost_of(target)?;
+        let provinces = graph.provinces();
+        let mut index = target;
+        let mut route = vec![provinces[index].id];
+        while self.labels[index].predecessor != NO_PREDECESSOR {
+            index = self.labels[index].predecessor as usize;
+            route.push(provinces[index].id);
+        }
+        route.reverse();
+        Some(WeightedPath {
+            provinces: route,
+            cost,
+            distance: Fx::from_raw(self.labels[target].distance),
+        })
+    }
+
+    /// The tree of the last search, which must have run to its end from `source`.
+    pub(crate) fn tree(&self, graph: &MapGraph, source: ProvinceId) -> PathTree {
+        let labels = self.labels.iter();
+        PathTree {
+            source,
+            ids: graph
+                .provinces()
+                .iter()
+                .map(|province| province.id)
+                .collect(),
+            cost: labels.clone().map(|label| label.cost).collect(),
+            distance: labels.clone().map(|label| label.distance).collect(),
+            predecessor: labels.map(|label| label.predecessor).collect(),
+        }
+    }
 }
 
 /// The cheapest routes from `from` to every province it can reach; `None` when `from` is
 /// not a province. When `from` itself may not be entered nothing is reachable.
 pub fn shortest_path_tree(query: &NavQuery<'_>, from: ProvinceId) -> Option<PathTree> {
-    search(query, from, None)
+    let graph = query.map.graph();
+    let source = graph.index_of(from)?;
+    let mut scratch = PathScratch::new();
+    scratch.search(query, source, None, None);
+    Some(scratch.tree(graph, from))
 }
 
 /// The cheapest route from `from` to `to`, or `None` when either end is unknown or may not
 /// be entered, or no route exists. The route equals the one [`shortest_path_tree`] gives.
 pub fn find_path(query: &NavQuery<'_>, from: ProvinceId, to: ProvinceId) -> Option<WeightedPath> {
-    let target = query.map.graph().index_of(to)?;
-    search(query, from, Some(target))?.path_to(to)
+    let graph = query.map.graph();
+    let (source, target) = (graph.index_of(from)?, graph.index_of(to)?);
+    let mut scratch = PathScratch::new();
+    scratch.search(query, source, Some(target), None);
+    scratch.path_to(graph, target)
 }
